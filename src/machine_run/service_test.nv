@@ -3,7 +3,8 @@
 // the form returns, the signals and the profile override are refused; the types of the record come into the tree of the machine.
 module alula.machine_run
 
-import alula.machine.{load_host, Registry, NamedText, spec_text}
+import alula.machine.{load_host, Registry, NamedText, spec_text, Text}
+import alula.engine.{Incoming, EventKind, Go, Stay}
 import alula.machine_text.{translate_checked_with, TranslateReport}
 import alula.machine_table.{load_machine, MachineDef, ServiceParty}
 import alula.machine_manifest.{manifest_of, validate_manifest}
@@ -76,6 +77,91 @@ fn svc_registry_of(text str) -> Registry {
 }
 
 fn svc_registry() -> Registry => svc_registry_of(svc_registry_text())
+
+fn svc_registry_text_parse() -> str => `# Реестр хозяина
+
+## Types
+
+| type | kind | members |
+|---|---|---|
+| Address | record | prompt: str |
+| Answer | record | text: str; length: int>=0 |
+
+## Services
+
+| service | input | result | endpoint | method | headers | idempotency |
+|---|---|---|---|---|---|---|
+| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+
+## Tools
+
+| name | parameters | result | class | reads | writes |
+|---|---|---|---|---|---|
+| razobrat_otvet | answer: text | Answer | volatile | — | — |
+`
+
+fn svc_machine_parse() -> str => `# Машина: AskParse
+
+- machine: AskParse
+- revision: 1
+- alula_version: 0.33
+- language: ru
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| ВОПРОС | Asked |
+| ГОТОВО | Done |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| итог | ?Answer | пусто | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| адрес | address | сервис | — | razobrat_otvet | — | — | попытка_адреса |
+
+## Состояния
+
+- Начальное состояние: ВОПРОС
+
+### ВОПРОС — обращение
+- Сторона: адрес
+- Запрос:
+
+| поле запроса | выражение |
+|---|---|
+| prompt | "привет" |
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ(значение) |  | итог = значение | ГОТОВО |
+| сбой(код) |  |  | ОШИБКА |
+
+### ГОТОВО — конец
+
+### ОШИБКА — конец
+
+## Выход
+
+- Результат: str
+
+| конец | когда | ответ |
+|---|---|---|
+| ГОТОВО | истина | Ответ(обязательно(итог).text) |
+| ОШИБКА | истина | Отказ(КодСбоя.НетРезультата, "error") |
+
+## Инструменты
+
+~~~
+razobrat_otvet(answer str) изменчивая -> Answer
+~~~
+`.replace("~~~", "\u{60}\u{60}\u{60}")
 
 fn svc_machine() -> str => `# Машина: Ask
 
@@ -202,6 +288,33 @@ test "svc the manifest of a service party" {
             Err(e) => panic("validation: ${e}")
             Ok(_) => ()
         }
+    }
+}
+
+test "svc a service with a parse: the text of the function is read by the codec" {
+    // the delta branch: the parse of a service gets the transport text and returns a text, which the executor reads by the type of the record
+    ro registry = svc_registry_of(svc_registry_text_parse())
+    ro report = svc_report(svc_machine_parse(), registry)
+    assert(first(report) == "ok")
+    ro loaded = match load_alula_machine(report.json, registry) {
+        Ok(x) => x
+        Err(e) => panic("load: ${e}")
+    }
+    ro m = with_replies(loaded, [ScriptedReply { name: "razobrat_otvet", value: Text("{\"length\":4,\"text\":\"эхо\"}") }])
+    mut env1 = StepEnvironment.new()
+    mut host1 = ScriptedHost { at: 1000, replies: m.replies, ids: 0 }
+    ro started = alula_step(m, m.initial(), Incoming.incoming(EventKind.Input, "start", None, ""), env1, host1)
+    mut state = m.initial()
+    match started {
+        Go(s) => { state = s }
+        Stay => panic("the start did not enter the appeal")
+    }
+    mut env2 = StepEnvironment.new()
+    mut host2 = ScriptedHost { at: 2000, replies: m.replies, ids: 0 }
+    ro answered = alula_step(m, state, Incoming.incoming(EventKind.Answered, "answer", Some("address-1"), "{\"length\":4,\"text\":\"эхо\"}"), env2, host2)
+    match answered {
+        Go(s) => assert(s.name == "Done")
+        Stay => panic("the answer did not close the appeal")
     }
 }
 
