@@ -1,0 +1,264 @@
+// service_link_test.nv - 0.33, AL-161: the transport of the parties of the service. The live probe: a machine of one service party runs against a real HTTP/1.1 server in the same
+// process (a fiber of std.net); the link sends the typed request, reads the answer, and the engine ends the machine with the answer's text. The negatives of the transport: a
+// non-2xx status and an endpoint that cannot be opened are the failures of the link.
+module alula.service_link
+
+import std.net.{Net, real_net, TcpListener, SocketAddr}
+import alula.machine.{load_host, Registry, NamedText, HostService}
+import alula.machine_text.{translate_checked_with}
+import alula.machine_run.{load_alula_machine, AlulaMachine, AlulaState, alula_step}
+import alula.engine.{Engine, Incoming, EventKind, Answer, PartyResponse, MemoryWorld, memory_journal, memory_store, memory_time, start_engine_in}
+
+fn svc_registry_text(port int) -> str => `# Реестр хозяина
+
+## Types
+
+| type | kind | members |
+|---|---|---|
+| Address | record | prompt: text |
+
+## Services
+
+| service | input | result | endpoint | method | headers | idempotency |
+|---|---|---|---|---|---|---|
+| address | Address | str | http://127.0.0.1:PORT/lookup | POST | — | request_id |
+`.replace("PORT", "${port}")
+
+fn svc_registry(port int) -> Registry {
+    match load_host(svc_registry_text(port), "") {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the probe: ${errors.join(" | ")}")
+    }
+}
+
+fn svc_machine_text() -> str => `# Машина: Ask
+
+- machine: Ask
+- revision: 1
+- alula_version: 0.33
+- language: ru
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| ВОПРОС | Asked |
+| ГОТОВО | Done |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| итог | ?str | пусто | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| адрес | address | сервис | — | — | — | — | попытка_адреса |
+
+## Состояния
+
+- Начальное состояние: ВОПРОС
+
+### ВОПРОС — обращение
+- Сторона: адрес
+- Запрос:
+
+| поле запроса | выражение |
+|---|---|
+| prompt | "привет" |
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ(значение) |  | итог = значение | ГОТОВО |
+| сбой(код) |  |  | ОШИБКА |
+
+### ГОТОВО — конец
+
+### ОШИБКА — конец
+
+## Выход
+
+- Результат: str
+
+| конец | когда | ответ |
+|---|---|---|
+| ГОТОВО | истина | Ответ(обязательно(итог)) |
+| ОШИБКА | истина | Отказ(КодСбоя.НетРезультата, "error") |
+`
+
+fn svc_load(port int) -> AlulaMachine {
+    ro registry = svc_registry(port)
+    ro report = translate_checked_with(svc_machine_text(), registry, []NamedText.new())
+    if report.errors.len() > 0 { panic("translation: ${report.errors[0].line}:${report.errors[0].col} ${report.errors[0].message}") }
+    match load_alula_machine(report.json, registry) {
+        Ok(m) => m
+        Err(e) => panic("load: ${e}")
+    }
+}
+
+// The server: one request of the probe, an answer with the body `эхо` (the codec text of a str is the text as it is); the status is the argument.
+fn svc_server(port_channel ChanWriter[int], status int) Net -> () {
+    consume listener = match TcpListener.bind(SocketAddr.loopback(0)) {
+        Ok(consume l) => l
+        Err(_) => {
+            port_channel.send(0)
+            return
+        }
+    }
+    port_channel.send(listener.local_port())
+    consume conn = match listener.accept() {
+        Ok(consume c) => c
+        Err(_) => {
+            listener.close()
+            return
+        }
+    }
+    mut all = ""
+    while all.bytes().len() < 65536 {
+        ro head_end = all.find("\r\n\r\n") ?? -1
+        if head_end >= 0 { break }
+        match conn.read_text(65536) {
+            Ok(t) => {
+                if t == "" { break }
+                all = "${all}${t}"
+            }
+            Err(_) => { break }
+        }
+    }
+    ro body = "эхо"
+    ro phrase = if status == 200 { "OK" } else { "Broken" }
+    ro response = "HTTP/1.1 ${status} ${phrase}\r\nContent-Type: application/json\r\nContent-Length: ${body.bytes().len()}\r\nConnection: close\r\n\r\n${body}"
+    conn.write_all(response.bytes())
+    conn.close()
+    listener.close()
+}
+
+// Drive the machine: the start event orders the request (the link performs it in `send`), the pump takes the answer and the machine ends.
+fn svc_run(machine AlulaMachine) Net -> Option[PartyResponse[str]] {
+    mut engine = start_engine_in[AlulaState, AlulaMachine](machine, "ask-1", "trace-1")
+    engine.feed(Incoming.incoming(EventKind.Input, "start", None, ""))
+    engine.pump()
+    engine.outcome()
+}
+
+test "sl the live probe: a service party ends with the answer of a real server" {
+    with Net = real_net() {
+        ro ch_port = Channel[int].new(1)
+        supervised {
+            spawn {
+                svc_server(ch_port.tx, 200)
+            }
+            ro port = match ch_port.rx.recv() {
+                Some(p) => p
+                None => 0
+            }
+            assert(port > 0)
+            ro machine = svc_load(port)
+            ro routes = [ServiceRoute { id: "address", endpoint: "http://127.0.0.1:${port}/lookup", method: "POST", headers: []str.new() }]
+            mut world = new_service_world(routes)
+            mut mem = MemoryWorld.at(1000)
+            with Journal = memory_journal(mem), Store = memory_store(mem), Link = service_link(world), Time = memory_time(mem) {
+                match svc_run(machine) {
+                    Some(response) => match response {
+                        Answer(reply) => {
+                            if reply.result != "эхо" { panic("the answer of the service is `${reply.result}`") }
+                        }
+                        _ => panic("the machine answered not with the answer of the service")
+                    }
+                    None => panic("the machine did not end: sent=${world.sent.len()} inbox=${world.inbox.len()} status=${world.last_status} errors=${world.transport_errors}")
+                }
+                assert(world.sent.len() == 1)
+                assert(world.last_status == 200)
+                assert(world.transport_errors == 0)
+                assert(world.acked.len() >= 1)
+            }
+        }
+    }
+}
+
+test "sl a non-2xx status is a failure of the request" {
+    with Net = real_net() {
+        ro ch_port = Channel[int].new(1)
+        supervised {
+            spawn {
+                svc_server(ch_port.tx, 500)
+            }
+            ro port = match ch_port.rx.recv() {
+                Some(p) => p
+                None => 0
+            }
+            assert(port > 0)
+            ro machine = svc_load(port)
+            ro routes = [ServiceRoute { id: "address", endpoint: "http://127.0.0.1:${port}/lookup", method: "POST", headers: []str.new() }]
+            mut world = new_service_world(routes)
+            mut mem = MemoryWorld.at(1000)
+            with Journal = memory_journal(mem), Store = memory_store(mem), Link = service_link(world), Time = memory_time(mem) {
+                match svc_run(machine) {
+                    Some(response) => match response {
+                        Answer(reply) => panic("a 500 answer ended the machine with the answer `${reply.result}`")
+                        Refusal(rejection) => assert(rejection.text == "error")
+                    }
+                    None => panic("the machine did not end after a 500 answer")
+                }
+            }
+            assert(world.last_status == 500)
+            assert(world.transport_errors == 0)
+        }
+    }
+}
+
+test "sl an endpoint that cannot be opened is connection_lost" {
+    with Net = real_net() {
+        // a port that no one listens on: it is taken by a listener and the listener is closed
+        ro ch_port = Channel[int].new(1)
+        supervised {
+            spawn {
+                consume probe_listener = match TcpListener.bind(SocketAddr.loopback(0)) {
+                    Ok(consume l) => l
+                    Err(_) => {
+                        ch_port.tx.send(0)
+                        return
+                    }
+                }
+                ch_port.tx.send(probe_listener.local_port())
+                probe_listener.close()
+            }
+            ro port = match ch_port.rx.recv() {
+                Some(p) => p
+                None => 0
+            }
+            assert(port > 0)
+            ro routes = [ServiceRoute { id: "address", endpoint: "http://127.0.0.1:${port}/lookup", method: "POST", headers: []str.new() }]
+            mut link_world = new_service_world(routes)
+            mut mem = MemoryWorld.at(1000)
+            with Journal = memory_journal(mem), Store = memory_store(mem), Link = service_link(link_world), Time = memory_time(mem) {
+                match svc_run(svc_load(port)) {
+                    Some(response) => match response {
+                        Refusal(_) => ()
+                        _ => panic("the machine answered with an answer, not a refusal")
+                    }
+                    None => panic("the machine did not end after an unreachable endpoint")
+                }
+                assert(link_world.transport_errors >= 1)
+            }
+        }
+    }
+}
+
+test "sl the link remembers the cancel and the ack of the engine" {
+    mut world = new_service_world([]ServiceRoute.new())
+    with Link = service_link(world) {
+        Link.cancel("address-1")
+        Link.ack("answer-7")
+    }
+    assert(world.cancelled == ["address-1"])
+    assert(world.acked == ["answer-7"])
+    // a party that is not a route of the link is a failure with no transport: no socket is opened
+    with Link = service_link(world) {
+        Link.send(PartyRequest { id: "x-1", attempt: 1, party: "x", input: "", idle_term: 0, trace: "t", step: 1 })
+    }
+    assert(world.transport_errors == 0)
+    assert(world.inbox.len() == 1)
+}

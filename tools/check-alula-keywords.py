@@ -327,7 +327,7 @@ UNICODE_OPS = '≥≤≠→⇒∈‥'
 DEF_HEAD = re.compile(r'^\s*(?:(?:внешняя|external)\s+)?(?:функция|fn|определение|define|definition)\s+[^\s(]+\s*\(')
 EXTERNAL_HEAD = re.compile(r'^\s*(?:внешняя|external)\s+')  # объявление внешней функции без тела (AL-123)
 EXTERNAL_226 = re.compile(r'^\s*(?:(?:внешняя|external)\s+(?:функция|fn)\s+)?([^\s(]+)\s*\(')  # с 2.26 — без слов `внешняя функция` (AL-142)
-EXTERNAL_SECTIONS = ('Внешние функции', 'External functions')
+EXTERNAL_SECTIONS = ('Внешние функции', 'External functions', 'Инструменты', 'Tools')
 EXTERNAL_CLASS = re.compile(r'\s*(?:изменчивая|действующая|volatile|acting)(?!\w)')  # необязательное слово класса после списка параметров (AL-123)  # начало заголовка функции (AL-83); прежнее слово — чтобы знаки заголовка читались верно, ошибку даёт `check_v221`
 OLD_DEF_HEAD = re.compile(r'^\s*(?:определение|define|definition)\s+[^\s(]+\s*\(')  # прежнее слово объявления (до 2.21)
 OLD_INCLUDE = re.compile(r'^\s*(?:определения|definitions):')  # прежняя строка подключения (до 2.21; с 2.21 — файл функций)
@@ -1463,11 +1463,11 @@ def check_v228(text, name):
     for n, k, v in got:
         if k == 'revision' and not re.match(r'^[1-9][0-9]*$', v):
             errs.append('%s:%d: ревизия `%s` — ревизия целое число (с 0.27, AL-144)' % (name, n, v))
-        if k == 'alula_version' and v != '0.29':
-            errs.append('%s:%d: `alula_version: %s` — образец пакета пишется на Алуле 0.29' % (name, n, v))
+        if k == 'alula_version' and v != '0.33':
+            errs.append('%s:%d: `alula_version: %s` — образец пакета пишется на Алуле 0.33' % (name, n, v))
     for (_, k1, _), (n2, k2, _) in zip(got, got[1:]):
         if order.index(k2) <= order.index(k1):
-            errs.append('%s:%d: шапка не по порядку: `%s` после `%s` (порядок 0.29: %s)' % (name, n2, k2, k1, ', '.join(order)))
+            errs.append('%s:%d: шапка не по порядку: `%s` после `%s` (порядок 0.33: %s)' % (name, n2, k2, k1, ', '.join(order)))
     if kind == 'library':
         errs += ['%s:%d: у библиотеки нет ревизии (с 0.27 — `library`, `alula_version`, `language`, AL-144)' % (name, n) for n, k, _ in keys if k == 'revision']
     if not any(k == 'alula_version' for _, k, _ in keys):

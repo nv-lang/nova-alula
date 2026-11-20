@@ -1,0 +1,177 @@
+// service.nv - the parties of the kind `сервис` (Alula 0.33, AL-161): the contract (the input and the result types) is the record of the registry of the host found by the id of
+// the party. The translator puts the types of the record that the contract uses into the tree of the machine (as it does with the types of a called machine), so a datum or an
+// end of the machine may name them; the loader finds the record again, checks the fields of the request and the parse against it (check.nv, `with_services`).
+module alula.machine_text
+
+import alula.machine.{ServiceEntry, TypeSpec, TypeDefs, RecordDef, VariantDef, FieldDef, spec_text}
+
+// The names of the record and variant types that a spec uses (into `out`, in the order of their first appearance).
+fn svc_spec_names(spec TypeSpec, mut out []str) -> () {
+    match spec {
+        OptionalType(s) => svc_spec_names(s, out)
+        ListType(s) => svc_spec_names(s, out)
+        DictType { key, value } => {
+            svc_spec_names(key, out)
+            svc_spec_names(value, out)
+        }
+        FullDictType { key, value } => {
+            svc_spec_names(key, out)
+            svc_spec_names(value, out)
+        }
+        TupleType(items) => {
+            for i in items { svc_spec_names(i, out) }
+        }
+        RecordType(n) => out.push(n)
+        VariantType(n) => out.push(n)
+        DecodeOutcomeType(s) => svc_spec_names(s, out)
+        _ => ()
+    }
+}
+
+fn svc_field_json(f FieldDef) -> TxJ => jobj([kv("name", js(f.name)), kv("type", js(spec_text(f.spec)))])
+
+fn svc_fields_json(fields []FieldDef) -> TxJ {
+    mut out = []TxJ.new()
+    for f in fields { out.push(svc_field_json(f)) }
+    TxArr(out)
+}
+
+fn svc_record_json(r RecordDef) -> TxJ => jobj([kv("name", js(r.name)), kv("fields", svc_fields_json(r.fields))])
+
+fn svc_variant_json(v VariantDef) -> TxJ {
+    mut cases = []TxJ.new()
+    for c in v.cases {
+        if c.fields.len() > 0 {
+            cases.push(jobj([kv("name", js(c.name)), kv("fields", svc_fields_json(c.fields))]))
+        } else {
+            cases.push(jobj([kv("name", js(c.name))]))
+        }
+    }
+    mut pairs = [kv("name", js(v.name)), kv("cases", TxArr(cases))]
+    if v.values.len() > 0 {
+        mut words = []TxJ.new()
+        for w in v.values { words.push(TxArr([js(w.name), js(w.value)])) }
+        pairs.push(kv("values", TxArr(words)))
+    }
+    jobj(pairs)
+}
+
+// The record of the service by the id of the party.
+fn svc_entry(services []ServiceEntry, id str) -> Option[ServiceEntry] {
+    for s in services {
+        if s.id == id { return Some(s) }
+    }
+    None
+}
+
+fn svc_has_name(types TxTypes, names []str, name str) -> bool {
+    for r in types.records {
+        match r {
+            TxObj(pairs) => {
+                for p in pairs {
+                    if p.key == "name" {
+                        match p.value {
+                            TxStr(s) => { if s == name { return true } }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    for v in types.variants {
+        match v {
+            TxObj(pairs) => {
+                for p in pairs {
+                    if p.key == "name" {
+                        match p.value {
+                            TxStr(s) => { if s == name { return true } }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+// The ids of the parties of the kind service of the parsed rows of `## Стороны`.
+fn svc_party_ids(rows []TxPartyRow) -> []str {
+    mut out = []str.new()
+    for row in rows {
+        mut kind = ""
+        mut id = ""
+        for p in row.pairs {
+            if p.key == "kind" {
+                match p.value {
+                    TxStr(s) => { kind = s }
+                    _ => ()
+                }
+            }
+            if p.key == "id" {
+                match p.value {
+                    TxStr(s) => { id = s }
+                    _ => ()
+                }
+            }
+        }
+        if kind == "service" && id != "" && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+// The types of the records of the services of the parties, into the types of the machine (the own types of the machine of the same name win, as with the libraries). A record that
+// the registry of the host has not is the error of its party.
+fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at_line int, mut cx TxCx) -> TxTypes {
+    ro ids = svc_party_ids(rows)
+    mut records = []TxJ.new()
+    for r in types.records { records.push(r) }
+    mut variants = []TxJ.new()
+    for v in types.variants { variants.push(v) }
+    if ids.len() == 0 { return TxTypes { records, variants } }
+    mut added = []str.new()
+    for id in ids {
+        match svc_entry(services, id) {
+            None => note(cx, struct_error(at_line, 1, "в реестре хозяина нет записи сервиса `${id}`: запись находится по идентификатору стороны (AL-161)"))
+            Some(entry) => {
+                mut want = []str.new()
+                svc_spec_names(entry.input, want)
+                svc_spec_names(entry.result, want)
+                mut at = 0
+                while at < want.len() {
+                    ro name = want[at]
+                    at += 1
+                    mut known = TxTypes { records, variants }
+                    if svc_has_name(known, added, name) { continue }
+                    mut found = false
+                    for r in entry.types.records {
+                        if r.name == name {
+                            for f in r.fields { svc_spec_names(f.spec, want) }
+                            records.push(svc_record_json(r))
+                            added.push(name)
+                            found = true
+                        }
+                    }
+                    if !found {
+                        for v in entry.types.variants {
+                            if v.name == name {
+                                for c in v.cases {
+                                    for f in c.fields { svc_spec_names(f.spec, want) }
+                                }
+                                variants.push(svc_variant_json(v))
+                                added.push(name)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    TxTypes { records, variants }
+}

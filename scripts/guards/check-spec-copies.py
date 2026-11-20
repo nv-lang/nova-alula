@@ -73,6 +73,12 @@ def migrated(text, origin):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     out = mod.migrate_md(os.path.join(ROOT, origin), text, mod.Run(True))
+    text = text if out is None else out
+    # then 0.32 -> 0.33 (AL-161): the header `alula_version: 0.33`, the kind of a party `сервис`
+    spec = importlib.util.spec_from_file_location("migrate_alula_233", os.path.join(ROOT, "tools", "migrate-alula-233.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = mod.migrate_md(os.path.join(ROOT, origin), text, mod.Run(True))
     return text if out is None else out
 
 LINK = re.compile(r'\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)\s]*(?:\s+"[^"]*")?\)')

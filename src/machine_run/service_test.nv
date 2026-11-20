@@ -1,0 +1,274 @@
+// service_test.nv - 0.33, AL-161: the party of the kind `сервис`. The contract (the input and the result types) is the record of the registry of the host found by the id of the
+// party; the request fields of the appeal are exactly the fields of the input; the parse is a volatile function of the text of the answer whose result is the result of the record;
+// the form returns, the signals and the profile override are refused; the types of the record come into the tree of the machine.
+module alula.machine_run
+
+import alula.machine.{load_host, Registry, NamedText, spec_text}
+import alula.machine_text.{translate_checked_with, TranslateReport}
+import alula.machine_table.{load_machine, MachineDef, ServiceParty}
+import alula.machine_manifest.{manifest_of, validate_manifest}
+
+fn svc_registry_text() -> str => `# Реестр хозяина
+
+## Types
+
+| type | kind | members |
+|---|---|---|
+| Address | record | prompt: text |
+| Answer | record | text: text; length: int>=0 |
+
+## Services
+
+| service | input | result | endpoint | method | headers | idempotency |
+|---|---|---|---|---|---|---|
+| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+
+## Tools
+
+| name | parameters | result | class | reads | writes |
+|---|---|---|---|---|---|
+| razobrat_otvet | answer: text | Answer | volatile | — | — |
+`
+
+fn svc_registry_text_text_result() -> str => `# Реестр хозяина
+
+## Types
+
+| type | kind | members |
+|---|---|---|
+| Address | record | prompt: text |
+| Answer | record | text: text |
+
+## Services
+
+| service | input | result | endpoint | method | headers | idempotency |
+|---|---|---|---|---|---|---|
+| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+
+## Tools
+
+| name | parameters | result | class | reads | writes |
+|---|---|---|---|---|---|
+| razobrat_otvet | answer: text | text | volatile | — | — |
+`
+
+fn svc_registry_text_without_service() -> str => `# Реестр хозяина
+
+## Types
+
+| type | kind | members |
+|---|---|---|
+| Address | record | prompt: text |
+| Answer | record | text: text |
+
+## Tools
+
+| name | parameters | result | class | reads | writes |
+|---|---|---|---|---|---|
+| razobrat_otvet | answer: text | Answer | volatile | — | — |
+`
+
+fn svc_registry_of(text str) -> Registry {
+    match load_host(text, "") {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the test: ${errors.join(" | ")}")
+    }
+}
+
+fn svc_registry() -> Registry => svc_registry_of(svc_registry_text())
+
+fn svc_machine() -> str => `# Машина: Ask
+
+- machine: Ask
+- revision: 1
+- alula_version: 0.33
+- language: ru
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| ВОПРОС | Asked |
+| ГОТОВО | Done |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| итог | ?Answer | пусто | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| адрес | address | сервис | — | razobrat_otvet | — | — | попытка_адреса |
+
+## Состояния
+
+- Начальное состояние: ВОПРОС
+
+### ВОПРОС — обращение
+- Сторона: адрес
+- Запрос:
+
+| поле запроса | выражение |
+|---|---|
+| prompt | "привет" |
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ(значение) |  | итог = значение | ГОТОВО |
+| сбой(код) |  |  | ОШИБКА |
+
+### ГОТОВО — конец
+
+### ОШИБКА — конец
+
+## Выход
+
+- Результат: Answer
+
+| конец | когда | ответ |
+|---|---|---|
+| ГОТОВО | истина | Ответ(обязательно(итог)) |
+| ОШИБКА | истина | Отказ(КодСбоя.НетРезультата, "error") |
+
+## Инструменты
+
+~~~
+razobrat_otvet(answer str) изменчивая -> Answer
+~~~
+`.replace("~~~", "\u{60}\u{60}\u{60}")
+
+fn svc_report(text str, registry Registry) -> TranslateReport => translate_checked_with(text, registry, []NamedText.new())
+
+fn first(r TranslateReport) -> str {
+    if r.errors.len() == 0 { return "ok" }
+    "${r.errors[0].line}:${r.errors[0].col} ${r.errors[0].message}"
+}
+
+fn says(r TranslateReport, needle str) -> bool {
+    for e in r.errors {
+        if e.message.contains(needle) { return true }
+    }
+    false
+}
+
+fn svc_def(text str, registry Registry) -> MachineDef {
+    ro r = svc_report(text, registry)
+    if r.errors.len() > 0 { panic("translation: ${first(r)}") }
+    match load_machine(r.json, registry) {
+        Ok(def) => def
+        Err(issues) => {
+            mut out = []str.new()
+            for i in issues { out.push("${i.path}: ${i.message}") }
+            panic("load: ${out.join(" | ")}")
+        }
+    }
+}
+
+// ---- the positives --------------------------------------------------------------------------------------
+
+test "svc a service party translates and loads with the contract of the registry" {
+    ro reg = svc_registry()
+    ro def = svc_def(svc_machine(), reg)
+    assert(def.parties.len() == 1)
+    ro pt = def.parties[0]
+    assert(pt.kind == ServiceParty)
+    assert(pt.id == "address")
+    assert(pt.input_fields.len() == 1)
+    assert(pt.input_fields[0].name == "prompt")
+    assert(pt.result_spec.len() == 1)
+    assert(spec_text(pt.result_spec[0]) == "Answer")
+    mut names = []str.new()
+    for r in def.types.records { names.push(r.name) }
+    assert(names.contains("Address"))
+    assert(names.contains("Answer"))
+}
+
+test "svc the tree of a service party carries the types of the record" {
+    ro r = svc_report(svc_machine(), svc_registry())
+    assert(first(r) == "ok")
+    assert(r.json.contains("\"kind\":\"service\""))
+    assert(r.json.contains("\"name\":\"Address\""))
+    assert(r.json.contains("\"name\":\"Answer\""))
+}
+
+test "svc the manifest of a service party" {
+    ro def = svc_def(svc_machine(), svc_registry())
+    match manifest_of(def) {
+        Err(e) => panic("manifest: ${e}")
+        Ok(m) => match validate_manifest(m) {
+            Err(e) => panic("validation: ${e}")
+            Ok(_) => ()
+        }
+    }
+}
+
+// ---- the negatives --------------------------------------------------------------------------------------
+
+test "svc a missing record of the service is an error" {
+    ro r = svc_report(svc_machine(), svc_registry_of(svc_registry_text_without_service()))
+    assert(says(r, "нет записи сервиса"))
+}
+
+test "svc a missing record of the service is an error of the load" {
+    ro reg = svc_registry()
+    ro r = svc_report(svc_machine(), reg)
+    assert(first(r) == "ok")
+    match load_machine(r.json, svc_registry_of(svc_registry_text_without_service())) {
+        Ok(_) => panic("the load accepts a service without a record")
+        Err(issues) => {
+            mut saw = false
+            for i in issues {
+                if i.message.contains("no record of the service") { saw = true }
+            }
+            assert(saw)
+        }
+    }
+}
+
+test "svc an extra field of the request is an error" {
+    ro r = svc_report(svc_machine().replace("| prompt | \"привет\" |", "| prompt | \"привет\" |\n| lost | 1 |"), svc_registry())
+    assert(says(r, "lost"))
+}
+
+test "svc a field of the input that the request does not give is an error" {
+    ro r = svc_report(svc_machine().replace("| prompt | \"привет\" |\n", ""), svc_registry())
+    assert(says(r, "prompt"))
+}
+
+test "svc a profile of a service is refused" {
+    ro r = svc_report(svc_machine().replace("| — | razobrat_otvet | — |", "| — | razobrat_otvet | профиль |"), svc_registry())
+    assert(says(r, "переопределение профиля"))
+}
+
+test "svc signals of a service are refused" {
+    ro r = svc_report(svc_machine().replace("| — | razobrat_otvet | — | — |", "| — | razobrat_otvet | — | сброс |"), svc_registry())
+    assert(says(r, "сигналов нет"))
+}
+
+test "svc the form returns of a service are refused" {
+    ro r = svc_report(svc_machine().replace("- Сторона: адрес\n", "- Сторона: адрес\n- Возвратов формы: 0\n"), svc_registry())
+    assert(says(r, "«Возвратов формы» нет"))
+}
+
+test "svc the result of the parse must be the result of the record" {
+    ro r = svc_report(svc_machine(), svc_registry_of(svc_registry_text_text_result()))
+    assert(says(r, "gives str"))
+}
+
+test "svc a service in a tree of 0.32 is refused" {
+    ro r = svc_report(svc_machine(), svc_registry())
+    assert(first(r) == "ok")
+    match load_machine(r.json.replace("\"alula_version\":\"0.33\"", "\"alula_version\":\"0.32\""), svc_registry()) {
+        Ok(_) => panic("a service in a 0.32 tree is accepted")
+        Err(issues) => {
+            mut saw = false
+            for i in issues {
+                if i.message.contains("needs alula_version 0.33") { saw = true }
+            }
+            assert(saw)
+        }
+    }
+}

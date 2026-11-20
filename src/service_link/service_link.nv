@@ -1,0 +1,193 @@
+// service_link.nv - the transport of the parties of the kind `сервис` (Alula 0.33, AL-161): the handler of the engine `Link` that performs the HTTP/1.1 request of a party of the
+// service and hands its answer back as an incoming event, as the in-memory link of the tests does.
+//
+// The link is a HOST: it owns the transport columns of the records of the registry (`endpoint`, `method`, `headers`) and the policy (TLS, redirects, proxies, byte limits are
+// the host's, the language does not read them; this implementation speaks plain HTTP/1.1 over `std.net`, TLS is not built). The request text is the typed input that the engine
+// builds (the codec of the request), the answer text is the body; the machine reads it by its `разбор`/codec, so the link does not know the machine types.
+//
+// Outcomes, in the words of the codes of the language (`КодСбоя`): a 2xx answer is the event `answer` with the body; a non-2xx status, a malformed endpoint and a malformed
+// response are the event `failure` with the code `no_result` (the product maps its HTTP statuses to its own codes by a library, AL-161); a connection that cannot be opened
+// or is broken is `connection_lost`. The idle term and the cancel are the mechanics of the engine: `cancel` is remembered, the engine discards an answer of a closed request.
+// A request is executed synchronously in `send`: the engine is one fiber, and a real executor with a queue over the transport is a later stage (the same boundary as the
+// queue of acting calls of the format, section 7).
+module alula.service_link
+
+import std.text
+import std.net.{TcpStream, Net}
+import alula.machine.{HostService}
+import alula.engine.{Link, PartyRequest, Incoming, EventKind}
+
+/// ServiceRoute: the transport part of a record of the registry of the host for a party of the service (the contract types are read by the loader; here only the wire).
+export type ServiceRoute { id str, endpoint str, method str, headers []str }
+
+/// routes_of_rows: the routes of the service rows of the registry of the host (AL-161); the idempotency column is the policy of the host and is not read by this link.
+export fn routes_of_rows(rows []HostService) -> []ServiceRoute {
+    mut out = []ServiceRoute.new()
+    for r in rows {
+        mut headers = []str.new()
+        for h in r.headers.split(";") {
+            ro one = h.trim_ascii()
+            if one != "" && one != "—" && one != "-" { headers.push(one) }
+        }
+        out.push(ServiceRoute { id: r.id, endpoint: r.endpoint, method: r.method, headers })
+    }
+    out
+}
+
+/// A part of the URL that the link needs: the scheme must be `http` (plain HTTP/1.1 of this implementation), the path is `/` when absent.
+type Url { host str, port int, path str }
+
+fn split_url(endpoint str) -> Option[Url] {
+    ro mark = "://"
+    ro at = endpoint.find(mark) ?? -1
+    if at < 0 { return None }
+    ro scheme = endpoint[..at]
+    if scheme != "http" { return None }
+    ro rest = endpoint[at + mark.byte_len()..]
+    mut slash = rest.find("/") ?? -1
+    ro authority = if slash < 0 { rest } else { rest[..slash] }
+    ro path = if slash < 0 { "/" } else { rest[slash..] }
+    mut host = authority
+    mut port = 80
+    ro colon = authority.find(":") ?? -1
+    if colon >= 0 {
+        host = authority[..colon]
+        port = match authority[colon + 1..].to_int() {
+            Ok(n) => n
+            Err(_) => 80
+        }
+    }
+    if host == "" { return None }
+    Some(Url { host, port, path })
+}
+
+/// ServiceWorld: what the link remembers — the routes, the requests sent, the answers in the inbox (in the order of sending), the ids cancelled and the keys acknowledged.
+export type ServiceWorld {
+    routes []ServiceRoute,
+    sent []PartyRequest[str],
+    inbox []Incoming,
+    cancelled []str,
+    acked []str,
+    last_status int,
+    transport_errors int,
+}
+
+export fn new_service_world(routes []ServiceRoute) -> ServiceWorld {
+    ServiceWorld { routes, sent: []PartyRequest[str].new(), inbox: []Incoming.new(), cancelled: []str.new(), acked: []str.new(), last_status: 0, transport_errors: 0 }
+}
+
+fn route_of(routes []ServiceRoute, id str) -> Option[ServiceRoute] {
+    for r in routes {
+        if r.id == id { return Some(r) }
+    }
+    None
+}
+
+// The key of the source: the host gives it, the engine keeps it in the journal of the step and acknowledges after the commit.
+fn answered(request PartyRequest[str], text str) -> Incoming => { id: "svc-${request.id}", trace: "", step: 0, kind: EventKind.Answered, name: "answer", request: Some(request.id), input: text, at: 0 }
+
+fn refused(request PartyRequest[str], code str) -> Incoming => { id: "svc-${request.id}", trace: "", step: 0, kind: EventKind.Refused, name: "failure", request: Some(request.id), input: code, at: 0 }
+
+// The status code of the first line of the response (`HTTP/1.1 200 OK` -> 200); 0 when it is not HTTP.
+fn status_of(head str) -> int {
+    mut parts = []str.new()
+    for p in head.split(" ") {
+        ro one = p.trim_ascii()
+        if one != "" { parts.push(one) }
+    }
+    if parts.len() < 2 { return 0 }
+    match parts[1].to_int() {
+        Ok(n) => n
+        Err(_) => 0
+    }
+}
+
+const MAX_RESPONSE = 1048576
+
+// One HTTP/1.1 exchange: the request with the text of the input as the body, the response read to the close of the connection (the request says `Connection: close`).
+fn call_route(mut world ServiceWorld, route ServiceRoute, request PartyRequest[str]) Net -> Incoming {
+    match split_url(route.endpoint) {
+        None => {
+            world.transport_errors += 1
+            return refused(request, "no_result")
+        }
+        Some(u) => {
+            consume connection = match TcpStream.connect("${u.host}:${u.port}") {
+                Ok(consume stream) => stream
+                Err(_) => {
+                    world.transport_errors += 1
+                    return refused(request, "connection_lost")
+                }
+            }
+            mut lines = []str.new()
+            lines.push("${route.method} ${u.path} HTTP/1.1")
+            lines.push("Host: ${u.host}")
+            lines.push("Accept: application/json")
+            lines.push("Content-Type: application/json")
+            lines.push("Content-Length: ${request.input.bytes().len()}")
+            lines.push("Connection: close")
+            for h in route.headers { lines.push(h) }
+            ro message = "${lines.join("\r\n")}\r\n\r\n${request.input}"
+            match connection.write_all(message.bytes()) {
+                Err(_) => {
+                    world.transport_errors += 1
+                    return refused(request, "connection_lost")
+                }
+                Ok(_) => ()
+            }
+            mut all = ""
+            mut broken = false
+            while all.bytes().len() < MAX_RESPONSE {
+                match connection.read_text(65536) {
+                    Ok(t) => {
+                        if t == "" { break }
+                        all = "${all}${t}"
+                    }
+                    Err(_) => {
+                        broken = true
+                        break
+                    }
+                }
+            }
+            if broken {
+                world.transport_errors += 1
+                return refused(request, "connection_lost")
+            }
+            ro cut = all.find("\r\n\r\n") ?? -1
+            if cut < 0 {
+                world.transport_errors += 1
+                return refused(request, "no_result")
+            }
+            ro status = status_of(all[..cut])
+            world.last_status = status
+            ro body = all[cut + 4..]
+            if status >= 200 && status < 300 { return answered(request, body) }
+            refused(request, "no_result")
+        }
+    }
+}
+
+/// service_link: the handler of `Link` over the records of the services of the host. The answer of the service lands in the inbox in `send`, so the dispatch of the engine
+/// takes it in the same run; the `ack` and the `cancel` are the mechanics of the engine and the link only remembers them.
+export fn service_link(mut world ServiceWorld) -> Effect[Link] {
+    effect Link {
+        send(request) -> () {
+            world.sent.push(request)
+            match route_of(world.routes, request.party) {
+                None => world.inbox.push(refused(request, "no_result"))
+                Some(route) => world.inbox.push(call_route(world, route, request))
+            }
+        }
+        receive() -> Option[Incoming] {
+            if world.inbox.len() == 0 { return None }
+            ro one = world.inbox.remove(0)
+            Some(one)
+        }
+        cancel(request_id) -> () {
+            world.cancelled.push(request_id)
+        }
+        ack(source) -> () {
+            world.acked.push(source)
+        }
+    }
+}

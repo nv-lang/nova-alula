@@ -15,11 +15,15 @@ import std.text
 /// HostTypeSet: a set of the records and the variants of the registry of a host, under the name that the heading above its table gives (the empty name is the main set).
 export type HostTypeSet { name str, defs TypeDefs }
 
+/// HostService: a row of the table of the services of a host (0.33, AL-161): the id of the party and the names of the input and the result types; the transport columns (endpoint, method,
+/// headers, idempotency) are the data of the host — the language reads the contract only.
+export type HostService { id str, input str, result str, endpoint str, method str, headers str, idempotency str, line int }
+
 /// HostRegistryData: what a file `registry.md` holds, in the order of the file.
-export type HostRegistryData { tools []Tool, type_sets []HostTypeSet }
+export type HostRegistryData { tools []Tool, type_sets []HostTypeSet, services []ServiceEntry, service_rows []HostService }
 
 /// The data of a host that gives nothing.
-export fn host_registry_empty() -> HostRegistryData => { tools: []Tool.new(), type_sets: []HostTypeSet.new() }
+export fn host_registry_empty() -> HostRegistryData => { tools: []Tool.new(), type_sets: []HostTypeSet.new(), services: []ServiceEntry.new(), service_rows: []HostService.new() }
 
 // The cells of a row of a table: `| a | b |` -> ["a", "b"]; `\|` is a bar inside a cell.
 fn hs_cells(line str) -> []str {
@@ -108,11 +112,12 @@ fn hs_class_former(word str) -> Option[str] {
     None
 }
 
-// The kind of a table by the first cell of its header: 1 tools, 2 the table by role (gone since 2.24, AL-131: an error), 3 types, 0 none.
+// The kind of a table by the first cell of its header: 1 tools, 2 the table by role (gone since 2.24, AL-131: an error), 3 types, 4 services (0.33, AL-161), 0 none.
 fn hs_table_kind(first str) -> int {
     if first == "name" || first == "имя" { return 1 }
     if first == "tool" || first == "примитив" { return 2 }
     if first == "type" || first == "тип" { return 3 }
+    if first == "service" || first == "сервис" { return 4 }
     0
 }
 
@@ -134,6 +139,7 @@ fn hs_set_name(heading str) -> Option[str] {
 /// A row of a table of types, before the types are known: the set it is in, the name, the kind, the members, the line.
 type HostTypeRow { set str, name str, kind str, members str, line int }
 type HostPrimRow { cells []str, line int }
+type HostServiceRow { cells []str, line int }
 
 fn hs_err(line int, message str) -> str => "registry.md:${line}: ${message}"
 
@@ -261,6 +267,7 @@ fn hs_primitive(row HostPrimRow, known TypeDefs) -> Result[Tool, str] {
 export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
     mut type_rows = []HostTypeRow.new()
     mut prim_rows = []HostPrimRow.new()
+    mut service_rows = []HostServiceRow.new()
     mut errors = []str.new()
     mut heading = ""
     mut kind = 0
@@ -293,6 +300,8 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
             prim_rows.push(HostPrimRow { cells, line: line_no })
         } else if kind == 2 {
             errors.push(hs_err(line_no, "the table by role (`tool | role | result | reads`) is gone since 2.24 (AL-131): a parse is one function per role, each a row of the table of tools"))
+        } else if kind == 4 {
+            service_rows.push(HostServiceRow { cells, line: line_no })
         } else if kind == 3 {
             if cells.len() != 3 {
                 errors.push(hs_err(line_no, "a type is `type | kind | members`, three cells, got ${cells.len()}"))
@@ -318,8 +327,57 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
             Err(message) => errors.push(message)
         }
     }
+    // the services of the host (0.33, AL-161): the contract types are found among the types of the file (any set)
+    ro all_types = match hs_all_defs(data.type_sets) {
+        Some(defs) => defs
+        None => known
+    }
+    for r in service_rows {
+        match hs_service(r, all_types) {
+            Ok((row, entry)) => {
+                data.service_rows.push(row)
+                data.services.push(entry)
+            }
+            Err(message) => errors.push(message)
+        }
+    }
     if errors.len() > 0 { return Err(errors) }
     Ok(data)
+}
+
+// The union of the types of all sets of the file (the lookups of a service see every set).
+fn hs_all_defs(sets []HostTypeSet) -> Option[TypeDefs] {
+    if sets.len() == 0 { return None }
+    mut records = []RecordDef.new()
+    mut variants = []VariantDef.new()
+    for s in sets {
+        for r in s.defs.records { records.push(r) }
+        for v in s.defs.variants { variants.push(v) }
+    }
+    Some(TypeDefs { records, variants })
+}
+
+// The row of the table of services (0.33, AL-161): `service | input | result | endpoint | method | headers | idempotency`; the input is a record of the file, the result any type of it.
+fn hs_service(r HostServiceRow, known TypeDefs) -> Result[(HostService, ServiceEntry), str] {
+    ro c = r.cells
+    if c.len() != 7 { return Err(hs_err(r.line, "a service is `service | input | result | endpoint | method | headers | idempotency`, seven cells, got ${c.len()}")) }
+    if c[0] == "" { return Err(hs_err(r.line, "the id of a service is empty")) }
+    if hs_is_none(c[3]) { return Err(hs_err(r.line, "the service ${c[0]} has no endpoint")) }
+    if hs_is_none(c[4]) { return Err(hs_err(r.line, "the service ${c[0]} has no method")) }
+    ro input = match parse_spec(c[1], known) {
+        Ok(spec) => spec
+        Err(message) => return Err(hs_err(r.line, message))
+    }
+    match input {
+        RecordType(_) => ()
+        _ => return Err(hs_err(r.line, "the input of the service ${c[0]} is a record of the file (its fields are the fields of the request), got `${c[1]}`"))
+    }
+    ro result = match parse_spec(c[2], known) {
+        Ok(spec) => spec
+        Err(message) => return Err(hs_err(r.line, message))
+    }
+    ro row = HostService { id: c[0], input: c[1], result: c[2], endpoint: c[3], method: c[4], headers: c[5], idempotency: c[6], line: r.line }
+    Ok((row, ServiceEntry { id: c[0], input, result, types: known }))
 }
 
 /// The set of types with the name of the data of a host (the empty name is the main set); no types when there is no such set.
@@ -340,6 +398,13 @@ export fn host_registry(data HostRegistryData, journal []JournalCode) -> Result[
             Ok(u) => ()
             Err(x) => errors.push("registry.md: ${x.message}")
         }
+    }
+    for s in data.services {
+        mut seen = false
+        for s2 in reg.services {
+            if s2.id == s.id { seen = true }
+        }
+        if seen { errors.push("registry.md: the service ${s.id} is registered already") } else { reg.services.push(s) }
     }
     for issue in journal_table_issues(language_journal(), journal) { errors.push("journal.md: ${issue}") }
     if errors.len() > 0 { return Err(errors) }

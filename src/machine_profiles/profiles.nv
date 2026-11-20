@@ -7,10 +7,9 @@
 // of the next implementation stages (docs/interaction-profiles.md: "это не новая норма языка").
 //
 // What is here:
-//  - `profile_of_kind`: agent -> call, human/enhanced/gatekeeper -> decision, machine ->
-//    managed-call, free_input -> input-only; the locally accepted kind `service` is NOT a kind of
-//    the package (the model: "not_implemented", "не переносится в среду исполнения"): a party or a
-//    binding of that name is refused with the reason;
+//  - `profile_of_kind`: agent -> call, service -> call (the narrow call of the model), human/enhanced/
+//    gatekeeper -> decision, machine -> managed-call, free_input -> input-only (0.33, AL-161: the
+//    locally accepted kind `service` of the model is a kind of the package);
 //  - `binding_kinds_of_profile`: the binding kinds the profile allows (host_provider for call;
 //    human_principal, policy_authorized_agent for decision; compatible_child_machine for
 //    managed-call; human_input_endpoint for input-only);
@@ -27,13 +26,12 @@
 
 module alula.machine_profiles
 
-import alula.machine_table.{PartyDef, PartyKind, AgentParty, HumanParty, EnhancedParty, GatekeeperParty, FreeInputParty, MachineParty, party_kind_word}
+import alula.machine_table.{PartyDef, PartyKind, AgentParty, HumanParty, EnhancedParty, GatekeeperParty, FreeInputParty, MachineParty, ServiceParty, party_kind_word}
 
 /// ProfileProblem: a refusal of the profile check, with the path of the party and the reason.
 export type ProfileProblem { path str, message str }
 
-/// The word of the party kind, or "" when the word names no kind of the package (the model: the
-/// locally accepted `service` is not a kind here — a binding of that word is refused).
+/// The word of the party kind, or "" when the word names no kind of the package.
 export fn party_kind_of_word(word str) -> Option[PartyKind] {
     if word == "agent" { return Some(AgentParty) }
     if word == "human" { return Some(HumanParty) }
@@ -41,6 +39,7 @@ export fn party_kind_of_word(word str) -> Option[PartyKind] {
     if word == "gatekeeper" { return Some(GatekeeperParty) }
     if word == "free_input" { return Some(FreeInputParty) }
     if word == "machine" { return Some(MachineParty) }
+    if word == "service" { return Some(ServiceParty) }
     None
 }
 
@@ -54,6 +53,7 @@ export fn profile_of_kind(kind PartyKind) -> str {
         GatekeeperParty => "decision"
         MachineParty => "managed-call"
         FreeInputParty => "input-only"
+        ServiceParty => "call"
     }
 }
 
@@ -62,6 +62,7 @@ export fn sends_requests(kind PartyKind) -> bool {
     match kind {
         AgentParty => true
         MachineParty => true
+        ServiceParty => true
         _ => false
     }
 }
@@ -78,12 +79,12 @@ export fn binding_kinds_of_profile(profile str) -> []str {
 }
 
 /// The kinds that may bind through the binding kind (the inverse of the matrix: which kinds list the
-/// binding among theirs). `host_provider` serves `call` (agent); the decision kinds list
+/// binding among theirs). `host_provider` serves `call` (agent, service); the decision kinds list
 /// `human_principal` (human, enhanced), `policy_authorized_agent` (enhanced) and
 /// `setting_resolved_principal` (gatekeeper); `compatible_child_machine` serves machine;
 /// `human_input_endpoint` serves free_input.
 export fn kinds_of_binding(binding str) -> []PartyKind {
-    if binding == "host_provider" { return [AgentParty] }
+    if binding == "host_provider" { return [AgentParty, ServiceParty] }
     if binding == "human_principal" { return [HumanParty, EnhancedParty] }
     if binding == "policy_authorized_agent" { return [EnhancedParty] }
     if binding == "setting_resolved_principal" { return [GatekeeperParty] }
@@ -102,6 +103,7 @@ export fn default_binding_of_kind(kind PartyKind) -> str {
         GatekeeperParty => "setting_resolved_principal"
         MachineParty => "compatible_child_machine"
         FreeInputParty => "human_input_endpoint"
+        ServiceParty => "host_provider"
     }
 }
 
@@ -115,8 +117,8 @@ export fn default_binding_of_kind(kind PartyKind) -> str {
 export fn check_party_profile(pt PartyDef, path str) -> []ProfileProblem {
     mut out = []ProfileProblem.new()
     ro profile = profile_of_kind(pt.kind)
-    // call, managed-call: a typed result is the contract
-    if sends_requests(pt.kind) && pt.result_spec.len() == 0 {
+    // call, managed-call: a typed result is the contract; the result of a service is the type of its record of the host registry (AL-161), not of the file
+    if sends_requests(pt.kind) && pt.kind != ServiceParty && pt.result_spec.len() == 0 {
         out.push(ProfileProblem { path: "${path}.result", message: "the profile ${profile} of the party ${pt.name} needs the type of its result (the kind ${party_kind_word(pt.kind)} answers a typed request)" })
     }
     // input-only: no result, no answer rows
@@ -139,6 +141,16 @@ export fn check_party_profile(pt PartyDef, path str) -> []ProfileProblem {
     // progress parts are only for the call that declares them
     if profile != "call" && pt.progress.len() > 0 {
         out.push(ProfileProblem { path: "${path}.progress", message: "the progress parts are of the profile call that declares them; the profile ${profile} of the party ${pt.name} takes none" })
+    }
+    // service (0.33, AL-161): the counter of attempts and no progress parts, no profile override
+    if pt.kind == ServiceParty && pt.counter == "" {
+        out.push(ProfileProblem { path: "${path}.counter", message: "the profile call of the service ${pt.name} needs the counter of its attempts (the model: the counter is required)" })
+    }
+    if pt.kind == ServiceParty && pt.progress.len() > 0 {
+        out.push(ProfileProblem { path: "${path}.progress", message: "the service ${pt.name} takes no progress parts: the model forbids progress and streaming for it" })
+    }
+    if pt.kind == ServiceParty && pt.profile.len() > 0 {
+        out.push(ProfileProblem { path: "${path}.profile", message: "the service ${pt.name} takes no profile override: the model forbids it" })
     }
     // managed-call names the child machine
     if pt.kind == MachineParty && pt.nested == "" {
@@ -207,19 +219,12 @@ export fn check_party_bindings(parties []PartyDef, bindings []PartyBinding) -> [
         if !declared {
             out.push(ProfileProblem { path: "$.parties", message: "the host binds the party ${b.party} that the machine does not declare (an extra capability is refused)" })
         }
-        // a binding kind that names no kind of the package (the model: service is local, not carried)
-        if b.binding == "service" || party_kind_of_word(b.binding) == None && is_kind_word(b.binding) {
-            out.push(ProfileProblem { path: "$.parties", message: "the binding ${b.binding} names no binding kind of the package (the local kind service of another project is not carried into this runtime)" })
+        // a binding kind that names no binding kind of the package (a kind word such as `service` is a kind, not a binding kind)
+        if party_kind_of_word(b.binding) != None {
+            out.push(ProfileProblem { path: "$.parties", message: "the word ${b.binding} names a party kind, not a binding kind (the bindings are host_provider, human_principal, policy_authorized_agent, setting_resolved_principal, compatible_child_machine, human_input_endpoint)" })
         }
     }
     out
-}
-
-fn is_kind_word(word str) -> bool {
-    for k in ["agent", "human", "enhanced", "gatekeeper", "free_input", "machine", "service"] {
-        if word == k { return true }
-    }
-    false
 }
 
 fn join_words(words []str) -> str {
@@ -242,11 +247,4 @@ export fn default_bindings(parties []PartyDef) -> []PartyBinding {
         out.push(PartyBinding { party: pt.name, binding: default_binding_of_kind(pt.kind), target: pt.name })
     }
     out
-}
-
-/// `check_no_service`: the word `service` is not a kind of the package (the matrix: not_implemented,
-/// not carried); a party or a binding of that word is refused where the word arrives.
-export fn check_no_service(word str, path str) -> []ProfileProblem {
-    if word != "service" { return []ProfileProblem.new() }
-    []ProfileProblem.new() + [ProfileProblem { path, message: "the word service names no kind of the package (a local kind of another project, not carried into this runtime; the model interaction-profiles: not_implemented)" }]
 }

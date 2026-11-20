@@ -24,6 +24,14 @@
 | parse_agent | instruction: text; input: text | text | volatile | service: the cheap agent | — |
 | sha256 | text: text | text | pure | — | — |
 
+## Services
+
+Записи сервисов вида стороны `сервис` (0.33, AL-161) — данные хозяина: таблица `service | input | result | endpoint | method | headers | idempotency`, строка находится по идентификатору стороны машины; `input` — запись из `## Types` (её поля — поля запроса обращения), `result` — тип результата оттуда же; `endpoint`, `method`, `headers`, `idempotency` — транспорт и политика хозяина, язык читает только контракт. Адрес в тексте машины не пишется; типы записи, которые использует контракт, входят в дерево машины. Записи нет — сторона не загружается. Пример строки (код, не действующая запись):
+
+```text
+| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+```
+
 ## Types
 
 | type | kind | members |

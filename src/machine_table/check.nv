@@ -845,6 +845,7 @@ fn sends_requests(kind PartyKind) -> bool {
     match kind {
         AgentParty => true
         MachineParty => true
+        ServiceParty => true
         _ => false
     }
 }
@@ -1133,7 +1134,7 @@ fn request_names(cx Checker, st StateDef) -> []str {
 export type StateReads { state str, names []str, all bool }
 
 /// Does the check derive the reads of the states of the tree (the version 2.26: there is no line `Читает:`, AL-138)? Before 2.26 the reads are written and checked by rule 11.
-export fn reads_derived(def MachineDef) -> bool => def.alula_version == "0.32"
+export fn reads_derived(def MachineDef) -> bool => def.alula_version != "2.25"
 
 /// The reads of every state of the machine in the order of the states, derived from its expressions and from the registry of the host (format 2.26, AL-138). A path of a dict
 /// (`имя[*].поле`) is no datum of its own: the state reads the dict.
@@ -1419,7 +1420,7 @@ fn check_target(mut cx Checker, target LValue, path str) -> () {
 // A datum of a tree of 2.26 that only the engine writes: a counter of a party (the loader declares it) or a datum of the engine of the contract (`open_requests`,
 // `call_request_id`); `to_send` is written by the rows and by the engine. A tree of 2.25 keeps the former words of the mark.
 fn engine_only(def MachineDef, kind WriteKind) -> bool {
-    if def.alula_version != "0.32" { return false }
+    if def.alula_version == "2.25" { return false }
     match kind {
         MechanicsWrite => true
         _ => false
@@ -1432,7 +1433,7 @@ fn engine_data_words() -> str => "a counter of a party or a datum of the engine 
 // registry of the host) name a datum of the engine: an error at the call.
 fn check_engine_writes(mut cx Checker) -> () {
     ro def = cx.def
-    if def.alula_version != "0.32" { return }
+    if def.alula_version == "2.25" { return }
     mut i = 0
     for st in def.states {
         ro p = "$.states[${i}]"
@@ -2404,13 +2405,14 @@ fn check_parties(mut cx Checker) -> () {
         if pt.kind == GatekeeperParty && pt.setting == "" { cx_issue(cx, "${p}.setting", "a gatekeeper names the setting of the project") }
         if pt.kind == MachineParty && pt.nested == "" { cx_issue(cx, "${p}.nested", "a nested machine party names the machine") }
         if pt.kind != MachineParty && pt.nested != "" { cx_issue(cx, "${p}.nested", "only a machine party names a nested machine") }
-        if sends_requests(pt.kind) && pt.result_spec.len() == 0 { cx_issue(cx, "${p}.result", "an agent or a machine party declares the type of its result (format 2.2, the column kind: result)") }
+        // 0.33 (AL-161): the result of a service is the type of its record in the host registry, not of the file
+        if sends_requests(pt.kind) && pt.kind != ServiceParty && pt.result_spec.len() == 0 { cx_issue(cx, "${p}.result", "an agent or a machine party declares the type of its result (format 2.2, the column kind: result)") }
         if pt.counter == "" {
             // only a party of a free input has no counter: of the kind free_input (0.28, spec 1), in a tree of the seam of 2.25 — a human without a counter (AL-52);
             // the other parties name the datum of their attempt counter (rule 15)
-            ro free_ok = if def.alula_version == "0.32" { pt.kind == FreeInputParty } else { pt.kind == HumanParty || pt.kind == FreeInputParty }
+            ro free_ok = if def.alula_version != "2.25" { pt.kind == FreeInputParty } else { pt.kind == HumanParty || pt.kind == FreeInputParty }
             if !free_ok { cx_issue(cx, "${p}.counter", "a party names the datum of its attempt counter (rule 15); only a party of a free input has none (0.28: the kind free_input; 2.25: a human, AL-52)") }
-        } else if def.alula_version == "0.32" && pt.kind == FreeInputParty {
+        } else if def.alula_version != "2.25" && pt.kind == FreeInputParty {
             cx_issue(cx, "${p}.counter", "a party of the kind free_input has no counter (0.28, spec 1)")
         } else if pt.id != "" {
             ro at = find_data(def, pt.counter)
@@ -2430,6 +2432,9 @@ fn check_parties(mut cx Checker) -> () {
             }
         }
         if !sends_requests(pt.kind) && pt.progress.len() > 0 { cx_issue(cx, "${p}.progress", "only a party that gets requests has progress events") }
+        // 0.33 (AL-161): the model of the profile forbids progress parts and profile overrides for a service
+        if pt.kind == ServiceParty && pt.progress.len() > 0 { cx_issue(cx, "${p}.progress", "a service takes no progress parts (the model forbids progress and streaming for it)") }
+        if pt.kind == ServiceParty && pt.profile.len() > 0 { cx_issue(cx, "${p}.profile", "a service takes no profile override (the model forbids it)") }
         if sends_requests(pt.kind) && pt.signals.len() > 0 { cx_issue(cx, "${p}.signals", "signals of a party are for the gates (human, enhanced, gatekeeper)") }
         i += 1
     }
@@ -2651,7 +2656,10 @@ fn check_edits_state(mut cx Checker, st StateDef, path str) -> () {
     }
     if st.form_returns > 0 {
         ro pi = find_party(def, st.party)
-        if pi >= 0 && def.parties[pi].parse.len() == 0 {
+        // 0.33 (AL-161): an endpoint does not fix its answer by a remark — a service appeal has no returns of the form
+        if pi >= 0 && def.parties[pi].kind == ServiceParty {
+            cx_issue(cx, "${path}.form_returns", "an appeal to a service has no returns of the form: the endpoint does not fix the answer by a remark (AL-161)")
+        } else if pi >= 0 && def.parties[pi].parse.len() == 0 {
             cx_issue(cx, "${path}.form_returns", "Form returns above zero needs a party whose answer the parse checks (format 4.2)")
         }
     }
@@ -2661,7 +2669,7 @@ fn check_edits_state(mut cx Checker, st StateDef, path str) -> () {
 // result — the type of the value of the answer is the result of the declaration of the function (`answer_spec_of`). One function per role: there is no second parameter and no literal of a role.
 fn check_party_parse(mut cx Checker, pt PartyDef, path str) -> () {
     if pt.parse.len() == 0 { return }
-    if pt.kind != MachineParty && pt.kind != AgentParty { cx_issue(cx, "${path}.parse", "only a party of the kind machine or agent has a parse") }
+    if pt.kind != MachineParty && pt.kind != AgentParty && pt.kind != ServiceParty { cx_issue(cx, "${path}.parse", "only a party of the kind machine, agent or service has a parse") }
     ro pr = pt.parse[0]
     match find_tool(cx.registry, pr.tool) {
         None => cx_issue(cx, "${path}.parse.tool", "the tool ${pr.tool} is not registered")
@@ -2670,10 +2678,14 @@ fn check_party_parse(mut cx Checker, pt PartyDef, path str) -> () {
             if p.params.len() != 1 {
                 cx_issue(cx, "${path}.parse.tool", "the parse ${pr.tool} takes ${p.params.len()} parameters: it takes the answer only (one function per role, AL-131)")
             } else {
-                if pt.kind == AgentParty {
-                    // AL-153: the parse of an agent takes the original text of the answer, not the typed result
+                if pt.kind == AgentParty || pt.kind == ServiceParty {
+                    // AL-153: the parse of an agent takes the original text of the answer, not the typed result; AL-161: the same for a service
                     if spec_text(p.params[0].spec) != spec_text(TextType) {
                         cx_issue(cx, "${path}.parse.tool", "the first parameter of the parse ${pr.tool} of an agent is ${spec_text(p.params[0].spec)}: the parse of an agent takes the text of the answer (text)")
+                    }
+                    // the value that the executor reads from the text is the result of the declaration: for a service it is the result of its record (AL-161)
+                    if pt.kind == ServiceParty && pt.result_spec.len() > 0 && spec_text(p.result) != spec_text(pt.result_spec[0]) {
+                        cx_issue(cx, "${path}.parse.tool", "the parse ${pr.tool} gives ${spec_text(p.result)}, the result of the service ${pt.name} is ${spec_text(pt.result_spec[0])} (AL-161)")
                     }
                 } else if pt.result_spec.len() > 0 && spec_text(p.params[0].spec) != spec_text(pt.result_spec[0]) {
                     cx_issue(cx, "${path}.parse.tool", "the first parameter of the parse ${pr.tool} is ${spec_text(p.params[0].spec)}, the result of the party is ${spec_text(pt.result_spec[0])}")
@@ -2739,7 +2751,8 @@ fn check_nested_use(mut cx Checker) -> () {
     for pt in def.parties {
         ro p = "$.parties[${i}]"
         if pt.kind == MachineParty && pt.input_spec.len() == 0 && pt.input_fields.len() == 0 && cx.def.alula_version == "2.25" { cx_issue(cx, "${p}.input_type", "a nested machine party declares the type of its input") }
-        if pt.kind != MachineParty && (pt.input_spec.len() > 0 || pt.input_fields.len() > 0) { cx_issue(cx, "${p}.input_type", "only a machine party has the type of the input of a call") }
+        // 0.33 (AL-161): the input of a service comes from its record of the registry, as the input of a called machine does
+        if pt.kind != MachineParty && pt.kind != ServiceParty && (pt.input_spec.len() > 0 || pt.input_fields.len() > 0) { cx_issue(cx, "${p}.input_type", "only a machine party has the type of the input of a call") }
         check_party_parse(cx, pt, p)
         check_set_counter(cx, pt, p)
         i += 1
@@ -3076,7 +3089,7 @@ fn check_forks(mut cx Checker) -> () {
                 if r.is_else { has_else = true }
             }
             // 2.26 (AL-137, section 4.1): the row else is not required, an uncovered fork leads to the error by the engine (`fork_no_match`); AL-57 holds for a tree of 2.25
-            if !has_else && cx.def.alula_version != "0.32" && !fork_proved(cx.def, st) {
+            if !has_else && cx.def.alula_version == "2.25" && !fork_proved(cx.def, st) {
                 cx_issue(cx, "$.states[${i}].rows", "the fork ${st.name} has no row else and the type does not prove that one of the rows is taken (the rows must be `x == value` for one name and name every value of an enum, of a variant without fields or of a set of literals) (AL-57)")
             }
         }
@@ -3105,12 +3118,179 @@ export fn machine_warnings(def MachineDef, registry Registry) -> []LoadError {
     out
 }
 
+// ---- services of the host (0.33, AL-161) -------------------------------------------------------------------------------
+
+// The names of the record and variant types that a spec uses (into `out`, in the order of their first appearance).
+fn spec_type_names(spec TypeSpec, mut out []str) -> () {
+    match spec {
+        OptionalType(s) => spec_type_names(s, out)
+        ListType(s) => spec_type_names(s, out)
+        DictType { key, value } => {
+            spec_type_names(key, out)
+            spec_type_names(value, out)
+        }
+        FullDictType { key, value } => {
+            spec_type_names(key, out)
+            spec_type_names(value, out)
+        }
+        TupleType(items) => {
+            for i in items { spec_type_names(i, out) }
+        }
+        RecordType(n) => out.push(n)
+        VariantType(n) => out.push(n)
+        DecodeOutcomeType(s) => spec_type_names(s, out)
+        _ => ()
+    }
+}
+
+fn service_entry(registry Registry, id str) -> Option[ServiceEntry] {
+    for s in registry.services {
+        if s.id == id { return Some(s) }
+    }
+    None
+}
+
+fn has_type_name(defs TypeDefs, name str) -> bool {
+    for r in defs.records { if r.name == name { return true } }
+    for v in defs.variants { if v.name == name { return true } }
+    false
+}
+
+// Put the types of the record of the service that the input and the result use into the types of the machine (the own type of the machine of the same name wins, as with the libraries).
+fn with_service_types(def MachineDef, entry ServiceEntry) -> MachineDef {
+    mut want = []str.new()
+    spec_type_names(entry.input, want)
+    spec_type_names(entry.result, want)
+    mut records = []RecordDef.new()
+    for r in def.types.records { records.push(r) }
+    mut variants = []VariantDef.new()
+    for v in def.types.variants { variants.push(v) }
+    mut at = 0
+    while at < want.len() {
+        ro name = want[at]
+        at += 1
+        ro known = TypeDefs { records, variants }
+        if has_type_name(known, name) { continue }
+        mut found = false
+        for r in entry.types.records {
+            if r.name == name {
+                for f in r.fields { spec_type_names(f.spec, want) }
+                records.push(r)
+                found = true
+            }
+        }
+        if !found {
+            for v in entry.types.variants {
+                if v.name == name {
+                    for c in v.cases {
+                        for f in c.fields { spec_type_names(f.spec, want) }
+                    }
+                    variants.push(v)
+                }
+            }
+        }
+    }
+    MachineDef {
+        name: def.name, version: def.version, alula_version: def.alula_version,
+        types: TypeDefs { records, variants },
+        constants: def.constants, params: def.params, input: def.input, data: def.data, parties: def.parties,
+        request_limit: def.request_limit, signals: def.signals, definitions: def.definitions, includes: def.includes,
+        initial: def.initial, error_end: def.error_end, common: def.common, states: def.states,
+        result_spec: def.result_spec, end_rows: def.end_rows, tools: def.tools,
+    }
+}
+
+// The parties of the kind service (0.33): the contract (input, result) comes from the record of the registry of the host found by the id of the party; the types of the record
+// come into the machine. A service in a tree of another version, a party without an id, a missing record are errors of the load.
+fn with_services(def MachineDef, registry Registry) -> Result[MachineDef, []LoadError] {
+    mut issues = []LoadError.new()
+    mut parties = []PartyDef.new()
+    mut i = 0
+    for pt in def.parties {
+        ro p = "$.parties[${i}]"
+        mut party = pt
+        if pt.kind == ServiceParty {
+            if def.alula_version != "0.33" { issues.push(LoadError { path: "${p}.kind", message: "the kind service needs alula_version 0.33 (AL-161), the tree is ${def.alula_version}" }) }
+            if pt.id == "" {
+                issues.push(LoadError { path: "${p}.id", message: "a party of the kind service names its id: the record of the registry of the host is found by it (AL-161)" })
+            } else {
+                match service_entry(registry, pt.id) {
+                    None => issues.push(LoadError { path: "${p}.id", message: "the registry of the host has no record of the service ${pt.id} (AL-161)" })
+                    Some(e) => {
+                        mut fields = []FieldDef.new()
+                        match e.input {
+                            RecordType(name) => {
+                                for r in e.types.records {
+                                    if r.name == name { fields = r.fields }
+                                }
+                            }
+                            _ => ()
+                        }
+                        party.input_spec = [e.input]
+                        party.input_fields = fields
+                        party.result_spec = [e.result]
+                    }
+                }
+            }
+        }
+        parties.push(party)
+        i += 1
+    }
+    if issues.len() > 0 { return Err(issues) }
+    mut filled = MachineDef {
+        name: def.name, version: def.version, alula_version: def.alula_version, types: def.types,
+        constants: def.constants, params: def.params, input: def.input, data: def.data, parties,
+        request_limit: def.request_limit, signals: def.signals, definitions: def.definitions, includes: def.includes,
+        initial: def.initial, error_end: def.error_end, common: def.common, states: def.states,
+        result_spec: def.result_spec, end_rows: def.end_rows, tools: def.tools,
+    }
+    for pt in parties {
+        if pt.kind == ServiceParty {
+            match service_entry(registry, pt.id) {
+                Some(e) => { filled = with_service_types(filled, e) }
+                None => ()
+            }
+        }
+    }
+    Ok(filled)
+}
+
+// The fields of the request of every appeal to a service are exactly the fields of the input of its record (AL-161); the request of a service has no field `profile`.
+fn check_services(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for st in def.states {
+        ro path = "$.states[${i}].inputs"
+        i += 1
+        if st.party == "" { continue }
+        ro pi = find_party(def, st.party)
+        if pi < 0 { continue }
+        ro party = def.parties[pi]
+        if party.kind != ServiceParty { continue }
+        mut want = []str.new()
+        for f in party.input_fields { want.push(f.name) }
+        mut given = []str.new()
+        for f in st.inputs {
+            if !f.to_party { continue }
+            given.push(f.field)
+            if !field_has(party.input_fields, f.field) {
+                cx_issue(cx, path, "the field ${f.field} of the request is not a field of the input ${spec_text(party.input_spec[0])} of the service ${party.name} (AL-161)")
+            }
+        }
+        if party.profile.len() > 0 { cx_issue(cx, "$.parties[${pi}].profile", "a service takes no profile override (AL-161)") }
+        for w in want {
+            if !given.contains(w) { cx_issue(cx, path, "the input ${spec_text(party.input_spec[0])} of the service ${party.name} has the field ${w} that the request of ${st.name} does not give (AL-161)") }
+        }
+    }
+}
+
 /// Every issue found in a decoded machine, in a fixed order; the registry gives the classes and the signatures of the tools.
 export fn check_machine(def MachineDef, registry Registry) -> []LoadError {
     mut cx = Checker { def: with_derived_reads(def, registry), registry, issues: []LoadError.new(), sites: []Site.new() }
     check_names(cx)
     check_structure(cx)
     check_parties(cx)
+    check_services(cx)
     check_nested_use(cx)
     check_data(cx)
     check_definitions(cx)
@@ -3137,10 +3317,13 @@ export fn issue_text(e LoadError) -> str => "${e.path}: ${e.message}"
 /// the check (AL-138).
 export fn load_machine(text str, registry Registry) -> Result[MachineDef, []LoadError] {
     match parse_machine(text) {
-        Ok(def) => {
-            ro issues = check_machine(def, registry)
-            if issues.len() > 0 { return Err(issues) }
-            Ok(with_derived_reads(def, registry))
+        Ok(def) => match with_services(def, registry) {
+            Err(issues) => Err(issues)
+            Ok(filled) => {
+                ro issues = check_machine(filled, registry)
+                if issues.len() > 0 { return Err(issues) }
+                Ok(with_derived_reads(filled, registry))
+            }
         }
         Err(e) => Err([e])
     }

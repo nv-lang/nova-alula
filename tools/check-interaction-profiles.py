@@ -86,7 +86,7 @@ OPERATIONS = {
 RUNTIME_STATUS = {
     "agent": "implemented_existing", "human": "gate_signals_only", "enhanced": "gate_constraints_existing",
     "gatekeeper": "setting_resolution_existing", "machine": "nested_runner_existing",
-    "free_input": "signal_input_existing", "service": "not_implemented",
+    "free_input": "signal_input_existing", "service": "implemented",
 }
 SERVICE_FORBIDDEN = {"signals", "progress", "streaming", "subscriptions", "profile_override"}
 CODEC_SCOPES = {"typed_values", "encoding", "canonicalization", "requests", "responses", "signals", "external_functions"}
@@ -147,7 +147,7 @@ def validate(model):
         errors.append("top_level_fields_invalid")
     if model.get("status") != STATUS:
         errors.append("status:must_remain_project_model_not_runtime")
-    if model.get("planned_alula_release") != "0.29.0-alpha.1":
+    if model.get("planned_alula_release") != "0.30.0-alpha.1":
         errors.append("planned_alula_release:must_not_be_presented_as_current_runtime")
     profiles, kinds = model.get("profiles", {}), model.get("kinds", {})
     if set(profiles) != set(PROFILE_FIELDS):
@@ -310,8 +310,9 @@ def validate(model):
     if codec.get("event_envelope_and_receipts") != "specialized_event_protocol_not_generic_codec_lifecycle":
         errors.append("shared_integration_codec:event_protocol_boundary_invalid")
     provenance = model.get("provenance", {})
-    if provenance.get("service_design") != "e7769b0599bd6bef85cf070be6ca2e043af123f9" or "not imported" not in provenance.get("service_status", ""):
-        errors.append("provenance:local_service_must_remain_unimported")
+    # 0.33 (AL-161): the local kind is imported; the design id stays the provenance
+    if provenance.get("service_design") != "e7769b0599bd6bef85cf070be6ca2e043af123f9" or provenance.get("service_status") != "imported as kind сервис since 0.33 (AL-161)":
+        errors.append("provenance:imported_service_must_name_the_format")
     return errors
 
 
@@ -331,7 +332,8 @@ def load_model():
 def runtime_smoke_check():
     """A text smoke-check only; semantic preservation is proved by the empty runtime diff."""
     source = (ROOT / "src/machine_table/model.nv").read_text(encoding="utf-8")
-    return not ("export type PartyKind enum" not in source or "ServiceParty" in source)
+    # 0.33 (AL-161): the kind service is a kind of the package now
+    return "export type PartyKind enum" in source and "ServiceParty" in source
 
 
 def main():
