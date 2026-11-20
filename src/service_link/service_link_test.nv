@@ -15,7 +15,7 @@ fn svc_registry_text(port int) -> str => `# Реестр хозяина
 
 | type | kind | members |
 |---|---|---|
-| Address | record | prompt: text |
+| Address | record | prompt: str |
 
 ## Services
 
@@ -23,6 +23,29 @@ fn svc_registry_text(port int) -> str => `# Реестр хозяина
 |---|---|---|---|---|---|---|
 | address | Address | str | http://127.0.0.1:PORT/lookup | POST | — | request_id |
 `.replace("PORT", "${port}")
+
+fn svc_registry_record_text(port int) -> str => `# Реестр хозяина
+
+## Types
+
+| type | kind | members |
+|---|---|---|
+| Address | record | prompt: str |
+| Answer | record | text: str; length: int>=0 |
+
+## Services
+
+| service | input | result | endpoint | method | headers | idempotency |
+|---|---|---|---|---|---|---|
+| address | Address | Answer | http://127.0.0.1:PORT/lookup | POST | — | request_id |
+`.replace("PORT", "${port}")
+
+fn svc_registry_record(port int) -> Registry {
+    match load_host(svc_registry_record_text(port), "") {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the probe: ${errors.join(" | ")}")
+    }
+}
 
 fn svc_registry(port int) -> Registry {
     match load_host(svc_registry_text(port), "") {
@@ -98,8 +121,75 @@ fn svc_load(port int) -> AlulaMachine {
     }
 }
 
-// The server: one request of the probe, an answer with the body `эхо` (the codec text of a str is the text as it is); the status is the argument.
-fn svc_server(port_channel ChanWriter[int], status int) Net -> () {
+fn svc_machine_record_text() -> str => `# Машина: AskRecord
+
+- machine: AskRecord
+- revision: 1
+- alula_version: 0.33
+- language: ru
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| ВОПРОС | Asked |
+| ГОТОВО | Done |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| итог | ?Answer | пусто | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| адрес | address | сервис | — | — | — | — | попытка_адреса |
+
+## Состояния
+
+- Начальное состояние: ВОПРОС
+
+### ВОПРОС — обращение
+- Сторона: адрес
+- Запрос:
+
+| поле запроса | выражение |
+|---|---|
+| prompt | "привет" |
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ(значение) |  | итог = значение | ГОТОВО |
+| сбой(код) |  |  | ОШИБКА |
+
+### ГОТОВО — конец
+
+### ОШИБКА — конец
+
+## Выход
+
+- Результат: str
+
+| конец | когда | ответ |
+|---|---|---|
+| ГОТОВО | истина | Ответ(обязательно(итог).text) |
+| ОШИБКА | истина | Отказ(КодСбоя.НетРезультата, "error") |
+`
+
+fn svc_load_record(port int) -> AlulaMachine {
+    ro registry = svc_registry_record(port)
+    ro report = translate_checked_with(svc_machine_record_text(), registry, []NamedText.new())
+    if report.errors.len() > 0 { panic("translation: ${report.errors[0].line}:${report.errors[0].col} ${report.errors[0].message}") }
+    match load_alula_machine(report.json, registry) {
+        Ok(m) => m
+        Err(e) => panic("load: ${e}")
+    }
+}
+
+// The server: one request of the probe, an answer with the given body; the status is the argument.
+fn svc_server(port_channel ChanWriter[int], status int, body str) Net -> () {
     consume listener = match TcpListener.bind(SocketAddr.loopback(0)) {
         Ok(consume l) => l
         Err(_) => {
@@ -127,7 +217,6 @@ fn svc_server(port_channel ChanWriter[int], status int) Net -> () {
             Err(_) => { break }
         }
     }
-    ro body = "эхо"
     ro phrase = if status == 200 { "OK" } else { "Broken" }
     ro response = "HTTP/1.1 ${status} ${phrase}\r\nContent-Type: application/json\r\nContent-Length: ${body.bytes().len()}\r\nConnection: close\r\n\r\n${body}"
     conn.write_all(response.bytes())
@@ -148,7 +237,7 @@ test "sl the live probe: a service party ends with the answer of a real server" 
         ro ch_port = Channel[int].new(1)
         supervised {
             spawn {
-                svc_server(ch_port.tx, 200)
+                svc_server(ch_port.tx, 200, "эхо")
             }
             ro port = match ch_port.rx.recv() {
                 Some(p) => p
@@ -183,7 +272,7 @@ test "sl a non-2xx status is a failure of the request" {
         ro ch_port = Channel[int].new(1)
         supervised {
             spawn {
-                svc_server(ch_port.tx, 500)
+                svc_server(ch_port.tx, 500, "эхо")
             }
             ro port = match ch_port.rx.recv() {
                 Some(p) => p
@@ -242,6 +331,38 @@ test "sl an endpoint that cannot be opened is connection_lost" {
                     None => panic("the machine did not end after an unreachable endpoint")
                 }
                 assert(link_world.transport_errors >= 1)
+            }
+        }
+    }
+}
+
+test "sl a service without a parse reads the answer by the type (a record result)" {
+    with Net = real_net() {
+        ro ch_port = Channel[int].new(1)
+        supervised {
+            spawn {
+                // the answer text of Answer { text: "эхо", length: 4 }: the response codec of the executor reads an int as a JSON number
+                svc_server(ch_port.tx, 200, "{\"length\":4,\"text\":\"эхо\"}")
+            }
+            ro port = match ch_port.rx.recv() {
+                Some(p) => p
+                None => 0
+            }
+            assert(port > 0)
+            ro machine = svc_load_record(port)
+            ro routes = [ServiceRoute { id: "address", endpoint: "http://127.0.0.1:${port}/lookup", method: "POST", headers: []str.new() }]
+            mut world = new_service_world(routes)
+            mut mem = MemoryWorld.at(1000)
+            with Journal = memory_journal(mem), Store = memory_store(mem), Link = service_link(world), Time = memory_time(mem) {
+                match svc_run(machine) {
+                    Some(response) => match response {
+                        Answer(reply) => {
+                            if reply.result != "эхо" { panic("the answer of the service is `${reply.result}`") }
+                        }
+                        _ => panic("the machine answered not with the answer of the service")
+                    }
+                    None => panic("the machine did not end: sent=${world.sent.len()} status=${world.last_status} errors=${world.transport_errors}")
+                }
             }
         }
     }
