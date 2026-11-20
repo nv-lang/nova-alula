@@ -22,8 +22,14 @@
   - `src/host_contract/contract.nv:174` — `ORACLE-WORKAROUND(129)`: событие в типизированную локальную,
     метод движка — через свободную функцию `submit_admission` (`src/engine/engine.nv`);
   - `src/host_contract/contract.nv:251`, `src/host_contract/contract_test.nv:29` — те же формы в текстах;
-  - `src/engine/types.nv:87` — структурный обход: типизированный контракт значений вынесен в отдельный
-    модуль `src/machine_typed/` (один модуль — один юнит).
+  - `src/engine/types.nv:87-95` — аксессор `Transition[S] @state_value()`: прямой разбор полезной нагрузки
+    чужого перечисления сломал C слитого юнита на 0.1.4; живые вызовы снаружи — `thin_host_test.nv:371/399`;
+  - `src/engine/engine.nv:611-618` — аксессоры `@open_count()` / `@first_open_id()`: итерация `Vec` открытых
+    запросов через модули сломала C на 0.1.4; их читает `describe_json` (`contract.nv:249-253`);
+  - `src/machine_run/state.nv:15-20` — пробы `AlulaState @name_probe()` / `@datum_json_probe(name)` для чужих
+    модулей (прямое чтение поля связанной в `match` нагрузки — тот же класс 0.1.4);
+  - `src/machine_typed/*`, `src/machine_manifest/manifest.nv:5` — структурный обход: типизированный контракт
+    значений в отдельном модуле (один модуль — один юнит).
 
 ## Что решаем (объём — согласовать до кода)
 
@@ -44,10 +50,13 @@
 |---|---|---|
 | `src/host_contract/contract.nv:174-181` | событие в типизированную локальную, движок — свободной `submit_admission` | **оставить**: прямой вид даёт CC-FAIL класса 129 в тестовом юните на 0.1.6 (проба ниже) |
 | `src/engine/engine.nv:169` | `submit_admission` — свободная функция над хендлом | оставить (маршрут правила, часть обхода) |
-| `src/host_contract/contract.nv:150/249` | операции над `InstanceHandle` — свободные `submit_json`/`describe_json` | правило по дизайну (методов у хендла нет; ложный резолв — свидетельство класса) |
+| `src/host_contract/contract.nv:150` | операция над `InstanceHandle` — свободная `submit_json` | правило по дизайну (методов у хендла нет) |
+| `src/host_contract/contract.nv:249-253` | `describe_json` читает `@open_count`/`@first_open_id` движка | оставить: итерация `Vec` через модули — тот же класс (0.1.4); аксессоры — `engine.nv:611-618` |
 | `src/host_contract/contract_test.nv:29` | комментарий о ложном выборе `submit_json` → `describe_json` | оставить как историю класса (0.1.4) |
+| `src/engine/types.nv:87-95` | `Transition[S] @state_value()` — разбор нагрузки чужого перечисления через аксессор | оставить: прямой `match` по чужой нагрузке — класс 0.1.4; вызовы `thin_host_test.nv:371/399` |
+| `src/engine/engine.nv:611-618` | `@open_count()`/`@first_open_id()` `Engine` — вектор запросов не итерируется через модули | оставить (тот же класс; см. строку `contract.nv:249-253`) |
+| `src/machine_run/state.nv:15-20` | пробы `AlulaState @name_probe()`/`@datum_json_probe()` для чужих модулей | оставить (прямое чтение поля связанной нагрузки — класс 0.1.4) |
 | `src/machine_typed/*`, `src/machine_manifest/manifest.nv:5` | типизированный контракт в отдельном модуле/юните | оставить (структурный обход класса) |
-| `src/machine_run/state.nv:16-18` | пробы полей `AlulaState` для чужих модулей | оставить (чтение поля чужого типа через метод) |
 
 **Правило пакета (до фикса Oracle):** (1) операции над дескриптором — свободными функциями в модуле-владельце типа;
 (2) результат конструктора в аргумент метода чужого типа прямо не передаётся — сначала в типизированную локальную;
@@ -55,9 +64,13 @@
 
 **Красная проба (0.1.6, 2026-11-20):** в `submit` временно заменено на
 `admit = h.engine.submit_event(Incoming.incoming(ek, name, request, input), producer, effect_id, fingerprint)`:
-`nova build src/alula.nv` — зелено (сборка целого проходит), а `nova test src/host_contract` — красно:
-`CC-FAIL ... passing 'void *' to parameter of incompatible type 'nova_str'` (`contract.c:170057`).
-Откат обхода — зелёный. Дефект юнит-зависимый: воспроизводится в тестовом юните, не в сборке программы.
+`nova test src/host_contract` — красно: `CC-FAIL ... passing 'void *' to parameter of incompatible type 'nova_str'`
+(`contract.c:170057`); откат обхода — зелёный. **Честная оговорка:** `src/alula.nv` НЕ импортирует
+`alula.host_contract` (никто вне папки его не импортирует), поэтому `nova build src/alula.nv` этот модуль не
+компилирует — зелёная сборка программы здесь ничего не доказывает и «юнит-зависимость» ею не подтверждается.
+Наблюдаемое: та же форма компилируется в маленьком A-юните (`spikes/env/repro_129a`, зелёный, 8991a32) и падает
+в тестовом юните модуля (B: `docs/tasks/129a-min-cu`, красный). Кэш сборки правкой импорта не инвалидируется:
+для пробы — `NOVA_CACHE=0` или сброс `target/.nova-cache`.
 
 **Минимальный CU (2026-11-20, бисекция в отдельном worktree):** найден. Модуль `alula.host_contract` из двух
 файлов (docs/tasks/129a-min-cu/): `InstanceHandle` с единственным полем `engine Engine[AlulaMachine, AlulaState]`

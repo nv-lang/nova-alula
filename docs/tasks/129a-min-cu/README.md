@@ -8,12 +8,13 @@
    `contract.nv` и `contract_test.nv` — этими.
 2. Oracle 0.1.6 (`nova 0.1.6`, архив SHA256 757acd9c65e4dde01a40ecd24e87e00bdb95849ded54a1cf6e80d5507e4055d4);
    `NOVA_CACHE=0`.
-3. Команда: `nova build src/alula.nv` — **зелено** (общая сборка не задета);
-   `nova test src/host_contract` — **красно**: CC-FAIL
+3. Команда: `nova test src/host_contract` — **красно**: CC-FAIL
    `src_host_contract_contract.c:107601:141: passing 'void *' to parameter of incompatible type 'nova_str'`.
 4. A/B: заменить в `probe` прямой вызов на обход —
    `ro event = Incoming.incoming(ek, name, request, input); ro admit = submit_admission(h.engine, event, "p", "id", "fp")`
    (импорт `submit_admission`) — `nova test src/host_contract` **PASS**.
+   `nova build src/alula.nv` к пробе не относится: модуль не входит в сборку программы
+   (`src/alula.nv` его не импортирует) — зелёный билд здесь ничего не доказывает.
 5. Флаги: `NOVA_MULTI_TU=0` — тот же `void*`; `NOVA_MULTI_TU=1` — другой сбой того же класса:
    `initializer element is not a compile-time constant` в part-файле.
 
