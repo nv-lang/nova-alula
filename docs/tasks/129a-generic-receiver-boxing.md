@@ -59,7 +59,15 @@
 `CC-FAIL ... passing 'void *' to parameter of incompatible type 'nova_str'` (`contract.c:170057`).
 Откат обхода — зелёный. Дефект юнит-зависимый: воспроизводится в тестовом юните, не в сборке программы.
 
-**Минимальный носитель (2026-11-20):** не сводится ниже юнита пакета — трёхфайловый слитый юнит
+**Минимальный CU (2026-11-20, бисекция в отдельном worktree):** найден. Модуль `alula.host_contract` из двух
+файлов (docs/tasks/129a-min-cu/): `InstanceHandle` с единственным полем `engine Engine[AlulaMachine, AlulaState]`
+и `probe` с прямой формой `h.engine.submit_event(Incoming.incoming(ek, name, request, input), "p", "id", "fp")`;
+тест — тривиальный. A/B: обход (локальная + свободная `submit_admission`) — PASS; прямая форма — CC-FAIL
+`passing 'void *' to parameter of incompatible type 'nova_str'` (contract.c:107601:141). Флаги: `NOVA_MULTI_TU=0` —
+тот же `void*`; `NOVA_MULTI_TU=1` — другой сбой того же класса. Команда: Oracle 0.1.6, `NOVA_CACHE=0`,
+`nova test src/host_contract`.
+
+**Что не сводилось ранее (2026-11-20):** не сводится ниже юнита пакета — трёхфайловый слитый юнит
 (`spikes/env/repro_engine/src/repro_129a/{defs,engine,main}.nv`: generic-ресивер, конструктор чужого типа прямо
 в метод, пара равной арности) на 0.1.6 **зелёный**, ложного выбора нет; готовый свидетель — юнит `src/host_contract`
 (команда и C-ошибка выше). Сведение — отдельная работа (бисекция юнита), в карточку не входит.
