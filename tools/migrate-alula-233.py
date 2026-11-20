@@ -243,7 +243,18 @@ def selftest(alula):
         with contextlib.redirect_stdout(out):
             rc2 = main(['--alula', alula, md])
         second = out.getvalue()
+        # a pair of 0.32 without --alula: the tree is flagged for a rebuild (places, exit 1)
+        md2 = os.path.join(tmp, 'probe2.alula.md')
+        with open(md2, 'w', encoding='utf-8', newline='') as f:
+            f.write(SELFTEST_MD)
+        with open(os.path.join(tmp, 'probe2.alula.json'), 'w', encoding='utf-8', newline='') as f:
+            f.write('{"kind":"machine","alula_version":"0.32","machine":"Probe","revision":1}')
+        out = sio.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc3 = main([tmp])
+        flagged = out.getvalue()
         ok = rc1 == 0 and rc2 == 0 and 'alula_version: 0.33' in body and 'мест 0' in first and 'файлов 0' in second
+        ok = ok and rc3 == 1 and 'пересоберите' in flagged
         if ok:
             print('самотест migrate-alula-233: ок (шапка 0.33; повтор — файлов 0)')
             return 0
