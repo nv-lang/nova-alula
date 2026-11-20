@@ -11,6 +11,6 @@ types) and the transport columns live in the record of the host registry (`regis
 - Outcomes: a 2xx answer is the event `answer` with the body; a non-2xx status, a malformed endpoint and a malformed response are `failure` with the code `no_result` (the product
   maps its HTTP statuses to its own codes by a library, AL-161); a connection that cannot be opened or breaks is `connection_lost`. The event carries the source key
   `svc-<request id>`, which the engine acknowledges after the commit.
-- The transport is plain HTTP/1.1 over `std.net` (`http://` only; TLS, redirects, proxies and byte limits are the policy of the host). The request is executed synchronously in
+- The transport is the host policy v1: plain HTTP/1.1 over `std.net` (`http://` only; TLS, redirects, proxies and byte limits are the policy of the host). The request is executed synchronously in
   `send`: a real executor with a queue over the transport is a later stage (the same boundary as the queue of acting calls, format section 7).
 - The live probe (`service_link_test.nv`) runs a machine of one service party against a real HTTP server in the same process: 200, 500 and an unreachable endpoint.

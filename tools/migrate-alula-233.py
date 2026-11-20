@@ -94,6 +94,72 @@ def migrate_md(path, text, run, hash_texts=None):
     return '\n'.join(lines)
 
 
+TYPE_WORDS = {'text': 'str', 'float': 'f64'}
+
+
+def conv_type(s):
+    """Words of a type expression: `text` -> `str`, `float` -> `f64`; a literal set keeps its values (`"text"` is a value, not a word)."""
+    out = []
+    i = 0
+    in_q = False
+    esc = False
+    while i < len(s):
+        c = s[i]
+        if in_q:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == '\\':
+                esc = True
+            elif c == '"':
+                in_q = False
+            i += 1
+            continue
+        if c == '"':
+            in_q = True
+            out.append(c)
+            i += 1
+            continue
+        if c.isalnum() or c == '_':
+            j = i
+            while j < len(s) and (s[j].isalnum() or s[j] == '_'):
+                j += 1
+            w = s[i:j]
+            out.append(TYPE_WORDS.get(w, w))
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+TYPE_KEYS = ('type', 'result', 'input_type')
+
+
+def conv_words(node):
+    """Type positions of a tree: the keys `type`, `result`, `input_type` at any depth (declarations, party fields, tools; not expressions)."""
+    changed = False
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in TYPE_KEYS and isinstance(v, str):
+                n = conv_type(v)
+                if n != v:
+                    node[k] = n
+                    changed = True
+            elif isinstance(v, (dict, list)):
+                if conv_words(v):
+                    changed = True
+    elif isinstance(node, list):
+        for item in node:
+            if conv_words(item):
+                changed = True
+    return changed
+
+
+def dump_tree(tree, text):
+    return json.dumps(tree, ensure_ascii=False, separators=(',', ':')) + ('\n' if text.endswith('\n') else '')
+
+
 def migrate_tree(path, text, run):
     try:
         tree = json.loads(text)
@@ -101,10 +167,16 @@ def migrate_tree(path, text, run):
         return None
     if not isinstance(tree, dict) or ('kind' not in tree and 'alula_version' not in tree):
         return None
-    if tree.get('alula_version') != '0.32':
+    ver = tree.get('alula_version')
+    if ver == '0.32':
+        tree['alula_version'] = '0.33'
+        return dump_tree(tree, text)
+    if ver == '0.33':
+        # a tree without a source file is converted in place; a tree with a source is rebuilt by `alula compile`
+        if conv_words(tree):
+            return dump_tree(tree, text)
         return None
-    tree['alula_version'] = '0.33'
-    return json.dumps(tree, ensure_ascii=False, separators=(',', ':')) + ('\n' if text.endswith('\n') else '')
+    return None
 
 
 def candidates(paths):

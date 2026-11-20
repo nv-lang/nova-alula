@@ -27,6 +27,7 @@
 module alula.machine_profiles
 
 import alula.machine_table.{PartyDef, PartyKind, AgentParty, HumanParty, EnhancedParty, GatekeeperParty, FreeInputParty, MachineParty, ServiceParty, party_kind_word}
+import alula.machine_table.{party_kind_spec, all_party_kinds, ContractInKindCell, ContractFromCallee, GateAnswer, CounterRequired, CounterForbidden}
 
 /// ProfileProblem: a refusal of the profile check, with the path of the party and the reason.
 export type ProfileProblem { path str, message str }
@@ -44,28 +45,11 @@ export fn party_kind_of_word(word str) -> Option[PartyKind] {
 }
 
 /// The profile of the kind (the matrix `kinds` of the model): "call", "decision", "managed-call",
-/// "input-only".
-export fn profile_of_kind(kind PartyKind) -> str {
-    match kind {
-        AgentParty => "call"
-        HumanParty => "decision"
-        EnhancedParty => "decision"
-        GatekeeperParty => "decision"
-        MachineParty => "managed-call"
-        FreeInputParty => "input-only"
-        ServiceParty => "call"
-    }
-}
+/// "input-only" — read from the table of kinds (AL-161).
+export fn profile_of_kind(kind PartyKind) -> str => party_kind_spec(kind).profile
 
 /// Does the kind send requests (the same word as the check of the table uses: a result is declared).
-export fn sends_requests(kind PartyKind) -> bool {
-    match kind {
-        AgentParty => true
-        MachineParty => true
-        ServiceParty => true
-        _ => false
-    }
-}
+export fn sends_requests(kind PartyKind) -> bool => party_kind_spec(kind).sends
 
 /// The binding kinds the profile allows (the matrix `kinds.bindings` of the model). The binding kind
 /// names the ROLE of the binder, not the authority: the host grants what a binding may do, and a
@@ -78,33 +62,22 @@ export fn binding_kinds_of_profile(profile str) -> []str {
     []str.new()
 }
 
-/// The kinds that may bind through the binding kind (the inverse of the matrix: which kinds list the
-/// binding among theirs). `host_provider` serves `call` (agent, service); the decision kinds list
-/// `human_principal` (human, enhanced), `policy_authorized_agent` (enhanced) and
-/// `setting_resolved_principal` (gatekeeper); `compatible_child_machine` serves machine;
-/// `human_input_endpoint` serves free_input.
+/// The kinds that may bind through the binding kind (the inverse of the table: which kinds list the
+/// binding among theirs).
 export fn kinds_of_binding(binding str) -> []PartyKind {
-    if binding == "host_provider" { return [AgentParty, ServiceParty] }
-    if binding == "human_principal" { return [HumanParty, EnhancedParty] }
-    if binding == "policy_authorized_agent" { return [EnhancedParty] }
-    if binding == "setting_resolved_principal" { return [GatekeeperParty] }
-    if binding == "compatible_child_machine" { return [MachineParty] }
-    if binding == "human_input_endpoint" { return [FreeInputParty] }
-    []PartyKind.new()
+    mut out = []PartyKind.new()
+    for k in all_party_kinds() {
+        if party_kind_spec(k).bindings.contains(binding) { out.push(k) }
+    }
+    out
 }
 
 /// The direct binding of the kind (what the host binds a party of the kind with, in the common case:
-/// the one binding the matrix names first for the profile of the kind).
+/// the one binding the table names first).
 export fn default_binding_of_kind(kind PartyKind) -> str {
-    match kind {
-        AgentParty => "host_provider"
-        HumanParty => "human_principal"
-        EnhancedParty => "human_principal"
-        GatekeeperParty => "setting_resolved_principal"
-        MachineParty => "compatible_child_machine"
-        FreeInputParty => "human_input_endpoint"
-        ServiceParty => "host_provider"
-    }
+    ro bindings = party_kind_spec(kind).bindings
+    if bindings.len() == 0 { return "" }
+    bindings[0]
 }
 
 // ---- the contract of the profile over the declaration ---------------------------------------------------
@@ -116,47 +89,48 @@ export fn default_binding_of_kind(kind PartyKind) -> str {
 /// both).
 export fn check_party_profile(pt PartyDef, path str) -> []ProfileProblem {
     mut out = []ProfileProblem.new()
-    ro profile = profile_of_kind(pt.kind)
-    // call, managed-call: a typed result is the contract; the result of a service is the type of its record of the host registry (AL-161), not of the file
-    if sends_requests(pt.kind) && pt.kind != ServiceParty && pt.result_spec.len() == 0 {
+    ro spec = party_kind_spec(pt.kind)
+    ro profile = spec.profile
+    // the result: in the cell of the kind (agent) or from the record of the called machine; a service takes it from its record of the host registry (AL-161)
+    if (spec.contract == ContractInKindCell || spec.contract == ContractFromCallee) && pt.result_spec.len() == 0 {
         out.push(ProfileProblem { path: "${path}.result", message: "the profile ${profile} of the party ${pt.name} needs the type of its result (the kind ${party_kind_word(pt.kind)} answers a typed request)" })
     }
-    // input-only: no result, no answer rows
-    if pt.kind == FreeInputParty && pt.result_spec.len() > 0 {
-        out.push(ProfileProblem { path: "${path}.result", message: "the profile input-only of the party ${pt.name} takes no result (a free input only sends its declared signal)" })
+    // the gate kinds: the result is the built-in GateOutcome, a declared result is refused
+    if spec.answer == GateAnswer && pt.result_spec.len() > 0 {
+        if profile == "input-only" {
+            out.push(ProfileProblem { path: "${path}.result", message: "the profile input-only of the party ${pt.name} takes no result (a free input only sends its declared signal)" })
+        } else {
+            out.push(ProfileProblem { path: "${path}.result", message: "the profile ${profile} of the party ${pt.name} takes no result (the kind ${party_kind_word(pt.kind)} answers by its gate)" })
+        }
     }
-    // decision: the counter of the gates (the human decides by a signal of the gate)
-    if profile == "decision" && pt.counter == "" {
-        out.push(ProfileProblem { path: "${path}.counter", message: "the profile decision of the party ${pt.name} needs the counter of its gate (rule 15)" })
+    // the counter of the attempts (rule 15)
+    if spec.counter == CounterRequired && pt.counter == "" {
+        if profile == "decision" {
+            out.push(ProfileProblem { path: "${path}.counter", message: "the profile decision of the party ${pt.name} needs the counter of its gate (rule 15)" })
+        } else {
+            out.push(ProfileProblem { path: "${path}.counter", message: "the profile ${profile} of the party ${pt.name} needs the counter of its attempts (rule 15)" })
+        }
     }
-    // input-only has no counter
-    if pt.kind == FreeInputParty && pt.counter != "" {
-        out.push(ProfileProblem { path: "${path}.counter", message: "the profile input-only of the party ${pt.name} takes no counter" })
+    if spec.counter == CounterForbidden && pt.counter != "" {
+        out.push(ProfileProblem { path: "${path}.counter", message: "the profile ${profile} of the party ${pt.name} takes no counter" })
     }
-    // the signals are of the gates (the profile decision) and of a free input (the declared signal
-    // IS the contract of input-only); a call and a managed-call take none
-    if !profile_of_kind_gate(pt.kind) && pt.kind != FreeInputParty && pt.signals.len() > 0 {
+    // the signals are of the gates and of a free input; a call and a managed-call take none
+    if !spec.signals_allowed && pt.signals.len() > 0 {
         out.push(ProfileProblem { path: "${path}.signals", message: "the signals of a party are the signals of a gate (the profile decision) or the declared signal of a free input; the profile ${profile} of the party ${pt.name} takes none" })
     }
-    // progress parts are only for the call that declares them
-    if profile != "call" && pt.progress.len() > 0 {
+    // the progress parts are of the call kinds that declare them
+    if !spec.progress_allowed && pt.progress.len() > 0 {
         out.push(ProfileProblem { path: "${path}.progress", message: "the progress parts are of the profile call that declares them; the profile ${profile} of the party ${pt.name} takes none" })
     }
-    // service (0.33, AL-161): the counter of attempts and no progress parts, no profile override
-    if pt.kind == ServiceParty && pt.counter == "" {
-        out.push(ProfileProblem { path: "${path}.counter", message: "the profile call of the service ${pt.name} needs the counter of its attempts (the model: the counter is required)" })
-    }
-    if pt.kind == ServiceParty && pt.progress.len() > 0 {
-        out.push(ProfileProblem { path: "${path}.progress", message: "the service ${pt.name} takes no progress parts: the model forbids progress and streaming for it" })
-    }
-    if pt.kind == ServiceParty && pt.profile.len() > 0 {
-        out.push(ProfileProblem { path: "${path}.profile", message: "the service ${pt.name} takes no profile override: the model forbids it" })
+    // the profile override is refused where the kind's model forbids it (the service)
+    if !spec.profile_allowed && pt.profile.len() > 0 {
+        out.push(ProfileProblem { path: "${path}.profile", message: "the profile ${profile} of the party ${pt.name} takes no profile override (the model of its kind forbids it)" })
     }
     // managed-call names the child machine
-    if pt.kind == MachineParty && pt.nested == "" {
+    if spec.nested_allowed && pt.nested == "" {
         out.push(ProfileProblem { path: "${path}.nested", message: "the profile managed-call of the party ${pt.name} names the child machine" })
     }
-    if pt.kind != MachineParty && pt.nested != "" {
+    if !spec.nested_allowed && pt.nested != "" {
         out.push(ProfileProblem { path: "${path}.nested", message: "only the profile managed-call names a child machine" })
     }
     out
