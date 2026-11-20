@@ -72,18 +72,21 @@
 в тестовом юните модуля (B: `docs/tasks/129a-min-cu`, красный). Кэш сборки правкой импорта не инвалидируется:
 для пробы — `NOVA_CACHE=0` или сброс `target/.nova-cache`.
 
-**Минимальный CU (2026-11-20, бисекция в отдельном worktree):** найден. Модуль `alula.host_contract` из двух
-файлов (docs/tasks/129a-min-cu/): `InstanceHandle` с единственным полем `engine Engine[AlulaMachine, AlulaState]`
-и `probe` с прямой формой `h.engine.submit_event(Incoming.incoming(ek, name, request, input), "p", "id", "fp")`;
-тест — тривиальный. A/B: обход (локальная + свободная `submit_admission`) — PASS; прямая форма — CC-FAIL
-`passing 'void *' to parameter of incompatible type 'nova_str'` (contract.c:107601:141). Флаги: `NOVA_MULTI_TU=0` —
-тот же `void*`; `NOVA_MULTI_TU=1` — другой сбой того же класса. Команда: Oracle 0.1.6, `NOVA_CACHE=0`,
-`nova test src/host_contract`.
+**Минимальный CU (2026-11-20, бисекция по чартеру Оракула; отдельная линия, файлы не публикуются):** найден и
+подтверждён A/B. Состав: модуль `alula.host_contract` из двух файлов — `InstanceHandle` с единственным полем
+`engine Engine[AlulaMachine, AlulaState]` и `probe` с прямой формой
+`h.engine.submit_event(Incoming.incoming(ek, name, request, input), "p", "id", "fp")`; тест — тривиальный; импорты
+только `alula.machine_run` и `alula.engine`. A/B: обход (локальная + свободная `submit_admission`) — PASS; прямая
+форма — CC-FAIL `passing 'void *' to parameter of incompatible type 'nova_str'` (contract.c:107601:141). Флаги:
+`NOVA_MULTI_TU=0` — тот же `void*`; `NOVA_MULTI_TU=1` — другой сбой того же класса (`initializer element is not a
+compile-time constant`). Команда: Oracle 0.1.6, `NOVA_CACHE=0`, `nova test src/host_contract`. Граница: дальше не
+сводится без замены `AlulaMachine` на мини-машину (двигатель тянет machine/table); self-contained mini-machine CU —
+работа линии фикса Оракула, не пакета.
 
-**Что не сводилось ранее (2026-11-20):** не сводится ниже юнита пакета — трёхфайловый слитый юнит
+**Что не сводилось ранее (2026-11-20, до бисекции):** трёхфайловый слитый юнит
 (`spikes/env/repro_engine/src/repro_129a/{defs,engine,main}.nv`: generic-ресивер, конструктор чужого типа прямо
-в метод, пара равной арности) на 0.1.6 **зелёный**, ложного выбора нет; готовый свидетель — юнит `src/host_contract`
-(команда и C-ошибка выше). Сведение — отдельная работа (бисекция юнита), в карточку не входит.
+в метод, пара равной арности) на 0.1.6 **зелёный** — сторона A пары. Бисекция выполнена выше; в объём этой карточки
+сведение не входит (отдельная линия по чартеру Оракула).
 
 **Оракулу (сессия 0.1.7) отправлено:** симптом, обе формы (метод с конструктором в аргументе; ложный резолв при равной
 арности), точечное 0.1.6-воспроизведение и критерий готовности — обе формы собираются в любом юните.

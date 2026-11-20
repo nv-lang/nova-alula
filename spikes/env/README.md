@@ -200,7 +200,7 @@ A text in prose ("item 29", "the driver has a Session") is not a mark: replace i
 is not part of the program build (`src/alula.nv` imports no `alula.host_contract`); the form COMPILES in a small
 three-file unit (`spikes/env/repro_engine/src/repro_129a`, green) and FAILS in the test unit of the module
 (`nova test src/host_contract`: `CC-FAIL … passing 'void *' to parameter of incompatible type 'nova_str'`,
-`contract.c:170057`); the minimal red files are in `docs/tasks/129a-min-cu/`. The workaround stays until the
+`contract.c:170057`); the minimal red unit was found by bisection in a separate unpublished line (charter: publish nothing); its composition is described in docs/tasks/129a-generic-receiver-boxing.md. The workaround stays until the
 Oracle fix (docs/tasks/129a-generic-receiver-boxing.md).
 **Corrected 2026-11-18 (0.1.6):** the resolver family also shows in the EFFECT lookup — `--strict-effects` takes the
 callee by name over every declaration of the merged unit, ignoring arity, module and types, so a pure call gets the
