@@ -1,7 +1,8 @@
 // service_link.nv - the transport of the parties of the kind `сервис` (Alula 0.33, AL-161): the handler of the engine `Link` that performs the HTTP/1.1 request of a party of the
 // service and hands its answer back as an incoming event, as the in-memory link of the tests does.
 //
-// The link is a HOST: it owns the transport columns of the records of the registry (`endpoint`, `method`, `headers`) and the policy (TLS, redirects, proxies, byte limits are
+// The link is a HOST: it owns the transport of the services (`endpoint`, `method`, `headers` — the `HttpRoute` values the host builds from its binding data, found by the same
+// service id as the contract; the registry carries the contract only) and the policy (TLS, redirects, proxies, byte limits are
 // the host's, the language does not read them; this implementation speaks plain HTTP/1.1 over `std.net`, TLS is not built). The request text is the typed input that the engine
 // builds (the codec of the request), the answer text is the body; the machine reads it by its `разбор`/codec, so the link does not know the machine types.
 //
@@ -14,25 +15,11 @@ module alula.service_link
 
 import std.text
 import std.net.{TcpStream, Net}
-import alula.machine.{HostService}
 import alula.engine.{Link, PartyRequest, Incoming, EventKind}
 
-/// ServiceRoute: the transport part of a record of the registry of the host for a party of the service (the contract types are read by the loader; here only the wire).
-export type ServiceRoute { id str, endpoint str, method str, headers []str }
-
-/// routes_of_rows: the routes of the service rows of the registry of the host (AL-161); the idempotency column is the policy of the host and is not read by this link.
-export fn routes_of_rows(rows []HostService) -> []ServiceRoute {
-    mut out = []ServiceRoute.new()
-    for r in rows {
-        mut headers = []str.new()
-        for h in r.headers.split(";") {
-            ro one = h.trim_ascii()
-            if one != "" && one != "—" && one != "-" { headers.push(one) }
-        }
-        out.push(ServiceRoute { id: r.id, endpoint: r.endpoint, method: r.method, headers })
-    }
-    out
-}
+/// HttpRoute: the transport of a service for a party of the service, the data of the host (the binding), found by the same service id as the contract of the registry
+/// (the contract types are read by the loader; here only the wire).
+export type HttpRoute { id str, endpoint str, method str, headers []str }
 
 /// A part of the URL that the link needs: the scheme must be `http` (plain HTTP/1.1 of this implementation), the path is `/` when absent.
 type Url { host str, port int, path str }
@@ -63,7 +50,7 @@ fn split_url(endpoint str) -> Option[Url] {
 
 /// ServiceWorld: what the link remembers — the routes, the requests sent, the answers in the inbox (in the order of sending), the ids cancelled and the keys acknowledged.
 export type ServiceWorld {
-    routes []ServiceRoute,
+    routes []HttpRoute,
     sent []PartyRequest[str],
     inbox []Incoming,
     cancelled []str,
@@ -72,11 +59,11 @@ export type ServiceWorld {
     transport_errors int,
 }
 
-export fn new_service_world(routes []ServiceRoute) -> ServiceWorld {
+export fn new_service_world(routes []HttpRoute) -> ServiceWorld {
     ServiceWorld { routes, sent: []PartyRequest[str].new(), inbox: []Incoming.new(), cancelled: []str.new(), acked: []str.new(), last_status: 0, transport_errors: 0 }
 }
 
-fn route_of(routes []ServiceRoute, id str) -> Option[ServiceRoute] {
+fn route_of(routes []HttpRoute, id str) -> Option[HttpRoute] {
     for r in routes {
         if r.id == id { return Some(r) }
     }
@@ -105,7 +92,7 @@ fn status_of(head str) -> int {
 const MAX_RESPONSE = 1048576
 
 // One HTTP/1.1 exchange: the request with the text of the input as the body, the response read to the close of the connection (the request says `Connection: close`).
-fn call_route(mut world ServiceWorld, route ServiceRoute, request PartyRequest[str]) Net -> Incoming {
+fn call_route(mut world ServiceWorld, route HttpRoute, request PartyRequest[str]) Net -> Incoming {
     match split_url(route.endpoint) {
         None => {
             world.transport_errors += 1

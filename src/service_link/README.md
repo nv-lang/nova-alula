@@ -1,9 +1,10 @@
 # service_link: the transport of the parties of the kind `сервис` (0.33, AL-161)
 
 The engine's `Link` handler that performs the HTTP request of a party of the service and hands its answer back as an incoming event. The contract (the input and the result
-types) and the transport columns live in the record of the host registry (`registry.md`, the table `## Services`); the loader checks the contract, this module owns the wire.
+types) lives in the record of the host registry (`registry.md`, the table `## Services`, three cells `id | input | result`); the transport is the data of the host's binding,
+found by the same service id, never a column of the registry. The loader checks the contract, this module owns the wire.
 
-- `routes_of_rows(rows)` — the routes of the service rows of a parsed registry (id, endpoint, method, headers; the idempotency policy is the host's and is not read here).
+- `HttpRoute { id, endpoint, method, headers }` — the transport of one service, built by the host from its binding data (the retry/idempotency policy is the host's and is not read here).
 - `new_service_world(routes)` / `service_link(world)` — the handler of `Link`: `send` performs the request synchronously and puts the outcome into the inbox, `receive` hands it
   out, `cancel` and `ack` are remembered (the engine's mechanics own their meaning).
 - The request is the typed text that the engine builds (the codec of the request), sent as the body with `Content-Type: application/json`; the answer is the response body — the
