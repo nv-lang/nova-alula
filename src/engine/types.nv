@@ -138,6 +138,49 @@ export type EventRecord { producer str, event_id str, fingerprint str }
 ///  - `step` is the number of committed steps, `event_counter` the number of arrived events;
 ///  - `closed` keeps the ids of closed requests: a reply to one of them is discarded and journaled;
 ///  - `final_kind` is "" (running), "answer" or "refusal"; `final_text`, `final_code`, `final_step` describe the outcome.
+// Service protocol is separate from PartyResponse/FailCode: UNKNOWN is never a failure.
+export type CallKey { instance_id str, request_id str }
+export type DeliveryID { call_key CallKey, event_kind str, generation int }
+export type UnknownReason enum
+    | SendOutcomeUnconfirmed
+    | RestartDuringDispatch
+    | ResponseNotCommitted
+    | InstanceSuspended
+export type ResolutionDisposition enum
+    | ConfirmedResult
+    | ProvenNotEffected
+    | AuthorizedRiskRetry
+export type ServiceContinuation enum
+    | ApplyOriginalOutcome
+    | RetryOriginalAppeal
+    | ResolveClosedEffectOnly
+export type EffectUnknown { call_key CallKey, fingerprint str, reason UnknownReason, generation int, expectation_open bool }
+export type EffectResolved {
+    call_key CallKey, fingerprint str, resolution_id str,
+    disposition ResolutionDisposition, evidence_ref str, continuation ServiceContinuation,
+    generation int, expectation_open bool
+}
+export type ExpectationClosed { call_key CallKey, fingerprint str, generation int, receipt str }
+export type ServiceDelivery enum
+    | UnknownDelivery(EffectUnknown)
+    | ResolvedDelivery(EffectResolved)
+    | ClosedDelivery(ExpectationClosed)
+export type ServiceAcceptance { delivery_id DeliveryID, fingerprint str }
+
+/// Trusted interpreter route, never supplied by a provider callback. Separate
+/// generic parameter avoids protocol-typed fields and circular machine imports.
+export type ServiceRoute[S] protocol {
+    @awaits_original_service(current S, request_id str) -> bool
+    @retry_original_service(current S, event Incoming, mut environment Environment) -> Result[Transition[S], str]
+}
+
+export fn UnknownReason @safe_code() -> str => match @ {
+    SendOutcomeUnconfirmed => "send_outcome_unconfirmed"
+    RestartDuringDispatch => "restart_during_dispatch"
+    ResponseNotCommitted => "response_not_committed"
+    InstanceSuspended => "instance_suspended"
+}
+
 export type EngineState[S] {
     trace str,
     step int,
@@ -151,7 +194,11 @@ export type EngineState[S] {
     final_code str,
     final_step int,
     pins Pins,
-    seen_events []EventRecord
+    seen_events []EventRecord,
+    suspended bool,
+    uncertainty_closed bool,
+    unresolved []EffectUnknown,
+    service_acceptances []ServiceAcceptance
 }
 
 /// FailCode name: the text used in events, in the snapshot and in the outcome.
@@ -275,5 +322,6 @@ export fn EngineState.fresh[S](trace str, state S) -> EngineState[S] => {
     trace, step: 0, event_counter: 0, state,
     open_requests: []OpenRequest.new(), closed: []str.new(), counters: []PartyCounter.new(),
     final_kind: "", final_text: "", final_code: "", final_step: 0,
-    pins: Pins { contract_id: "", artifact_id: "" }, seen_events: []EventRecord.new()
+    pins: Pins { contract_id: "", artifact_id: "" }, seen_events: []EventRecord.new(),
+    suspended: false, uncertainty_closed: false, unresolved: []EffectUnknown.new(), service_acceptances: []ServiceAcceptance.new()
 }

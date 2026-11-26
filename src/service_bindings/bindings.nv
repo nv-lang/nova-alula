@@ -1,0 +1,461 @@
+// Public, secret-free binding declarations. Host callbacks do not return credentials.
+module alula.service_bindings
+
+import std.encoding.json.{Json}
+import alula.machine.{Value, Null, Int, Float, Text, List, Dict, DictEntry, value_from_json}
+import alula.machine_typed.{canonical_json_text, typed_json_encode, typed_sha256_hex}
+
+export type AdapterMeta {
+    id str, version int, implementation_digest str, schema_digest str,
+    schema Value,
+    // Schema-aware decode/validation: must reject unknown fields and enforce all bounds.
+    validate_config fn(Value, Value) -> Result[Value, str],
+}
+
+// The standalone compiler has no runtime adapter/authority registry yet. This host
+// accepts the genuinely empty bundle only; it never attests an unconfigured service.
+fn no_binding_url(s str, origin bool) -> Result[str, str] => Err("binding host not configured")
+fn no_binding_value(v Value) -> Result[(), str] => Err("binding host not configured")
+fn no_binding_reference(s str) -> Result[(), str] => Err("binding host not configured")
+export fn unconfigured_binding_host() -> BindingHost => {
+    adapters: []AdapterMeta.new(), canonical_url: no_binding_url,
+    authorize: no_binding_value, validate_trust: no_binding_value,
+    validate_retry: no_binding_value, authorize_secret_ref: no_binding_reference,
+}
+
+export type BindingHost {
+    adapters []AdapterMeta,
+    // Backend pins IDNA/IP normalization; result is the canonical absolute URL / origin.
+    canonical_url fn(str, bool) -> Result[str, str],
+    authorize fn(Value) -> Result[(), str],
+    // Validates the pinned snapshot digest and authorized mTLS identity, without private keys.
+    validate_trust fn(Value) -> Result[(), str],
+    // Verifies remote key scope/retention, stable payload and result recovery.
+    validate_retry fn(Value) -> Result[(), str],
+    authorize_secret_ref fn(str) -> Result[(), str],
+}
+
+export fn binding_field(v Value, key str) -> Result[Value, str] {
+    match v {
+        Dict(es) => { for e in es { if e.key == Text(key) { return Ok(e.value) } }; Err("missing binding key") }
+        _ => Err("binding object required")
+    }
+}
+
+export fn binding_text(v Value, key str) -> Result[str, str] {
+    match binding_field(v, key) { Err(e) => Err(e), Ok(Text(s)) => Ok(s), _ => Err("binding string required") }
+}
+
+fn keys(v Value, names []str) -> Result[(), str] {
+    ro es = match v { Dict(items) => items, _ => return Err("object required") }
+    if es.len() != names.len() { return Err("exact binding keys required") }
+    mut seen = []str.new()
+    for e in es {
+        ro k = match e.key { Text(s) => s, _ => return Err("string key required") }
+        mut known = false
+        for n in names { if n == k { known = true } }
+        if !known { return Err("unknown binding key") }
+        for n in seen { if n == k { return Err("duplicate binding key") } }
+        seen.push(k)
+    }
+    Ok(())
+}
+
+fn bounded(v Value, key str, lo int, hi int) -> Result[int, str] {
+    ro n = match binding_field(v, key) { Ok(Int(i)) => i, _ => return Err("integer binding policy required") }
+    if n < lo || n > hi { return Err("binding policy outside bounds") }
+    Ok(n)
+}
+
+export fn valid_digest(s str) -> bool {
+    if s.byte_len() != 71 || !s.starts_with("sha256:") { return false }
+    for c in s[7..].chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+fn digest_field(v Value, key str) -> Result[(), str] {
+    ro s = binding_text(v, key)?
+    if !valid_digest(s) { return Err("invalid identity digest") }
+    Ok(())
+}
+
+fn nonempty(v Value, key str) -> Result[str, str] {
+    ro s = binding_text(v, key)?
+    if s.byte_len() == 0 || bad_control(s) { return Err("nonempty reference required") }
+    Ok(s)
+}
+
+fn null_field(v Value, key str) -> Result[(), str] {
+    match binding_field(v, key)? { Null => Ok(()), _ => Err("conditional binding field must be null") }
+}
+
+fn optional_ref(v Value, key str, host BindingHost) -> Result[(), str] {
+    match binding_field(v, key)? {
+        Null => Ok(())
+        Text(s) => { if s.byte_len() == 0 || bad_control(s) { return Err("invalid secret reference") }; (host.authorize_secret_ref)(s) }
+        _ => Err("reference or null required")
+    }
+}
+
+fn bad_control(s str) -> bool {
+    for b in s.bytes() { if b == 0 as u8 || b == 10 as u8 || b == 13 as u8 { return true } }
+    false
+}
+
+fn token(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    for c in s.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "!#$%&'*+-.^_`|~".contains("${c}")) { return false }
+    }
+    true
+}
+
+fn lower_ascii(s str) -> str {
+    mut out = ""
+    for c in s.chars() {
+        ro n = c as int
+        if n >= 65 && n <= 90 { out = "${out}${"abcdefghijklmnopqrstuvwxyz"[n - 65..n - 64]}" }
+        else { out = "${out}${c}" }
+    }
+    out
+}
+
+fn transport_header(s str) -> bool => s == "host" || s == "content-length" || s == "transfer-encoding"
+fn credential_header(s str) -> bool => s == "authorization" || s == "proxy-authorization" || s == "cookie" || s == "set-cookie"
+
+fn headers(v Value, host BindingHost) -> Result[(), str] {
+    mut seen = []str.new()
+    for list_key in ["headers", "secret_refs"] {
+        ro items = match binding_field(v, list_key)? { List(xs) => xs, _ => return Err("header array required") }
+        for item in items {
+            ro secret = list_key == "secret_refs"
+            keys(item, if secret { ["header", "reference"] } else { ["name", "value"] })?
+            ro name = binding_text(item, if secret { "header" } else { "name" })?
+            if !token(name) { return Err("invalid HTTP header name") }
+            ro folded = lower_ascii(name)
+            if transport_header(folded) { return Err("transport-owned header") }
+            for n in seen { if n == folded { return Err("duplicate or conflicting header") } }
+            seen.push(folded)
+            if secret {
+                ro reference = nonempty(item, "reference")?
+                (host.authorize_secret_ref)(reference)?
+            } else {
+                if credential_header(folded) { return Err("credential header requires secret reference") }
+                ro value = binding_text(item, "value")?
+                if bad_control(value) { return Err("invalid HTTP header value") }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Recursion handles JSON structure only; every f64 uses the existing normative typed codec.
+export fn source_json_text(v Value) -> Result[str, str] => source_json(v, 0)
+fn source_json(v Value, depth int) -> Result[str, str] {
+    if depth > 64 { return Err("source too deep") }
+    match v {
+        Float(_) => typed_json_encode(v, Text("f64"), Dict([]DictEntry.new()))
+        List(xs) => {
+            mut out = "["
+            mut first = true
+            for x in xs { if !first { out = "${out}," }; out = "${out}${source_json(x, depth + 1)?}"; first = false }
+            Ok("${out}]")
+        }
+        Dict(es) => {
+            mut sorted = []DictEntry.new()
+            for e in es {
+                ro k = match e.key { Text(s) => s, _ => return Err("source key must be string") }
+                canonical_json_text(Text(k))?
+                for prev in sorted { if prev.key == e.key { return Err("duplicate source key") } }
+                sorted.push(e)
+            }
+            mut i = 1
+            while i < sorted.len() {
+                mut j = i
+                while j > 0 {
+                    ro a = match sorted[j - 1].key { Text(s) => s, _ => "" }
+                    ro b = match sorted[j].key { Text(s) => s, _ => "" }
+                    if a <= b { break }
+                    ro tmp = sorted[j - 1]; sorted[j - 1] = sorted[j]; sorted[j] = tmp; j -= 1
+                }
+                i += 1
+            }
+            mut out = "{"
+            mut first = true
+            for e in sorted {
+                if !first { out = "${out}," }
+                out = "${out}${canonical_json_text(e.key)?}:${source_json(e.value, depth + 1)?}"
+                first = false
+            }
+            Ok("${out}}")
+        }
+        _ => canonical_json_text(v)
+    }
+}
+
+export fn canonical_source_size(v Value, cap int) -> Result[int, str] => source_size(v, cap, 0)
+fn source_size(v Value, cap int, depth int) -> Result[int, str] {
+    if cap < 0 || depth > 64 { return Err("source cap/depth exceeded") }
+    match v {
+        Text(s) => {
+            match s.bytes().to_str() { Ok(_) => (), Err(_) => return Err("invalid source UTF-8") }
+            mut size = 2
+            if size > cap { return Err("source cap exceeded") }
+            for b in s.bytes() {
+                ro n = b as int
+                ro add = if n == 34 || n == 92 || n == 8 || n == 9 || n == 10 || n == 12 || n == 13 { 2 } else if n < 32 { 6 } else { 1 }
+                if add > cap - size { return Err("source cap exceeded") }
+                size += add
+            }
+            Ok(size)
+        }
+        List(xs) => {
+            mut size = 2
+            if size > cap { return Err("source cap exceeded") }
+            mut first = true
+            for x in xs {
+                ro separator = if first { 0 } else { 1 }
+                if separator > cap - size { return Err("source cap exceeded") }
+                size += separator + source_size(x, cap - size - separator, depth + 1)?
+                first = false
+            }
+            Ok(size)
+        }
+        Dict(es) => {
+            mut size = 2
+            if size > cap { return Err("source cap exceeded") }
+            mut first = true
+            for e in es {
+                match e.key { Text(_) => (), _ => return Err("string key required") }
+                ro separator = if first { 0 } else { 1 }
+                if separator > cap - size { return Err("source cap exceeded") }
+                size += separator + source_size(e.key, cap - size - separator, depth + 1)?
+                if size >= cap { return Err("source cap exceeded") }
+                size += 1 + source_size(e.value, cap - size - 1, depth + 1)?
+                first = false
+            }
+            Ok(size)
+        }
+        _ => { ro size = source_json_text(v)?.byte_len(); if size > cap { return Err("source cap exceeded") }; Ok(size) }
+    }
+}
+
+fn mapping(v Value, host BindingHost) -> Result[Value, str] {
+    keys(v, ["id", "version", "implementation_digest", "schema_digest", "config"])?
+    ro id = nonempty(v, "id")?
+    ro version = bounded(v, "version", 1, 2147483647)?
+    digest_field(v, "implementation_digest")?; digest_field(v, "schema_digest")?
+    mut found = false
+    mut config = binding_field(v, "config")?
+    for a in host.adapters {
+        if a.id == id && a.version == version {
+            if found { return Err("duplicate registered adapter") }
+            found = true
+            if !valid_digest(a.implementation_digest) || a.implementation_digest != binding_text(v, "implementation_digest")? { return Err("adapter implementation mismatch") }
+            ro schema_bytes = canonical_json_text(a.schema)?.bytes()
+            if !valid_digest(a.schema_digest) || a.schema_digest != "sha256:${typed_sha256_hex(schema_bytes)}" || a.schema_digest != binding_text(v, "schema_digest")? { return Err("adapter schema mismatch") }
+            config = (a.validate_config)(config, a.schema)?
+        }
+    }
+    if !found { return Err("unregistered adapter") }
+    canonical_source_size(config, 1048576)?;
+    replace_field(v, "config", config)
+}
+
+export fn replace_field(v Value, key str, value Value) -> Result[Value, str] {
+    ro es = match v { Dict(xs) => xs, _ => return Err("object required") }
+    mut out = []DictEntry.new()
+    mut found = false
+    for e in es { if e.key == Text(key) { out.push(DictEntry { key: e.key, value }); found = true } else { out.push(e) } }
+    if !found { return Err("missing key") }
+    Ok(Dict(out))
+}
+
+fn url(s str, origin bool, host BindingHost) -> Result[str, str] {
+    ro folded = lower_ascii(s)
+    if bad_control(s) || s.contains("#") || !(folded.starts_with("http://") || folded.starts_with("https://")) { return Err("invalid HTTP URL") }
+    ro raw_start = if folded.starts_with("https://") { 8 } else { 7 }
+    ro raw_rest = s[raw_start..]
+    mut raw_end = raw_rest.byte_len()
+    for delimiter in ["/", "?"] { match raw_rest.find(delimiter) { Some(at) => { if at < raw_end { raw_end = at } }, None => () } }
+    if raw_rest[..raw_end].contains("@") { return Err("URL userinfo forbidden") }
+    ro canonical = (host.canonical_url)(s, origin)?
+    if bad_control(canonical) || canonical.contains("#") || !(canonical.starts_with("http://") || canonical.starts_with("https://")) { return Err("invalid canonical URL") }
+    ro start = if canonical.starts_with("https://") { 8 } else { 7 }
+    ro rest = canonical[start..]
+    mut end = rest.byte_len()
+    for delimiter in ["/", "?"] { match rest.find(delimiter) { Some(at) => { if at < end { end = at } }, None => () } }
+    ro authority = rest[..end]
+    if authority.byte_len() == 0 || authority.contains("@") || authority != lower_ascii(authority) { return Err("noncanonical host") }
+    for c in authority.chars() { if c <= ' ' || c as int > 127 { return Err("backend must provide canonical ASCII host") } }
+    mut port = ""
+    if authority.starts_with("[") {
+        ro close = match authority.find("]") { Some(at) => at, None => return Err("invalid IP host") }
+        ro tail = authority[close + 1..]
+        if tail.byte_len() > 0 {
+            if !tail.starts_with(":") { return Err("invalid IP port") }
+            port = tail[1..]
+        }
+    } else {
+        match authority.find(":") { Some(at) => { if at == 0 { return Err("empty host") }; port = authority[at + 1..] }, None => () }
+    }
+    if port.byte_len() > 0 {
+        ro n = match port.to_int() { Ok(i) => i, Err(_) => return Err("invalid URL port") }
+        if n < 1 || n > 65535 || port != "${n}" { return Err("noncanonical URL port") }
+    } else if authority.ends_with(":") || origin { return Err("canonical origin requires effective port") }
+    if origin && end != rest.byte_len() { return Err("origin must not contain path/query") }
+    Ok(canonical)
+}
+
+export fn validate_binding(v Value, host BindingHost) -> Result[Value, str] {
+    keys(v, ["service_id", "provider_kind", "endpoint", "method", "request_mapping", "response_mapping", "headers", "secret_refs", "timeout", "limits", "retry_policy", "tls", "redirects", "proxy"])?
+    nonempty(v, "service_id")?
+    if binding_text(v, "provider_kind")? != "http" { return Err("unsupported binding provider") }
+    ro endpoint = url(binding_text(v, "endpoint")?, false, host)?
+    ro method = binding_text(v, "method")?
+    if !token(method) { return Err("invalid HTTP method") }
+    headers(v, host)?
+    ro timeout = binding_field(v, "timeout")?
+    keys(timeout, ["connect_ms", "total_ms"])?
+    bounded(timeout, "connect_ms", 1, 2147483647)?; bounded(timeout, "total_ms", 1, 2147483647)?
+    ro limits = binding_field(v, "limits")?
+    keys(limits, ["header_bytes", "encoded_body_bytes", "decoded_body_bytes"])?
+    bounded(limits, "header_bytes", 1, 1048576)?
+    bounded(limits, "encoded_body_bytes", 1, 1073741824)?; bounded(limits, "decoded_body_bytes", 1, 1073741824)?
+    ro retry = binding_field(v, "retry_policy")?
+    keys(retry, ["mode", "evidence_ref", "operation_id"])?
+    ro mode = binding_text(retry, "mode")?
+    if mode == "never" { null_field(retry, "evidence_ref")?; null_field(retry, "operation_id")? }
+    else if mode == "remote_idempotency" { nonempty(retry, "evidence_ref")?; nonempty(retry, "operation_id")?; (host.validate_retry)(v)? }
+    else { return Err("invalid retry mode") }
+    ro tls = binding_field(v, "tls")?
+    keys(tls, ["trust", "trust_ref", "trust_material_digest", "client_identity_ref"])?
+    digest_field(tls, "trust_material_digest")?
+    ro trust = binding_text(tls, "trust")?
+    if trust == "system_roots" { null_field(tls, "trust_ref")? }
+    else if trust == "custom_roots" { nonempty(tls, "trust_ref")? }
+    else { return Err("invalid TLS trust mode") }
+    optional_ref(tls, "client_identity_ref", host)?
+    (host.validate_trust)(tls)?
+    ro redirects = binding_field(v, "redirects")?
+    keys(redirects, ["max_hops", "allowed_origins"])?
+    ro hops = bounded(redirects, "max_hops", 0, 20)?
+    ro origins = match binding_field(redirects, "allowed_origins")? { List(xs) => xs, _ => return Err("origins array required") }
+    if hops == 0 && origins.len() != 0 { return Err("redirects forbidden") }
+    mut normalized = []Value.new()
+    for o in origins {
+        ro raw = match o { Text(s) => s, _ => return Err("origin string required") }
+        ro canonical = url(raw, true, host)?
+        if endpoint.starts_with("https://") && canonical.starts_with("http://") { return Err("TLS redirect downgrade") }
+        for prev in normalized { if prev == Text(canonical) { return Err("duplicate origin") } }
+        normalized.push(Text(canonical))
+    }
+    ro proxy = binding_field(v, "proxy")?
+    keys(proxy, ["mode", "endpoint", "secret_ref"])?
+    ro pmode = binding_text(proxy, "mode")?
+    mut normalized_proxy = replace_field(proxy, "mode", Text(pmode))?
+    if pmode == "none" { null_field(proxy, "endpoint")?; null_field(proxy, "secret_ref")? }
+    else if pmode == "http" || pmode == "https" {
+        ro purl = url(binding_text(proxy, "endpoint")?, false, host)?
+        if !purl.starts_with("${pmode}://") { return Err("proxy scheme mismatch") }
+        optional_ref(proxy, "secret_ref", host)?
+        normalized_proxy = replace_field(proxy, "endpoint", Text(purl))?
+    } else { return Err("invalid proxy mode") }
+    mut out = replace_field(v, "endpoint", Text(endpoint))?
+    out = replace_field(out, "request_mapping", mapping(binding_field(v, "request_mapping")?, host)?)?
+    out = replace_field(out, "response_mapping", mapping(binding_field(v, "response_mapping")?, host)?)?
+    out = replace_field(out, "redirects", replace_field(redirects, "allowed_origins", List(normalized))?)?
+    out = replace_field(out, "proxy", normalized_proxy)?
+    (host.authorize)(out)?
+    Ok(out)
+}
+
+export fn bundle_value(items []Value) -> Value => Dict([
+    DictEntry { key: Text("bindings_version"), value: Int(1) },
+    DictEntry { key: Text("bindings"), value: List(items) },
+])
+
+export fn validate_bundle(v Value, host BindingHost) -> Result[Value, str] {
+    keys(v, ["bindings_version", "bindings"])?
+    bounded(v, "bindings_version", 1, 1)?
+    ro items = match binding_field(v, "bindings")? { List(xs) => xs, _ => return Err("bindings array required") }
+    mut out = []Value.new()
+    for item in items {
+        ro checked = validate_binding(item, host)?
+        ro id = binding_text(checked, "service_id")?
+        for prev in out { if binding_text(prev, "service_id")? == id { return Err("duplicate service_id") } }
+        out.push(checked)
+    }
+    mut i = 1
+    while i < out.len() {
+        mut j = i
+        while j > 0 && binding_text(out[j - 1], "service_id")? > binding_text(out[j], "service_id")? {
+            ro tmp = out[j - 1]; out[j - 1] = out[j]; out[j] = tmp; j -= 1
+        }
+        i += 1
+    }
+    Ok(bundle_value(out))
+}
+
+export fn parse_bundle(text str, host BindingHost) -> Result[Value, str] {
+    if text.starts_with("\u{feff}") { return Err("BOM forbidden") }
+    match text.bytes().to_str() { Ok(_) => (), Err(_) => return Err("invalid bundle UTF-8") }
+    ro j = match Json.parse(text) { Ok(jv) => jv, Err(_) => return Err("invalid strict bundle JSON") }
+    ro decoded = value_from_json(j)?
+    source_json_text(decoded)?
+    validate_bundle(decoded, host)
+}
+
+export fn parse_bundle_bytes(bytes []u8, host BindingHost) -> Result[Value, str] {
+    ro text = match bytes.to_str() { Ok(s) => s, Err(_) => return Err("invalid bundle UTF-8") }
+    parse_bundle(text, host)
+}
+
+export fn select_bindings(bundle Value, required []str, host BindingHost) -> Result[Value, str] {
+    ro checked = validate_bundle(bundle, host)?
+    ro items = match binding_field(checked, "bindings")? { List(xs) => xs, _ => return Err("bindings array required") }
+    mut used = []Value.new()
+    mut seen = []str.new()
+    for id in required {
+        for prev in seen { if prev == id { return Err("duplicate required service_id") } }
+        seen.push(id)
+        mut found = false
+        for item in items { if binding_text(item, "service_id")? == id { used.push(item); found = true } }
+        if !found { return Err("missing required service binding") }
+    }
+    validate_bundle(bundle_value(used), host)
+}
+
+export fn canonical_bundle_bytes(bundle Value, host BindingHost) -> Result[[]u8, str] => Ok(source_json_text(validate_bundle(bundle, host)?)?.bytes())
+
+export fn binding_identity(binding Value, host BindingHost) -> Result[str, str] {
+    ro payload = source_json_text(validate_binding(binding, host)?)?.bytes()
+    mut frame = "alula-service-binding".bytes()
+    frame.push(0 as u8)
+    for b in [0, 0, 0, 1] { frame.push(b as u8) }
+    append_length(frame, payload.len())
+    for b in payload { frame.push(b) }
+    Ok("sha256:${typed_sha256_hex(frame)}")
+}
+
+// Host-only execution channel, deliberately not a Value and never accepted by bundle/source APIs.
+export type ConfidentialHeader { name str, value str }
+export type ConfidentialSecretHost { lookup fn(str) -> Result[str, str] }
+export fn resolve_secret_headers(binding Value, authority BindingHost, confidential ConfidentialSecretHost) -> Result[[]ConfidentialHeader, str] {
+    ro checked = validate_binding(binding, authority)?
+    ro refs = match binding_field(checked, "secret_refs")? { List(xs) => xs, _ => return Err("secret_refs array required") }
+    mut out = []ConfidentialHeader.new()
+    for item in refs {
+        ro name = binding_text(item, "header")?
+        ro reference = binding_text(item, "reference")?
+        ro value = match (confidential.lookup)(reference) { Ok(s) => s, Err(_) => return Err("secret_lookup_failed") }
+        if bad_control(value) { return Err("secret_header_invalid") }
+        out.push(ConfidentialHeader { name, value })
+    }
+    Ok(out)
+}
+
+export fn append_length(mut out []u8, n int) -> () {
+    mut shift = 56
+    while shift >= 0 { out.push(((n >> shift) & 255) as u8); shift -= 8 }
+}

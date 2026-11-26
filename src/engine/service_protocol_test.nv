@@ -1,0 +1,154 @@
+module alula.engine
+
+type MultiServiceTestMachine { unused int }
+fn MultiServiceTestMachine @name() -> str => "multi"
+fn MultiServiceTestMachine @initial() -> str => "idle"
+fn MultiServiceTestMachine @state_name(current str) -> str => current
+fn MultiServiceTestMachine @encode_state(current str) -> str => current
+fn MultiServiceTestMachine @decode_state(text str) -> Option[str] => Some(text)
+fn MultiServiceTestMachine @step(current str, event Incoming, mut environment Environment) -> Transition[str] {
+    if current == "idle" {
+        environment.order_send(SendOrder { party: "first", input: "{}", idle_term: 0 })
+        environment.order_send(SendOrder { party: "second", input: "{}", idle_term: 0 })
+        return Go("both")
+    }
+    if current == "both" { return Go("second") }
+    if current == "second" { return Go("done") }
+    Stay
+}
+fn MultiServiceTestMachine @awaits_original_service(current str, request str) -> bool =>
+    (current == "both" && (request == "first-1" || request == "second-1")) || (current == "second" && request == "second-1")
+fn MultiServiceTestMachine @retry_original_service(current str, event Incoming, mut environment Environment) -> Result[Transition[str], str] => Err("unused_retry")
+
+test "multiple suspended service outcomes progress independently and resume only after last" {
+    mut world = MemoryWorld.at(1000)
+    ro machine = MultiServiceTestMachine { unused: 0 }
+    with Journal = memory_journal(world), Store = memory_store(world), Time = memory_time(world) {
+        mut e = start_engine[str, MultiServiceTestMachine](machine, "multi-instance")
+        e.on_arrival(Incoming.signal("begin", ""))
+        for request in ["first-1", "second-1"] {
+            ro u = EffectUnknown { call_key: CallKey { instance_id: "multi-instance", request_id: request },
+                fingerprint: "sha256:${request}", reason: RestartDuringDispatch, generation: 0, expectation_open: true }
+            assert(e.accept_service(UnknownDelivery(u)).is_ok())
+        }
+        ro first = EffectResolved { call_key: CallKey { instance_id: "multi-instance", request_id: "first-1" },
+            fingerprint: "sha256:first-1", resolution_id: "resolve-first", disposition: ConfirmedResult,
+            evidence_ref: "evidence-first", continuation: ApplyOriginalOutcome, generation: 0, expectation_open: true }
+        assert(continue_service[str, MultiServiceTestMachine, MultiServiceTestMachine](e, machine, first, "first-result").is_ok())
+        assert(e.is_suspended()); assert(e.engine_state.unresolved.len() == 1); assert(e.state() == "second")
+        ro snapshot = encode_snapshot[str, MultiServiceTestMachine](machine, e.engine_state)
+        ro restored = match decode_snapshot[str, MultiServiceTestMachine](machine, snapshot) { Some(s) => s, None => panic("lost multi snapshot") }
+        assert(restored.suspended); assert(restored.unresolved[0].call_key.request_id == "second-1")
+        ro second = EffectResolved { call_key: CallKey { instance_id: "multi-instance", request_id: "second-1" },
+            fingerprint: "sha256:second-1", resolution_id: "resolve-second", disposition: ConfirmedResult,
+            evidence_ref: "evidence-second", continuation: ApplyOriginalOutcome, generation: 0, expectation_open: true }
+        assert(continue_service[str, MultiServiceTestMachine, MultiServiceTestMachine](e, machine, second, "second-result").is_ok())
+        assert(!e.is_suspended()); assert(e.state() == "done"); assert(e.engine_state.unresolved.len() == 0)
+        ro step = e.step_number()
+        assert(continue_service[str, MultiServiceTestMachine, MultiServiceTestMachine](e, machine, first, "first-result").is_ok())
+        assert(e.step_number() == step)
+    }
+}
+
+type BoundServiceTestRoute { unused int }
+fn BoundServiceTestRoute @awaits_original_service(current str, request str) -> bool => current == "waiting" && request == "callee-1"
+fn BoundServiceTestRoute @retry_original_service(current str, event Incoming, mut environment Environment) -> Result[Transition[str], str] {
+    environment.order_send(SendOrder { party: "callee", input: "new-attempt", idle_term: 0 })
+    Ok(Go("waiting"))
+}
+
+test "service explicit retry commits new request id and restart dedup" {
+    mut world = MemoryWorld.at(1000)
+    mut e = ask_opened(world)
+    assert(accept_uncertainty(e, world, service_unknown("p-1", 0, true)).is_ok())
+    ro r = EffectResolved {
+        call_key: CallKey { instance_id: "p-1", request_id: "callee-1" }, fingerprint: "sha256:call",
+        resolution_id: "res-retry", disposition: ProvenNotEffected, evidence_ref: "evidence",
+        continuation: RetryOriginalAppeal, generation: 0, expectation_open: true
+    }
+    ro route = BoundServiceTestRoute { unused: 0 }
+    with Journal = memory_journal(world), Store = memory_store(world), Time = memory_time(world) {
+        assert(continue_service[str, CallMachine, BoundServiceTestRoute](e, route, r, "").is_ok())
+    }
+    assert(!e.is_suspended())
+    assert(e.open_ids()[0] == "callee-2")
+    assert(e.to_send.len() == 1)
+    assert(e.to_send[0].id == "callee-2")
+    mut again = caller_resumed(world)
+    ro before = again.step_number()
+    with Journal = memory_journal(world), Store = memory_store(world), Time = memory_time(world) {
+        assert(continue_service[str, CallMachine, BoundServiceTestRoute](again, route, r, "").is_ok())
+    }
+    assert(again.step_number() == before)
+    assert(again.open_ids()[0] == "callee-2")
+}
+
+fn service_unknown(id str, generation int, expectation_open bool) -> ServiceDelivery => UnknownDelivery(EffectUnknown {
+    call_key: CallKey { instance_id: id, request_id: "callee-1" }, fingerprint: "sha256:call",
+    reason: RestartDuringDispatch, generation, expectation_open
+})
+fn accept_uncertainty(mut e Engine[CallMachine, str], mut world MemoryWorld, delivery ServiceDelivery) -> Result[ServiceAcceptance, str] {
+    with Journal = memory_journal(world), Store = memory_store(world), Time = memory_time(world) {
+        e.accept_service(delivery)
+    }
+}
+test "service UNKNOWN suspends without machine failure and survives restart" {
+    mut world = MemoryWorld.at(1000)
+    mut e = ask_opened(world)
+    ro before = e.state()
+    ro result = accept_uncertainty(e, world, service_unknown("p-1", 0, true))
+    assert(result.is_ok())
+    assert(e.is_suspended())
+    assert(e.state() == before)
+    assert(e.outcome().is_none())
+    assert(e.engine_state.unresolved.len() == 1)
+    ro snapshot = encode_snapshot[str, CallMachine](e.machine, e.engine_state)
+    ro restored = decode_snapshot[str, CallMachine](e.machine, snapshot)
+    assert(restored.is_some())
+    mut again = caller_resumed(world)
+    assert(again.is_suspended())
+    assert(again.engine_state.unresolved.len() == 1)
+    ro step = again.step_number()
+    ro duplicate = accept_uncertainty(again, world, service_unknown("p-1", 0, true))
+    assert(duplicate.is_ok())
+    assert(again.step_number() == step)
+    assert(again.repeat_open(["callee-1"]) == 0)
+    with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
+        assert(again.pump() == 0)
+        again.dispatch()
+    }
+}
+test "service identity generation and irreversible closed expectation" {
+    mut world = MemoryWorld.at(1000)
+    mut e = ask_opened(world)
+    assert(accept_uncertainty(e, world, service_unknown("other-instance", 0, true)).is_err())
+    assert(!e.is_suspended())
+    assert(accept_uncertainty(e, world, service_unknown("p-1", 1, false)).is_ok())
+    assert(accept_uncertainty(e, world, service_unknown("p-1", 0, true)).is_err())
+    assert(accept_uncertainty(e, world, service_unknown("p-1", 2, true)).is_err())
+    ro closed = EffectResolved {
+        call_key: CallKey { instance_id: "p-1", request_id: "callee-1" }, fingerprint: "sha256:call",
+        resolution_id: "resolution-1", disposition: ConfirmedResult, evidence_ref: "protected-evidence-1",
+        continuation: ResolveClosedEffectOnly, generation: 1, expectation_open: false
+    }
+    assert(accept_uncertainty(e, world, ResolvedDelivery(closed)).is_ok())
+    assert(e.is_suspended())
+    assert(e.engine_state.unresolved.len() == 0)
+    assert(e.engine_state.service_acceptances.len() == 2)
+    assert(e.engine_state.service_acceptances[0].delivery_id.event_kind == "effect_unknown")
+    assert(e.engine_state.service_acceptances[1].delivery_id.event_kind == "effect_resolved")
+    assert(e.state() == "waiting")
+}
+test "service open resolution fails closed until bound route exists" {
+    mut world = MemoryWorld.at(1000)
+    mut e = ask_opened(world)
+    assert(accept_uncertainty(e, world, service_unknown("p-1", 0, true)).is_ok())
+    ro r = EffectResolved {
+        call_key: CallKey { instance_id: "p-1", request_id: "callee-1" }, fingerprint: "sha256:call",
+        resolution_id: "resolution-1", disposition: ProvenNotEffected, evidence_ref: "evidence",
+        continuation: RetryOriginalAppeal, generation: 0, expectation_open: true
+    }
+    assert(accept_uncertainty(e, world, ResolvedDelivery(r)).is_err())
+    assert(e.is_suspended())
+    assert(e.engine_state.service_acceptances.len() == 1)
+}

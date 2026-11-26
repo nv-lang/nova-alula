@@ -1,0 +1,143 @@
+module alula.service_bindings
+
+import std.encoding.json.{Json}
+import alula.machine.{Value, Text, Int, Float, Null, Dict, DictEntry, List, value_from_json}
+import alula.machine_typed.{canonical_json_text, typed_sha256_hex}
+
+fn sb_schema() -> Value => Dict([DictEntry { key: Text("ratio"), value: Text("f64") }])
+fn sb_schema_digest() -> str => "sha256:${typed_sha256_hex(canonical_json_text(sb_schema()).unwrap().bytes())}"
+fn sb_config(v Value, schema Value) -> Result[Value, str] {
+    keys(v, ["ratio"])?
+    ro raw = binding_field(v, "ratio")?
+    ro x = match raw { Float(f) => f, Int(i) => i as f64, _ => return Err("ratio must be f64") }
+    if x < 0.0 || x > 1.0 || x.is_nan() { return Err("ratio bound") }
+    replace_field(v, "ratio", Float(x))
+}
+fn sb_url(s str, origin bool) -> Result[str, str] {
+    if s == "https://EXAMPLE.COM/run" { return Ok("https://example.com/run") }
+    if s == "https://example.com/run" { return Ok(s) }
+    if origin && (s == "https://EXAMPLE.COM" || s == "https://example.com:443") { return Ok("https://example.com:443") }
+    Err("unapproved backend URL")
+}
+fn sb_authority(v Value) -> Result[(), str] {
+    if binding_text(v, "method")? != "POST" { return Err("method unauthorized") }
+    Ok(())
+}
+fn sb_trust(v Value) -> Result[(), str] {
+    if binding_text(v, "trust_material_digest")? != "sha256:${"a".repeat(64)}" { return Err("trust snapshot mismatch") }
+    Ok(())
+}
+fn sb_retry(v Value) -> Result[(), str] => Err("no remote evidence registered")
+fn sb_secret(s str) -> Result[(), str] {
+    if s == "vault/token" || s == "vault/token-v2" { return Ok(()) }
+    Err("reference unauthorized")
+}
+fn sb_host() -> BindingHost => {
+    adapters: [AdapterMeta { id: "json", version: 1, implementation_digest: "sha256:${"b".repeat(64)}", schema_digest: sb_schema_digest(), schema: sb_schema(), validate_config: sb_config }],
+    canonical_url: sb_url, authorize: sb_authority, validate_trust: sb_trust, validate_retry: sb_retry, authorize_secret_ref: sb_secret,
+}
+fn sb_document() -> str => `{
+ "bindings_version":1,"bindings":[{
+ "service_id":"address","provider_kind":"http","endpoint":"https://EXAMPLE.COM/run","method":"POST",
+ "request_mapping":{"id":"json","version":1,"implementation_digest":"IMPL","schema_digest":"SCHEMA","config":{"ratio":0.125}},
+ "response_mapping":{"id":"json","version":1,"implementation_digest":"IMPL","schema_digest":"SCHEMA","config":{"ratio":0.125}},
+ "headers":[{"name":"Accept","value":"application/json"}],"secret_refs":[{"header":"Authorization","reference":"vault/token"}],
+ "timeout":{"connect_ms":1,"total_ms":2147483647},
+ "limits":{"header_bytes":1048576,"encoded_body_bytes":1073741824,"decoded_body_bytes":1},
+ "retry_policy":{"mode":"never","evidence_ref":null,"operation_id":null},
+ "tls":{"trust":"system_roots","trust_ref":null,"trust_material_digest":"TRUST","client_identity_ref":null},
+ "redirects":{"max_hops":0,"allowed_origins":[]},"proxy":{"mode":"none","endpoint":null,"secret_ref":null}
+ }]}`.replace("IMPL", "sha256:${"b".repeat(64)}").replace("SCHEMA", sb_schema_digest()).replace("TRUST", "sha256:${"a".repeat(64)}")
+
+fn sb_reject(text str) -> () {
+    match parse_bundle(text, sb_host()) { Ok(_) => panic("unexpected acceptance"), Err(_) => () }
+}
+
+test "bindings strict schema canonical selection and identity" {
+    ro bundle = parse_bundle(sb_document(), sb_host()).unwrap()
+    ro bytes = canonical_bundle_bytes(bundle, sb_host()).unwrap()
+    ro text = bytes.to_str().unwrap()
+    assert(text.contains("https://example.com/run"))
+    assert(!text.contains("EXAMPLE.COM"))
+    assert(text.contains("\"ratio\":0.125"))
+    ro redirected = parse_bundle(sb_document().replace("\"max_hops\":0,\"allowed_origins\":[]", "\"max_hops\":1,\"allowed_origins\":[\"https://EXAMPLE.COM\"]"), sb_host()).unwrap()
+    assert(canonical_bundle_bytes(redirected, sb_host()).unwrap().to_str().unwrap().contains("https://example.com:443"))
+    match parse_bundle_bytes([255 as u8], sb_host()) { Ok(_) => panic("malformed UTF8 accepted"), Err(_) => () }
+    mut bom = []u8.new()
+    for b in [239 as u8, 187 as u8, 191 as u8] { bom.push(b) }
+    for b in sb_document().bytes() { bom.push(b) }
+    match parse_bundle_bytes(bom, sb_host()) { Ok(_) => panic("BOM accepted"), Err(_) => () }
+    ro selected = select_bindings(bundle, ["address"], sb_host()).unwrap()
+    assert(canonical_bundle_bytes(selected, sb_host()).unwrap() == bytes)
+    assert(canonical_bundle_bytes(select_bindings(bundle, []str.new(), sb_host()).unwrap(), sb_host()).unwrap().to_str().unwrap() == "{\"bindings\":[],\"bindings_version\":1}")
+    match select_bindings(bundle, ["missing"], sb_host()) { Ok(_) => panic("missing accepted"), Err(_) => () }
+    match select_bindings(bundle, ["address", "address"], sb_host()) { Ok(_) => panic("duplicate accepted"), Err(_) => () }
+    ro binding = match binding_field(bundle, "bindings").unwrap() { List(xs) => xs[0], _ => panic("array") }
+    ro before = binding_identity(binding, sb_host()).unwrap()
+    ro changed = parse_bundle(sb_document().replace("vault/token", "vault/token-v2"), sb_host()).unwrap()
+    ro other = match binding_field(changed, "bindings").unwrap() { List(xs) => xs[0], _ => panic("array") }
+    assert(before != binding_identity(other, sb_host()).unwrap())
+}
+
+test "bindings reject unknown missing nullable duplicates enums bounds and authority" {
+    ro doc = sb_document()
+    for text in [
+        doc.replace("\"bindings_version\":1", "\"bindings_version\":2"),
+        doc.replace("\"bindings_version\":1", "\"bindings_version\":1,\"extra\":0"),
+        doc.replace("\"connect_ms\":1", "\"connect_ms\":1,\"connect_ms\":2"),
+        doc.replace("\"connect_ms\":1", "\"connect_ms\":0"),
+        doc.replace("\"connect_ms\":1", "\"connect_ms\":1.0"),
+        doc.replace("\"total_ms\":2147483647", "\"total_ms\":2147483648"),
+        doc.replace("\"header_bytes\":1048576", "\"header_bytes\":1048577"),
+        doc.replace("\"encoded_body_bytes\":1073741824", "\"encoded_body_bytes\":1073741825"),
+        doc.replace("\"client_identity_ref\":null", "\"other\":null"),
+        doc.replace("\"mode\":\"never\"", "\"mode\":\"remote_idempotency\""),
+        doc.replace("\"mode\":\"none\"", "\"mode\":\"ambient\""),
+        doc.replace("\"trust\":\"system_roots\"", "\"trust\":\"insecure\""),
+        doc.replace("\"method\":\"POST\"", "\"method\":\"GET\""),
+        doc.replace("\"max_hops\":0", "\"max_hops\":21"),
+        doc.replace("\"config\":{\"ratio\":0.125}", "\"config\":{\"ratio\":0.125,\"extra\":1}"),
+        doc.replace("\"ratio\":0.125", "\"ratio\":1.5"),
+        doc.replace("vault/token", "vault/forbidden"),
+        doc.replace("sha256:${"a".repeat(64)}", "sha256:${"c".repeat(64)}"),
+        doc.replace(sb_schema_digest(), "sha256:${"c".repeat(64)}"),
+        doc.replace("https://EXAMPLE.COM/run", "https://user@example.com/run"),
+        doc.replace("https://EXAMPLE.COM/run", "https://example.com/run#fragment"),
+        doc.replace("\"name\":\"Accept\"", "\"name\":\"Authorization\""),
+        doc.replace("\"name\":\"Accept\"", "\"name\":\"Content-Length\""),
+        doc.replace("\"header\":\"Authorization\"", "\"header\":\"ACCEPT\""),
+        doc.replace("\"headers\":[{\"name\":\"Accept\",\"value\":\"application/json\"}]", "\"headers\":[{\"name\":\"Accept\",\"value\":\"application/json\"},{\"name\":\"ACCEPT\",\"value\":\"x\"}]"),
+        doc.replace("\"secret_refs\":[{\"header\":\"Authorization\",\"reference\":\"vault/token\"}]", "\"secret_refs\":[{\"header\":\"Authorization\",\"reference\":\"vault/token\"},{\"header\":\"authorization\",\"reference\":\"vault/token\"}]"),
+        doc.replace("application/json", "application\\rjson"),
+        doc.replace("\"service_id\":\"address\"", "\"service_id\":\"\\ud800\""),
+        "${doc} trailing",
+    ] { sb_reject(text) }
+}
+
+fn sb_lookup_one(reference str) -> Result[str, str] => Ok("fixture-secret-one")
+fn sb_lookup_two(reference str) -> Result[str, str] => Ok("fixture-secret-two")
+fn sb_lookup_failure(reference str) -> Result[str, str] => Err("fixture-secret-sensitive-error")
+
+test "bindings confidential secret rotation cannot enter bundle identity or error" {
+    ro bundle = parse_bundle(sb_document(), sb_host()).unwrap()
+    ro binding = match binding_field(bundle, "bindings").unwrap() { List(xs) => xs[0], _ => panic("array") }
+    ro before = binding_identity(binding, sb_host()).unwrap()
+    ro one = resolve_secret_headers(binding, sb_host(), ConfidentialSecretHost { lookup: sb_lookup_one }).unwrap()
+    ro two = resolve_secret_headers(binding, sb_host(), ConfidentialSecretHost { lookup: sb_lookup_two }).unwrap()
+    assert(one[0].value != two[0].value)
+    assert(binding_identity(binding, sb_host()).unwrap() == before)
+    ro public = canonical_bundle_bytes(bundle, sb_host()).unwrap().to_str().unwrap()
+    assert(!public.contains(one[0].value) && !public.contains(two[0].value))
+    match resolve_secret_headers(binding, sb_host(), ConfidentialSecretHost { lookup: sb_lookup_failure }) { Ok(_) => panic("failed lookup accepted"), Err(e) => assert(e == "secret_lookup_failed") }
+}
+
+test "bindings f64 normative shared encoder negative zero and specials" {
+    assert(source_json_text(Float(0.0)).unwrap() == "0.0")
+    assert(source_json_text(Float(-0.0)).unwrap() == "-0.0")
+    assert(source_json_text(Float(1.0 / 0.0)).unwrap() == "{\"$float\":\"Infinity\"}")
+    assert(source_json_text(Float(0.125)).unwrap() == "0.125")
+    ro boundary = Text("x".repeat(1048574))
+    assert(canonical_source_size(boundary, 1048576).unwrap() == 1048576)
+    match canonical_source_size(boundary, 1048575) { Ok(_) => panic("config boundary accepted"), Err(_) => () }
+    assert(canonical_source_size(Text("\n"), 4).unwrap() == 4)
+}

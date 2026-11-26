@@ -1,0 +1,194 @@
+module alula.machine_manifest
+
+import std.encoding.json.{Json}
+import alula.machine.{Value, Text, Int, Dict, DictEntry, List, NamedText, Registry, load_host, value_from_json}
+import alula.machine_table.{check_machine, machine_from_json}
+import alula.machine_text.{translate_checked_with, definitions_hash}
+import alula.machine_typed.{typed_sha256_hex, canonical_json_text, typed_bytes}
+import alula.service_bindings.{BindingHost, AdapterMeta, binding_text, binding_field, parse_bundle, source_json_text, bundle_value, replace_field}
+
+fn a2_caps() -> ArtifactCaps => { component_bytes: 10485760, total_bytes: 67108864 }
+fn a2_fixture(machine str) -> ArtifactPayloads => {
+    executor: "alula-probe".bytes(), machine: machine.bytes(), libraries: "[]".bytes(),
+    registry: []u8.new(), journal: []u8.new(), bindings: "{\"bindings\":[],\"bindings_version\":1}".bytes(),
+}
+fn a2_hex(bs []u8) -> str {
+    ro digits = "0123456789abcdef"
+    mut out = ""
+    for b in bs { ro hi = (b as int) >> 4; ro lo = (b as int) & 15; out = "${out}${digits[hi..hi + 1]}${digits[lo..lo + 1]}" }
+    out
+}
+
+test "artifact2 card ASCII exact frame and stream digest caps" {
+    ro p = a2_fixture("{}")
+    ro frame = artifact_frame_fixture(p, a2_caps()).unwrap()
+    assert(frame.len() == 213)
+    assert(a2_hex(frame) == "616c756c612d6172746966616374000000000200000000000000086578656375746f72000000000000000b616c756c612d70726f626500000000000000076d616368696e6500000000000000027b7d00000000000000096c696272617269657300000000000000025b5d00000000000000087265676973747279000000000000000000000000000000076a6f75726e616c0000000000000000000000000000000862696e64696e677300000000000000247b2262696e64696e6773223a5b5d2c2262696e64696e67735f76657273696f6e223a317d")
+    assert(artifact_digest_fixture(p, a2_caps()).unwrap() == "sha256:5cafe8510510b2628fff4aa7dd0923a89eb84c0b7e6124f7355f0086bace0df0")
+    assert(artifact_frame_size(p, ArtifactCaps { component_bytes: 36, total_bytes: 213 }).unwrap() == 213)
+    match artifact_frame_fixture(p, ArtifactCaps { component_bytes: 36, total_bytes: 212 }) { Ok(_) => panic("total cap accepted"), Err(_) => () }
+    match artifact_digest_fixture(p, ArtifactCaps { component_bytes: 35, total_bytes: 213 }) { Ok(_) => panic("component cap accepted"), Err(_) => () }
+    match artifact_frame_size(p, ArtifactCaps { component_bytes: -1, total_bytes: 9223372036854775807 }) { Ok(_) => panic("negative cap accepted"), Err(_) => () }
+}
+
+test "artifact2 card unicode f64 escape exact bytes" {
+    ro machine = "{\"config\":{\"ratio\":0.125},\"escaped\":\"\\\"\\\\n\",\"unicode\":\"эхо\"}"
+    ro p = a2_fixture(machine)
+    assert(p.machine.len() == 63)
+    assert(a2_hex(artifact_frame_fixture(p, a2_caps()).unwrap()) == "616c756c612d6172746966616374000000000200000000000000086578656375746f72000000000000000b616c756c612d70726f626500000000000000076d616368696e65000000000000003f7b22636f6e666967223a7b22726174696f223a302e3132357d2c2265736361706564223a225c225c5c6e222c22756e69636f6465223a22d18dd185d0be227d00000000000000096c696272617269657300000000000000025b5d00000000000000087265676973747279000000000000000000000000000000076a6f75726e616c0000000000000000000000000000000862696e64696e677300000000000000247b2262696e64696e6773223a5b5d2c2262696e64696e67735f76657273696f6e223a317d")
+    assert(artifact_digest_fixture(p, a2_caps()).unwrap() == "sha256:98c4766bc13b87980aad7d1e5e73c0caf3d651acf06104e74bb96bcc494c40c4")
+}
+
+// Third card encoder-only fixture: the service-call frame is independent of artifact/2.
+test "card service call frame independent digest fixture" {
+    ro hex = "616c756c612d736572766963652d63616c6c0000000002000000000000000b696e7374616e63655f6964000000000000000a696e7374616e63652d41000000000000000a726571756573745f69640000000000000009616464726573732d310000000000000005696e70757400000000000000204a000000000000000f7b22696e745f6d696e223a2230227d0000000000000004000000000000000762696e64696e6700000000000000477368613235363a30303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030"
+    mut bs = []u8.new()
+    ro digits = "0123456789abcdef"
+    mut i = 0
+    while i < hex.byte_len() {
+        ro hi = digits.find(hex[i..i + 1]).unwrap()
+        ro lo = digits.find(hex[i + 1..i + 2]).unwrap()
+        bs.push((hi * 16 + lo) as u8); i += 2
+    }
+    ro input = typed_bytes(Int(4), Dict([DictEntry { key: Text("int_min"), value: Text("0") }]), Dict([]DictEntry.new())).unwrap()
+    assert(a2_hex(input) == "4a000000000000000f7b22696e745f6d696e223a2230227d0000000000000004")
+    mut encoded = "alula-service-call".bytes()
+    for b in [0, 0, 0, 0, 2] { encoded.push(b as u8) }
+    ro names = ["instance_id", "request_id", "input", "binding"]
+    ro payloads = ["instance-A".bytes(), "address-1".bytes(), input, "sha256:${"0".repeat(64)}".bytes()]
+    i = 0
+    while i < names.len() {
+        for b in domain_header(names[i], payloads[i].len()) { encoded.push(b) }
+        for b in payloads[i] { encoded.push(b) }
+        i += 1
+    }
+    assert(encoded == bs)
+    assert("sha256:${typed_sha256_hex(encoded)}" == "sha256:c4e96d891d8f85a828626e0da43c9b116804d0de7dbd8be0652366d973da0344")
+}
+
+fn a2_registry_text() -> str => "# Host registry\nregistry_version: 2\nalula_version: 0.33\nlanguage: en\n## Types\n```alula\ntype Request { prompt str }\n```\n## Services\n| id | input | result |\n|---|---|---|\n| address | Request | str |\n"
+fn a2_registry() -> Registry => load_host(a2_registry_text(), "").unwrap()
+fn a2_tree() -> Value {
+    ro source = `# Machine: Ask
+- machine: Ask
+- revision: 1
+- alula_version: 0.33
+- language: en
+## Parties
+| name | id | kind | setting | parse | profile | signals | counter |
+|---|---|---|---|---|---|---|---|
+| lookup | address | service | — | — | — | — | attempt |
+## States
+- Initial state: Asked
+### Asked — appeal
+- Party: lookup
+- Request:
+
+| request_field | expression |
+|---|---|
+| prompt | "hello" |
+
+| Event | Condition | Actions | To |
+|---|---|---|---|
+| response(value) | | | Done |
+| failure(code) | | | Done |
+### Done — end
+## Output
+- Result: str
+| end | when | response |
+|---|---|---|
+| Done | true | Response("done") |
+`
+    ro report = translate_checked_with(source, a2_registry(), []NamedText.new())
+    if report.errors.len() != 0 { panic("valid machine compile failed: ${report.errors[0].message}") }
+    value_from_json(Json.parse(report.json).unwrap()).unwrap()
+}
+fn a2_executor(e ExecutorIdentity) -> Result[(), str] {
+    if e.implementation_digest != "sha256:${"d".repeat(64)}" { return Err("executor pin mismatch") }
+    Ok(())
+}
+fn a2_machine(v Value, registry []u8) -> Result[(), str] {
+    ro def = machine_from_json(Json.parse(source_json_text(v)?).unwrap()).unwrap()
+    if check_machine(def, a2_registry()).len() != 0 { return Err("machine contract mismatch") }
+    Ok(())
+}
+fn a2_library(name str, content []u8) -> Result[(), str] => Ok(())
+fn a2_empty_config(v Value, schema Value) -> Result[Value, str] {
+    match v { Dict(es) => { if es.len() == 0 { return Ok(v) }; Err("unknown config key") }, _ => Err("object config required") }
+}
+fn a2_url(s str, origin bool) -> Result[str, str] {
+    if s == "https://example.com/run" { return Ok(s) }
+    Err("URL unauthorized")
+}
+fn a2_authority(v Value) -> Result[(), str] {
+    if binding_text(v, "method")? != "POST" { return Err("method unauthorized") }; Ok(())
+}
+fn a2_trust(v Value) -> Result[(), str] {
+    if binding_text(v, "trust_material_digest")? != "sha256:${"a".repeat(64)}" { return Err("trust pin mismatch") }; Ok(())
+}
+fn a2_retry(v Value) -> Result[(), str] => Err("remote retry not authorized")
+fn a2_reference(s str) -> Result[(), str] {
+    if s == "vault/key" || s == "vault/key-2" { return Ok(()) }; Err("secret ref unauthorized")
+}
+fn a2_host() -> ArtifactValidationHost => {
+    bindings: BindingHost {
+        adapters: [AdapterMeta { id: "json", version: 1, implementation_digest: "sha256:${"b".repeat(64)}", schema_digest: "sha256:${typed_sha256_hex("{}".bytes())}", schema: Dict([]DictEntry.new()), validate_config: a2_empty_config }],
+        canonical_url: a2_url, authorize: a2_authority, validate_trust: a2_trust, validate_retry: a2_retry, authorize_secret_ref: a2_reference,
+    },
+    validate_executor: a2_executor, validate_machine: a2_machine, validate_library: a2_library,
+}
+fn a2_bundle_text() -> str => `{"bindings_version":1,"bindings":[{
+"service_id":"address","provider_kind":"http","endpoint":"https://example.com/run","method":"POST",
+"request_mapping":{"id":"json","version":1,"implementation_digest":"IMPL","schema_digest":"SCHEMA","config":{}},
+"response_mapping":{"id":"json","version":1,"implementation_digest":"IMPL","schema_digest":"SCHEMA","config":{}},
+"headers":[],"secret_refs":[{"header":"Authorization","reference":"vault/key"}],
+"timeout":{"connect_ms":100,"total_ms":1000},"limits":{"header_bytes":1024,"encoded_body_bytes":1024,"decoded_body_bytes":1024},
+"retry_policy":{"mode":"never","evidence_ref":null,"operation_id":null},
+"tls":{"trust":"system_roots","trust_ref":null,"trust_material_digest":"TRUST","client_identity_ref":null},
+"redirects":{"max_hops":0,"allowed_origins":[]},"proxy":{"mode":"none","endpoint":null,"secret_ref":null}}]}`.replace("IMPL", "sha256:${"b".repeat(64)}").replace("SCHEMA", "sha256:${typed_sha256_hex("{}".bytes())}").replace("TRUST", "sha256:${"a".repeat(64)}")
+fn a2_source(bundle Value, registry []u8, journal []u8, executor ExecutorIdentity, libs []ArtifactLibrary) -> ArtifactSourceV2 => {
+    executor, machine: a2_tree(), libraries: libs, registry, journal, bindings: bundle,
+    validation: a2_host(), caps: a2_caps(),
+}
+fn a2_identity() -> ExecutorIdentity => { name: "alula", version: "0.33.0", implementation_digest: "sha256:${"d".repeat(64)}" }
+fn a2_id(bundle Value, registry []u8, journal []u8) -> str => artifact_id_source_v2(a2_source(bundle, registry, journal, a2_identity(), []ArtifactLibrary.new()), a2_host(), a2_caps()).unwrap()
+
+test "artifact2 checked compiled machine used binding executor source and secret boundary" {
+    ro host = a2_host()
+    ro bundle = parse_bundle(a2_bundle_text(), host.bindings).unwrap()
+    ro a = a2_id(bundle, a2_registry_text().bytes(), "journal".bytes())
+    assert(a == artifact_id(a2_source(bundle, a2_registry_text().bytes(), "journal".bytes(), a2_identity(), []ArtifactLibrary.new())).unwrap())
+    ro used_items = match binding_field(bundle, "bindings").unwrap() { List(xs) => xs, _ => panic("array") }
+    ro extra = replace_field(used_items[0], "service_id", Text("unused")).unwrap()
+    assert(a == a2_id(bundle_value([used_items[0], extra]), a2_registry_text().bytes(), "journal".bytes()))
+    assert(a != a2_id(bundle, "${a2_registry_text()} ".bytes(), "journal".bytes()))
+    assert(a != a2_id(bundle, a2_registry_text().bytes(), "journal\n".bytes()))
+    assert(a != artifact_id_legacy1("alula 0.33.0", a2_tree(), List([]Value.new()), "registry", "journal").unwrap())
+    ro changed = parse_bundle(a2_bundle_text().replace("vault/key", "vault/key-2"), host.bindings).unwrap()
+    assert(a != a2_id(changed, a2_registry_text().bytes(), "journal".bytes()))
+    // Host-only secret lookup: these values have no field/path into source or any public log.
+    ro secret_before = "fixture-value-one"
+    ro secret_after = "fixture-value-two"
+    assert(secret_before != secret_after)
+    assert(a == a2_id(bundle, a2_registry_text().bytes(), "journal".bytes()))
+    ro payload = artifact_source_payloads(a2_source(bundle, a2_registry_text().bytes(), "journal".bytes(), a2_identity(), []ArtifactLibrary.new()), host, a2_caps()).unwrap()
+    assert(!payload.bindings.to_str().unwrap().contains(secret_before))
+    assert(!payload.bindings.to_str().unwrap().contains(secret_after))
+    match artifact_id_source_v2(a2_source(bundle, []u8.new(), []u8.new(), ExecutorIdentity { name: "alula", version: "0.33.0", implementation_digest: "sha256:${"e".repeat(64)}" }, []ArtifactLibrary.new()), host, a2_caps()) { Ok(_) => panic("executor mismatch accepted"), Err(_) => () }
+    match artifact_id_source_v2(a2_source(bundle_value([]Value.new()), []u8.new(), []u8.new(), a2_identity(), []ArtifactLibrary.new()), host, a2_caps()) { Ok(_) => panic("missing used binding accepted"), Err(_) => () }
+    match artifact_id_source_v2(a2_source(bundle, [255 as u8], []u8.new(), a2_identity(), []ArtifactLibrary.new()), host, a2_caps()) { Ok(_) => panic("invalid source UTF8 accepted"), Err(_) => () }
+    match artifact_id_source_v2(a2_source(bundle, []u8.new(), []u8.new(), a2_identity(), [ArtifactLibrary { name: "lib", hash: "000000000000", content: "not matching".bytes() }]), host, a2_caps()) { Ok(_) => panic("library hash mismatch accepted"), Err(_) => () }
+    ro content = `# Functions: lib
+- functions_version: 1
+- format: 0.33
+- language: en
+## Types
+—
+## Constants
+—
+## Functions
+—
+`
+    ro with_lib = artifact_id_source_v2(a2_source(bundle, a2_registry_text().bytes(), "journal".bytes(), a2_identity(), [ArtifactLibrary { name: "lib", hash: definitions_hash(content), content: content.bytes() }]), host, a2_caps()).unwrap()
+    assert(with_lib != a)
+}

@@ -1,0 +1,230 @@
+module alula.machine_manifest
+
+import std.crypto.sha256.{Sha256}
+import std.encoding.json.{Json}
+import alula.machine.{Value, Text, List, Dict, DictEntry, load_host}
+import alula.machine_table.{machine_from_json, load_machine, party_kind_spec, ContractFromService}
+import alula.machine_text.{definitions_hash, translate_definitions}
+import alula.service_bindings.{BindingHost, source_json_text, select_bindings, canonical_bundle_bytes, valid_digest, append_length, canonical_source_size}
+
+export type ExecutorIdentity { name str, version str, implementation_digest str }
+export type ArtifactLibrary { name str, hash str, content []u8 }
+export type ArtifactSourceV2 {
+    executor ExecutorIdentity, machine Value, libraries []ArtifactLibrary,
+    registry []u8, journal []u8, bindings Value,
+    // Validation policy is not a seventh identity domain and never serialized.
+    validation ArtifactValidationHost, caps ArtifactCaps,
+}
+export type ArtifactValidationHost {
+    bindings BindingHost,
+    validate_executor fn(ExecutorIdentity) -> Result[(), str],
+    // Common registry/frozen-contract checker validates before identity construction.
+    validate_machine fn(Value, []u8) -> Result[(), str],
+    validate_library fn(str, []u8) -> Result[(), str],
+}
+export type ArtifactCaps { component_bytes int, total_bytes int }
+export type ArtifactPayloads {
+    executor []u8, machine []u8, libraries []u8, registry []u8, journal []u8, bindings []u8,
+}
+
+// Reject malformed UTF-8 before conversion; no replacement characters or unchecked decoding.
+export fn artifact_utf8(bs []u8) -> Result[(), str] {
+    mut i = 0
+    while i < bs.len() {
+        ro b = bs[i] as int
+        if b < 128 { i += 1; continue }
+        mut count = 0
+        mut scalar = 0
+        mut minimum = 0
+        if b >= 194 && b <= 223 { count = 2; scalar = b & 31; minimum = 128 }
+        else if b >= 224 && b <= 239 { count = 3; scalar = b & 15; minimum = 2048 }
+        else if b >= 240 && b <= 244 { count = 4; scalar = b & 7; minimum = 65536 }
+        else { return Err("invalid source UTF-8") }
+        if count > bs.len() - i { return Err("truncated source UTF-8") }
+        mut j = 1
+        while j < count {
+            ro c = bs[i + j] as int
+            if c < 128 || c > 191 { return Err("invalid source UTF-8 continuation") }
+            scalar = scalar * 64 + (c & 63); j += 1
+        }
+        if scalar < minimum || scalar > 1114111 || (scalar >= 55296 && scalar <= 57343) { return Err("non-scalar source UTF-8") }
+        i += count
+    }
+    Ok(())
+}
+
+fn source_text(bs []u8) -> Result[str, str] {
+    artifact_utf8(bs)?
+    match bs.to_str() { Ok(s) => Ok(s), Err(_) => Err("invalid source UTF-8") }
+}
+
+fn payload_list(p ArtifactPayloads) -> [][]u8 => [p.executor, p.machine, p.libraries, p.registry, p.journal, p.bindings]
+fn domain_names() -> []str => ["executor", "machine", "libraries", "registry", "journal", "bindings"]
+
+// int lengths are nonnegative signed 64-bit: the checked sum is stricter than u64 overflow.
+export fn artifact_frame_size(p ArtifactPayloads, caps ArtifactCaps) -> Result[int, str] {
+    if caps.component_bytes < 0 || caps.total_bytes < 0 { return Err("invalid artifact cap") }
+    mut total = 19
+    ro names = domain_names()
+    ro payloads = payload_list(p)
+    mut i = 0
+    while i < names.len() {
+        ro n = payloads[i].len()
+        if n > caps.component_bytes { return Err("artifact component cap exceeded") }
+        ro overhead = 16 + names[i].byte_len()
+        if total > caps.total_bytes || overhead > caps.total_bytes - total { return Err("artifact total cap exceeded") }
+        total += overhead
+        if n > caps.total_bytes - total { return Err("artifact total cap exceeded") }
+        total += n; i += 1
+    }
+    if total > caps.total_bytes { return Err("artifact total cap exceeded") }
+    Ok(total)
+}
+
+fn frame_prefix() -> []u8 {
+    mut out = "alula-artifact".bytes()
+    for b in [0, 0, 0, 0, 2] { out.push(b as u8) }
+    out
+}
+fn domain_header(name str, size int) -> []u8 {
+    mut out = []u8.new()
+    append_length(out, name.byte_len())
+    for b in name.bytes() { out.push(b) }
+    append_length(out, size)
+    out
+}
+
+// Encoder-only fixture API: does not attest a machine or canonical payloads.
+export fn artifact_frame_fixture(p ArtifactPayloads, caps ArtifactCaps) -> Result[[]u8, str] {
+    artifact_frame_size(p, caps)?
+    mut out = frame_prefix()
+    ro names = domain_names(); ro payloads = payload_list(p)
+    mut i = 0
+    while i < names.len() {
+        for b in domain_header(names[i], payloads[i].len()) { out.push(b) }
+        for b in payloads[i] { out.push(b) }
+        i += 1
+    }
+    Ok(out)
+}
+
+export fn artifact_digest_fixture(p ArtifactPayloads, caps ArtifactCaps) -> Result[str, str] {
+    artifact_frame_size(p, caps)?
+    mut state = Sha256.new()
+    state.update(frame_prefix())
+    ro names = domain_names(); ro payloads = payload_list(p)
+    mut i = 0
+    while i < names.len() {
+        state.update(domain_header(names[i], payloads[i].len()))
+        state.update(payloads[i]); i += 1
+    }
+    ro digest = state.finalize()
+    ro alphabet = "0123456789abcdef"
+    mut hex = ""
+    i = 0
+    while i < 32 {
+        ro b = digest[i] as int
+        ro hi = b >> 4
+        ro lo = b & 15
+        hex = "${hex}${alphabet[hi..hi + 1]}${alphabet[lo..lo + 1]}"
+        i += 1
+    }
+    Ok("sha256:${hex}")
+}
+
+fn av(k str, v Value) -> DictEntry => { key: Text(k), value: v }
+
+export fn artifact_source_payloads(source ArtifactSourceV2, host ArtifactValidationHost, caps ArtifactCaps) -> Result[ArtifactPayloads, str] {
+    if caps.component_bytes < 0 || caps.total_bytes < 0 { return Err("invalid artifact cap") }
+    if source.registry.len() > caps.component_bytes || source.journal.len() > caps.component_bytes { return Err("source component cap exceeded") }
+    artifact_utf8(source.registry)?; artifact_utf8(source.journal)?
+    ro executor = source.executor
+    if executor.name != "alula" || executor.version != "0.33.0" || !valid_digest(executor.implementation_digest) { return Err("invalid executor identity") }
+    (host.validate_executor)(executor)?
+    canonical_source_size(source.machine, caps.component_bytes)?
+    canonical_source_size(source.bindings, caps.component_bytes)?
+    ro machine_text = source_json_text(source.machine)?
+    ro json = match Json.parse(machine_text) { Ok(j) => j, Err(_) => return Err("invalid compiled machine JSON") }
+    ro def = match machine_from_json(json) { Ok(d) => d, Err(e) => return Err("invalid compiled machine: ${e.path}: ${e.message}") }
+    if def.alula_version != "0.33" { return Err("compiled machine version mismatch") }
+    ro registry = match load_host(source_text(source.registry)?, source_text(source.journal)?) {
+        Ok(r) => r, Err(errors) => return Err("artifact registry: ${errors.join("; ")}")
+    }
+    match load_machine(machine_text, registry) {
+        Ok(_) => (), Err(issues) => return Err("artifact frozen contract: ${issues[0].path}: ${issues[0].message}")
+    }
+    (host.validate_machine)(source.machine, source.registry)?
+    mut required = []str.new()
+    for party in def.parties { if party_kind_spec(party.kind).contract == ContractFromService { required.push(party.id) } }
+    ro used = select_bindings(source.bindings, required, host.bindings)?
+    mut libs = []Value.new()
+    mut names = []str.new()
+    mut content_total = 0
+    for lib in source.libraries {
+        if lib.name.byte_len() == 0 { return Err("empty library name") }
+        for n in names { if n == lib.name { return Err("duplicate library name") } }
+        names.push(lib.name)
+        if lib.content.len() > caps.component_bytes || content_total > caps.total_bytes || lib.content.len() > caps.total_bytes - content_total { return Err("library content cap exceeded") }
+        content_total += lib.content.len()
+        ro content = source_text(lib.content)?
+        if lib.hash.byte_len() != 12 || definitions_hash(content) != lib.hash { return Err("library declaration hash mismatch") }
+        if translate_definitions(content).errors.len() != 0 { return Err("invalid library declarations") }
+        (host.validate_library)(lib.name, lib.content)?
+        libs.push(Dict([av("hash", Text(lib.hash)), av("name", Text(lib.name))]))
+    }
+    for include in def.includes {
+        mut found = false
+        for lib in source.libraries {
+            if lib.name == include.name {
+                if lib.hash != include.hash { return Err("compiled library pin mismatch") }
+                found = true
+            }
+        }
+        if !found { return Err("missing compiled library content") }
+    }
+    sort_with(libs, cmp_by_name)
+    ro library_value = List(libs)
+    canonical_source_size(library_value, caps.component_bytes)?
+    ro executor_value = Dict([av("name", Text(executor.name)), av("version", Text(executor.version)), av("implementation_digest", Text(executor.implementation_digest))])
+    ro payloads = ArtifactPayloads {
+        executor: source_json_text(executor_value)?.bytes(), machine: machine_text.bytes(),
+        libraries: source_json_text(library_value)?.bytes(), registry: source.registry,
+        journal: source.journal, bindings: canonical_bundle_bytes(used, host.bindings)?,
+    }
+    artifact_frame_size(payloads, caps)?
+    Ok(payloads)
+}
+
+// A build-local executor pin over exact implementation sources, including the
+// protected process backend. Tests and prose are not executor implementation.
+export fn compiled_executor_identity() -> ExecutorIdentity {
+    ro sources = embed_dir("..")
+    mut hash = Sha256.new()
+    hash.update("alula-executor-source/1\0nova-oracle/0.1.6\0".bytes())
+    for entry in sources.entries() {
+        if entry.path.ends_with(".nv") && !entry.path.ends_with("_test.nv") {
+            hash.update(domain_header(entry.path, entry.data.len())); hash.update(entry.data)
+        }
+    }
+    ro backend = embed_str("../../tools/service_call_backend.py").bytes()
+    ro store = embed_str("../../tools/service_call_store.py").bytes()
+    ro protection = embed_str("../../tools/service_call_protection.py").bytes()
+    hash.update(domain_header("service_call_backend.py", backend.len())); hash.update(backend)
+    hash.update(domain_header("service_call_store.py", store.len())); hash.update(store)
+    hash.update(domain_header("service_call_protection.py", protection.len())); hash.update(protection)
+    ro digest = hash.finalize()
+    ro digits = "0123456789abcdef"
+    mut hex = ""
+    for i in 0..32 { ro b = digest[i] as int; ro hi = b >> 4; ro lo = b & 15; hex = "${hex}${digits[hi..hi + 1]}${digits[lo..lo + 1]}" }
+    ExecutorIdentity { name: "alula", version: "0.33.0", implementation_digest: "sha256:${hex}" }
+}
+
+export fn validate_compiled_executor(identity ExecutorIdentity) -> Result[(), str] {
+    if identity != compiled_executor_identity() { return Err("executor implementation mismatch") }
+    Ok(())
+}
+
+export fn artifact_id(source ArtifactSourceV2) -> Result[str, str] => artifact_id_source_v2(source, source.validation, source.caps)
+
+export fn artifact_id_source_v2(source ArtifactSourceV2, host ArtifactValidationHost, caps ArtifactCaps) -> Result[str, str] => artifact_digest_fixture(artifact_source_payloads(source, host, caps)?, caps)
+

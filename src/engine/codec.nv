@@ -244,6 +244,32 @@ export fn encode_snapshot[S, M Machine[S]](machine M, state EngineState[S]) -> S
         seen.push(JsonValue.object(eo))
     }
     put(o, "seen_events", JsonValue.array(seen))
+    put(o, "service_protocol", JsonValue.int(2))
+    put(o, "suspended", JsonValue.bool(state.suspended))
+    put(o, "uncertainty_closed", JsonValue.bool(state.uncertainty_closed))
+    mut unresolved = []JsonValue.new()
+    for u in state.unresolved {
+        mut uo = JsonObject.new()
+        put(uo, "instance", JsonValue.str(u.call_key.instance_id))
+        put(uo, "request", JsonValue.str(u.call_key.request_id))
+        put(uo, "fingerprint", JsonValue.str(u.fingerprint))
+        put(uo, "reason", JsonValue.str(u.reason.safe_code()))
+        put(uo, "generation", JsonValue.int(u.generation))
+        put(uo, "open", JsonValue.bool(u.expectation_open))
+        unresolved.push(JsonValue.object(uo))
+    }
+    put(o, "unresolved", JsonValue.array(unresolved))
+    mut acceptances = []JsonValue.new()
+    for a in state.service_acceptances {
+        mut ao = JsonObject.new()
+        put(ao, "instance", JsonValue.str(a.delivery_id.call_key.instance_id))
+        put(ao, "request", JsonValue.str(a.delivery_id.call_key.request_id))
+        put(ao, "kind", JsonValue.str(a.delivery_id.event_kind))
+        put(ao, "generation", JsonValue.int(a.delivery_id.generation))
+        put(ao, "fingerprint", JsonValue.str(a.fingerprint))
+        acceptances.push(JsonValue.object(ao))
+    }
+    put(o, "service_acceptances", JsonValue.array(acceptances))
     { step: state.step, data: JsonValue.object(o).to_str() }
 }
 
@@ -290,7 +316,48 @@ fn engine_state_of[S](o JsonObject, snapshot_step int, state S) -> Option[Engine
             seen_events.push(EventRecord { producer: text_of(eo, "producer")?, event_id: text_of(eo, "event_id")?, fingerprint: text_of(eo, "fingerprint")? })
         }
     }
-    ro restored EngineState[S] = { trace, step, event_counter, state, open_requests, closed, counters, final_kind, final_text, final_code, final_step, pins, seen_events }
+    mut suspended = false
+    mut uncertainty_closed = false
+    mut unresolved = []EffectUnknown.new()
+    mut service_acceptances = []ServiceAcceptance.new()
+    if o.get("service_protocol").is_some() {
+        if int_of(o, "service_protocol")? != 2 { return None }
+        ro sv = o.get("suspended")?
+        suspended = sv.bool()?
+        ro cv = o.get("uncertainty_closed")?
+        uncertainty_closed = cv.bool()?
+        if uncertainty_closed && !suspended { return None }
+        for item in list_of(o, "unresolved")? {
+            ro uo = item.object()?
+            ro reason_text = text_of(uo, "reason")?
+            ro reason = match reason_text {
+                "send_outcome_unconfirmed" => SendOutcomeUnconfirmed
+                "restart_during_dispatch" => RestartDuringDispatch
+                "response_not_committed" => ResponseNotCommitted
+                "instance_suspended" => InstanceSuspended
+                _ => return None
+            }
+            ro ov = uo.get("open")?
+            unresolved.push(EffectUnknown {
+                call_key: CallKey { instance_id: text_of(uo, "instance")?, request_id: text_of(uo, "request")? },
+                fingerprint: text_of(uo, "fingerprint")?, reason,
+                generation: int_of(uo, "generation")?, expectation_open: ov.bool()?
+            })
+        }
+        for item in list_of(o, "service_acceptances")? {
+            ro ao = item.object()?
+            service_acceptances.push(ServiceAcceptance {
+                delivery_id: DeliveryID {
+                    call_key: CallKey { instance_id: text_of(ao, "instance")?, request_id: text_of(ao, "request")? },
+                    event_kind: text_of(ao, "kind")?, generation: int_of(ao, "generation")?
+                }, fingerprint: text_of(ao, "fingerprint")?
+            })
+        }
+        if unresolved.len() > 0 && !suspended { return None }
+    } else if o.get("suspended").is_some() || o.get("unresolved").is_some() || o.get("service_acceptances").is_some() {
+        return None
+    }
+    ro restored EngineState[S] = { trace, step, event_counter, state, open_requests, closed, counters, final_kind, final_text, final_code, final_step, pins, seen_events, suspended, uncertainty_closed, unresolved, service_acceptances }
     Some(restored)
 }
 

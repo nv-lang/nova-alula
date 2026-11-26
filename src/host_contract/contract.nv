@@ -19,9 +19,11 @@ module alula.host_contract
 
 import std.encoding.json.{Json}
 import alula.machine.{Value, Text, Dict, DictEntry, List, value_from_json, NamedText, Registry}
-import alula.machine_manifest.{manifest_of, contract_id, artifact_id}
+import alula.machine_manifest.{manifest_of, contract_id, artifact_id, artifact_id_legacy1, ArtifactSourceV2}
+import alula.machine.{load_host}
+import alula.service_bindings.{source_json_text}
 import alula.machine_typed.{canonical_json_text}
-import alula.machine_table.{load_machine, MachineDef}
+import alula.machine_table.{load_machine, MachineDef, party_kind_spec, ContractFromService}
 import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
 import alula.machine_text.{translate_checked}
 import alula.host.{Intent, TrustedContext, EffectOutcome, Receipt, EffectHost, new_effect_host}
@@ -49,7 +51,8 @@ fn receipt_answer(payload str) -> ContractAnswer => { kind: ReceiptAnswer, paylo
 /// not validate. The manifest itself does not carry the identities: the consumer recomputes the
 /// contract_id from it. The host texts (the registry and the journal of the folder) are the inputs
 /// of the artifact identity.
-export fn contract_get(machine_text str, registry Registry, registry_text str, journal_text str, executor str) -> ContractAnswer {
+// Explicit artifact/1 operation for historical callers, never an artifact/2 overload.
+export fn contract_get_legacy1(machine_text str, registry Registry, registry_text str, journal_text str, executor str) -> ContractAnswer {
     match load_machine(machine_text, registry) {
         Err(issues) => {
             ro first = if issues.len() > 0 { issues[0].path } else { "$" }
@@ -63,7 +66,7 @@ export fn contract_get(machine_text str, registry Registry, registry_text str, j
                     Err(m) => schema_answer("the canonical form: ${m}")
                     Ok(canonical) => match tree_value(machine_text) {
                         Err(m) => schema_answer(m)
-                        Ok(tv) => match artifact_id(executor, tv, libraries_of(def), registry_text, journal_text) {
+                        Ok(tv) => match artifact_id_legacy1(executor, tv, libraries_of(def), registry_text, journal_text) {
                             Err(m) => schema_answer("the artifact_id: ${m}")
                             Ok(aid) => ok_answer("{\"contract_id\":\"${cid}\",\"artifact_id\":\"${aid}\",\"machine\":\"${def.name}\",\"revision\":${revision_of(def.version)},\"manifest\":${canonical}}")
                         }
@@ -72,6 +75,21 @@ export fn contract_get(machine_text str, registry Registry, registry_text str, j
             }
         }
     }
+}
+
+/// Canonical public identity operation. Source validation includes the actual frozen tree,
+/// exact registry bytes, library contents and the authorized used binding bundle.
+export fn contract_get(source ArtifactSourceV2) -> ContractAnswer {
+    ro aid = match artifact_id(source) { Ok(a) => a, Err(_) => return schema_answer("artifact/2 source rejected") }
+    ro tree = match source_json_text(source.machine) { Ok(t) => t, Err(_) => return schema_answer("invalid compiled tree") }
+    ro registry_text = match source.registry.to_str() { Ok(t) => t, Err(_) => return schema_answer("invalid registry UTF-8") }
+    ro journal_text = match source.journal.to_str() { Ok(t) => t, Err(_) => return schema_answer("invalid journal UTF-8") }
+    ro registry = match load_host(registry_text, journal_text) { Ok(r) => r, Err(_) => return schema_answer("invalid registry") }
+    ro def = match load_machine(tree, registry) { Ok(d) => d, Err(_) => return schema_answer("frozen contract mismatch") }
+    ro manifest = match manifest_of(def) { Ok(m) => m, Err(_) => return schema_answer("invalid manifest") }
+    ro cid = match contract_id(manifest) { Ok(c) => c, Err(_) => return schema_answer("invalid contract") }
+    ro canonical = match canonical_json_text(manifest) { Ok(c) => c, Err(_) => return schema_answer("invalid manifest JSON") }
+    ok_answer("{\"contract_id\":\"${cid}\",\"artifact_id\":\"${aid}\",\"manifest\":${canonical}}")
 }
 
 fn revision_of(version str) -> str {
@@ -124,6 +142,12 @@ export fn instance_open(machine_text str, registry Registry, pins Pins) -> Resul
             return Err("the machine does not pass the checks (a schema error: start refused): ${first}")
         }
         tree = report.json
+    }
+    // This convenience handle has only MemoryWorld, not a protected service store
+    // or an authorized binding/router. Never let caller-chosen pins admit services.
+    ro checked = match load_machine(tree, registry) { Ok(d) => d, Err(_) => return Err("invalid machine at start") }
+    for party in checked.parties {
+        if party_kind_spec(party.kind).contract == ContractFromService { return Err("service start requires artifact/2 admission and protected service host") }
     }
     match load_alula_machine(tree, registry) {
         Err(m) => Err("the machine does not pass the checks (a schema error: start refused): ${m}")
