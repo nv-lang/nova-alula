@@ -1,0 +1,107 @@
+module alula.machine_text
+
+import alula.syntax
+
+fn fixture_reader(source str, language str) -> SourceReader {
+    ro tokens = tx_lex_in(source, 1, 1, true).unwrap()
+    tx_source_reader(p_new(tokens, 1, 1), words_load(language), true)
+}
+
+fn fixture_decl(source str, language str) -> SyntaxDeclaration {
+    mut reader = fixture_reader(source, language)
+    ro ast = parse_source_declaration(reader).unwrap()
+    assert(reader.at == reader.tokens.len())
+    mut common = source_reader(source, standard_source_words(language)).unwrap()
+    ro registry_ast = parse_source_declaration(common).unwrap()
+    assert(common.at == common.tokens.len())
+    assert(registry_ast == ast)
+    ast
+}
+
+fn fixture_signature(source str, language str) -> SyntaxSignature {
+    mut reader = fixture_reader(source, language)
+    ro ast = parse_source_signature(reader).unwrap()
+    assert(reader.at == reader.tokens.len())
+    mut common = source_reader(source, standard_source_words(language)).unwrap()
+    ro registry_ast = parse_source_signature(common).unwrap()
+    assert(common.at == common.tokens.len())
+    assert(registry_ast == ast)
+    ast
+}
+
+test "shared source records RU EN and Unicode" {
+    ro en = fixture_decl("type Запрос { prompt str, count int>=-9_223_372_036_854_775_808, values []?(\"text\" | \"float\"), index full_map[str, (int, f64)] }", "en")
+    ro ru = fixture_decl("тип Запрос { prompt строка, count число>=-9_223_372_036_854_775_808, values []?(\"text\" | \"float\"), index полный_словарь[строка, (число, вещественное)] }", "ru")
+    assert(en.record && ru.record)
+    assert(en.name.text == ru.name.text)
+    assert(en.fields.len() == 4 && ru.fields.len() == 4)
+    match en.fields[1].spec {
+        SynIntMin(n) => assert(n == -9223372036854775807 - 1)
+        _ => assert(false)
+    }
+    match ru.fields[1].spec {
+        SynIntMin(n) => assert(n == -9223372036854775807 - 1)
+        _ => assert(false)
+    }
+    match en.fields[3].spec {
+        SynFullMap { key, value } => match value {
+            SynTuple(items) => assert(items.len() == 2)
+            _ => assert(false)
+        }
+        _ => assert(false)
+    }
+    assert(fixture_decl("type Empty {}", "en").fields.len() == 0)
+}
+
+test "shared source enum values forms and lexer escapes" {
+    ro values = fixture_decl("type Choice enum\n  | Yes = \"yes\"\n  | No = \"no\"", "en")
+    assert(values.cases.len() == 2)
+    assert(values.cases[0].value.unwrap().text == "yes")
+    ro forms = fixture_decl("тип Ответ перечисление\n  | Готово { value строка, decoded ИсходДекодирования(?строка) }\n  | Пусто", "ru")
+    assert(forms.cases.len() == 2)
+    assert(forms.cases[0].has_fields)
+    match forms.cases[0].fields[1].spec {
+        SynDecode(inner) => match inner {
+            SynOptional(item) => match item {
+                SynText => assert(true)
+                _ => assert(false)
+            }
+            _ => assert(false)
+        }
+        _ => assert(false)
+    }
+    ro escaped = fixture_decl("type Escaped { value \"\\u{044d}\\$\\0\" | \"float\" }", "en")
+    match escaped.fields[0].spec {
+        SynSet(words) => assert(words[0].chars().count() == 3)
+        _ => assert(false)
+    }
+}
+
+test "shared source signature stops before a class-word tool name on the next line" {
+    mut reader = fixture_reader("f()\nvolatile() -> str", "en")
+    ro first = parse_source_signature(reader).unwrap()
+    assert(first.class == "pure" && !first.has_result)
+    ro second = parse_source_signature(reader).unwrap()
+    assert(second.name.text == "volatile" && second.has_result)
+    assert(reader.at == reader.tokens.len())
+}
+
+test "shared source signatures class tail and bounds" {
+    ro en = fixture_signature("read_file(path str, ...metadata: str) volatile -> DecodeOutcome([]Answer)", "en")
+    ro ru = fixture_signature("read_file(path строка, ...metadata: строка) изменчивая -> ИсходДекодирования([]Answer)", "ru")
+    assert(en.class == "volatile" && ru.class == "volatile")
+    assert(en.params.len() == 2 && ru.params.len() == 2)
+    assert(en.params[1].tail && ru.params[1].tail)
+    assert(en.has_result && ru.has_result)
+    ro pure = fixture_signature("sha256(text str) -> str", "en")
+    assert(pure.class == "pure")
+    ro acting = fixture_signature("write_file(path str) acting", "en")
+    assert(acting.class == "acting" && !acting.has_result)
+    for source in ["f(...tail: str, after int)", "f() acting volatile", "f(value int>=9223372036854775808)", "f(value int>=-9223372036854775809)"] {
+        mut reader = fixture_reader(source, "en")
+        match parse_source_signature(reader) {
+            Ok(ast) => assert(false)
+            Err(issue) => assert(issue.message != "")
+        }
+    }
+}

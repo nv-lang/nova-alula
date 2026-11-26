@@ -1,0 +1,242 @@
+module alula.syntax
+
+import std.text
+import std.unicode.{GeneralCategory}
+
+export type SyntaxType enum
+    | SynName { name str, offset int }
+    | SynInt
+    | SynIntMin(int)
+    | SynFloat
+    | SynBool
+    | SynNothing
+    | SynText
+    | SynId
+    | SynSet([]str)
+    | SynOptional(SyntaxType)
+    | SynList(SyntaxType)
+    | SynMap { key SyntaxType, value SyntaxType }
+    | SynFullMap { key SyntaxType, value SyntaxType }
+    | SynTuple([]SyntaxType)
+    | SynDecode(SyntaxType)
+
+export type SyntaxError { offset int, message str }
+
+type SyntaxReader { source str, chars []str, at int, legacy bool }
+
+fn syn_peek(r SyntaxReader) -> str {
+    if r.at < r.chars.len() { return r.chars[r.at] }
+    ""
+}
+
+fn syn_slice(r SyntaxReader, start int, end int) -> str {
+    mut value = ""
+    mut i = start
+    while i < end {
+        value = "${value}${r.chars[i]}"
+        i += 1
+    }
+    value
+}
+
+fn syn_skip(mut r SyntaxReader) -> () {
+    while syn_peek(r) == " " || syn_peek(r) == "\t" || syn_peek(r) == "\n" || syn_peek(r) == "\r" { r.at += 1 }
+}
+
+fn syn_eat(mut r SyntaxReader, spelling str) -> bool {
+    syn_skip(r)
+    ro n = spelling.chars().count()
+    if r.at + n <= r.chars.len() && syn_slice(r, r.at, r.at + n) == spelling {
+        r.at += n
+        return true
+    }
+    false
+}
+
+fn syn_word_start(c str) -> bool {
+    ro ch = c.chars().next() ?? (0 as char)
+    c == "_" || ch.is_alphabetic()
+}
+
+fn syn_word_char(c str) -> bool {
+    ro ch = c.chars().next() ?? (0 as char)
+    ro category = ch.general_category()
+    syn_word_start(c) || (c >= "0" && c <= "9") || category == GeneralCategory.Mn || category == GeneralCategory.Mc
+}
+
+fn syn_word(mut r SyntaxReader) -> str {
+    syn_skip(r)
+    ro start = r.at
+    if !syn_word_start(syn_peek(r)) { return "" }
+    r.at += 1
+    while syn_word_char(syn_peek(r)) { r.at += 1 }
+    syn_slice(r, start, r.at)
+}
+
+fn syn_error(r SyntaxReader, message str) -> SyntaxError => { offset: r.at, message }
+
+fn syn_quoted(mut r SyntaxReader) -> Result[str, SyntaxError] {
+    syn_skip(r)
+    if syn_peek(r) != "\"" { return Err(syn_error(r, "a quoted word is expected")) }
+    r.at += 1
+    mut value = ""
+    while r.at < r.chars.len() {
+        ro c = syn_peek(r)
+        r.at += 1
+        if c == "\"" { return Ok(value) }
+        if c == "\n" || c == "\r" { return Err(syn_error(r, "the quoted word is not closed on its line")) }
+        if c == "\\" {
+            if r.at >= r.chars.len() { return Err(syn_error(r, "the quoted word is not closed")) }
+            ro escaped = syn_peek(r)
+            r.at += 1
+            if escaped == "\"" || escaped == "\\" { value = "${value}${escaped}" }
+            else if escaped == "n" { value = "${value}\n" }
+            else if escaped == "r" { value = "${value}\r" }
+            else if escaped == "t" { value = "${value}\t" }
+            else if escaped == "$" { value = "${value}$" }
+            else if escaped == "0" { value = "${value}${(0).to_char() ?? ' '}" }
+            else if escaped == "u" {
+                if syn_peek(r) != "{" { return Err(syn_error(r, "a Unicode escape is u{HEX}")) }
+                r.at += 1
+                mut code = 0
+                mut count = 0
+                while true {
+                    ro hex = syn_peek(r)
+                    ro found = "0123456789abcdefABCDEF".find(hex) ?? -1
+                    if hex == "" || found < 0 { break }
+                    ro digit = if found >= 16 { found - 6 } else { found }
+                    code = code * 16 + digit
+                    count += 1
+                    r.at += 1
+                    if count > 6 { return Err(syn_error(r, "a Unicode escape has one to six hex digits")) }
+                }
+                if count == 0 || syn_peek(r) != "}" || code > 1114111 || (code >= 55296 && code <= 57343) { return Err(syn_error(r, "invalid Unicode scalar escape")) }
+                r.at += 1
+                value = "${value}${code.to_char() ?? '?'}"
+            }
+            else { return Err(syn_error(r, "unknown quoted-word escape")) }
+        } else {
+            value = "${value}${c}"
+        }
+    }
+    Err(syn_error(r, "the quoted word is not closed"))
+}
+
+fn syn_number(mut r SyntaxReader) -> Result[int, SyntaxError] {
+    syn_skip(r)
+    mut negative = false
+    if syn_peek(r) == "-" { negative = true; r.at += 1 }
+    mut value = 0
+    mut digits = 0
+    // Accumulate negatively: the magnitude of INT64_MIN is not an int64.
+    ro limit = if negative { -9223372036854775807 - 1 } else { -9223372036854775807 }
+    while true {
+        ro c = syn_peek(r)
+        if c == "_" {
+            if digits == 0 { return Err(syn_error(r, "numeric underscores stand between digits")) }
+            r.at += 1
+            if syn_peek(r) < "0" || syn_peek(r) > "9" { return Err(syn_error(r, "numeric underscores stand between digits")) }
+            continue
+        }
+        if c < "0" || c > "9" { break }
+        ro digit = "0123456789".find(c) ?? 0
+        if value < limit / 10 { return Err(syn_error(r, "integer is outside int64 bounds")) }
+        value *= 10
+        if value < limit + digit { return Err(syn_error(r, "integer is outside int64 bounds")) }
+        value -= digit
+        digits += 1
+        r.at += 1
+    }
+    if digits == 0 { return Err(syn_error(r, "a number is expected")) }
+    Ok(if negative { value } else { 0 - value })
+}
+
+fn syn_set(mut r SyntaxReader) -> Result[SyntaxType, SyntaxError] {
+    mut values = []str.new()
+    while true {
+        values.push(syn_quoted(r)?)
+        if syn_eat(r, "|") { continue }
+        break
+    }
+    if values.len() < 2 { return Err(syn_error(r, "a set of literals has two values or more")) }
+    Ok(SynSet(values))
+}
+
+fn syn_under(mut r SyntaxReader) -> Result[SyntaxType, SyntaxError] {
+    syn_skip(r)
+    if syn_peek(r) == "\"" { return Err(syn_error(r, "a set of literals under ? or [] is written in parentheses")) }
+    syn_type(r)
+}
+
+fn syn_type(mut r SyntaxReader) -> Result[SyntaxType, SyntaxError] {
+    syn_skip(r)
+    if syn_peek(r) == "\"" { return syn_set(r) }
+    if syn_eat(r, "?") { return Ok(SynOptional(syn_under(r)?)) }
+    if syn_eat(r, "[]") { return Ok(SynList(syn_under(r)?)) }
+    if syn_eat(r, "{") {
+        ro key = syn_type(r)?
+        if !syn_eat(r, ":") { return Err(syn_error(r, "':' is expected in a dict type")) }
+        ro value = syn_type(r)?
+        if !syn_eat(r, "}") { return Err(syn_error(r, "'}' is expected in a dict type")) }
+        return Ok(SynMap { key, value })
+    }
+    if syn_eat(r, "(") {
+        mut fields = []SyntaxType.new()
+        while true {
+            fields.push(syn_type(r)?)
+            if syn_eat(r, ",") { continue }
+            if syn_eat(r, ")") { break }
+            return Err(syn_error(r, "',' or ')' is expected in a tuple type"))
+        }
+        if fields.len() == 1 {
+            match fields[0] {
+                SynSet(values) => return Ok(fields[0])
+                _ => ()
+            }
+        }
+        if fields.len() < 2 { return Err(syn_error(r, "a tuple type has two fields or more")) }
+        return Ok(SynTuple(fields))
+    }
+    ro offset = r.at
+    ro name = syn_word(r)
+    if name == "" { return Err(syn_error(r, "a type is expected")) }
+    if name == "DecodeOutcome" {
+        if !syn_eat(r, "(") { return Err(syn_error(r, "'(' is expected after 'DecodeOutcome'")) }
+        ro inner = syn_type(r)?
+        if !syn_eat(r, ")") { return Err(syn_error(r, "')' is expected in the decode outcome type")) }
+        return Ok(SynDecode(inner))
+    }
+    if name == "full" {
+        if !syn_eat(r, "{") { return Err(syn_error(r, "'{' is expected after 'full'")) }
+        ro key = syn_type(r)?
+        if !syn_eat(r, ":") { return Err(syn_error(r, "':' is expected in a full dict type")) }
+        ro value = syn_type(r)?
+        if !syn_eat(r, "}") { return Err(syn_error(r, "'}' is expected in a full dict type")) }
+        return Ok(SynFullMap { key, value })
+    }
+    if name == "int" {
+        if syn_eat(r, ">=") { return Ok(SynIntMin(syn_number(r)?)) }
+        return Ok(SynInt)
+    }
+    if name == "text" || name == "float" {
+        if !r.legacy { return Err(SyntaxError { offset, message: "type word '${name}' is not allowed in Alula 0.33; use str/f64" }) }
+        return Ok(if name == "text" { SynText } else { SynFloat })
+    }
+    if name == "str" { return Ok(SynText) }
+    if name == "f64" { return Ok(SynFloat) }
+    if name == "bool" { return Ok(SynBool) }
+    if name == "nothing" { return Ok(SynNothing) }
+    if name == "id" { return Ok(SynId) }
+    Ok(SynName { name, offset })
+}
+
+export fn parse_tree_type(source str, version str) -> Result[SyntaxType, SyntaxError] {
+    if version != "0.32" && version != "0.33" { return Err(SyntaxError { offset: 0, message: "unsupported Alula type grammar version ${version}" }) }
+    mut chars = []str.new()
+    for c in source.chars() { chars.push("${c}") }
+    mut reader = SyntaxReader { source, chars, at: 0, legacy: version == "0.32" }
+    ro ast = syn_type(reader)?
+    syn_skip(reader)
+    if reader.at < chars.len() { return Err(syn_error(reader, "unexpected text")) }
+    Ok(ast)
+}

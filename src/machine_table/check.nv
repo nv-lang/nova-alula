@@ -11,9 +11,9 @@ module alula.machine_table
 // ORACLE-WORKAROUND(32): `import std.text` is needed in `nova build` for `[]str.join` (a `nova test` build has it already); drop the import when item 32 is fixed
 import std.text
 import std.unicode.{GeneralCategory}
-import alula.machine.{Expr, TypeDefs, FieldDef, Bind, DefFn, Registry, Position, check_expr_positions, check_call_position, find_tool, primitive_names, has_tail, class_word, journal_find}
+import alula.machine.{Expr, TypeDefs, FieldDef, Bind, DefFn, Registry, Position, check_expr_positions, check_call_position, find_tool, primitive_names, has_tail, class_word, journal_find, service_type_place}
 import alula.machine.{ConditionPos, InputPos, ProfilePos, ForkEntryPos, OperationEntryPos, EndEntryPos, AcceptPos, ActionPos}
-import alula.machine.{Pure, Volatile, Acting, Value, Text, TypeSpec, TextSet, IdType, OptionalType, VariantType, RecordType, IntType, FloatType, TextType, BoolType, DecodeOutcomeType, spec_text, is_uuid, parse_spec}
+import alula.machine.{Pure, Volatile, Acting, Value, Text, TypeSpec, TextSet, IdType, OptionalType, VariantType, RecordType, IntType, FloatType, TextType, BoolType, DecodeOutcomeType, spec_text, is_uuid, parse_spec_version}
 
 // ---- the places of expressions ------------------------------------------------------------------------------------------
 
@@ -2022,7 +2022,7 @@ fn expr_spec(def MachineDef, e Expr) -> Option[TypeSpec] {
             Bool(b) => Some(BoolType)
             _ => None
         }
-        Decode { text, spec } => match parse_spec(spec, def.types) {
+        Decode { text, spec } => match parse_spec_version(spec, def.types, if def.alula_version == "0.33" { "0.33" } else { "0.32" }) {
             Ok(want_spec) => Some(DecodeOutcomeType(want_spec))
             Err(m) => None
         }
@@ -3150,58 +3150,38 @@ fn service_entry(registry Registry, id str) -> Option[ServiceEntry] {
     None
 }
 
-fn has_type_name(defs TypeDefs, name str) -> bool {
-    for r in defs.records { if r.name == name { return true } }
-    for v in defs.variants { if v.name == name { return true } }
-    false
-}
-
-// Put the types of the record of the service that the input and the result use into the types of the machine (the own type of the machine of the same name wins, as with the libraries).
-fn with_service_types(def MachineDef, entry ServiceEntry) -> MachineDef {
+// The parties of the kind service (0.33): the contract (input, result) comes from the record of the registry of the host found by the id of the party; the types of the record
+// come into the machine. A service in a tree of another version, a party without an id, a missing record are errors of the load.
+fn service_frozen_types(defs TypeDefs, entry ServiceEntry, path str, mut issues []LoadError) -> () {
     mut want = []str.new()
     spec_type_names(entry.input, want)
     spec_type_names(entry.result, want)
-    mut records = []RecordDef.new()
-    for r in def.types.records { records.push(r) }
-    mut variants = []VariantDef.new()
-    for v in def.types.variants { variants.push(v) }
+    mut seen = []str.new()
     mut at = 0
     while at < want.len() {
         ro name = want[at]
         at += 1
-        ro known = TypeDefs { records, variants }
-        if has_type_name(known, name) { continue }
-        mut found = false
+        if seen.contains(name) { continue }
+        seen.push(name)
+        mut equal = false
         for r in entry.types.records {
             if r.name == name {
                 for f in r.fields { spec_type_names(f.spec, want) }
-                records.push(r)
-                found = true
+                for actual in defs.records { if actual == r { equal = true } }
             }
         }
-        if !found {
-            for v in entry.types.variants {
-                if v.name == name {
-                    for c in v.cases {
-                        for f in c.fields { spec_type_names(f.spec, want) }
-                    }
-                    variants.push(v)
-                }
+        for v in entry.types.variants {
+            if v.name == name {
+                for c in v.cases { for f in c.fields { spec_type_names(f.spec, want) } }
+                for actual in defs.variants { if actual == v { equal = true } }
             }
         }
-    }
-    MachineDef {
-        name: def.name, version: def.version, alula_version: def.alula_version,
-        types: TypeDefs { records, variants },
-        constants: def.constants, params: def.params, input: def.input, data: def.data, parties: def.parties,
-        request_limit: def.request_limit, signals: def.signals, definitions: def.definitions, includes: def.includes,
-        initial: def.initial, error_end: def.error_end, common: def.common, states: def.states,
-        result_spec: def.result_spec, end_rows: def.end_rows, tools: def.tools,
+        if !equal {
+            issues.push(LoadError { path: "$.types", message: "frozen named type ${name} differs or is absent: ${path} versus ${service_type_place(entry, name)} of the service ${entry.id}" })
+        }
     }
 }
 
-// The parties of the kind service (0.33): the contract (input, result) comes from the record of the registry of the host found by the id of the party; the types of the record
-// come into the machine. A service in a tree of another version, a party without an id, a missing record are errors of the load.
 fn with_services(def MachineDef, registry Registry) -> Result[MachineDef, []LoadError] {
     mut issues = []LoadError.new()
     mut parties = []PartyDef.new()
@@ -3226,9 +3206,16 @@ fn with_services(def MachineDef, registry Registry) -> Result[MachineDef, []Load
                             }
                             _ => ()
                         }
-                        party.input_spec = [e.input]
-                        party.input_fields = fields
-                        party.result_spec = [e.result]
+                        if pt.input_spec != [e.input] {
+                            issues.push(LoadError { path: "${p}.input_type", message: "frozen input differs from host registry service ${pt.id}, or is absent" })
+                        }
+                        if pt.input_fields != fields {
+                            issues.push(LoadError { path: "${p}.input", message: "frozen input fields differ from host registry service ${pt.id}" })
+                        }
+                        if pt.result_spec != [e.result] {
+                            issues.push(LoadError { path: "${p}.result", message: "frozen result differs from host registry service ${pt.id}, or is absent" })
+                        }
+                        service_frozen_types(def.types, e, p, issues)
                     }
                 }
             }
@@ -3243,14 +3230,6 @@ fn with_services(def MachineDef, registry Registry) -> Result[MachineDef, []Load
         request_limit: def.request_limit, signals: def.signals, definitions: def.definitions, includes: def.includes,
         initial: def.initial, error_end: def.error_end, common: def.common, states: def.states,
         result_spec: def.result_spec, end_rows: def.end_rows, tools: def.tools,
-    }
-    for pt in parties {
-        if party_kind_spec(pt.kind).contract == ContractFromService {
-            match service_entry(registry, pt.id) {
-                Some(e) => { filled = with_service_types(filled, e) }
-                None => ()
-            }
-        }
     }
     Ok(filled)
 }

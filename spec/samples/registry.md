@@ -1,53 +1,97 @@
-# Реестр образцов: инструменты пилотов (шаг агента и совещание)
+# Host registry
 
-Данные для проверки образцов этой папки: 22 инструмента пилотов (шаг агента 3, совещание 19), которые раздел 7 спецификации называет примером реестра. Это не реестр методики: инструменты запуска сессии и раннера, а также наборы типов запуска и раннера остаются у методики. Инструмент `new_id` — язык (раздел 7а); время — штамп события `событие.момент`.
-
-Форма — раздел 7 спецификации Алулы: имена — JSON-имена реестра хозяина; типы — как пишет дерево `machine/2` (`int>=0`, `?text`, `[]Finding`, `"a" \| "b"`); `\|` внутри ячейки — знак `|`; списки «читает» и «пишет» разделены `;`; `—` — пусто. Файл читает `parse_registry_table` пакета `alula` (`alula.machine_table`), программа `alula` берёт его рядом с машинами (`registry.md`) или флагом `--registry`.
-
-## Primitives
-
-| name | parameters | result | class | reads | writes |
-|---|---|---|---|---|---|
-| party_profile | party: text | AgentProfile | volatile | project setting: role profiles | — |
-| role_context | context: RoleContext | text | volatile | project objects | — |
-| call_trace | — | text | volatile | envelope of the call | — |
-| call_step | — | int>=0 | volatile | envelope of the call | — |
-| parse_witness_reply | reply: AgentReply | []WitnessAnswer | volatile | object: artifact file of the reply; object: proposal | — |
-| parse_author_reply | reply: AgentReply | EditResult | volatile | object: artifact file of the reply | — |
-| parse_lens_reply | reply: AgentReply | LensResult | volatile | object: artifact file of the reply | — |
-| proposal_read | — | bool | volatile | object: proposal | — |
-| proposal_with_fingerprint | — | text | volatile | object: proposal | — |
-| proposal_changed_since_attempt | — | bool | volatile | object: proposal | — |
-| count_in_model_tally | finding: Finding | — | acting | — | buffer: model tally |
-| journal_findings | findings: []Finding | — | acting | — | — |
-| journal_machine_data | — | — | acting | all_data | — |
-| journal_decision | decision: text; source: text; passes: int>=0; open: []Finding | — | acting | — | — |
-| remove_unsound | number: int>=0 | — | acting | lens_findings | lens_findings |
-| build_summary | number: int>=0 | ?Summary | acting | lens_findings; lenses | object: summary file |
-| close_for_writing | object: text | — | acting | — | — |
-| open_for_writing | object: text | — | acting | — | — |
-| move_to_archive | number: int>=0; suffix: int>=0 | — | acting | — | — |
-| reply_validation | — | ReplyCheck | volatile | reply_text; reply_artifact; agent_request; objects: session files | service record: form remarks (read by the turn fix) |
-| close_agent_turn | — | — | acting | — | — |
-| check_cache | dialog_kind: "main" \| "delivery" | — | acting | — | service record: request start mark |
+registry_version: 2
+alula_version: 0.33
+language: en
 
 ## Types
 
-| type | kind | members |
+```alula
+type Finding { severity Severity, evidence str, repeat bool, question bool }
+type Summary { critical int>=0, probes int>=0 }
+type AgentProfile { family str, model str, effort ?str }
+type AgentModel { id str, provider str, variant ?str }
+type TokenUsage { input ?int, output ?int, reasoning ?int, cache_read ?int, cache_write ?int }
+type Usage { session str, result str, family str, model AgentModel, tokens TokenUsage, cost ?f64, created int, updated int, context_used ?int, trace str, step int }
+type AgentReply { text ?str, artifact ?str, usage Usage, request_started ?int }
+type Claim { kind str, statement str, source str, excerpt ?str, check Check }
+type LensResult { findings []Finding, probes int>=0 }
+type JournalEvent { code str, params [](str, str) }
+type Severity enum
+    | Critical
+    | Significant
+    | Desirable
+type Check enum
+    | Confirmed
+    | ChannelDistortion
+    | NotConfirmed
+type ReplyCheck enum
+    | Valid
+    | Violated
+    | Empty
+type WitnessAnswer enum
+    | Answered { claim Claim }
+    | NotMeasured { claim str }
+type EditResult enum
+    | Done { proposal str }
+    | Question { proposal str, question str }
+type RoleContext enum
+    | WitnessContext { author_question ?str, findings ?[]Finding, proposal str }
+    | LensContext { proposal str, witness_answers ?[]WitnessAnswer }
+    | FixContext { proposal str, gate3_findings []Finding, author_guidance ?str }
+    | QuestionContext { author_question str, proposal str, gate3_findings []Finding, human_answer str }
+```
+
+## Tools
+
+```alula
+party_profile(party str) volatile -> AgentProfile
+role_context(context RoleContext) volatile -> str
+call_trace() volatile -> str
+call_step() volatile -> int>=0
+parse_witness_reply(reply AgentReply) volatile -> []WitnessAnswer
+parse_author_reply(reply AgentReply) volatile -> EditResult
+parse_lens_reply(reply AgentReply) volatile -> LensResult
+proposal_read() volatile -> bool
+proposal_with_fingerprint() volatile -> str
+proposal_changed_since_attempt() volatile -> bool
+count_in_model_tally(finding Finding) acting -> nothing
+journal_findings(findings []Finding) acting -> nothing
+journal_machine_data() acting -> nothing
+journal_decision(decision str, source str, passes int>=0, open []Finding) acting -> nothing
+remove_unsound(number int>=0) acting -> nothing
+build_summary(number int>=0) acting -> ?Summary
+close_for_writing(object str) acting -> nothing
+open_for_writing(object str) acting -> nothing
+move_to_archive(number int>=0, suffix int>=0) acting -> nothing
+reply_validation() volatile -> ReplyCheck
+close_agent_turn() acting -> nothing
+check_cache(dialog_kind "main" | "delivery") acting -> nothing
+```
+
+## Tool metadata
+
+| name | reads | writes |
 |---|---|---|
-| Finding | record | severity: Severity; evidence: text; repeat: bool; question: bool |
-| Summary | record | critical: int>=0; probes: int>=0 |
-| AgentProfile | record | family: text; model: text; effort: ?text |
-| AgentModel | record | id: text; provider: text; variant: ?text |
-| TokenUsage | record | input: ?int; output: ?int; reasoning: ?int; cache_read: ?int; cache_write: ?int |
-| Usage | record | session: text; result: text; family: text; model: AgentModel; tokens: TokenUsage; cost: ?float; created: int; updated: int; context_used: ?int; trace: text; step: int |
-| AgentReply | record | text: ?text; artifact: ?text; usage: Usage; request_started: ?int |
-| Claim | record | kind: text; statement: text; source: text; excerpt: ?text; check: Check |
-| LensResult | record | findings: []Finding; probes: int>=0 |
-| JournalEvent | record | code: text; params: [](text, text) |
-| Severity | variant | Critical; Significant; Desirable |
-| Check | variant | Confirmed; ChannelDistortion; NotConfirmed |
-| ReplyCheck | variant | Valid; Violated; Empty |
-| WitnessAnswer | variant | Answered(claim: Claim); NotMeasured(claim: text) |
-| EditResult | variant | Done(proposal: text); Question(proposal: text, question: text) |
-| RoleContext | variant | WitnessContext(author_question: ?text, findings: ?[]Finding, proposal: text); LensContext(proposal: text, witness_answers: ?[]WitnessAnswer); FixContext(proposal: text, gate3_findings: []Finding, author_guidance: ?text); QuestionContext(author_question: text, proposal: text, gate3_findings: []Finding, human_answer: text) |
+| party_profile | project setting: role profiles | — |
+| role_context | project objects | — |
+| call_trace | envelope of the call | — |
+| call_step | envelope of the call | — |
+| parse_witness_reply | object: artifact file of the reply; object: proposal | — |
+| parse_author_reply | object: artifact file of the reply | — |
+| parse_lens_reply | object: artifact file of the reply | — |
+| proposal_read | object: proposal | — |
+| proposal_with_fingerprint | object: proposal | — |
+| proposal_changed_since_attempt | object: proposal | — |
+| count_in_model_tally | — | buffer: model tally |
+| journal_findings | — | — |
+| journal_machine_data | all_data | — |
+| journal_decision | — | — |
+| remove_unsound | lens_findings | lens_findings |
+| build_summary | lens_findings; lenses | object: summary file |
+| close_for_writing | — | — |
+| open_for_writing | — | — |
+| move_to_archive | — | — |
+| reply_validation | reply_text; reply_artifact; agent_request; objects: session files | service record: form remarks (read by the turn fix) |
+| close_agent_turn | — | — |
+| check_cache | — | service record: request start mark |

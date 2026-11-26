@@ -7,6 +7,7 @@ module alula.machine_text
 
 // ORACLE-WORKAROUND(32): `import std.text` is needed in `nova build` for `[]str.join` (a `nova test` build has it already); drop the import when item 32 is fixed
 import std.text
+import alula.syntax
 
 /// TxPair: a Russian word and the Latin word of the JSON.
 // ORACLE-WORKAROUND(39): the type names are global to the program, so the pair is `TxPair` and not `Pair`; the `Tx` prefix of every type of the translator can go when item 39 is fixed
@@ -512,115 +513,14 @@ fn ty_is_type_end(t TxTok) -> bool => t.kind == TK_EOF
 
 /// A type of the format as the type string of the JSON (`int>=0`, `?text`, `[]Finding`, `{text: int}`, `"a" | "b"`, `id`, `full {K: V}`, `(A, B)`).
 fn ty_parse(mut p TxP, mut cx TxCx) -> Result[str, TranslateError] {
-    ro t = p_tok(p)
-    if t.kind == TK_STR { return ty_set(p) }
-    if p_eat(p, "?") {
-        ro inner = ty_under(p, cx)?
-        return Ok("?${inner}")
+    mut reader = tx_source_reader(p, cx.words, cx.v226)
+    ro ast = match parse_source_type(reader) {
+        Ok(value) => value
+        Err(issue) => return Err(tx_source_error(p, cx, issue))
     }
-    if p_is(p, "[") && t_is(p_ahead(p, 1), "]") {
-        p_adv(p)
-        p_adv(p)
-        ro inner = ty_under(p, cx)?
-        return Ok("[]${inner}")
-    }
-    if p_eat(p, "(") {
-        mut items = []str.new()
-        while true {
-            items.push(ty_parse(p, cx)?)
-            if p_eat(p, ",") { continue }
-            break
-        }
-        p_expect(p, ")")?
-        if items.len() == 1 {
-            if items[0].starts_with("\"") { return Ok(items[0]) }
-            return Err(tx_err(t.line, t.col, "syntax", "кортеж — от двух полей"))
-        }
-        return Ok("(${items.join(", ")})")
-    }
-    if t.kind != TK_NAME { return Err(p_fail(p, "ожидается тип")) }
-    ro words = cx.words
-    match former_find(words.lang, "type", t.text) {
-        Some(f) => return Err(tx_err(t.line, t.col, "type", former_message(f)))
-        None => ()
-    }
-    if p_eat_kw(p, words, "type", "int") {
-        if p_eat(p, ">=") {
-            ro n = p_tok(p)
-            if n.kind != TK_INT { return Err(p_fail(p, "после `>=` ожидается целое число")) }
-            p_adv(p)
-            return Ok("int>=${n.text}")
-        }
-        return Ok("int")
-    }
-    // the types of the file are `вещественное`/`f64` and `строка`/`str`; the tree of 0.32 names them `f64` and `str`,
-    // the tree of the 2.25 seam keeps the former words `float` and `text` (the seam texts render byte-equal)
-    if p_eat_kw(p, words, "type", "f64") { return Ok(if cx.v226 { "f64" } else { "float" }) }
-    if p_eat_kw(p, words, "type", "str") { return Ok(if cx.v226 { "str" } else { "text" }) }
-    if p_eat_kw(p, words, "type", "id") { return Ok("id") }
-    if p_eat_kw(p, words, "type", "State") { return Ok("State") }
-    if p_eat_kw(p, words, "type", "Signal") { return Ok("Signal") }
-    if p_eat_kw(p, words, "type", "bool") { return Ok("bool") }
-    // 0.28: the former `полный словарь` of two words is an error with a hint (section 10); the word is `полный_словарь`, its two halves are taken from the table of words (the code
-    // holds no Cyrillic word of the structure). A file of 2.25 writes the type with the two words (the underscore of 0.28 is the space of 2.25).
-    ro fm = kw(words, "type", "full_map")
-    ro fm_us = fm.find("_") ?? -1
-    mut full225 = false
-    if fm_us > 0 && p_tok(p).text == fm[..fm_us] && p_ahead(p, 1).text == fm[fm_us + 1..] {
-        if cx.v226 {
-            ro two = p_tok(p)
-            return Err(tx_err(two.line, two.col, "syntax", "с 0.28 — `${fm}` (одно слово); `${fm[..fm_us]} ${fm[fm_us + 1..]}` с пробелом не пишется, переходного периода нет"))
-        }
-        p_adv(p)
-        p_adv(p)
-        full225 = true
-    }
-    if full225 || p_is_kw(p, words, "type", "full_map") || p_is_kw(p, words, "type", "map") {
-        ro full = full225 || p_eat_kw(p, words, "type", "full_map")
-        if !full {
-            ro plain = p_eat_kw(p, words, "type", "map")
-        }
-        p_expect(p, "[")?
-        ro key = ty_parse(p, cx)?
-        p_expect(p, ",")?
-        ro value = ty_parse(p, cx)?
-        p_expect(p, "]")?
-        return Ok(if full { "full {${key}: ${value}}" } else { "{${key}: ${value}}" })
-    }
-    if p_eat_kw(p, words, "type", "JournalEvent") { return Ok("JournalEvent") }
-    // the built-in decode outcome (AL-155, section 7a): `DecodeOutcome(<inner>)`, the only type whose brackets are part of the name; the inner type in parentheses
-    if p_eat_kw(p, words, "type", "DecodeOutcome") {
-        p_expect(p, "(")?
-        ro inner = ty_under(p, cx)?
-        p_expect(p, ")")?
-        return Ok("DecodeOutcome(${inner})")
-    }
-    p_adv(p)
-    Ok(tr_type_name(cx, t))
-}
-
-// The type under `?` or `[]`: a set of literals there is in parentheses.
-fn ty_under(mut p TxP, mut cx TxCx) -> Result[str, TranslateError] {
-    if p_tok(p).kind == TK_STR { return Err(p_fail(p, "набор литералов под ? или [] пишется в скобках")) }
-    ro inner = ty_parse(p, cx)?
-    if inner.starts_with("\"") { return Ok("(${inner})") }
-    Ok(inner)
-}
-
-// A set of literals: two string literals or more with `|` between them.
-fn ty_set(mut p TxP) -> Result[str, TranslateError] {
-    mut words = []str.new()
-    ro first = p_tok(p)
-    while true {
-        ro t = p_tok(p)
-        if t.kind != TK_STR { return Err(p_fail(p, "в наборе литералов ожидается строка")) }
-        words.push(tx_quote(t.text))
-        p_adv(p)
-        if p_eat(p, "|") { continue }
-        break
-    }
-    if words.len() < 2 { return Err(tx_err(first.line, first.col, "type", "набор литералов — два значения и больше")) }
-    Ok(words.join(" | "))
+    ro text = tx_type_ast(ast, p, cx)
+    p.pos = reader.at
+    Ok(text)
 }
 
 // ---- the expressions (format section 3) --------------------------------------------------------------------------------------

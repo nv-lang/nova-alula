@@ -3,7 +3,7 @@
 // end of the machine may name them; the loader finds the record again, checks the fields of the request and the parse against it (check.nv, `with_services`).
 module alula.machine_text
 
-import alula.machine.{ServiceEntry, TypeSpec, TypeDefs, RecordDef, VariantDef, FieldDef, spec_text}
+import alula.machine.{ServiceEntry, TypeSpec, TypeDefs, RecordDef, VariantDef, FieldDef, spec_text, service_type_place}
 import alula.machine_table.{party_kind_spec_of_word, ContractFromService}
 
 // The names of the record and variant types that a spec uses (into `out`, in the order of their first appearance).
@@ -134,8 +134,83 @@ fn svc_party_ids(rows []TxPartyRow) -> []str {
     out
 }
 
-// The types of the records of the services of the parties, into the types of the machine (the own types of the machine of the same name win, as with the libraries). A record that
-// the registry of the host has not is the error of its party.
+// Collect the service contracts before parsing type-bearing declarations. This pass reads only
+// kind/id cells; full party validation (including parse tools) still runs after external declarations.
+fn services_collect(entries []TxEntry, sections []TxSection, services []ServiceEntry, mut cx TxCx) -> []TxPartyRow {
+    mut rows = []TxPartyRow.new()
+    match section_of(sections, "Parties") {
+        Some(sec) => {
+            mut i = sec.first
+            while i < sec.last {
+                ro e = entries[i]
+                if e.kind == EN_ROW && e.cells.len() >= 3 && e.cells[2].text.trim_ascii() == kw(cx.words, "kind_party", "service") {
+                    ro id = e.cells[1].text.trim_ascii()
+                    rows.push(TxPartyRow { ru: "", en: "", pairs: [kv("kind", js("service")), kv("id", js(id))] })
+                    match svc_entry(services, id) {
+                        Some(entry) => {
+                            mut want = []str.new()
+                            svc_spec_names(entry.input, want)
+                            svc_spec_names(entry.result, want)
+                            mut seen = []str.new()
+                            mut at = 0
+                            while at < want.len() {
+                                ro name = want[at]
+                                at += 1
+                                if seen.contains(name) { continue }
+                                seen.push(name)
+                                if !pair_has(cx.env.types, name) { pair_add(cx.env.types, name, name) }
+                                for r in entry.types.records { if r.name == name { for f in r.fields { svc_spec_names(f.spec, want) } } }
+                                for v in entry.types.variants { if v.name == name { for c in v.cases { for f in c.fields { svc_spec_names(f.spec, want) } } } }
+                            }
+                        }
+                        None => ()
+                    }
+                }
+                i += 1
+            }
+        }
+        None => ()
+    }
+    rows
+}
+
+// Freeze the used service contract in the emitted party; unrelated registry entries are not imported.
+fn services_freeze(rows []TxPartyRow, services []ServiceEntry) -> []TxPartyRow {
+    mut out = []TxPartyRow.new()
+    for row in rows {
+        mut pairs = []TxKV.new()
+        for p in row.pairs { pairs.push(p) }
+        ro ids = svc_party_ids([row])
+        for id in ids {
+            match svc_entry(services, id) {
+                Some(entry) => {
+                    pairs.push(kv("input_type", js(spec_text(entry.input))))
+                    pairs.push(kv("result", js(spec_text(entry.result))))
+                    match entry.input {
+                        RecordType(name) => {
+                            for r in entry.types.records {
+                                if r.name == name { pairs.push(kv("input", svc_fields_json(r.fields))) }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                None => ()
+            }
+        }
+        out.push(TxPartyRow { ru: row.ru, en: row.en, pairs })
+    }
+    out
+}
+
+fn svc_collision_place(cx TxCx, name str) -> str {
+    for d in cx.jn.decls {
+        if d.space == "типы" && d.json == name { return "строка ${d.line}:${d.col}" }
+    }
+    "ранее импортированный контракт $.types.${name}"
+}
+
+// Import reachable named types, accepting a same-name declaration only when its structure agrees.
 fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at_line int, mut cx TxCx) -> TxTypes {
     ro ids = svc_party_ids(rows)
     mut records = []TxJ.new()
@@ -143,11 +218,11 @@ fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at
     mut variants = []TxJ.new()
     for v in types.variants { variants.push(v) }
     if ids.len() == 0 { return TxTypes { records, variants } }
-    mut added = []str.new()
     for id in ids {
         match svc_entry(services, id) {
             None => note(cx, struct_error(at_line, 1, "в реестре хозяина нет записи сервиса `${id}`: запись находится по идентификатору стороны (AL-161)"))
             Some(entry) => {
+                mut added = []str.new()
                 mut want = []str.new()
                 svc_spec_names(entry.input, want)
                 svc_spec_names(entry.result, want)
@@ -156,13 +231,18 @@ fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at
                     ro name = want[at]
                     at += 1
                     mut known = TxTypes { records, variants }
-                    if svc_has_name(known, added, name) { continue }
+                    if added.contains(name) { continue }
+                    added.push(name)
                     mut found = false
                     for r in entry.types.records {
                         if r.name == name {
                             for f in r.fields { svc_spec_names(f.spec, want) }
-                            records.push(svc_record_json(r))
-                            added.push(name)
+                            ro incoming = svc_record_json(r)
+                            if svc_has_name(known, []str.new(), name) {
+                                mut equal = false
+                                for existing in records { if existing == incoming { equal = true } }
+                                if !equal { note(cx, struct_error(at_line, 1, "тип `${name}` (${svc_collision_place(cx, name)}) отличается от объявления реестра (${service_type_place(entry, name)}): services[${id}].types.${name}")) }
+                            } else { records.push(incoming) }
                             found = true
                         }
                     }
@@ -172,8 +252,12 @@ fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at
                                 for c in v.cases {
                                     for f in c.fields { svc_spec_names(f.spec, want) }
                                 }
-                                variants.push(svc_variant_json(v))
-                                added.push(name)
+                                ro incoming = svc_variant_json(v)
+                                if svc_has_name(known, []str.new(), name) {
+                                    mut equal = false
+                                    for existing in variants { if existing == incoming { equal = true } }
+                                    if !equal { note(cx, struct_error(at_line, 1, "тип `${name}` (${svc_collision_place(cx, name)}) отличается от объявления реестра (${service_type_place(entry, name)}): services[${id}].types.${name}")) }
+                                } else { variants.push(incoming) }
                             }
                         }
                     }

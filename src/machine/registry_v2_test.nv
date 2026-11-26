@@ -1,0 +1,213 @@
+module alula.machine
+import std.text
+
+fn rv2_header() -> str => "# Registry\nregistry_version: 2\nalula_version: 0.33\nlanguage: en\n"
+fn rv2_fence() -> str => "\u{60}\u{60}\u{60}"
+fn rv2_source() -> str {
+    ro fence = rv2_fence()
+    "${rv2_header()}\n## Types: contracts\n${fence}alula\ntype Request { prompt str, indexes full_map[str, (int, f64)], values []?(\"text\" | \"float\") }\ntype Answer enum\n    | Done { text str, decoded DecodeOutcome(?str) }\n    | Empty\ntype Choice enum\n    | Yes = \"да\\u{1F680}\"\n    | No = \"no\"\n${fence}\n## Tools\n${fence}alula\nread_file(path str, ...labels: str) volatile -> DecodeOutcome([]Answer)\nwrite_file(path str, value Answer) acting -> nothing\nsha256(text str) -> str\n${fence}\n## Tool metadata\n| name | reads | writes |\n|---|---|---|\n| read_file | objects: the file | — |\n| write_file | — | objects: the file |\n| sha256 | — | — |\n## Services\n| id | input | result |\n|---|---|---|\n| lookup | Request | Answer |\n"
+}
+fn rv2_bad(text str) -> bool => parse_registry_table(text).is_err()
+
+test "registry v2 real methodology 72 fixture preserves all contracts and 13 universal tools" {
+    ro old = embed_str("registry72_v1.fixture")
+    ro output = embed_str("registry72_v2.fixture")
+    assert(migrate_registry_v1(old).unwrap() == output.replace("\r\n", "\n"))
+    ro before = parse_registry_table_legacy_v1(old).unwrap()
+    ro after = parse_registry_table(output).unwrap()
+    assert(before.tools.len() == 72 && after.tools.len() == 72)
+    assert(after.tools == before.tools)
+    assert(after.type_sets == before.type_sets)
+    assert(after.type_sets.len() == 3)
+    assert(after.type_sets[0].name == "")
+    assert(after.type_sets[1].name == "session")
+    assert(after.type_sets[2].name == "runner")
+    ro universal = parse_registry_table(embed_str("../thin_host/registry.md")).unwrap()
+    assert(universal.tools.len() == 13)
+    mut checked = 0
+    for expected in universal.tools {
+        for actual in after.tools {
+            if actual.name == expected.name { assert(actual == expected); checked += 1 }
+        }
+    }
+    assert(checked == 13)
+}
+
+test "registry v2 lowercase ru selects Russian source words and encoder writes lowercase en" {
+    ro fence = rv2_fence()
+    ro source = "${rv2_header().replace("language: en", "language: ru")}\n## Tools\n${fence}alula\necho(value строка) -> строка\n${fence}\n## Tool metadata\n| name | reads | writes |\n|---|---|---|\n| echo | — | — |\n"
+    ro data = parse_registry_table(source).unwrap()
+    assert(data.tools[0].params[0].spec == TextType)
+    assert(encode_registry_v2(data).contains("language: en\n"))
+    assert(parse_registry_table(source.replace("language: ru", "language: RU")).is_err())
+}
+
+test "registry v2 native declarations full types enum values and contract triples" {
+    ro data = parse_registry_table(rv2_source()).unwrap()
+    assert(data.tools.len() == 3)
+    assert(data.type_sets.len() == 1 && data.type_sets[0].name == "contracts")
+    ro defs = host_types(data, "contracts")
+    assert(defs.records[0].fields[1].spec == FullDictType { key: TextType, value: TupleType([IntType, FloatType]) })
+    assert(defs.variants[0].cases[0].fields[1].spec == DecodeOutcomeType(OptionalType(TextType)))
+    assert(defs.variants[1].values[0].value == "да\u{1F680}")
+    assert(data.tools[0].params[1].tail)
+    assert(data.tools[0].result == DecodeOutcomeType(ListType(VariantType("Answer"))))
+    assert(data.tools[1].writes == ["objects: the file"])
+    assert(data.services.len() == 1 && data.services[0].id == "lookup")
+    assert(data.services[0].input == RecordType("Request"))
+    ro again = parse_registry_table(encode_registry_v2(data)).unwrap()
+    assert(again.tools == data.tools)
+    assert(again.type_sets == data.type_sets)
+    assert(again.services.len() == data.services.len())
+    assert(again.services[0].id == data.services[0].id)
+    assert(again.services[0].input == data.services[0].input)
+    assert(again.services[0].result == data.services[0].result)
+    assert(again.services[0].types == data.services[0].types)
+    assert(data.services[0].places[0].line > 0 && again.services[0].places[0].line > 0)
+}
+
+test "registry v2 rejects missing duplicate unknown headers metadata and references" {
+    ro good = rv2_source()
+    for bad in [
+        good.replace("registry_version: 2\n", ""),
+        good.replace("registry_version: 2", "registry_version: 1"),
+        good.replace("alula_version: 0.33", "alula_version: 0.32"),
+        good.replace("language: en", "language: EN"),
+        good.replace("language: en", "language: RU"),
+        good.replace("language: en", "language: en\nlanguage: RU"),
+        good.replace("language: en", "language: en\nmachine: forbidden"),
+        good.replace("| sha256 | — | — |\n", ""),
+        good.replace("| sha256 | — | — |", "| sha256 | — | — |\n| sha256 | — | — |"),
+        good.replace("| sha256 | — | — |", "| unknown | — | — |"),
+        good.replace("| name | reads | writes |", "| name | class | writes |"),
+        good.replace("| name | reads | writes |", "| name | reads | reads |"),
+        good.replace("volatile ->", "volatile acting ->"),
+        good.replace("value Answer", "value Undeclared"),
+        good.replace("| lookup | Request | Answer |", "| lookup | Undeclared | Answer |"),
+        good.replace("| lookup | Request | Answer |", "| lookup | Request | Undeclared |"),
+        good.replace("| lookup | Request | Answer |", "| lookup | Answer | Answer |"),
+        good.replace("| lookup | Request | Answer |", "| lookup | Request | Answer |\n| lookup | Request | Answer |"),
+        good.replace("text str) -> str", "text str) -> text"),
+        good.replace("## Tools", "## Machine"),
+        good.replace("type Answer enum", "type Request {}\ntype Answer enum"),
+        good.replace("| sha256 | — | — |", "| sha256 | objects: the file | — |"),
+        good.replace("| sha256 | — | — |", "|  | — | — |"),
+        good.replace("| lookup | Request | Answer |", "|  | Request | Answer |"),
+        "${good}\nlanguage: en\n",
+        "${rv2_header()}\n## Tools\nf() -> str\n",
+    ] { assert(rv2_bad(bad)) }
+    assert(rv2_bad("a nonempty unversioned host"))
+    assert(load_host("", "").unwrap().tools == language_registry().tools)
+    ro old = "| name | parameters | result | class | reads | writes |\n|---|---|---|---|---|---|\n| f | x: text | text | pure | — | — |\n"
+    assert(load_host(old, "").is_err())
+    assert(load_host_legacy_v1(old, "").is_ok())
+}
+
+test "registry v2 migration preserves generated 72 tools named sets tails full types and own enum values" {
+    mut old = "## Types: contract\n| type | kind | members |\n|---|---|---|\n| Request | record | value: text; index: full {text: (int, float)} |\n| Answer | variant | Done(text: text); Empty |\n| Choice | enum | Yes = \"да\\u{1F680}\"; No = \"no\" |\n\n## Tools\n| name | parameters | result | class | reads | writes |\n|---|---|---|---|---|---|\n"
+    mut i = 0
+    while i < 72 {
+        old = "${old}| tool_${i} | request: Request; ...labels: text | DecodeOutcome([]Answer) | acting | objects: the file | objects: the log |\n"
+        i += 1
+    }
+    ro before = parse_registry_table_legacy_v1(old).unwrap()
+    ro output = migrate_registry_v1(old).unwrap()
+    ro after = parse_registry_table(output).unwrap()
+    assert(before.tools.len() == 72 && after.tools.len() == 72)
+    assert(before.tools == after.tools)
+    assert(before.type_sets == after.type_sets)
+    assert(after.type_sets[0].name == "contract")
+    assert(after.type_sets[0].defs.variants[1].values[0].value == "да\u{1F680}")
+    assert(after.tools[71].params[1].tail)
+}
+
+fn rv17_source(finding str, includes bool) -> str {
+    ro fence = rv2_fence()
+    ro inc = if includes { "\nincludes: standard\n" } else { "" }
+    "${rv2_header()}\n## Types\n${fence}alula\ntype Request { prompt str }\ntype Finding { severity str, evidence str }\ntype Extra { note str }\n${fence}\n## Types: session${inc}\n${fence}alula\n${finding}\n${fence}\n## Tools\n${fence}alula\nsha256(text str) -> str\n${fence}\n## Tool metadata\n| name | reads | writes |\n|---|---|---|\n| sha256 | — | — |\n## Services\n| id | input | result |\n|---|---|---|\n| lookup | Request | Finding |\n"
+}
+
+test "registry sets are separate namespaces: a derived set replaces a same-named type unconditionally" {
+    // the replacement is incompatible with the included declaration on purpose: no structural check across the sets
+    ro data = parse_registry_table(rv17_source("type Finding { verdict bool }", true)).unwrap()
+    ro session = host_types(data, "session")
+    mut found = []str.new()
+    for r in session.records { if r.name == "Finding" { found.push(spec_text_of_record(r)) } }
+    assert(found.len() == 1 && found[0] == "verdict:bool")
+    // the set sees the included types it did not replace
+    mut extra = false
+    for r in session.records { if r.name == "Extra" { extra = true } }
+    assert(extra)
+    // the negative control: the main set of the registry never sees the replacement
+    ro main = host_types(data, "")
+    for r in main.records {
+        if r.name == "Finding" { assert(r.fields.len() == 2) }
+    }
+    assert(data.warnings.len() == 1 && data.warnings[0].contains("session"))
+    // a replacement that shares a field is no warning
+    ro quiet = parse_registry_table(rv17_source("type Finding { severity str, level int }", true)).unwrap()
+    assert(quiet.warnings.len() == 0)
+}
+
+fn spec_text_of_record(r RecordDef) -> str {
+    mut parts = []str.new()
+    for f in r.fields { parts.push("${f.name}:${spec_text(f.spec)}") }
+    parts.join(",")
+}
+
+test "registry union resolves a name by the including set, never by the order of the tables" {
+    ro data = parse_registry_table(rv17_source("type Finding { verdict bool }", true)).unwrap()
+    assert(data.services.len() == 1)
+    mut count = 0
+    for r in data.services[0].types.records {
+        if r.name == "Finding" {
+            count += 1
+            assert(r.fields.len() == 1 && r.fields[0].name == "verdict")
+        }
+    }
+    assert(count == 1)
+    // the place of the frozen contract names the winning set
+    ro place = service_type_place(data.services[0], "Finding")
+    assert(place.contains("set session"))
+}
+
+test "registry set includes are data: unknown target self include cycle and reserved name are refused" {
+    ro good = rv17_source("type Finding { verdict bool }", true)
+    assert(parse_registry_table(good).is_ok())
+    for bad in [
+        good.replace("includes: standard", "includes: nowhere"),
+        good.replace("includes: standard", "includes: session"),
+        good.replace("## Types: session", "## Types: standard"),
+        good.replace("includes: standard", "includes: standard\nincludes: standard"),
+    ] { assert(rv2_bad(bad)) }
+    // a named set without includes is an independent namespace: the same name in two unrelated sets is legal
+    assert(parse_registry_table(rv17_source("type Finding { verdict bool }", false)).is_ok())
+    // a repeat of a name inside one set names both places
+    ro dup = good.replace("type Extra { note str }", "type Extra { note str }\ntype Extra { note int }")
+    match parse_registry_table(dup) {
+        Ok(_) => panic("a duplicate inside one set is accepted")
+        Err(errors) => {
+            assert(errors.len() == 1)
+            assert(errors[0].contains("declared twice in the set main"))
+            assert(errors[0].contains(" versus registry.md:"))
+        }
+    }
+}
+
+test "registry v1 named sets include the main set as data and the migration keeps it" {
+    ro old = embed_str("registry72_v1.fixture")
+    ro before = parse_registry_table_legacy_v1(old).unwrap()
+    assert(before.type_sets[1].includes == "standard")
+    assert(before.type_sets[2].includes == "standard")
+    assert(before.type_sets[0].includes == "")
+    // the replacement of the v1 fixture is legal and resolves in the union: session Finding wins
+    ro all = parse_registry_table(registry_v2_of(old)).unwrap()
+    ro union = hs_all_defs(all.type_sets).unwrap()
+    mut count = 0
+    for r in union.records {
+        if r.name == "Finding" { count += 1; assert(r.fields.len() == 3) }
+    }
+    assert(count == 1)
+}
+
+fn registry_v2_of(old str) -> str => migrate_registry_v1(old).unwrap()

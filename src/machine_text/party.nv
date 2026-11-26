@@ -1,6 +1,8 @@
 // party.nv - the parties (format section 1, `## Стороны`), the signals and the parts of an answer, the definitions (section 8), the tools (section 7).
 module alula.machine_text
 
+import alula.syntax.{parse_source_signature}
+
 // ORACLE-WORKAROUND(32): `import std.text` is needed in `nova build` for `[]str.join` (a `nova test` build has it already); drop the import when item 32 is fixed
 import std.text
 import alula.machine_table.{party_kind_spec_of_word}
@@ -741,22 +743,6 @@ fn ext_skip(mut p TxP, cx TxCx, head_line int) -> () {
     while !p_done(p) && !p_is_kw(p, cx.words, "decl", "external") { p_adv(p) }
 }
 
-/// A parameter of a declaration: `имя тип`, or the named tail `...имя: Тип` (AL-129), which is the last one. Returns the JSON of the parameter and whether it is the tail.
-fn ext_param(mut p TxP, mut cx TxCx) -> Result[TxJ, TranslateError] {
-    ro tail = p_eat(p, "...")
-    ro a = p_tok(p)
-    if a.kind != TK_NAME { return Err(p_fail(p, if tail { "после `...` ожидается имя хвоста" } else { "ожидается имя параметра" })) }
-    p_adv(p)
-    ro a_en = tr_binder(cx, a)
-    if tail {
-        p_expect(p, ":")?
-        ro type_text = ty_parse(p, cx)?
-        return Ok(jobj([kv("name", js(a_en)), kv("type", js(type_text)), kv("tail", TxBool(true))]))
-    }
-    ro type_text = ty_parse(p, cx)?
-    Ok(jobj([kv("name", js(a_en)), kv("type", js(type_text))]))
-}
-
 /// One declaration `внешняя функция имя(арг тип, …) [класс] [-> тип]` without a body (AL-123).
 fn ext_one(mut p TxP, mut cx TxCx) -> Result[TxJ, TranslateError] {
     ro head = p_tok(p)
@@ -803,48 +789,38 @@ fn ext_one(mut p TxP, mut cx TxCx) -> Result[TxJ, TranslateError] {
     }
     if pair_has(cx.env.prims, n.text) { cx_error(cx, n, "name", "внешняя функция `${n.text}` объявлена повторно (AL-123)") }
     call_clash(cx, n, json)
-    p_expect(p, "(")?
+    mut reader = tx_source_reader(p, cx.words, cx.v226)
+    reader.at = p.pos - 1
+    ro ast = match parse_source_signature(reader) {
+        Ok(value) => value
+        Err(issue) => return Err(tx_source_error(p, cx, issue))
+    }
     mut params = []TxJ.new()
     mut names = []str.new()
     mut tail = false
-    while !p_is(p, ")") {
-        if tail { return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "именованный хвост `...имя: Тип` — последний параметр (AL-129)")) }
-        ro at = p_tok(p)
-        tail = t_is(at, "...")
-        ro pname = if tail { p_ahead(p, 1).text } else { at.text }
-        ro one = ext_param(p, cx)?
-        if names.contains(pname) { cx_error(cx, at, "name", "параметр `${pname}` повторён") }
-        names.push(pname)
-        params.push(one)
-        if p_eat(p, ",") { continue }
-        break
-    }
-    ro close = p_tok(p)
-    p_expect(p, ")")?
-    mut class = "pure"
-    ro ct = p_tok(p)
-    // in 2.26 a declaration is one line (AL-142): a name on a later line begins the next declaration, it is no word of the class
-    ro next_decl = cx.v226 && ct.line > close.line
-    if ct.kind == TK_NAME && !t_is_kw(ct, cx.words, "decl", "external") && !next_decl {
-        ro key = kw_key(cx.words, "enum_value", ct.text) ?? ""
-        if key == "volatile" || key == "acting" {
-            class = key
-        } else if key == "pure" {
-            return Err(tx_err(ct.line, ct.col, "syntax", "слово класса `${ct.text}` в файле не пишется: у чистой внешней функции слова класса нет (AL-123); пишутся `${kw(cx.words, "enum_value", "volatile")}` и `${kw(cx.words, "enum_value", "acting")}`"))
-        } else {
-            match former_find(cx.words.lang, "class", ct.text) {
-                Some(f) => return Err(tx_err(ct.line, ct.col, "syntax", former_message(f)))
-                None => return Err(tx_err(ct.line, ct.col, "syntax", "класс внешней функции: ${kw_all(cx.words, "enum_value", ["volatile", "acting"]).join(", ")} (у чистой слова нет), найдено: ${t_shown(ct)}"))
-            }
-        }
-        p_adv(p)
+    for field in ast.params {
+        ro at = tx_source_token(field.name)
+        if names.contains(at.text) { cx_error(cx, at, "name", "параметр `${at.text}` повторён") }
+        names.push(at.text)
+        mut one = [kv("name", js(tr_binder(cx, at))), kv("type", js(tx_type_ast(field.spec, p, cx)))]
+        if field.tail { one.push(kv("tail", TxBool(true))); tail = true }
+        params.push(jobj(one))
     }
     mut pairs = [kv("name", js(json)), kv("params", TxArr(params))]
-    if tx_arrow(p_tok(p)) {
-        p_adv(p)
-        pairs.push(kv("result", js(ty_parse(p, cx)?)))
+    if ast.has_result { pairs.push(kv("result", js(tx_type_ast(ast.result, p, cx)))) }
+    pairs.push(kv("class", js(ast.class)))
+    p.pos = reader.at
+    ro ct = p_tok(p)
+    if ct.kind == TK_NAME && !t_is_kw(ct, cx.words, "decl", "external") && ct.line == n.line {
+        ro key = kw_key(cx.words, "enum_value", ct.text) ?? ""
+        if key == "pure" {
+            return Err(tx_err(ct.line, ct.col, "syntax", "слово класса `${ct.text}` в файле не пишется: у чистой внешней функции слова класса нет (AL-123); пишутся `${kw(cx.words, "enum_value", "volatile")}` и `${kw(cx.words, "enum_value", "acting")}`"))
+        }
+        match former_find(cx.words.lang, "class", ct.text) {
+            Some(f) => return Err(tx_err(ct.line, ct.col, "syntax", former_message(f)))
+            None => return Err(tx_err(ct.line, ct.col, "syntax", "класс внешней функции: ${kw_all(cx.words, "enum_value", ["volatile", "acting"]).join(", ")} (у чистой слова нет), найдено: ${t_shown(ct)}"))
+        }
     }
-    pairs.push(kv("class", js(class)))
     if tx_fat(p_tok(p)) || p_is(p, "{") {
         return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "объявление внешней функции — без тела (AL-123): тело у неё в хозяине; функция с телом пишется в разделе `## ${kw(cx.words, "section", "Functions")}`"))
     }

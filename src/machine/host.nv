@@ -1,29 +1,35 @@
 // host.nv - the data of a host: the registry of its tools and the table of its journal codes, read from the files that the host registers (spec sections 7 and 7a, AL-113).
 //
-// The language names one tool (`new_id`) and 35 journal codes; everything else a host gives as data, in two Markdown files beside its machines:
+// Registry v2 requires registry_version: 2, alula_version: 0.33, language: en or ru;
+// Types and Tools use fenced alula native declarations, Tool metadata is name | reads | writes,
+// Services is id | input | result. Only explicit *_legacy_v1 APIs read the former tables below.
+// The language names one tool (`new_id`) and 35 journal codes; former v1 data used two Markdown files beside its machines:
 //   `registry.md`  the tables of the section 7: the tools `name | parameters | result | class | reads | writes`, and the
 //                  records and the variants that the signatures use `type | kind | members`. The names are the JSON names of the registry of the host; the types are written as the tree
 //                  `machine/2` writes them (`int>=0`, `?text`, `[]Finding`, `"a" | "b"`, see `parse_spec`); a bar inside a cell is `\|`; `—` is an empty list; a list of reads and writes is
-//                  separated by `;`; the last parameter may be the named tail `...name: type` (AL-129). The tables are told apart by the first cell of the header (`name`/`имя`, `tool`/`примитив`, `type`/`тип`); the sets of types are told apart by the heading
+//                  separated by `;`; the last parameter may be the named tail `...name: type` (AL-129). The tables are told apart by the first cell of the header (`name`/`имя`, `tool`/`примитив`, `type`/`тип`, `id`/`ид` of the services); the sets of types are told apart by the heading
 //                  above the table (`## Types`, `## Types: session`).
 //   `journal.md`   the table of the codes `Machine | Code | Russian template | Parameters` (the form of `journal_language.md`).
 // `host_registry` joins the data of the host with the registry of the language: the check of a table runs against the union.
 module alula.machine
 
 import std.text
+import alula.syntax
 
 /// HostTypeSet: a set of the records and the variants of the registry of a host, under the name that the heading above its table gives (the empty name is the main set).
-export type HostTypeSet { name str, defs TypeDefs }
+/// `includes` is the name of the set this one derives from (the word `standard` names the main set; empty — the set includes nothing): a same-named type of a derived set
+/// replaces the included one unconditionally, so the resolution of a name never depends on the order of the sets in the file.
+export type HostTypeSet { name str, defs TypeDefs, includes str }
 
-/// HostService: a row of the table of the services of a host (0.33, AL-161): the id of the party and the names of the input and the result types; the transport columns (endpoint, method,
-/// headers, idempotency) are the data of the host — the language reads the contract only.
-export type HostService { id str, input str, result str, endpoint str, method str, headers str, idempotency str, line int }
+/// HostService: a row of the table of the services of a host (0.33, AL-161): the id of the party and the names of the input and the result types. The registry holds the contract
+/// only; the transport (endpoint, method, headers, idempotency) is the data of the binding bundle of the host, found by the same service id, never by the registry.
+export type HostService { id str, input str, result str, line int }
 
-/// HostRegistryData: what a file `registry.md` holds, in the order of the file.
-export type HostRegistryData { tools []Tool, type_sets []HostTypeSet, services []ServiceEntry, service_rows []HostService }
+/// HostRegistryData: what a file `registry.md` holds, in the order of the file. `warnings` are the non-fatal findings of the load (a replacement that shares no fields — a sign of a typo).
+export type HostRegistryData { tools []Tool, type_sets []HostTypeSet, services []ServiceEntry, service_rows []HostService, warnings []str }
 
 /// The data of a host that gives nothing.
-export fn host_registry_empty() -> HostRegistryData => { tools: []Tool.new(), type_sets: []HostTypeSet.new(), services: []ServiceEntry.new(), service_rows: []HostService.new() }
+export fn host_registry_empty() -> HostRegistryData => { tools: []Tool.new(), type_sets: []HostTypeSet.new(), services: []ServiceEntry.new(), service_rows: []HostService.new(), warnings: []str.new() }
 
 // The cells of a row of a table: `| a | b |` -> ["a", "b"]; `\|` is a bar inside a cell.
 fn hs_cells(line str) -> []str {
@@ -72,9 +78,12 @@ fn hs_split_top(text str, sep str) -> []str {
     mut cur = ""
     mut depth = 0
     mut quoted = false
+    mut escaped = false
     for c in text.chars() {
         ro one = "${c}"
-        if one == "\"" { quoted = !quoted }
+        if one == "\"" && !escaped { quoted = !quoted }
+        ro next_escaped = one == "\\" && !escaped
+        escaped = next_escaped
         if !quoted {
             if one == "(" || one == "{" || one == "[" { depth += 1 }
             if one == ")" || one == "}" || one == "]" { depth -= 1 }
@@ -117,7 +126,7 @@ fn hs_table_kind(first str) -> int {
     if first == "name" || first == "имя" { return 1 }
     if first == "tool" || first == "примитив" { return 2 }
     if first == "type" || first == "тип" { return 3 }
-    if first == "service" || first == "сервис" { return 4 }
+    if first == "id" || first == "ид" || first == "service" || first == "сервис" { return 4 }
     0
 }
 
@@ -143,13 +152,16 @@ type HostServiceRow { cells []str, line int }
 
 fn hs_err(line int, message str) -> str => "registry.md:${line}: ${message}"
 
+// The name of a set as a diagnostic shows it (the main set has the empty name).
+fn hs_set_display(name str) -> str => if name == "" { "main" } else { name }
+
 // The names of the types of all the rows: the types that a signature may use are declared in the file (any set).
 fn hs_placeholder(rows []HostTypeRow) -> TypeDefs {
     mut records = []RecordDef.new()
     mut variants = []VariantDef.new()
     for r in rows {
         if r.kind == "record" { records.push(RecordDef { name: r.name, fields: []FieldDef.new() }) }
-        if r.kind == "variant" { variants.push(VariantDef { name: r.name, cases: []CaseDef.new(), values: []EnumValue.new() }) }
+        if r.kind == "variant" || r.kind == "enum" { variants.push(VariantDef { name: r.name, cases: []CaseDef.new(), values: []EnumValue.new() }) }
     }
     TypeDefs { records, variants }
 }
@@ -161,7 +173,7 @@ fn hs_field(text str, known TypeDefs, line int) -> Result[FieldDef, str] {
     ro name = text[..at].trim_ascii()
     ro type_text = text[at + 1..].trim_ascii()
     if name == "" { return Err(hs_err(line, "a field has no name in `${text}`")) }
-    match parse_spec(type_text, known) {
+    match parse_spec_version(type_text, known, "0.32") {
         Ok(spec) => Ok(FieldDef { name, spec })
         Err(message) => Err(hs_err(line, message))
     }
@@ -199,21 +211,40 @@ fn hs_type_sets(rows []HostTypeRow, known TypeDefs) -> Result[[]HostTypeSet, str
         mut variants = []VariantDef.new()
         for r in rows {
             if r.set != set_name { continue }
+            ro set_word = if set_name == "" { "main" } else { set_name }
+            for prior in records { if prior.name == r.name { return Err(hs_err(r.line, "the type ${r.name} is declared twice in the set ${set_word}")) } }
+            for prior in variants { if prior.name == r.name { return Err(hs_err(r.line, "the type ${r.name} is declared twice in the set ${set_word}")) } }
             if r.kind == "record" {
                 ro fields = hs_fields(r.members, ";", known, r.line)?
                 records.push(RecordDef { name: r.name, fields })
-            } else if r.kind == "variant" {
+            } else if r.kind == "variant" || r.kind == "enum" {
                 mut cases = []CaseDef.new()
+                mut values = []EnumValue.new()
                 for part in hs_split_top(r.members, ";") {
-                    ro c = hs_case(part, known, r.line)?
-                    cases.push(c)
+                    ro equal = part.find("=") ?? -1
+                    if equal >= 0 && (part.find("(") ?? -1) < 0 {
+                        ro name = part[..equal].trim_ascii()
+                        ro reader = match source_reader(part[equal + 1..].trim_ascii(), []SyntaxWord.new()) {
+                            Ok(rd) => rd
+                            Err(issue) => return Err(hs_err(r.line, issue.message))
+                        }
+                        if name == "" || reader.tokens.len() != 1 || reader.tokens[0].kind != 4 { return Err(hs_err(r.line, "enum value is Name = quoted literal")) }
+                        cases.push(CaseDef { name, fields: []FieldDef.new() })
+                        values.push(EnumValue { name, value: reader.tokens[0].text })
+                    } else {
+                        ro c = hs_case(part, known, r.line)?
+                        cases.push(c)
+                    }
                 }
-                variants.push(VariantDef { name: r.name, cases, values: []EnumValue.new() })
+                variants.push(VariantDef { name: r.name, cases, values })
             } else {
                 return Err(hs_err(r.line, "the kind of the type ${r.name} is `record` or `variant`, got `${r.kind}`"))
             }
         }
-        out.push(HostTypeSet { name: set_name, defs: TypeDefs { records, variants } })
+        // A named set of the v1 tables includes the main set whole (the prose of the v1 registries); the v1 format has no word for it, so the import states it as data.
+        // A file without a main set gives its named sets nothing to include.
+        ro includes = if set_name == "" || !names.contains("") { "" } else { "standard" }
+        out.push(HostTypeSet { name: set_name, defs: TypeDefs { records, variants }, includes })
     }
     Ok(out)
 }
@@ -236,7 +267,7 @@ fn hs_params(cell str, known TypeDefs, line int) -> Result[[]ParamSpec, str] {
 
 fn hs_result(cell str, known TypeDefs, line int) -> Result[TypeSpec, str] {
     if hs_is_none(cell) || cell == "nothing" { return Ok(NothingType) }
-    match parse_spec(cell, known) {
+    match parse_spec_version(cell, known, "0.32") {
         Ok(spec) => Ok(spec)
         Err(message) => Err(hs_err(line, message))
     }
@@ -264,7 +295,7 @@ fn hs_primitive(row HostPrimRow, known TypeDefs) -> Result[Tool, str] {
 }
 
 /// The data of a file `registry.md`; the errors are the lines `registry.md:<line>: <reason>`. An empty text is a host that gives nothing.
-export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
+export fn parse_registry_table_legacy_v1(text str) -> Result[HostRegistryData, []str] {
     mut type_rows = []HostTypeRow.new()
     mut prim_rows = []HostPrimRow.new()
     mut service_rows = []HostServiceRow.new()
@@ -345,26 +376,84 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
     Ok(data)
 }
 
-// The union of the types of all sets of the file (the lookups of a service see every set).
+// The word of the set that `name` includes ("" when the set is not there or includes nothing).
+fn hs_includes_of(sets []HostTypeSet, name str) -> str {
+    for s in sets { if s.name == name { return s.includes } }
+    ""
+}
+
+// The target of an includes word as a set name: the word `standard` names the main set (the empty name).
+fn hs_includes_target(word str) -> str => if word == "standard" { "" } else { word }
+
+// Whether the set `a` includes the set `b`, directly or through a chain (the parse refuses cycles; the step cap keeps a hand-built value safe).
+fn hs_set_derives(sets []HostTypeSet, a str, b str) -> bool {
+    if a == b { return false }
+    mut cur = a
+    mut steps = 0
+    while steps <= sets.len() {
+        ro word = hs_includes_of(sets, cur)
+        if word == "" { return false }
+        ro target = hs_includes_target(word)
+        if target == b { return true }
+        cur = target
+        steps += 1
+    }
+    false
+}
+
+// The name of a type and the set whose declaration wins in the union.
+type HsWinner { name str, set str }
+
+// The winners of the union of the sets: a same-named type of a derived set replaces the included one unconditionally; between sets that do not include each other the
+// later-declared one wins. The resolution is data (`includes`), never the accidental order of the tables.
+fn hs_union_winners(sets []HostTypeSet) -> []HsWinner {
+    mut winners = []HsWinner.new()
+    for s in sets {
+        mut names = []str.new()
+        for r in s.defs.records { names.push(r.name) }
+        for v in s.defs.variants { names.push(v.name) }
+        for name in names {
+            mut at = -1
+            mut prior_set = ""
+            mut k = 0
+            for w in winners {
+                if w.name == name { at = k; prior_set = w.set }
+                k += 1
+            }
+            if at < 0 {
+                winners.push(HsWinner { name, set: s.name })
+            } else if hs_set_derives(sets, prior_set, s.name) {
+                // the earlier winner includes this set: it keeps its type
+            } else {
+                winners[at].set = s.name
+            }
+        }
+    }
+    winners
+}
+
+// The union of the types of all sets of the file (the lookups of a service see every set), resolved by the winners: one declaration per name.
 fn hs_all_defs(sets []HostTypeSet) -> Option[TypeDefs] {
     if sets.len() == 0 { return None }
     mut records = []RecordDef.new()
     mut variants = []VariantDef.new()
-    for s in sets {
-        for r in s.defs.records { records.push(r) }
-        for v in s.defs.variants { variants.push(v) }
+    for w in hs_union_winners(sets) {
+        for s in sets {
+            if s.name != w.set { continue }
+            for r in s.defs.records { if r.name == w.name { records.push(r) } }
+            for v in s.defs.variants { if v.name == w.name { variants.push(v) } }
+        }
     }
     Some(TypeDefs { records, variants })
 }
 
-// The row of the table of services (0.33, AL-161): `service | input | result | endpoint | method | headers | idempotency`; the input is a record of the file, the result any type of it.
+// The row of the table of services (0.33, AL-161): `id | input | result`, three cells; the input is a record of the file, the result any type of it. The registry carries the
+// contract only: the transport of a service is a binding of the bundle of the host, never a column of this table.
 fn hs_service(r HostServiceRow, known TypeDefs) -> Result[(HostService, ServiceEntry), str] {
     ro c = r.cells
-    if c.len() != 7 { return Err(hs_err(r.line, "a service is `service | input | result | endpoint | method | headers | idempotency`, seven cells, got ${c.len()}")) }
+    if c.len() != 3 { return Err(hs_err(r.line, "a service is `id | input | result`, three cells, got ${c.len()}; the transport of a service is a binding of the bundle of the host, not a column of the registry")) }
     if c[0] == "" { return Err(hs_err(r.line, "the id of a service is empty")) }
-    if hs_is_none(c[3]) { return Err(hs_err(r.line, "the service ${c[0]} has no endpoint")) }
-    if hs_is_none(c[4]) { return Err(hs_err(r.line, "the service ${c[0]} has no method")) }
-    ro input = match parse_spec(c[1], known) {
+    ro input = match parse_spec_version(c[1], known, "0.32") {
         Ok(spec) => spec
         Err(message) => return Err(hs_err(r.line, message))
     }
@@ -372,20 +461,45 @@ fn hs_service(r HostServiceRow, known TypeDefs) -> Result[(HostService, ServiceE
         RecordType(_) => ()
         _ => return Err(hs_err(r.line, "the input of the service ${c[0]} is a record of the file (its fields are the fields of the request), got `${c[1]}`"))
     }
-    ro result = match parse_spec(c[2], known) {
+    ro result = match parse_spec_version(c[2], known, "0.32") {
         Ok(spec) => spec
         Err(message) => return Err(hs_err(r.line, message))
     }
-    ro row = HostService { id: c[0], input: c[1], result: c[2], endpoint: c[3], method: c[4], headers: c[5], idempotency: c[6], line: r.line }
-    Ok((row, ServiceEntry { id: c[0], input, result, types: known }))
+    ro row = HostService { id: c[0], input: c[1], result: c[2], line: r.line }
+    Ok((row, ServiceEntry { id: c[0], input, result, types: known, places: []ServiceTypePlace.new() }))
 }
 
-/// The set of types with the name of the data of a host (the empty name is the main set); no types when there is no such set.
+/// The types that the set `name` of the data of a host sees (the empty name is the main set): its own declarations and the declarations of the sets it includes, where a
+/// same-named type of the set replaces the included one (the nominal identity of a type includes its set: the `Finding` of `session` is never the standard `Finding`).
+/// No types when there is no such set.
 export fn host_types(data HostRegistryData, name str) -> TypeDefs {
-    for s in data.type_sets {
-        if s.name == name { return s.defs }
+    host_types_at(data.type_sets, name, data.type_sets.len() + 1)
+}
+
+fn host_types_at(sets []HostTypeSet, name str, depth int) -> TypeDefs {
+    mut out = TypeDefs { records: []RecordDef.new(), variants: []VariantDef.new() }
+    if depth <= 0 { return out }
+    for s in sets {
+        if s.name != name { continue }
+        for r in s.defs.records { out.records.push(r) }
+        for v in s.defs.variants { out.variants.push(v) }
+        if s.includes == "" { return out }
+        ro base = host_types_at(sets, hs_includes_target(s.includes), depth - 1)
+        for r in base.records {
+            mut shadowed = false
+            for own in out.records { if own.name == r.name { shadowed = true } }
+            for own in out.variants { if own.name == r.name { shadowed = true } }
+            if !shadowed { out.records.push(r) }
+        }
+        for v in base.variants {
+            mut shadowed = false
+            for own in out.records { if own.name == v.name { shadowed = true } }
+            for own in out.variants { if own.name == v.name { shadowed = true } }
+            if !shadowed { out.variants.push(v) }
+        }
+        return out
     }
-    TypeDefs { records: []RecordDef.new(), variants: []VariantDef.new() }
+    out
 }
 
 /// The registry of a host: the registry of the language and the tools of the data, and the table of the journal: the codes of the language and the codes of the host. A tool
@@ -416,4 +530,425 @@ export fn host_registry(data HostRegistryData, journal []JournalCode) -> Result[
 export fn load_host(registry_text str, journal_text str) -> Result[Registry, []str] {
     ro data = parse_registry_table(registry_text)?
     host_registry(data, parse_journal(journal_text))
+}
+
+/// Explicit import of the former structured tables; never selected by sniffing.
+export fn load_host_legacy_v1(registry_text str, journal_text str) -> Result[Registry, []str] {
+    ro data = parse_registry_table_legacy_v1(registry_text)?
+    host_registry(data, parse_journal(journal_text))
+}
+
+fn hs_source_quote(value str) -> str {
+    mut escaped = ""
+    for c in value.chars() {
+        ro part = if c == '"' { "\\\"" } else if c == '\\' { "\\\\" }
+            else if c == '$' { "\\$" } else if c == '\n' { "\\n" }
+            else if c == '\r' { "\\r" } else if c == '\t' { "\\t" }
+            else if (c as int) == 0 { "\\0" } else { "${c}" }
+        escaped = "${escaped}${part}"
+    }
+    "\"${escaped}\""
+}
+fn hs_source_spec(spec TypeSpec) -> str {
+    match spec {
+        TextSet(values) => {
+            mut quoted = []str.new()
+            for value in values { quoted.push(hs_source_quote(value)) }
+            quoted.join(" | ")
+        }
+        OptionalType(inner) => "?${hs_source_under(inner)}"
+        ListType(inner) => "[]${hs_source_under(inner)}"
+        DictType { key, value } => "map[${hs_source_spec(key)}, ${hs_source_spec(value)}]"
+        FullDictType { key, value } => "full_map[${hs_source_spec(key)}, ${hs_source_spec(value)}]"
+        TupleType(items) => {
+            mut words = []str.new()
+            for item in items { words.push(hs_source_spec(item)) }
+            "(${words.join(", ")})"
+        }
+        DecodeOutcomeType(inner) => "DecodeOutcome(${hs_source_under(inner)})"
+        _ => spec_text(spec)
+    }
+}
+fn hs_source_under(spec TypeSpec) -> str {
+    match spec { TextSet(_) => "(${hs_source_spec(spec)})", _ => hs_source_spec(spec) }
+}
+fn hs_encode_fields(fields []FieldDef) -> str {
+    mut out = []str.new()
+    for f in fields { out.push("${f.name} ${hs_source_spec(f.spec)}") }
+    out.join(", ")
+}
+fn hs_metadata_list(items []str) -> str => if items.len() == 0 { "—" } else { items.join("; ").replace("|", "\\|") }
+
+/// Canonical native encoder, shared by migration and equality tests.
+export fn encode_registry_v2(data HostRegistryData) -> str {
+    mut out = "# Host registry\n\nregistry_version: 2\nalula_version: 0.33\nlanguage: en\n"
+    for set in data.type_sets {
+        ro suffix = if set.name == "" { "" } else { ": ${set.name}" }
+        ro includes = if set.includes == "" { "" } else { "\nincludes: ${set.includes}\n" }
+        out = "${out}\n## Types${suffix}\n${includes}\n```alula\n"
+        for r in set.defs.records { out = "${out}type ${r.name} { ${hs_encode_fields(r.fields)} }\n" }
+        for v in set.defs.variants {
+            out = "${out}type ${v.name} enum\n"
+            for c in v.cases {
+                mut form = "${c.name}"
+                if c.fields.len() > 0 { form = "${form} { ${hs_encode_fields(c.fields)} }" }
+                for value in v.values { if value.name == c.name { form = "${form} = ${hs_source_quote(value.value)}" } }
+                out = "${out}    | ${form}\n"
+            }
+        }
+        out = "${out}```\n"
+    }
+    out = "${out}\n## Tools\n\n```alula\n"
+    for tool in data.tools {
+        mut params = []str.new()
+        for p in tool.params {
+            params.push(if p.tail { "...${p.name}: ${hs_source_spec(p.spec)}" } else { "${p.name} ${hs_source_spec(p.spec)}" })
+        }
+        ro class = if tool.class == Pure { "" } else { " ${class_word(tool.class)}" }
+        out = "${out}${tool.name}(${params.join(", ")})${class} -> ${hs_source_spec(tool.result)}\n"
+    }
+    out = "${out}```\n\n## Tool metadata\n\n| name | reads | writes |\n|---|---|---|\n"
+    for tool in data.tools { out = "${out}| ${tool.name} | ${hs_metadata_list(tool.reads)} | ${hs_metadata_list(tool.writes)} |\n" }
+    if data.service_rows.len() > 0 {
+        out = "${out}\n## Services\n\n| id | input | result |\n|---|---|---|\n"
+        for s in data.service_rows { out = "${out}| ${s.id} | ${s.input} | ${s.result} |\n" }
+    }
+    out
+}
+
+export fn migrate_registry_v1(text str) -> Result[str, []str] {
+    // Import is explicit and fail-closed: never silently drop an unknown table.
+    mut in_table = false
+    mut in_fence = false
+    mut no = 0
+    for raw in text.split("\n") {
+        no += 1
+        ro line = raw.trim_ascii()
+        if line.starts_with("```") { in_fence = !in_fence; in_table = false; continue }
+        if in_fence { continue }
+        if !line.starts_with("|") { in_table = false; continue }
+        ro cells = hs_cells(line)
+        if hs_is_separator(cells) { continue }
+        if !in_table {
+            if cells.len() == 0 { return Err([hs_err(no, "empty v1 table header")]) }
+            ro kind = hs_table_kind(cells[0])
+            // The known Reasons table is explanatory prose, not registry contract metadata.
+            ro reasons = cells == ["tool", "reason"]
+            if kind != 1 && kind != 3 && kind != 4 && !reasons { return Err([hs_err(no, "unsupported v1 table; refusing to truncate it")]) }
+            in_table = true
+        }
+    }
+    ro data = parse_registry_table_legacy_v1(text)?
+    ro encoded = encode_registry_v2(data)
+    ro checked = parse_registry_table(encoded)?
+    if checked.tools != data.tools || checked.type_sets != data.type_sets { return Err(["v1 migration failed exact tool/type equality; no output emitted"]) }
+    Ok(encoded)
+}
+
+type HostSourceBlock { set str, tools bool, text str, line int }
+type HostSourceDecl { set str, decl SyntaxDeclaration }
+
+// The place of the declaration of the type `name` in the set `set`, as `registry.md:<line>:<col>`.
+fn hs_decl_place(declarations []HostSourceDecl, set str, name str) -> str {
+    for d in declarations {
+        if d.set == set && d.decl.name.text == name { return "registry.md:${d.decl.name.line}:${d.decl.name.col}" }
+    }
+    "registry.md"
+}
+
+fn hs_source_fields(fields []SyntaxField, known TypeDefs) -> Result[[]FieldDef, str] {
+    mut out = []FieldDef.new()
+    mut names = []str.new()
+    for f in fields {
+        if names.contains(f.name.text) { return Err("duplicate field ${f.name.text}") }
+        names.push(f.name.text)
+        out.push(FieldDef { name: f.name.text, spec: resolve_type_ast(f.spec, known)? })
+    }
+    Ok(out)
+}
+
+fn hs_service_source_type(text str, defs TypeDefs, language str) -> Result[TypeSpec, str] {
+    mut reader = match source_reader(text, standard_source_words(language)) { Ok(r) => r, Err(e) => return Err(e.message) }
+    ro ast = match parse_source_type(reader) { Ok(a) => a, Err(e) => return Err(e.message) }
+    if reader.at != reader.tokens.len() { return Err("trailing tokens in service type") }
+    resolve_type_ast(ast, defs)
+}
+
+/// Registry v2 uses precisely the source declaration/signature parser and full lexer.
+export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
+    if text.trim_ascii() == "" { return Ok(host_registry_empty()) }
+    mut headers = []str.new()
+    mut language = ""
+    mut blocks = []HostSourceBlock.new()
+    mut metadata = []HostPrimRow.new()
+    mut services = []HostServiceRow.new()
+    mut inc_sets = []str.new()
+    mut inc_words = []str.new()
+    mut section = ""
+    mut set = ""
+    mut fenced = false
+    mut code = ""
+    mut start = 0
+    mut line_no = 0
+    mut table_header = false
+    for raw in text.split("\n") {
+        line_no += 1
+        ro line = raw.trim_ascii()
+        if fenced {
+            if line == "```" {
+                blocks.push(HostSourceBlock { set, tools: section == "Tools", text: code, line: start })
+                fenced = false
+            } else { code = "${code}${raw}\n" }
+            continue
+        }
+        if line.starts_with("```") {
+            if line != "```alula" || (section != "Types" && section != "Tools") { return Err([hs_err(line_no, "only fenced alula declarations under Types or Tools are allowed")]) }
+            fenced = true; code = ""; start = line_no + 1
+            continue
+        }
+        if line.starts_with("## ") {
+            ro heading = line[3..].trim_ascii()
+            ro named_set = hs_set_name(line)
+            match named_set {
+                Some(name) => {
+                    if name == "standard" { return Err([hs_err(line_no, "the name standard names the main set of the registry (`## Types`); a named set may not take it")]) }
+                    section = "Types"; set = name
+                }
+                None => {
+                    section = if heading == "Инструменты" { "Tools" } else if heading == "Метаданные инструментов" { "Tool metadata" } else if heading == "Сервисы" { "Services" } else { heading }
+                    set = ""
+                }
+            }
+            if section != "Types" && section != "Tools" && section != "Tool metadata" && section != "Services" { return Err([hs_err(line_no, "unknown registry section ${section}")]) }
+            table_header = false
+            continue
+        }
+        if line.starts_with("|") {
+            ro cells = hs_cells(line)
+            if hs_is_separator(cells) { continue }
+            if section != "Tool metadata" && section != "Services" { return Err([hs_err(line_no, "v2 declarations are fenced alula, not structured tables")]) }
+            if !table_header {
+                ro expected = if section == "Services" { ["id", "input", "result"] } else { ["name", "reads", "writes"] }
+                ro russian = if section == "Services" { ["ид", "вход", "результат"] } else { ["имя", "читает", "пишет"] }
+                if cells != expected && !(language == "ru" && cells == russian) { return Err([hs_err(line_no, "unknown or duplicate metadata columns")]) }
+                table_header = true
+                continue
+            }
+            if cells.len() != 3 { return Err([hs_err(line_no, "metadata has exactly three cells")]) }
+            if section == "Services" { services.push(HostServiceRow { cells, line: line_no }) }
+            else { metadata.push(HostPrimRow { cells, line: line_no }) }
+            continue
+        }
+        if line.starts_with("# ") { continue }
+        mut header = "${line}"
+        if header.starts_with("- ") { header = header[2..] }
+        ro colon = header.find(":") ?? -1
+        if colon >= 0 && section != "" {
+            ro key = header[..colon].trim_ascii()
+            if key == "registry_version" || key == "alula_version" || key == "language" { return Err([hs_err(line_no, "header repeated after registry sections")]) }
+            // the derivedness of a named set is data (`includes: <set>` / «включает: <набор>» under its heading), never the order of the tables
+            if (key == "includes" || key == "включает") && section == "Types" {
+                if set == "" { return Err([hs_err(line_no, "only a named set declares what it includes: the word `includes` stands under `## Types: <name>`")]) }
+                ro word = header[colon + 1..].trim_ascii()
+                if word == "" { return Err([hs_err(line_no, "the includes of the set ${set} names a set: `includes: standard` or `includes: <name>`")]) }
+                if inc_sets.contains(set) { return Err([hs_err(line_no, "the set ${set} declares its includes twice")]) }
+                inc_sets.push(set); inc_words.push(word)
+                continue
+            }
+        }
+        if line != "" && (section == "Types" || section == "Tools") && !line.starts_with(">") && !line.starts_with("<!--") { return Err([hs_err(line_no, "declarations must be inside an alula fence")]) }
+        if colon >= 0 && section == "" {
+            ro key = header[..colon].trim_ascii()
+            ro value = header[colon + 1..].trim_ascii()
+            if headers.contains(key) { return Err([hs_err(line_no, "duplicate header ${key}")]) }
+            if key != "registry_version" && key != "alula_version" && key != "language" { return Err([hs_err(line_no, "unknown header ${key}")]) }
+            headers.push(key)
+            if key == "registry_version" && value != "2" { return Err([hs_err(line_no, "registry_version must be 2; use explicit legacy v1 import")]) }
+            if key == "alula_version" && value != "0.33" { return Err([hs_err(line_no, "alula_version must be 0.33")]) }
+            if key == "language" {
+                if value != "en" && value != "ru" { return Err([hs_err(line_no, "language must be en or ru")]) }
+                language = value
+            }
+        }
+    }
+    if fenced { return Err([hs_err(start, "unclosed alula fence")]) }
+    if headers.len() != 3 || language == "" { return Err([hs_err(1, "required headers: registry_version: 2, alula_version: 0.33, language: en or ru")]) }
+    mut declarations = []HostSourceDecl.new()
+    mut signatures = []SyntaxSignature.new()
+    mut known = empty_type_defs()
+    mut type_names = []str.new()
+    mut tool_names = []str.new()
+    mut conflicts = []str.new()
+    for block in blocks {
+        mut reader = match source_reader(block.text, standard_source_words(language)) {
+            Ok(r) => r
+            Err(e) => return Err([hs_err(block.line, e.message)])
+        }
+        mut token_at = 0
+        while token_at < reader.tokens.len() {
+            reader.tokens[token_at].line += block.line - 1
+            token_at += 1
+        }
+        while reader.at < reader.tokens.len() {
+            if block.tools {
+                ro sig = match parse_source_signature(reader) {
+                    Ok(s) => s
+                    Err(e) => return Err([hs_err(block.line, e.message)])
+                }
+                if tool_names.contains(sig.name.text) { return Err([hs_err(block.line, "duplicate tool ${sig.name.text}")]) }
+                tool_names.push(sig.name.text); signatures.push(sig)
+            } else {
+                ro decl = match parse_source_declaration(reader) {
+                    Ok(d) => d
+                    Err(e) => return Err([hs_err(block.line, e.message)])
+                }
+                ro qualified = "${block.set}\t${decl.name.text}"
+                if type_names.contains(qualified) {
+                    // a repeat of a name inside one set is always a refusal, with both places; the conflicts are collected as a list
+                    ro set_word = if block.set == "" { "main" } else { block.set }
+                    mut prior = "registry.md"
+                    for d in declarations {
+                        if d.set == block.set && d.decl.name.text == decl.name.text { prior = "registry.md:${d.decl.name.line}:${d.decl.name.col}" }
+                    }
+                    conflicts.push("registry.md:${decl.name.line}:${decl.name.col}: the type ${decl.name.text} is declared twice in the set ${set_word}: ${prior} versus registry.md:${decl.name.line}:${decl.name.col}")
+                    continue
+                }
+                type_names.push(qualified)
+                if decl.record { known.records.push(RecordDef { name: decl.name.text, fields: []FieldDef.new() }) }
+                else { known.variants.push(VariantDef { name: decl.name.text, cases: []CaseDef.new(), values: []EnumValue.new() }) }
+                declarations.push(HostSourceDecl { set: block.set, decl })
+            }
+        }
+    }
+    if conflicts.len() > 0 { return Err(conflicts) }
+    mut data = host_registry_empty()
+    mut set_names = []str.new()
+    for d in declarations { if !set_names.contains(d.set) { set_names.push(d.set) } }
+    for name in set_names {
+        mut defs = empty_type_defs()
+        for d in declarations {
+            if d.set != name { continue }
+            if d.decl.record {
+                ro fields = match hs_source_fields(d.decl.fields, known) { Ok(f) => f, Err(e) => return Err([hs_err(d.decl.name.line, e)]) }
+                defs.records.push(RecordDef { name: d.decl.name.text, fields })
+            } else {
+                mut cases = []CaseDef.new()
+                mut values = []EnumValue.new()
+                mut names = []str.new()
+                for c in d.decl.cases {
+                    if names.contains(c.name.text) { return Err(["duplicate enum case ${c.name.text}"]) }
+                    names.push(c.name.text)
+                    ro fields = match hs_source_fields(c.fields, known) { Ok(f) => f, Err(e) => return Err([hs_err(c.name.line, e)]) }
+                    cases.push(CaseDef { name: c.name.text, fields })
+                    match c.value { Some(v) => values.push(EnumValue { name: c.name.text, value: v.text }), None => () }
+                }
+                defs.variants.push(VariantDef { name: d.decl.name.text, cases, values })
+            }
+        }
+        mut includes = ""
+        mut at = 0
+        for s in inc_sets {
+            if s == name { includes = inc_words[at] }
+            at += 1
+        }
+        data.type_sets.push(HostTypeSet { name, defs, includes })
+    }
+    // The declared includes are checked before anything resolves by them: the target is a set of the registry (the word `standard` is the main set), not the set itself, no cycle.
+    for s in data.type_sets {
+        if s.includes == "" { continue }
+        ro target = hs_includes_target(s.includes)
+        if target == s.name { return Err([hs_err(1, "the set ${s.name} includes itself")]) }
+        mut found = false
+        for other in data.type_sets { if other.name == target { found = true } }
+        if !found { return Err([hs_err(1, "the set ${s.name} includes ${s.includes}, which is not a set of the registry")]) }
+        mut cur = target
+        mut steps = 0
+        while steps <= data.type_sets.len() {
+            ro word = hs_includes_of(data.type_sets, cur)
+            if word == "" { break }
+            cur = hs_includes_target(word)
+            if cur == s.name { return Err([hs_err(1, "the includes of the set ${s.name} go in a circle")]) }
+            steps += 1
+        }
+    }
+    // The named sets are separate namespaces: a same-named type of a derived set REPLACES the included one unconditionally (the verdict of 2026-11-23), so there is no
+    // structural compatibility check across the sets. A replacement that shares no field with the replaced type is a warning — the typical sign of a typo in the name;
+    // the message names both sets and both places.
+    for s in data.type_sets {
+        if s.includes == "" { continue }
+        ro base = host_types_at(data.type_sets, hs_includes_target(s.includes), data.type_sets.len() + 1)
+        for r in s.defs.records {
+            mut replaced = false
+            mut shared = false
+            for b in base.records {
+                if b.name != r.name { continue }
+                replaced = true
+                for f in r.fields { for bf in b.fields { if bf.name == f.name { shared = true } } }
+            }
+            for b in base.variants { if b.name == r.name { replaced = true } }
+            if replaced && !shared {
+                data.warnings.push("${hs_decl_place(declarations, s.name, r.name)}: the type ${r.name} of the set ${s.name} replaces the type of the set ${hs_set_display(hs_includes_target(s.includes))} (${hs_decl_place(declarations, hs_includes_target(s.includes), r.name)}) and shares no field with it — check the name for a typo")
+            }
+        }
+        for v in s.defs.variants {
+            mut replaced = false
+            mut shared = false
+            for b in base.variants {
+                if b.name != v.name { continue }
+                replaced = true
+                for c in v.cases { for bc in b.cases { if bc.name == c.name { shared = true } } }
+            }
+            for b in base.records { if b.name == v.name { replaced = true } }
+            if replaced && !shared {
+                data.warnings.push("${hs_decl_place(declarations, s.name, v.name)}: the type ${v.name} of the set ${s.name} replaces the type of the set ${hs_set_display(hs_includes_target(s.includes))} (${hs_decl_place(declarations, hs_includes_target(s.includes), v.name)}) and shares no case with it — check the name for a typo")
+            }
+        }
+    }
+    mut meta_names = []str.new()
+    for row in metadata {
+        if row.cells[1] == "" || row.cells[1] == "-" || row.cells[2] == "" || row.cells[2] == "-" { return Err([hs_err(row.line, "empty reads/writes must be the explicit em dash —")]) }
+        ro name = row.cells[0]
+        if !tool_names.contains(name) { return Err([hs_err(row.line, "metadata references unknown tool ${name}")]) }
+        if meta_names.contains(name) { return Err([hs_err(row.line, "duplicate metadata ${name}")]) }
+        meta_names.push(name)
+    }
+    for sig in signatures {
+        mut reads = []str.new(); mut writes = []str.new()
+        if !meta_names.contains(sig.name.text) { return Err([hs_err(sig.name.line, "missing metadata ${sig.name.text}")]) }
+        for row in metadata { if row.cells[0] == sig.name.text { reads = hs_list(row.cells[1]); writes = hs_list(row.cells[2]) } }
+        ro class = hs_class(sig.class) ?? Pure
+        if class == Pure && (reads.len() > 0 || writes.len() > 0) { return Err(["pure tool ${sig.name.text} reads arguments only"]) }
+        mut params = []ParamSpec.new()
+        mut names = []str.new()
+        for p in sig.params {
+            if names.contains(p.name.text) { return Err(["duplicate parameter ${p.name.text}"]) }
+            names.push(p.name.text)
+            ro spec = match resolve_type_ast(p.spec, known) { Ok(s) => s, Err(e) => return Err([hs_err(p.name.line, e)]) }
+            params.push(ParamSpec { name: p.name.text, spec, tail: p.tail })
+        }
+        ro result = match resolve_type_ast(sig.result, known) { Ok(s) => s, Err(e) => return Err([hs_err(sig.name.line, e)]) }
+        data.tools.push(Tool { name: sig.name.text, params, result, class, reads, writes })
+    }
+    ro all = hs_all_defs(data.type_sets) ?? known
+    // The places of the frozen contract name the WINNING declaration of every type of the union and its set: the nominal identity of a type includes its set.
+    mut places = []ServiceTypePlace.new()
+    for w in hs_union_winners(data.type_sets) {
+        for d in declarations {
+            if d.set == w.set && d.decl.name.text == w.name {
+                places.push(ServiceTypePlace { name: w.name, set: w.set, line: d.decl.name.line, col: d.decl.name.col })
+            }
+        }
+    }
+    mut ids = []str.new()
+    for row in services {
+        ro c = row.cells
+        if c[0] == "" || ids.contains(c[0]) { return Err([hs_err(row.line, "empty or duplicate service id")]) }
+        ids.push(c[0])
+        ro input = match hs_service_source_type(c[1], all, language) { Ok(s) => s, Err(e) => return Err([hs_err(row.line, e)]) }
+        match input { RecordType(_) => (), _ => return Err([hs_err(row.line, "service input must be a declared record")]) }
+        ro result = match hs_service_source_type(c[2], all, language) { Ok(s) => s, Err(e) => return Err([hs_err(row.line, e)]) }
+        data.services.push(ServiceEntry { id: c[0], input, result, types: all, places })
+        data.service_rows.push(HostService { id: c[0], input: c[1], result: c[2], line: row.line })
+    }
+    Ok(data)
 }

@@ -1,0 +1,127 @@
+module alula.machine_text
+
+import std.text
+import alula.syntax
+
+fn tx_source_reader(p TxP, w TxWords, modern bool) -> SourceReader {
+    mut tokens = []SyntaxToken.new()
+    for t in p.toks {
+        tokens.push(SyntaxToken { kind: t.kind, text: t.text, line: t.line, col: t.col, width: t.raw.chars().count() })
+    }
+    mut words = []SyntaxWord.new()
+    for key in ["int", "str", "f64", "bool", "id", "State", "Signal", "JournalEvent", "map", "full_map", "DecodeOutcome"] {
+        words.push(SyntaxWord { key, spelling: kw(w, "type", key) })
+    }
+    ro fm = kw(w, "type", "full_map")
+    if !modern { words.push(SyntaxWord { key: "full_map", spelling: fm.replace("_", " ") }) }
+    for key in ["type", "enum"] { words.push(SyntaxWord { key, spelling: kw(w, "decl", key) }) }
+    for key in ["volatile", "acting"] { words.push(SyntaxWord { key, spelling: kw(w, "enum_value", key) }) }
+    SourceReader { tokens, at: p.pos, words }
+}
+
+fn tx_source_error(p TxP, cx TxCx, issue SyntaxError) -> TranslateError {
+    mut i = if issue.offset > p.pos { issue.offset - 1 } else { p.pos }
+    while i < p.toks.len() && i <= issue.offset && issue.message != "enum fields require the multiline form" && issue.message != "enum values require the multiline form" {
+        ro token = p.toks[i]
+        if token.kind == TK_NAME {
+            match former_find(cx.words.lang, "type", token.text) {
+                Some(f) => return tx_err(token.line, token.col, "type", former_message(f))
+                None => ()
+            }
+            if token.text == "HashMap" {
+                return tx_err(token.line, token.col, "type", "тип `HashMap[K, V]` не принимается: словарь пишется `${kw(cx.words, "type", "map")}[K, V]`, у типов нет синонимов (Я-43)")
+            }
+        }
+        i += 1
+    }
+    ro t = if issue.offset < p.toks.len() { p.toks[issue.offset] } else { tk(TK_EOF, "", p.end_line, p.end_col) }
+    ro message = if issue.message == "an integer is expected after >=" { "после `>=` ожидается целое число" }
+        else if issue.message == "the named tail stands last" { "именованный хвост `...имя: Тип` — последний параметр (AL-129)" }
+        else if issue.message == "a set of literals has two values or more" { "набор литералов — два значения и больше" }
+        else if issue.message == "a field type follows its name without ':'" { "после имени поля тип пишется без двоеточия (формат 2.3)" }
+        else if issue.message == "enum values and variant fields cannot be mixed" { "значения и поля вперемешку (AL-99)" }
+        else if issue.message == "an enumeration has at least one case" { "ожидаются элементы перечисления" }
+        else if issue.message == "variant fields use braces" { tx_braces_after_form(p, issue.offset) }
+        else if issue.message == "'}' is expected" { "ожидается `}`" }
+        else if issue.message == "a set of literals under ? or [] is written in parentheses" { "набор литералов под ? или [] пишется в скобках" }
+        else if issue.message == "enum fields require the multiline form" || issue.message == "enum values require the multiline form" { "форма с полями или значение в записи на одной строке не бывает (AL-99)" }
+        else if issue.message == "a tuple type has two fields or more" { "кортеж — от двух полей; скобки JSON-имени после имени поля убраны из языка (AL-60)" }
+        else { issue.message }
+    tx_err(t.line, t.col, "syntax", message)
+}
+
+fn tx_source_token(t SyntaxToken) -> TxTok => tk(t.kind, t.text, t.line, t.col)
+
+// The refusal of `Форма (json) { … }` names the form and the bracket (AL-60, the label of AL-110): the canonical wording of the
+// former parser, kept when the declaration moved to the shared syntax reader (the issue carries only the offset of the `(`).
+fn tx_braces_after_form(p TxP, offset int) -> str {
+    ro form = if offset > 0 && offset - 1 < p.toks.len() && p.toks[offset - 1].kind == TK_NAME { p.toks[offset - 1].text } else { "" }
+    ro inner = if offset + 1 < p.toks.len() && p.toks[offset + 1].kind == TK_NAME { p.toks[offset + 1].text } else { "" }
+    if form == "" || inner == "" { return "скобки после элемента убраны из языка (AL-60); поля формы пишутся в фигурных скобках (AL-82)" }
+    "скобки `(${inner})` после имени формы `${form}` убраны из языка (AL-60): JSON-имя задаёт строка раздела `## Имена`; поля формы пишутся в фигурных скобках (AL-82)"
+}
+
+fn tx_syntax_token(t TxTok) -> SyntaxToken => { kind: t.kind, text: t.text, line: t.line, col: t.col, width: t.raw.chars().count() }
+
+fn tx_source_fields(fields []SyntaxField, p TxP, mut cx TxCx) -> Result[[]TxJ, TranslateError] {
+    mut out = []TxJ.new()
+    mut semantic = p_copy(p)
+    for f in fields {
+        ro n = tx_source_token(f.name)
+        ro en = decl_exported(semantic, cx, n, "поля", "поля:${cx.env.opath.join(".")}", path_under(cx, n.text))?
+        if is_macro_word(cx.words, n.text) {
+            cx.warnings.push(tx_err(n.line, n.col, "warning", "поле `${n.text}` названо как функция списка каталога (AL-78, AL-106): `x.${n.text}` — поле, `x.${n.text}(…)` — вызов функции списка, их отличают скобки"))
+        }
+        if cx.env.opath.len() != 1 && n.text == ev_stamp_word(cx) {
+            cx_error(cx, n, "check", "имя поля `${n.text}` занято читаемым именем `${kw(cx.words, "readable", "event.at")}` (AL-134): штамп события; поле сигнала, части ответа или формы так не называется")
+        }
+        declare_field(cx, n, en)
+        out.push(jobj([kv("name", js(en)), kv("type", js(tx_type_ast(f.spec, p, cx)))]))
+    }
+    Ok(out)
+}
+
+fn tx_type_ast(ast SyntaxType, p TxP, mut cx TxCx) -> str {
+    match ast {
+        SynName { name, offset } => {
+            ro token = if offset < p.toks.len() { p.toks[offset] } else { tk(TK_NAME, name, p.end_line, p.end_col) }
+            // Canonical built-in names were resolved by the language word data.
+            if name == "State" || name == "Signal" || name == "JournalEvent" { return name }
+            match former_find(cx.words.lang, "type", name) {
+                Some(f) => cx_error(cx, token, "type", former_message(f))
+                None => ()
+            }
+            tr_type_name(cx, token)
+        }
+        SynInt => "int"
+        SynIntMin(n) => "int>=${n}"
+        SynFloat => if cx.v226 { "f64" } else { "float" }
+        SynBool => "bool"
+        SynNothing => "nothing"
+        SynText => if cx.v226 { "str" } else { "text" }
+        SynId => "id"
+        SynSet(values) => {
+            mut quoted = []str.new()
+            for value in values { quoted.push(tx_quote(value)) }
+            quoted.join(" | ")
+        }
+        SynOptional(inner) => "?${tx_type_under(inner, p, cx)}"
+        SynList(inner) => "[]${tx_type_under(inner, p, cx)}"
+        SynMap { key, value } => "{${tx_type_ast(key, p, cx)}: ${tx_type_ast(value, p, cx)}}"
+        SynFullMap { key, value } => "full {${tx_type_ast(key, p, cx)}: ${tx_type_ast(value, p, cx)}}"
+        SynTuple(items) => {
+            mut fields = []str.new()
+            for item in items { fields.push(tx_type_ast(item, p, cx)) }
+            "(${fields.join(", ")})"
+        }
+        SynDecode(inner) => "DecodeOutcome(${tx_type_under(inner, p, cx)})"
+    }
+}
+
+fn tx_type_under(ast SyntaxType, p TxP, mut cx TxCx) -> str {
+    ro text = tx_type_ast(ast, p, cx)
+    match ast {
+        SynSet(values) => "(${text})"
+        _ => text
+    }
+}

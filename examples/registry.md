@@ -1,11 +1,17 @@
-# Реестр примеров: примитивы пробных машин
+# Host registry
 
-Данные хозяина «примеры»: примитивы пробных машин этой папки. Хозяин «примеры» не продукт и не методика: имя `close_agent_turn` взято у пилота «шаг агента», чтобы пример `actions` показывал действия класса `acting`. Примитив `new_id` — язык (раздел 7а); время — штамп события `событие.момент`.
+registry_version: 2
+alula_version: 0.33
+language: en
 
-Форма — раздел 7 спецификации Алулы: имена — JSON-имена реестра хозяина; типы — как пишет дерево `machine/2` (`int>=0`, `?text`, `[]Finding`, `"a" \| "b"`); `\|` внутри ячейки — знак `|`; списки «читает» и «пишет» разделены `;`; `—` — пусто. Файл читает `parse_registry_table` пакета `alula` (`alula.machine_table`), программа `alula` берёт его рядом с машинами (`registry.md`) или флагом `--registry`.
+## Tools
 
-## Primitives
+```alula
+close_agent_turn() acting -> nothing
+```
 
-| name | parameters | result | class | reads | writes |
-|---|---|---|---|---|---|
-| close_agent_turn | — | — | acting | — | — |
+## Tool metadata
+
+| name | reads | writes |
+|---|---|---|
+| close_agent_turn | — | — |

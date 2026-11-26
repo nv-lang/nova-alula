@@ -1,0 +1,247 @@
+module alula.syntax
+
+import std.text
+
+// Tokens are supplied by the full lexer. Text literals are already unescaped;
+// their kind, not their spelling, separates data from language words.
+export type SyntaxToken { kind int, text str, line int, col int, width int }
+export type SyntaxWord { key str, spelling str }
+export type SourceReader { tokens []SyntaxToken, at int, words []SyntaxWord }
+export type SyntaxField { name SyntaxToken, spec SyntaxType, tail bool }
+export type SyntaxCase { name SyntaxToken, fields []SyntaxField, value Option[SyntaxToken], has_fields bool }
+export type SyntaxDeclaration { name SyntaxToken, fields []SyntaxField, cases []SyntaxCase, record bool }
+export type SyntaxSignature { name SyntaxToken, params []SyntaxField, result SyntaxType, class str, has_result bool }
+
+fn src_token(r SourceReader) -> SyntaxToken {
+    if r.at < r.tokens.len() { return r.tokens[r.at] }
+    SyntaxToken { kind: 6, text: "", line: 0, col: 0, width: 0 }
+}
+
+fn src_error(r SourceReader, message str) -> SyntaxError => { offset: r.at, message }
+
+fn src_is(r SourceReader, spelling str) -> bool => src_token(r).kind == 5 && src_token(r).text == spelling
+
+fn src_eat(mut r SourceReader, spelling str) -> bool {
+    if !src_is(r, spelling) { return false }
+    r.at += 1
+    true
+}
+
+fn src_expect(mut r SourceReader, spelling str) -> Result[(), SyntaxError] {
+    if src_eat(r, spelling) { return Ok(()) }
+    Err(src_error(r, "'${spelling}' is expected"))
+}
+
+fn src_key(r SourceReader) -> str {
+    ro t = src_token(r)
+    if t.kind != 1 { return "" }
+    for w in r.words {
+        mut matched = true
+        mut i = r.at
+        for part in w.spelling.split(" ") {
+            if i >= r.tokens.len() || r.tokens[i].kind != 1 || r.tokens[i].text != part { matched = false; break }
+            i += 1
+        }
+        if matched { return w.key }
+    }
+    ""
+}
+
+fn src_word_width(r SourceReader, key str) -> int {
+    for w in r.words {
+        if w.key == key && (w.spelling.split(" ").next() ?? "") == src_token(r).text { return w.spelling.split(" ").count() }
+    }
+    1
+}
+
+fn src_name(mut r SourceReader) -> Result[SyntaxToken, SyntaxError] {
+    ro t = src_token(r)
+    if t.kind != 1 { return Err(src_error(r, "a name is expected")) }
+    r.at += 1
+    Ok(t)
+}
+
+fn src_under(mut r SourceReader) -> Result[SyntaxType, SyntaxError] {
+    if src_token(r).kind == 4 { return Err(src_error(r, "a set of literals under ? or [] is written in parentheses")) }
+    parse_source_type(r)
+}
+
+export fn parse_source_type(mut r SourceReader) -> Result[SyntaxType, SyntaxError] {
+    ro t = src_token(r)
+    if t.kind == 4 {
+        mut values = []str.new()
+        while true {
+            if src_token(r).kind != 4 { return Err(src_error(r, "a quoted literal is expected")) }
+            values.push(src_token(r).text)
+            r.at += 1
+            if src_eat(r, "|") { continue }
+            break
+        }
+        if values.len() < 2 { return Err(src_error(r, "a set of literals has two values or more")) }
+        return Ok(SynSet(values))
+    }
+    if src_eat(r, "?") { return Ok(SynOptional(src_under(r)?)) }
+    if src_eat(r, "[") {
+        src_expect(r, "]")?
+        return Ok(SynList(src_under(r)?))
+    }
+    if src_eat(r, "(") {
+        mut items = []SyntaxType.new()
+        while true {
+            items.push(parse_source_type(r)?)
+            if src_eat(r, ",") { continue }
+            break
+        }
+        src_expect(r, ")")?
+        if items.len() == 1 {
+            match items[0] {
+                SynSet(values) => return Ok(items[0])
+                _ => ()
+            }
+        }
+        if items.len() < 2 { return Err(src_error(r, "a tuple type has two fields or more")) }
+        return Ok(SynTuple(items))
+    }
+    ro offset = r.at
+    ro key = src_key(r)
+    ro width = if key == "" { 1 } else { src_word_width(r, key) }
+    ro named = src_name(r)?
+    r.at += width - 1
+    if key == "int" {
+        if src_eat(r, ">=") {
+            ro negative = src_eat(r, "-")
+            ro n = src_token(r)
+            if n.kind != 2 { return Err(src_error(r, "an integer is expected after >=")) }
+            r.at += 1
+            ro text = if negative { "-${n.text}" } else { n.text }
+            match parse_tree_type("int>=${text}", "0.33") {
+                Ok(ast) => return Ok(ast)
+                Err(issue) => return Err(SyntaxError { offset: r.at - 1, message: issue.message })
+            }
+        }
+        return Ok(SynInt)
+    }
+    if key == "str" { return Ok(SynText) }
+    if key == "f64" { return Ok(SynFloat) }
+    if key == "bool" { return Ok(SynBool) }
+    if key == "id" { return Ok(SynId) }
+    if key == "nothing" { return Ok(SynNothing) }
+    if key == "map" || key == "full_map" {
+        src_expect(r, "[")?
+        ro map_key = parse_source_type(r)?
+        src_expect(r, ",")?
+        ro value = parse_source_type(r)?
+        src_expect(r, "]")?
+        return Ok(if key == "full_map" { SynFullMap { key: map_key, value } } else { SynMap { key: map_key, value } })
+    }
+    if key == "DecodeOutcome" {
+        src_expect(r, "(")?
+        ro inner = src_under(r)?
+        src_expect(r, ")")?
+        return Ok(SynDecode(inner))
+    }
+    // Built-in nominal names use the supplied language table too.
+    if key == "State" || key == "Signal" || key == "JournalEvent" { return Ok(SynName { name: key, offset }) }
+    Ok(SynName { name: named.text, offset })
+}
+
+fn src_fields(mut r SourceReader, close str, params bool) -> Result[[]SyntaxField, SyntaxError] {
+    mut fields = []SyntaxField.new()
+    mut saw_tail = false
+    while !src_is(r, close) {
+        if saw_tail { return Err(src_error(r, "the named tail stands last")) }
+        ro tail = params && src_eat(r, "...")
+        ro name = src_name(r)?
+        if tail { src_expect(r, ":")? }
+        else if src_is(r, ":") { return Err(src_error(r, "a field type follows its name without ':'")) }
+        ro spec = parse_source_type(r)?
+        fields.push(SyntaxField { name, spec, tail })
+        saw_tail = tail
+        if src_eat(r, ",") { continue }
+        break
+    }
+    Ok(fields)
+}
+
+export fn parse_source_record(mut r SourceReader, name SyntaxToken) -> Result[SyntaxDeclaration, SyntaxError] {
+    src_expect(r, "{")?
+    ro fields = src_fields(r, "}", false)?
+    src_expect(r, "}")?
+    Ok(SyntaxDeclaration { name, fields, cases: []SyntaxCase.new(), record: true })
+}
+
+export fn parse_source_enum(mut r SourceReader, name SyntaxToken, header_line int) -> Result[SyntaxDeclaration, SyntaxError] {
+    ro one_line = src_token(r).line == header_line
+    if one_line && src_is(r, "|") { return Err(src_error(r, "a one-line enumeration has no initial '|'")) }
+    mut cases = []SyntaxCase.new()
+    mut with_values = false
+    mut with_fields = false
+    while true {
+        if !one_line {
+            if !src_eat(r, "|") { break }
+        }
+        ro case_name = src_name(r)?
+        if one_line && case_name.line != header_line { return Err(src_error(r, "a one-line enumeration cannot wrap")) }
+        mut fields = []SyntaxField.new()
+        mut value Option[SyntaxToken] = None
+        mut has_fields = false
+        if src_eat(r, "=") {
+            if one_line { return Err(src_error(r, "enum values require the multiline form")) }
+            ro literal = src_token(r)
+            if literal.kind != 4 { return Err(src_error(r, "a quoted enum value is expected")) }
+            r.at += 1
+            value = Some(literal)
+            with_values = true
+        } else if src_eat(r, "{") {
+            if one_line { return Err(src_error(r, "enum fields require the multiline form")) }
+            fields = src_fields(r, "}", false)?
+            src_expect(r, "}")?
+            has_fields = true
+            with_fields = true
+        } else if src_is(r, "(") {
+            return Err(src_error(r, "variant fields use braces"))
+        }
+        cases.push(SyntaxCase { name: case_name, fields, value, has_fields })
+        if one_line {
+            if src_eat(r, "|") { continue }
+            break
+        }
+        if src_is(r, "|") && src_token(r).line == case_name.line { return Err(src_error(r, "each enum form stands on its own line")) }
+    }
+    if cases.len() == 0 { return Err(src_error(r, "an enumeration has at least one case")) }
+    if with_values && with_fields { return Err(src_error(r, "enum values and variant fields cannot be mixed")) }
+    if one_line {
+        ro last = r.tokens[r.at - 1]
+        if last.col + last.width - 1 > 100 { return Err(src_error(r, "a one-line enumeration exceeds 100 characters")) }
+    }
+    Ok(SyntaxDeclaration { name, fields: []SyntaxField.new(), cases, record: false })
+}
+
+export fn parse_source_declaration(mut r SourceReader) -> Result[SyntaxDeclaration, SyntaxError] {
+    if src_key(r) != "type" { return Err(src_error(r, "a type declaration is expected")) }
+    r.at += 1
+    ro name = src_name(r)?
+    if src_is(r, "{") { return parse_source_record(r, name) }
+    if src_key(r) != "enum" { return Err(src_error(r, "'{' or the enum word is expected")) }
+    ro header = src_token(r).line
+    r.at += 1
+    parse_source_enum(r, name, header)
+}
+
+export fn parse_source_signature(mut r SourceReader) -> Result[SyntaxSignature, SyntaxError] {
+    ro name = src_name(r)?
+    src_expect(r, "(")?
+    ro params = src_fields(r, ")", true)?
+    ro close_line = src_token(r).line
+    src_expect(r, ")")?
+    mut class = "pure"
+    if src_token(r).line == close_line && (src_key(r) == "volatile" || src_key(r) == "acting") {
+        class = src_key(r)
+        r.at += 1
+    }
+    if src_token(r).line == close_line && (src_key(r) == "volatile" || src_key(r) == "acting") { return Err(src_error(r, "a signature has at most one class")) }
+    mut result = SynNothing
+    ro has_result = src_eat(r, "->")
+    if has_result { result = parse_source_type(r)? }
+    Ok(SyntaxSignature { name, params, result, class, has_result })
+}
