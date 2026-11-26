@@ -968,6 +968,38 @@ fn result_of(ctx Ctx, current AlulaState) -> Transition[AlulaState] {
     Go(AlulaState { name: ctx.name, started: ctx.started, input: ctx.input, data: ctx.data, taken: ctx.taken })
 }
 
+/// Trusted service continuation route; no callback target-state strings.
+export fn AlulaMachine @awaits_original_service(current AlulaState, request_id str) -> bool {
+    if !current.started { return false }
+    ro event = Incoming.incoming(EventKind.Input, "", Some(request_id), "")
+    ro ctx = new_ctx(@, current, event)
+    ro si = find_state(@def, current.name)
+    ro pi = owner_party(@def, request_id)
+    si >= 0 && pi >= 0 && @def.parties[pi].kind == ServiceParty && state_is_appeal(@def.states[si].kind) && state_awaits(ctx, request_id)
+}
+
+/// A new attempt of the SAME appeal, not replay of the uncertain CallKey.
+/// Engine validates authority/CAS/open generation and closes the old request.
+export fn AlulaMachine @retry_original_service(current AlulaState, event Incoming, mut environment Environment) -> Result[Transition[AlulaState], str] {
+    ro request = request_text_of(event.request)
+    if !@awaits_original_service(current, request) { return Err("not_suspended_original_appeal") }
+    mut ctx = new_ctx(@, current, event)
+    ro st = @def.states[find_state(@def, current.name)]
+    ro party = @def.parties[owner_party(@def, request)]
+    mut replies = []ScriptedReply.new()
+    for reply in @replies { replies.push(reply) }
+    mut host = ScriptedHost { at: event.at, replies, ids: 0 }
+    open_remove(ctx, request)
+    ro idle = match silence_of(ctx, st, host) { Ok(n) => n, Err(f) => return Err("invalid_service_deadline") }
+    match send_one(ctx, st, party, party_of_request_id(request), idle, host) {
+        Err(f) => return Err("service_retry_input_failed")
+        Ok(u) => ()
+    }
+    ctx.fired = true
+    flush(ctx, environment)
+    Ok(result_of(ctx, current))
+}
+
 /// One step of a machine that is data (see the top of this file). Reads only its arguments; gives its orders to the environment; the
 /// tools of the machine go to the host.
 export fn alula_step(machine AlulaMachine, current AlulaState, event Incoming, mut environment Environment, mut host ToolHost) -> Transition[AlulaState] {

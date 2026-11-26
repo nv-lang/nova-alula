@@ -3,11 +3,11 @@
 // the form returns, the signals and the profile override are refused; the types of the record come into the tree of the machine.
 module alula.machine_run
 
-import alula.machine.{load_host, Registry, NamedText, spec_text, Text}
+import alula.machine.{load_host_legacy_v1, Registry, NamedText, spec_text, Text}
 import alula.engine.{Incoming, EventKind, Go, Stay}
 import alula.machine_text.{translate_checked_with, TranslateReport}
 import alula.machine_table.{load_machine, MachineDef, ServiceParty}
-import alula.machine_manifest.{manifest_of, validate_manifest}
+import alula.machine_manifest.{manifest_of, validate_manifest, contract_id}
 
 fn svc_registry_text() -> str => `# Реестр хозяина
 
@@ -20,9 +20,9 @@ fn svc_registry_text() -> str => `# Реестр хозяина
 
 ## Services
 
-| service | input | result | endpoint | method | headers | idempotency |
-|---|---|---|---|---|---|---|
-| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+| id | input | result |
+|---|---|---|
+| address | Address | Answer |
 
 ## Tools
 
@@ -42,9 +42,9 @@ fn svc_registry_text_text_result() -> str => `# Реестр хозяина
 
 ## Services
 
-| service | input | result | endpoint | method | headers | idempotency |
-|---|---|---|---|---|---|---|
-| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+| id | input | result |
+|---|---|---|
+| address | Address | Answer |
 
 ## Tools
 
@@ -70,7 +70,7 @@ fn svc_registry_text_without_service() -> str => `# Реестр хозяина
 `
 
 fn svc_registry_of(text str) -> Registry {
-    match load_host(text, "") {
+    match load_host_legacy_v1(text, "") {
         Ok(r) => r
         Err(errors) => panic("the registry of the test: ${errors.join(" | ")}")
     }
@@ -89,9 +89,9 @@ fn svc_registry_text_parse() -> str => `# Реестр хозяина
 
 ## Services
 
-| service | input | result | endpoint | method | headers | idempotency |
-|---|---|---|---|---|---|---|
-| address | Address | Answer | http://127.0.0.1:8080/lookup | POST | — | request_id |
+| id | input | result |
+|---|---|---|
+| address | Address | Answer |
 
 ## Tools
 
@@ -272,6 +272,33 @@ test "svc a service party translates and loads with the contract of the registry
     assert(names.contains("Answer"))
 }
 
+test "svc frozen contract rejects changed input result and transitive named structure" {
+    ro registry = svc_registry()
+    ro report = svc_report(svc_machine(), registry)
+    assert(first(report) == "ok")
+    assert(report.json.contains("\"input_type\":\"Address\""))
+    assert(report.json.contains("\"result\":\"Answer\""))
+    assert(load_machine(report.json, registry).is_ok())
+    assert(load_machine(report.json.replace("\"input_type\":\"Address\"", "\"input_type\":\"Answer\""), registry).is_err())
+    assert(load_machine(report.json.replace("\"result\":\"Answer\"", "\"result\":\"str\""), registry).is_err())
+    assert(load_machine(report.json.replace("\"input_type\":\"Address\",", ""), registry).is_err())
+    ro changed_input = svc_registry_of(svc_registry_text().replace("prompt: str", "prompt: int"))
+    assert(load_machine(report.json, changed_input).is_err())
+    ro changed_bound = svc_registry_of(svc_registry_text().replace("length: int>=0", "length: int>=1"))
+    assert(load_machine(report.json, changed_bound).is_err())
+    ro changed_order = svc_registry_of(svc_registry_text().replace("text: str; length: int>=0", "length: int>=0; text: str"))
+    assert(load_machine(report.json, changed_order).is_err())
+}
+
+test "svc compile merges equal named types and rejects a different own declaration" {
+    ro fence = "\u{60}\u{60}\u{60}"
+    ro same = svc_machine().replace("## Данные", "## Типы\n\n${fence}\nтип Answer { text строка, length число>=0 }\n${fence}\n\n## Данные")
+    assert(first(svc_report(same, svc_registry())) == "ok")
+    ro different = same.replace("length число>=0", "length число>=1")
+    assert(different != same)
+    assert(first(svc_report(different, svc_registry())) != "ok")
+}
+
 test "svc the tree of a service party carries the types of the record" {
     ro r = svc_report(svc_machine(), svc_registry())
     assert(first(r) == "ok")
@@ -289,6 +316,21 @@ test "svc the manifest of a service party" {
             Ok(_) => ()
         }
     }
+}
+
+test "svc a replacement of a contract type in a derived set changes the contract_id" {
+    // the named set `session` includes the main set of the v1 registry and replaces its `Answer`; the union of the registry
+    // resolves the name to the replacement, so the frozen tree — and the contract_id — are those of the replacing set
+    ro replaced_text = svc_registry_text().replace("## Tools", "## Types: session\n\n| type | kind | members |\n|---|---|---|\n| Answer | record | text: str; length: int>=0; verdict: bool |\n\n## Tools")
+    ro cid_base = match manifest_of(svc_def(svc_machine(), svc_registry())) {
+        Ok(m) => contract_id(m).unwrap()
+        Err(e) => panic("manifest: ${e}")
+    }
+    ro cid_replaced = match manifest_of(svc_def(svc_machine(), svc_registry_of(replaced_text))) {
+        Ok(m) => contract_id(m).unwrap()
+        Err(e) => panic("manifest: ${e}")
+    }
+    assert(cid_base != cid_replaced)
 }
 
 test "svc a service with a parse: the text of the function is read by the codec" {
