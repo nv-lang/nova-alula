@@ -1,0 +1,86 @@
+module alula.service_calls
+import std.os.{Proc}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import std.runtime.string_builder.{StringBuilder}
+import alula.engine.{Store, Journal, Snapshot, JournalEntry, journal_line, parse_journal_line, ServiceInbox, ServiceDelivery}
+
+fn hex_nibble(b u8) -> Result[int, str] {
+    if b >= 48 && b <= 57 { return Ok((b as int) - 48) }
+    if b >= 97 && b <= 102 { return Ok((b as int) - 87) }
+    Err("wire_hex")
+}
+export fn protected_hex_bytes(text str) -> Result[[]u8, str] {
+    ro bytes = text.bytes()
+    if bytes.len() > 1048576 || bytes.len() % 2 != 0 { return Err("wire_hex") }
+    mut out = []u8.new()
+    mut i = 0
+    while i < bytes.len() {
+        ro hi = hex_nibble(bytes[i])?; ro lo = hex_nibble(bytes[i + 1])?
+        out.push((hi * 16 + lo) as u8); i += 2
+    }
+    Ok(out)
+}
+fn private_text(v JsonValue) -> Result[str, str] {
+    ro hex = match v.str() { Some(s) => s, None => return Err("wire_schema") }
+    ro bytes = protected_hex_bytes(hex)?
+    consume text = StringBuilder.new(bytes.len())
+    text.append(bytes)
+    match text.into_str_checked() { Ok(t) => Ok(t), Err(e) => Err("protected_utf8") }
+}
+// Engine effects deliberately stop on persistence failure. No ack can run after
+// a failed Store.save; the journal remains protected as well as the snapshot.
+export fn process_engine_store(mut p StoreProcess, cap str) -> Effect[Store] {
+    effect Store {
+        save(id, snapshot) -> () {
+            mut s = JsonObject.new(); s.insert("step", JsonValue.int(snapshot.step)); arg_text(s, "data", snapshot.data)
+            mut a = JsonObject.new(); arg_text(a, "instance", id)
+            arg_text(a, "snapshot", protected_bytes_hex(JsonValue.object(s).to_str().bytes()))
+            match p.request("save_engine", JsonValue.object(a), cap) { Ok(v) => (), Err(e) => panic("protected engine save failed") }
+        }
+        load(id) -> Option[Snapshot] {
+            mut a = JsonObject.new(); arg_text(a, "instance", id)
+            ro v = match p.request("load_engine", JsonValue.object(a), cap) { Ok(v) => v, Err(e) => panic("protected engine load failed") }
+            if v == JsonValue.null() { return None }
+            ro text = match private_text(v) { Ok(t) => t, Err(e) => panic("protected snapshot invalid") }
+            ro sv = match Json.parse(text) { Ok(v) => v, Err(e) => panic("protected snapshot invalid") }
+            ro s = match sv.object() { Some(o) => o, None => panic("protected snapshot invalid") }
+            ro step = match required_int(s, "step") { Ok(n) => n, Err(e) => panic("protected snapshot invalid") }
+            ro data = match required_text(s, "data") { Ok(t) => t, Err(e) => panic("protected snapshot invalid") }
+            Some(Snapshot { step, data })
+        }
+    }
+}
+export fn process_engine_journal(mut p StoreProcess, instance str, cap str) -> Effect[Journal] {
+    effect Journal {
+        write(entry) -> () {
+            mut a = JsonObject.new(); arg_text(a, "instance", instance)
+            arg_text(a, "entry", protected_bytes_hex(journal_line(entry).bytes()))
+            match p.request("write_engine_journal", JsonValue.object(a), cap) { Ok(v) => (), Err(e) => panic("protected journal write failed") }
+        }
+        read_all() -> []JournalEntry {
+            mut a = JsonObject.new(); arg_text(a, "instance", instance)
+            ro v = match p.request("read_engine_journal", JsonValue.object(a), cap) { Ok(v) => v, Err(e) => panic("protected journal load failed") }
+            ro values = match v.array() { Some(v) => v, None => panic("protected journal invalid") }
+            mut out = []JournalEntry.new()
+            for value in values {
+                ro text = match private_text(value) { Ok(t) => t, Err(e) => panic("protected journal invalid") }
+                match parse_journal_line(text) { Some(entry) => out.push(entry), None => panic("protected journal invalid") }
+            }
+            out
+        }
+    }
+}
+export fn process_service_inbox(mut p StoreProcess, cap str) -> Effect[ServiceInbox] {
+    effect ServiceInbox {
+        receive(instance_id) -> Option[ServiceDelivery] {
+            mut a = JsonObject.new(); arg_text(a, "instance", instance_id)
+            ro v = match p.request("receive", JsonValue.object(a), cap) { Ok(v) => v, Err(e) => panic("service inbox failed") }
+            match delivery_of(v) { Ok(d) => d, Err(e) => panic("service delivery route required") }
+        }
+        ack(acceptance) -> () {
+            with ServiceCalls = process_service_calls(p, cap) {
+                match ServiceCalls.ack(acceptance) { Ok(r) => (), Err(e) => panic("service ack failed") }
+            }
+        }
+    }
+}

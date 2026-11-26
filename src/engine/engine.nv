@@ -184,6 +184,7 @@ export type AdmitEvent { what str, fingerprint str }
 /// event. The admitted key is written into the engine state (it travels with the snapshot), so the
 /// same probes hold after a restore.
 export fn Engine[M Machine[S], S] mut @submit_event(raw Incoming, producer str, event_id str, fingerprint str) Journal Store Time -> AdmitEvent {
+    if @engine_state.suspended { return AdmitEvent { what: "suspended", fingerprint } }
     for seen in @engine_state.seen_events {
         if seen.producer == producer && seen.event_id == event_id {
             if seen.fingerprint == fingerprint {
@@ -408,6 +409,8 @@ fn Engine[M Machine[S], S] mut @apply(order Order, step int, cause str, now int,
 /// Accept one event on its arrival: stamp it, check it, run the step, apply the orders, commit (journal lines, then the snapshot).
 /// Sends nothing: the orders wait for `dispatch`.
 export fn Engine[M Machine[S], S] mut @on_arrival(raw Incoming) Journal Store Time -> () {
+    // Legacy events cannot resolve uncertainty or run any machine/tool effect.
+    if @engine_state.suspended { panic("service uncertainty: instance suspended") }
     ro now = now_ms()
     @engine_state.event_counter += 1
     ro step = @engine_state.step + 1
@@ -483,6 +486,9 @@ export fn Engine[M Machine[S], S] mut @dispatch() Journal Link Time -> () {
     ro acks = @to_ack
     @to_ack = []str.new()
     for key in acks { Link.ack(key) }
+    // Suspension is instance-wide and durable. Keep pending orders; don't
+    // silently discard them or let restart dispatch them as fresh effects.
+    if @engine_state.suspended { return }
     ro requests = @to_send
     @to_send = []PartyRequest[str].new()
     ro repeats = @to_repeat
@@ -504,6 +510,7 @@ export fn Engine[M Machine[S], S] mut @dispatch() Journal Link Time -> () {
 /// and the nested machine answers with the answer it has or goes on. The repeat is not a new attempt (the counter of the party stays); `dispatch` sends it and leaves the mark
 /// `request_repeated`. Returns the number of the requests that will be repeated: an id that is not open, or whose request waits for its send, is left out.
 export fn Engine[M Machine[S], S] mut @repeat_open(ids []str) -> int {
+    if @engine_state.suspended { return 0 }
     mut n = 0
     for r in @engine_state.open_requests {
         if !ids.contains(r.id) { continue }
@@ -568,6 +575,7 @@ const PUMP_EVENT_BUDGET = 16
 /// arrival (each is acknowledged to the handler after its step is committed), then make an `Expired` event for every open request whose idle term passed.
 /// Returns the number of steps made.
 export fn Engine[M Machine[S], S] mut @pump() Journal Store Link Time -> int {
+    if @engine_state.suspended { return 0 }
     mut made = 0
     @dispatch()
     while made < PUMP_EVENT_BUDGET {
@@ -593,6 +601,189 @@ export fn Engine[M Machine[S], S] mut @pump() Journal Store Link Time -> int {
     }
     made
 }
+
+/// Accept the closed, safe service protocol BEFORE the ordinary machine step.
+/// The host has already authorized resolution and committed its CAS. Open
+/// continuations require the bound interpreter route and protected typed payload;
+/// until that route is supplied they fail closed WITHOUT ack, never human_continue.
+export fn Engine[M Machine[S], S] mut @accept_service(delivery ServiceDelivery) Journal Store Time -> Result[ServiceAcceptance, str] {
+    mut key = CallKey { instance_id: "", request_id: "" }
+    mut fingerprint = ""
+    mut kind = ""
+    mut generation = 0
+    match delivery {
+        UnknownDelivery(u) => { key = u.call_key; fingerprint = u.fingerprint; kind = "effect_unknown"; generation = u.generation }
+        ResolvedDelivery(r) => { key = r.call_key; fingerprint = r.fingerprint; kind = "effect_resolved"; generation = r.generation }
+        ClosedDelivery(c) => { key = c.call_key; fingerprint = c.fingerprint; kind = "expectation_closed"; generation = c.generation }
+    }
+    if key.instance_id != @id || key.request_id == "" || fingerprint == "" || generation < 0 { return Err("invalid_service_delivery") }
+    ro acceptance = ServiceAcceptance { delivery_id: DeliveryID { call_key: key, event_kind: kind, generation }, fingerprint }
+    mut terminal = false
+    for a in @engine_state.service_acceptances {
+        ro d = a.delivery_id
+        if d.call_key.instance_id == key.instance_id && d.call_key.request_id == key.request_id {
+            if a.fingerprint != fingerprint { return Err("fingerprint_conflict") }
+            if d.event_kind == "effect_resolved" || d.event_kind == "expectation_closed" { terminal = true }
+        }
+        if d.call_key.instance_id == key.instance_id && d.call_key.request_id == key.request_id && d.event_kind == kind && d.generation == generation {
+            if a.fingerprint != fingerprint { return Err("fingerprint_conflict") }
+            return Ok(a)
+        }
+    }
+    mut found = false
+    mut previous_generation = -1
+    mut previous_open = true
+    for u in @engine_state.unresolved {
+        if u.call_key.request_id == key.request_id {
+            if u.fingerprint != fingerprint { return Err("fingerprint_conflict") }
+            found = true; previous_generation = u.generation; previous_open = u.expectation_open
+        }
+    }
+    if generation < previous_generation { return Err("stale_generation") }
+    match delivery {
+        UnknownDelivery(u) => {
+            if terminal { return Err("invalid_state") }
+            if !found && @engine_state.open_of(key.request_id).is_none() && !@engine_state.closed.contains(key.request_id) { return Err("unknown_request") }
+            if !previous_open && u.expectation_open { return Err("expectation_reopened") }
+            mut keep = []EffectUnknown.new()
+            for old in @engine_state.unresolved {
+                if old.call_key.request_id != key.request_id { keep.push(old) }
+            }
+            keep.push(u); @engine_state.unresolved = keep
+            if !u.expectation_open { @engine_state.close_request(key.request_id); @engine_state.uncertainty_closed = true }
+            @engine_state.suspended = true
+        }
+        ResolvedDelivery(r) => {
+            if !found { return Err("not_suspended_original") }
+            if r.generation != previous_generation || r.expectation_open != previous_open { return Err("stale_generation") }
+            if r.resolution_id == "" || r.evidence_ref == "" { return Err("missing_resolution_evidence") }
+            match r.continuation {
+                ResolveClosedEffectOnly => {
+                    if r.expectation_open { return Err("invalid_continuation") }
+                }
+                _ => return Err("bound_service_continuation_required")
+            }
+            mut keep = []EffectUnknown.new()
+            for old in @engine_state.unresolved {
+                if old.call_key.request_id != key.request_id { keep.push(old) }
+            }
+            @engine_state.unresolved = keep
+            @engine_state.close_request(key.request_id)
+            // Closed uncertainty remains an instance stop even after ledger resolution.
+            @engine_state.uncertainty_closed = true
+            @engine_state.suspended = true
+        }
+        ClosedDelivery(c) => {
+            if c.receipt != "cancelled_known_outcome" && c.receipt != "deadline_known_outcome" && c.receipt != "cancelled_before_send" && c.receipt != "cancelled_resolved_effect" && c.receipt != "deadline_resolved_effect" { return Err("invalid_closure_receipt") }
+            if @engine_state.open_of(key.request_id).is_none() && !@engine_state.closed.contains(key.request_id) { return Err("unknown_request") }
+            @engine_state.close_request(key.request_id)
+            if found {
+                mut keep = []EffectUnknown.new()
+                for old in @engine_state.unresolved {
+                    if old.call_key.request_id != key.request_id { keep.push(old) }
+                }
+                @engine_state.unresolved = keep
+            }
+        }
+    }
+    @engine_state.service_acceptances.push(acceptance)
+    ro step = @engine_state.step + 1
+    mut entries = []JournalEntry.new()
+    entries.push(entry_of(@engine_state.trace, step, kind, key.request_id, now_ms(), journal_event(kind, [param("instance_id", key.instance_id), param("fingerprint", fingerprint), param("generation", "${generation}")])))
+    @commit(step, entries)
+    Ok(acceptance)
+}
+
+/// Durable engine-save -> ack ordering. The snapshot acceptance ledger repairs
+/// the crash window independently for UNKNOWN and RESOLVED delivery IDs.
+export fn Engine[M Machine[S], S] mut @pump_services() Journal Store ServiceInbox Time -> Result[int, str] {
+    for a in @engine_state.service_acceptances { ServiceInbox.ack(a) }
+    mut made = 0
+    while made < PUMP_EVENT_BUDGET {
+        match ServiceInbox.receive(@id) {
+            None => return Ok(made)
+            Some(delivery) => match @accept_service(delivery) {
+                Err(reason) => return Err(reason)
+                Ok(a) => { ServiceInbox.ack(a); made += 1 }
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// Explicit bound continuation of an OPEN suspended original. Payload is a
+/// protected typed outcome channel, not an open journal field. The service host
+/// has already authorized and committed the resolution CAS.
+export fn continue_service[S, M Machine[S], R ServiceRoute[S]](mut e Engine[M, S], route R, r EffectResolved, protected_result str) Journal Store Time -> Result[ServiceAcceptance, str] {
+    ro acceptance = ServiceAcceptance { delivery_id: DeliveryID { call_key: r.call_key, event_kind: "effect_resolved", generation: r.generation }, fingerprint: r.fingerprint }
+    if r.call_key.instance_id != e.id { return Err("foreign_instance") }
+    for a in e.engine_state.service_acceptances {
+        if a.delivery_id.call_key.request_id == r.call_key.request_id && a.delivery_id.event_kind == "effect_resolved" && a.delivery_id.generation == r.generation {
+            if a.fingerprint != r.fingerprint { return Err("fingerprint_conflict") }
+            return Ok(a)
+        }
+    }
+    if !e.engine_state.suspended || !r.expectation_open { return Err("not_open_suspended_original") }
+    if e.engine_state.uncertainty_closed { return Err("closed_uncertainty_stop") }
+    mut original Option[EffectUnknown] = None
+    for unresolved in e.engine_state.unresolved {
+        if unresolved.call_key.request_id == r.call_key.request_id { original = Some(unresolved) }
+    }
+    ro u = match original { Some(u) => u, None => return Err("not_suspended_original") }
+    if u.call_key.request_id != r.call_key.request_id || u.fingerprint != r.fingerprint { return Err("fingerprint_conflict") }
+    if u.generation != r.generation || !u.expectation_open { return Err("stale_generation") }
+    if r.resolution_id == "" || r.evidence_ref == "" { return Err("missing_resolution_evidence") }
+    if e.engine_state.open_of(r.call_key.request_id).is_none() || !route.awaits_original_service(e.engine_state.state, r.call_key.request_id) { return Err("not_suspended_original_appeal") }
+    ro step = e.engine_state.step + 1
+    ro now = now_ms()
+    ro event = Incoming { id: r.resolution_id, trace: e.engine_state.trace, step,
+        kind: Answered, name: "service_resolved", request: Some(r.call_key.request_id), input: protected_result, at: now }
+    mut environment = StepEnvironment.carrying([]SignalOrder.new())
+    mut transition Transition[S] = Stay
+    match r.continuation {
+        ApplyOriginalOutcome => {
+            if r.disposition != ConfirmedResult { return Err("invalid_continuation") }
+            transition = e.machine.step(e.engine_state.state, event, environment)
+        }
+        RetryOriginalAppeal => {
+            if r.disposition == ConfirmedResult { return Err("invalid_continuation") }
+            match route.retry_original_service(e.engine_state.state, event, environment) {
+                Err(reason) => return Err(reason)
+                Ok(t) => { transition = t }
+            }
+            mut sends = 0
+            for order in environment.orders {
+                match order { Send(s) => { sends += 1 }, _ => () }
+            }
+            if sends != 1 { return Err("invalid_retry_route") }
+        }
+        ResolveClosedEffectOnly => return Err("invalid_continuation")
+    }
+    e.engine_state.close_request(r.call_key.request_id)
+    mut pending = []PartyRequest[str].new()
+    for request in e.to_send {
+        if request.id != r.call_key.request_id { pending.push(request) }
+    }
+    e.to_send = pending
+    mut remaining = []EffectUnknown.new()
+    for other in e.engine_state.unresolved {
+        if other.call_key.request_id != r.call_key.request_id { remaining.push(other) }
+    }
+    e.engine_state.unresolved = remaining
+    // Partial set outcomes may progress the pure state, but all external orders
+    // remain staged while any independent effect is unresolved.
+    e.engine_state.suspended = remaining.len() > 0 || e.engine_state.uncertainty_closed
+    e.engine_state.service_acceptances.push(acceptance)
+    match transition { Go(next) => { e.engine_state.state = next }, Stay => () }
+    mut entries = []JournalEntry.new()
+    entries.push(entry_of(e.engine_state.trace, step, r.resolution_id, r.call_key.request_id, now, journal_event("effect_resolved", [param("fingerprint", r.fingerprint), param("resolution_id", r.resolution_id), param("evidence_ref", r.evidence_ref), param("generation", "${r.generation}")])))
+    for order in environment.orders { e.apply(order, step, r.resolution_id, now, entries) }
+    for signal in environment.signals { e.to_signal.push(signal) }
+    e.commit(step, entries)
+    Ok(acceptance)
+}
+
+export fn Engine[M Machine[S], S] @is_suspended() -> bool => @engine_state.suspended
 
 /// The number of the last committed step.
 export fn Engine[M Machine[S], S] @step_number() -> int => @engine_state.step

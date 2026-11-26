@@ -1,0 +1,124 @@
+// service-call/2 host adapter boundary. No machine/interpreter imports.
+// Host operations below MUST use durable CAS + protected storage; the portable
+// owner/journal backend is tools/service_call_store.py. No memory production handler.
+module alula.service_calls
+
+import std.crypto.sha256.{Sha256}
+import alula.engine.{CallKey, DeliveryID, ServiceDelivery, ServiceAcceptance, EffectResolved}
+
+export type CallPhase enum
+    | Queued
+    | Dispatching
+    | AwaitingResponse
+    | OutcomeReady
+    | EffectUnknownPhase
+    | Resolved
+    | Acked
+    | CancelledBeforeSend
+export type CallReceipt {
+    call_key CallKey, fingerprint str, phase CallPhase,
+    generation int, expectation_open bool, receipt str
+}
+// The binding agent supplies typed_bytes from alula.machine_typed, not display
+// JSON. Secret values and raw responses never occur in an admission receipt.
+export type ServiceAdmission {
+    call_key CallKey, fingerprint str, typed_input []u8, binding_identity str,
+    admitted_at_utc_ms int, expires_at_utc_ms int, authority_handle str
+}
+export type ServiceCAS { call_key CallKey, fingerprint str, generation int }
+export type ResolutionCommand {
+    expected ServiceCAS, decision EffectResolved,
+    principal_handle str, authority_handle str, decision_ref str,
+    protected_typed_outcome []u8
+}
+export type BindingAdapterIdentity {
+    service_id str, binding_identity str, request_mapping_id str,
+    response_mapping_id str, implementation_digest str, schema_digest str
+}
+
+// Concrete non-generic effects: compiled by Oracle, not hypothetical generic Link.
+// Implementations fail explicitly (Result), never return receipt before commit.
+export type ServiceCalls effect {
+    fn admit(admission ServiceAdmission) -> Result[CallReceipt, str]
+    fn claim(expected ServiceCAS, now_utc_ms int) -> Result[CallReceipt, str]
+    fn sent(expected ServiceCAS) -> Result[CallReceipt, str]
+    fn completed(expected ServiceCAS, raw []u8, typed []u8) -> Result[CallReceipt, str]
+    fn failed(expected ServiceCAS, typed_failure []u8) -> Result[CallReceipt, str]
+    fn evidence(expected ServiceCAS, raw []u8, typed []u8) -> Result[CallReceipt, str]
+    fn cancel(expected ServiceCAS, deadline bool) -> Result[CallReceipt, str]
+    fn resolve(command ResolutionCommand) -> Result[CallReceipt, str]
+    fn receive(instance_id str) -> Result[Option[ServiceDelivery], str]
+    fn ack(acceptance ServiceAcceptance) -> Result[CallReceipt, str]
+    fn archive(instance_id str, authority_handle str) -> Result[(), str]
+}
+
+const CALL_BYTE_CAP = 16777216
+fn append_length(mut out []u8, n int) -> () {
+    mut shift = 56
+    while shift >= 0 {
+        out.push(((n >> shift) & 255) as u8)
+        shift -= 8
+    }
+}
+fn append_domain(mut out []u8, name str, payload []u8) -> () {
+    append_length(out, name.byte_len())
+    for b in name.bytes() { out.push(b) }
+    append_length(out, payload.len())
+    for b in payload { out.push(b) }
+}
+fn hex_digit(n int) -> str {
+    if n < 10 { return "${n}" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    "f"
+}
+fn hash_text(bytes []u8) -> str {
+    ro digest = Sha256.hash(bytes)
+    mut text = "sha256:"
+    mut i = 0
+    while i < 32 {
+        ro b = digest[i] as int
+        text = "${text}${hex_digit(b >> 4)}${hex_digit(b & 15)}"
+        i += 1
+    }
+    text
+}
+export fn service_fingerprint(key CallKey, typed_input []u8, binding_identity str) -> Result[str, str] {
+    if key.instance_id == "" || key.request_id == "" { return Err("call_identity") }
+    if binding_identity.byte_len() != 71 || !binding_identity.starts_with("sha256:") { return Err("binding_identity") }
+    for b in binding_identity[7..].bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return Err("binding_identity") }
+    }
+    // Check each length before sum, preventing arithmetic/allocation overflow.
+    if typed_input.len() > CALL_BYTE_CAP || key.instance_id.byte_len() > CALL_BYTE_CAP || key.request_id.byte_len() > CALL_BYTE_CAP { return Err("byte_cap") }
+    if typed_input.len() + key.instance_id.byte_len() + key.request_id.byte_len() + binding_identity.byte_len() + 128 > CALL_BYTE_CAP { return Err("byte_cap") }
+    mut out = []u8.new()
+    for b in "alula-service-call".bytes() { out.push(b) }
+    out.push(0); out.push(0); out.push(0); out.push(0); out.push(2)
+    append_domain(out, "instance_id", key.instance_id.bytes())
+    append_domain(out, "request_id", key.request_id.bytes())
+    append_domain(out, "input", typed_input)
+    append_domain(out, "binding", binding_identity.bytes())
+    Ok(hash_text(out))
+}
+export fn service_remote_key(key CallKey) -> Result[str, str] {
+    if key.instance_id == "" || key.request_id == "" { return Err("call_identity") }
+    if key.instance_id.byte_len() > CALL_BYTE_CAP || key.request_id.byte_len() > CALL_BYTE_CAP { return Err("byte_cap") }
+    if key.instance_id.byte_len() + key.request_id.byte_len() + 128 > CALL_BYTE_CAP { return Err("byte_cap") }
+    mut out = []u8.new()
+    for b in "alula-remote-call".bytes() { out.push(b) }
+    out.push(0); out.push(0); out.push(0); out.push(0); out.push(2)
+    append_domain(out, "instance_id", key.instance_id.bytes())
+    append_domain(out, "request_id", key.request_id.bytes())
+    ro hash = hash_text(out)
+    Ok("alula-call/2:${hash[7..]}")
+}
+export fn service_admission(key CallKey, input []u8, binding str, now int, total_ms int, authority_handle str) -> Result[ServiceAdmission, str] {
+    if now < 0 || total_ms < 1 || total_ms > 2147483647 || now > 9223372036854775807 - total_ms { return Err("deadline_bounds") }
+    ro fingerprint = service_fingerprint(key, input, binding)?
+    Ok(ServiceAdmission { call_key: key, fingerprint, typed_input: input, binding_identity: binding,
+        admitted_at_utc_ms: now, expires_at_utc_ms: now + total_ms, authority_handle })
+}

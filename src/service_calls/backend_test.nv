@@ -1,0 +1,185 @@
+module alula.service_calls
+import std.os.{env, pid, Os}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import alula.engine.{CallKey, ServiceAcceptance, DeliveryID, UnknownDelivery, EffectResolved, ConfirmedResult, ResolveClosedEffectOnly, Store, Journal, ServiceInbox, Engine, Incoming, Environment, Transition, SendOrder, Go, Stay, start_engine, resume_engine}
+
+// A real engine and real protected Store/Journal; only machine semantics are
+// minimal. Persistence and ServiceInbox never use MemoryWorld handlers.
+type BridgeMachine { unused int }
+fn BridgeMachine @name() -> str => "bridge"
+fn BridgeMachine @initial() -> str => "idle"
+fn BridgeMachine @state_name(s str) -> str => s
+fn BridgeMachine @encode_state(s str) -> str => s
+fn BridgeMachine @decode_state(s str) -> Option[str] => Some(s)
+fn BridgeMachine @step(s str, event Incoming, mut environment Environment) -> Transition[str] {
+    if s == "idle" {
+        environment.order_send(SendOrder { party: "callee", input: "private-input", idle_term: 0 })
+        return Go("waiting")
+    }
+    Stay
+}
+
+fn live_config(path str) Os -> StoreProcessConfig {
+    ro python = match env("ALULA_STORE_TEST_PYTHON") { Some(p) => p, None => panic("explicit test Python executable required") }
+    ro backend = match env("ALULA_STORE_TEST_BACKEND") { Some(p) => p, None => panic("explicit test backend path required") }
+    ro binding = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    mut grant = JsonObject.new(); arg_text(grant, "principal", "test-host"); arg_text(grant, "instance", "A")
+    grant.insert("request", JsonValue.null()); arg_text(grant, "binding", binding)
+    mut ops = []JsonValue.new()
+    for op in ["admit", "transport", "cancel", "receive", "ack", "resolve", "save_engine", "read_private", "resume", "archive"] { ops.push(JsonValue.str(op)) }
+    grant.insert("operations", JsonValue.array(ops))
+    mut grants = []JsonValue.new(); grants.push(JsonValue.object(grant))
+    mut init = JsonObject.new(); init.insert("version", JsonValue.int(2)); arg_text(init, "op", "open"); arg_text(init, "path", path)
+    init.insert("now", JsonValue.int(1000)); init.insert("queue_cap", JsonValue.int(8)); init.insert("replay_ms", JsonValue.int(10)); init.insert("retention_ms", JsonValue.int(100))
+    init.insert("grants", JsonValue.array(grants))
+    StoreProcessConfig { executable: python, backend_path: backend, initialization: JsonValue.object(init) }
+}
+fn live_process(path str) Os -> StoreProcess {
+    match open_store_process(live_config(path)) { Ok(consume p) => p, Err(e) => panic("live backend open: ${e}") }
+}
+fn register_live(mut p StoreProcess, cap str) -> () {
+    mut args = JsonObject.new(); arg_text(args, "instance", "A")
+    arg_text(args, "binding", "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+    assert(p.request("register", JsonValue.object(args), cap).is_ok())
+}
+fn live_admission(cap str, request str) -> ServiceAdmission {
+    match service_admission(CallKey { instance_id: "A", request_id: request }, "private-input".bytes(),
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000", 1000, 100, cap) {
+        Ok(a) => a, Err(e) => panic(e)
+    }
+}
+fn live_cas(a ServiceAdmission) -> ServiceCAS => { call_key: a.call_key, fingerprint: a.fingerprint, generation: 0 }
+
+test "Nova unavailable bridge rejects and second owner cannot acquire ledger" {
+    ro root = match env("ALULA_STORE_TEST_DIRECTORY") { Some(p) => p, None => panic("explicit test directory required") }
+    ro path = "${root}/nova-owner-${pid()}.ledger"
+    mut unavailable = live_config(path)
+    unavailable.backend_path = "${root}/missing-backend-${pid()}.py"
+    assert(open_store_process(unavailable).is_err())
+    {
+        consume first = live_process(path)
+        assert(open_store_process(live_config(path)).is_err())
+        // Normal consumption without terminate must release the child/owner.
+    }
+    consume reopened = live_process(path)
+    assert(reopened.terminate().is_ok())
+    assert(reopened.request("receive", JsonValue.object(JsonObject.new()), "invalid").is_err())
+}
+
+test "Nova wire cap rejects without truncating and poisons owner" {
+    ro root = match env("ALULA_STORE_TEST_DIRECTORY") { Some(p) => p, None => panic("explicit test directory required") }
+    ro path = "${root}/nova-cap-${pid()}.ledger"
+    {
+        consume p = live_process(path)
+        ro cap = match p.capability(0) { Ok(c) => c, Err(e) => panic(e) }
+        consume large = StringBuilder.new()
+        large.append_repeat("0", 1048577)
+        mut a = JsonObject.new(); arg_text(a, "instance", "A"); arg_text(a, "snapshot", large.into_str())
+        match p.request("save_engine", JsonValue.object(a), cap) { Err(e) => assert(e == "wire_cap"), _ => panic("wire cap truncated") }
+        match p.request("receive", JsonValue.object(JsonObject.new()), cap) { Err(e) => assert(e == "backend_failed"), _ => panic("failed owner reused") }
+    }
+    consume reopened = live_process(path)
+    assert(reopened.terminate().is_ok())
+}
+
+test "Nova actual process claim crash reopen protected engine save before ack" {
+    ro root = match env("ALULA_STORE_TEST_DIRECTORY") { Some(p) => p, None => panic("explicit test directory required") }
+    ro path = "${root}/nova-live-${pid()}.ledger"
+    {
+        consume p = live_process(path)
+        ro cap = match p.capability(0) { Ok(c) => c, Err(e) => panic(e) }
+        register_live(p, cap)
+        with Store = process_engine_store(p, cap), Journal = process_engine_journal(p, "A", cap) {
+            mut e = start_engine[str, BridgeMachine](BridgeMachine { unused: 0 }, "A")
+            e.on_arrival(Incoming.signal("begin", ""))
+            assert(e.open_ids()[0] == "callee-1")
+        }
+        ro a = live_admission(cap, "callee-1")
+        with ServiceCalls = process_service_calls(p, cap) {
+            assert(ServiceCalls.admit(a).is_ok())
+            assert(ServiceCalls.claim(live_cas(a), 1000).is_ok())
+        }
+        assert(p.terminate().is_ok())
+    }
+    mut unknown_acceptance = ServiceAcceptance { delivery_id: DeliveryID { call_key: CallKey { instance_id: "A", request_id: "callee-1" }, event_kind: "effect_unknown", generation: 0 }, fingerprint: "" }
+    {
+        consume p = live_process(path)
+        ro cap = match p.capability(0) { Ok(c) => c, Err(e) => panic(e) }
+        with ServiceCalls = process_service_calls(p, cap) {
+            ro d = match ServiceCalls.receive("A") { Ok(Some(d)) => d, _ => panic("unknown lost") }
+            match d {
+                UnknownDelivery(u) => { unknown_acceptance.fingerprint = u.fingerprint; assert(u.expectation_open) }
+                _ => panic("claim crash is not UNKNOWN")
+            }
+            ro changed = match service_admission(CallKey { instance_id: "A", request_id: "callee-1" }, "changed".bytes(),
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000", 1000, 100, cap) { Ok(a) => a, Err(e) => panic(e) }
+            assert(ServiceCalls.admit(changed).is_err())
+        }
+        with Store = process_engine_store(p, cap), Journal = process_engine_journal(p, "A", cap) {
+            mut e = match resume_engine[str, BridgeMachine](BridgeMachine { unused: 0 }, "A") { Some(e) => e, None => panic("engine lost") }
+            with ServiceCalls = process_service_calls(p, cap) {
+                ro d = match ServiceCalls.receive("A") { Ok(Some(d)) => d, _ => panic("unknown lost") }
+                ro accepted = match e.accept_service(d) { Ok(a) => a, Err(reason) => panic(reason) }
+                assert(accepted.fingerprint == unknown_acceptance.fingerprint)
+                assert(e.is_suspended()); assert(e.state() == "waiting")
+            }
+        }
+        // Actual child kill after durable engine save, before delivery ack.
+        assert(p.terminate().is_ok())
+    }
+    {
+        consume p = live_process(path)
+        ro cap = match p.capability(0) { Ok(c) => c, Err(e) => panic(e) }
+        with Store = process_engine_store(p, cap), Journal = process_engine_journal(p, "A", cap) {
+            mut e = match resume_engine[str, BridgeMachine](BridgeMachine { unused: 0 }, "A") { Some(e) => e, None => panic("engine snapshot lost") }
+            assert(e.is_suspended()); assert(e.state() == "waiting")
+            assert(e.engine_state.service_acceptances.len() == 1)
+            ro before = e.step_number()
+            with ServiceCalls = process_service_calls(p, cap) {
+                ro d = match ServiceCalls.receive("A") { Ok(Some(d)) => d, _ => panic("redelivery lost") }
+                ro duplicate = match e.accept_service(d) { Ok(a) => a, Err(reason) => panic(reason) }
+                assert(duplicate == unknown_acceptance); assert(e.step_number() == before)
+            }
+            with ServiceInbox = process_service_inbox(p, cap) { assert(e.pump_services().is_ok()) }
+            assert(e.step_number() == before)
+        }
+        with ServiceCalls = process_service_calls(p, cap) {
+            match ServiceCalls.receive("A") { Ok(None) => assert(true), _ => panic("unknown ack lost") }
+            ro c = ServiceCAS { call_key: unknown_acceptance.delivery_id.call_key, fingerprint: unknown_acceptance.fingerprint, generation: 0 }
+            assert(ServiceCalls.cancel(c, false).is_ok())
+            ro closed_cas = ServiceCAS { call_key: c.call_key, fingerprint: c.fingerprint, generation: 1 }
+            assert(ServiceCalls.evidence(closed_cas, "late-body".bytes(), "late-typed".bytes()).is_ok())
+            with Store = process_engine_store(p, cap), Journal = process_engine_journal(p, "A", cap) {
+                mut e = match resume_engine[str, BridgeMachine](BridgeMachine { unused: 0 }, "A") { Some(e) => e, None => panic("engine lost") }
+                with ServiceInbox = process_service_inbox(p, cap) { assert(e.pump_services().is_ok()) }
+                assert(e.is_suspended()); assert(e.open_ids().len() == 0)
+                assert(e.engine_state.unresolved[0].generation == 1)
+                ro decision = EffectResolved { call_key: c.call_key, fingerprint: c.fingerprint, generation: 1,
+                    expectation_open: false, resolution_id: "closed-resolution", evidence_ref: "late-evidence",
+                    disposition: ConfirmedResult, continuation: ResolveClosedEffectOnly }
+                ro command = ResolutionCommand { expected: closed_cas, decision, principal_handle: cap, authority_handle: cap,
+                    decision_ref: "", protected_typed_outcome: "late-typed".bytes() }
+                assert(ServiceCalls.resolve(command).is_ok())
+                assert(ServiceCalls.resolve(command).is_ok())
+                with ServiceInbox = process_service_inbox(p, cap) { assert(e.pump_services().is_ok()) }
+                assert(e.is_suspended()); assert(e.engine_state.unresolved.len() == 0)
+                assert(e.engine_state.service_acceptances.len() == 3)
+                assert(e.state() == "waiting")
+            }
+        }
+        assert(p.terminate().is_ok())
+    }
+    {
+        consume p = live_process(path)
+        ro cap = match p.capability(0) { Ok(c) => c, Err(e) => panic(e) }
+        with Store = process_engine_store(p, cap), Journal = process_engine_journal(p, "A", cap) {
+            mut e = match resume_engine[str, BridgeMachine](BridgeMachine { unused: 0 }, "A") { Some(e) => e, None => panic("closed engine lost") }
+            assert(e.is_suspended()); assert(e.engine_state.uncertainty_closed)
+            assert(e.engine_state.unresolved.len() == 0); assert(e.state() == "waiting")
+            ro step = e.step_number()
+            with ServiceInbox = process_service_inbox(p, cap) { assert(e.pump_services().is_ok()) }
+            assert(e.step_number() == step)
+        }
+        assert(p.terminate().is_ok())
+    }
+}

@@ -1,0 +1,144 @@
+module alula.service_calls
+
+import std.os.{Command, Child, ChildStdin, ChildStdout, Stdio, Tree, Proc, Signal}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import std.runtime.string_builder.{StringBuilder}
+
+// Explicit host process. Scoped ownership closes pipes and kills the child on
+// abnormal exit; no process, path, or authority is inferred from a binding.
+export type StoreProcess consume {
+    consume child Child, consume tx ChildStdin, consume rx ChildStdout, failed bool, capabilities JsonValue
+}
+export type StoreProcessConfig { executable str, backend_path str, initialization JsonValue }
+export fn StoreProcess consume @cleanup(outcome ScopeOutcome) -> () {
+    @tx.cleanup(outcome)
+    @rx.cleanup(outcome)
+    @child.cleanup(outcome)
+}
+
+fn pipe_send(mut tx ChildStdin, bytes []u8) Proc -> Result[(), str] {
+    mut offset = 0
+    while offset < bytes.len() {
+        ro n = match tx.write(bytes[offset..]) { Ok(n) => n, Err(e) => return Err("backend_pipe_write") }
+        if n <= 0 { return Err("backend_pipe_write") }
+        offset += n
+    }
+    Ok(())
+}
+fn pipe_read(mut rx ChildStdout, size int) Proc -> Result[[]u8, str] {
+    mut out = []u8.new()
+    while out.len() < size {
+        mut buf = []u8.new()
+        ro remaining = size - out.len()
+        for i in 0..remaining { buf.push(0) }
+        ro n = match rx.read(buf) { Ok(n) => n, Err(e) => return Err("backend_pipe_read") }
+        if n <= 0 { return Err("backend_pipe_eof") }
+        for i in 0..n { out.push(buf[i]) }
+    }
+    Ok(out)
+}
+fn exchange(mut tx ChildStdin, mut rx ChildStdout, request JsonValue) Proc -> Result[JsonValue, str] {
+    ro bytes = request.to_str().bytes()
+    if bytes.len() < 1 || bytes.len() > 1048576 { return Err("wire_cap") }
+    mut head = []u8.new()
+    for shift in [24, 16, 8, 0] { head.push(((bytes.len() >> shift) & 255) as u8) }
+    pipe_send(tx, head)?
+    pipe_send(tx, bytes)?
+    ro header = pipe_read(rx, 4)?
+    mut size = 0
+    for b in header { size = (size << 8) | (b as int) }
+    if size < 1 || size > 1048576 { return Err("wire_cap") }
+    ro body = pipe_read(rx, size)?
+    // Backend emits ASCII JSON, including escaped Unicode, so no unchecked UTF8.
+    for b in body { if b > 127 { return Err("wire_encoding") } }
+    consume builder = StringBuilder.new(body.len())
+    builder.append(body)
+    ro text = match builder.into_str_checked() { Ok(t) => t, Err(e) => return Err("wire_encoding") }
+    ro response = match Json.parse(text) { Ok(v) => v, Err(e) => return Err("wire_json") }
+    ro object = match response.object() { Some(o) => o, None => return Err("wire_schema") }
+    ro version = match object.get("version") { Some(v) => v, None => return Err("wire_version") }
+    if version.int() != Some(2) { return Err("wire_version") }
+    if object.len() != 2 { return Err("wire_schema") }
+    if object.contains("error") {
+        if object.contains("ok") { return Err("wire_schema") }
+        ro code = match object.get("error") { Some(v) => v, None => return Err("wire_schema") }
+        if code.str().is_none() { return Err("wire_schema") }
+    } else if !object.contains("ok") { return Err("wire_schema") }
+    // Keep a well-framed refusal separate from an uncertain exchange.
+    Ok(response)
+}
+fn reply_value(response JsonValue) -> Result[JsonValue, str] {
+    ro object = match response.object() { Some(o) => o, None => return Err("wire_schema") }
+    match object.get("error") {
+        Some(v) => match v.str() { Some(code) => Err(code), None => Err("wire_schema") }
+        None => match object.get("ok") { Some(v) => Ok(v), None => Err("wire_schema") }
+    }
+}
+
+fn absolute_backend_path(path str) -> bool {
+    for b in path.bytes() { if b == 0 { return false } }
+    if path.starts_with("/") { return true }
+    ro bytes = path.bytes()
+    bytes.len() > 2 && bytes[1] == 58 && (bytes[2] == 47 || bytes[2] == 92)
+}
+export fn StoreProcess @capability(index int) -> Result[str, str] {
+    ro values = match @capabilities.array() { Some(v) => v, None => return Err("authority_schema") }
+    if index < 0 || index >= values.len() { return Err("authority_index") }
+    match values[index].str() { Some(s) => Ok(s), None => Err("authority_schema") }
+}
+export fn StoreProcess mut @terminate() Proc -> Result[(), str] {
+    @failed = true
+    match @child.kill(Signal.Kill) { Ok(()) => (), Err(e) => return Err("backend_stop") }
+    match @child.wait() { Ok(status) => Ok(()), Err(e) => Err("backend_stop") }
+}
+fn owned_process(consume child Child, consume tx ChildStdin, consume rx ChildStdout, handles JsonValue) -> StoreProcess {
+    StoreProcess { child, tx, rx, failed: false, capabilities: handles }
+}
+export fn open_store_process(config StoreProcessConfig) Proc -> Result[StoreProcess, str] {
+    if !absolute_backend_path(config.executable) || !absolute_backend_path(config.backend_path) { return Err("backend_configuration") }
+    consume child = match Command.new(config.executable).arg("-I").arg("-u").arg(config.backend_path)
+        .env_clear().stdin(Stdio.Piped).stdout(Stdio.Piped).stderr(Stdio.Null).tree(Tree.Group).start() {
+        Ok(consume c) => c
+        Err(e) => return Err("backend_launch")
+    }
+    consume tx = match child.take_stdin() { Some(consume p) => p, None => return Err("backend_stdin") }
+    consume rx = match child.take_stdout() { Some(consume p) => p, None => return Err("backend_stdout") }
+    ro handles = reply_value(exchange(tx, rx, config.initialization)?)?
+    ro values = match handles.array() { Some(v) => v, None => return Err("authority_schema") }
+    ro init_object = match config.initialization.object() { Some(o) => o, None => return Err("authority_schema") }
+    ro grants_value = match init_object.get("grants") { Some(v) => v, None => return Err("authority_schema") }
+    ro grants = match grants_value.array() { Some(v) => v, None => return Err("authority_schema") }
+    if values.len() != grants.len() { return Err("authority_schema") }
+    mut seen = []str.new()
+    for value in values {
+        ro handle = match value.str() { Some(s) => s, None => return Err("authority_schema") }
+        if handle.bytes().len() != 64 || seen.contains(handle) { return Err("authority_schema") }
+        seen.push(handle)
+        for b in handle.bytes() { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return Err("authority_schema") } }
+    }
+    // Capabilities are returned by handshake to the trusted host via initialize
+    // response; not guessed strings. Retain them in the configuration caller.
+    consume process = owned_process(child, tx, rx, handles)
+    Ok(process)
+}
+export fn StoreProcess mut @request(operation str, arguments JsonValue, capability str) Proc -> Result[JsonValue, str] {
+    if @failed { return Err("backend_failed") }
+    mut o = JsonObject.new()
+    o.insert("version", JsonValue.int(2)); o.insert("op", JsonValue.str(operation))
+    o.insert("args", arguments); o.insert("handle", JsonValue.str(capability))
+    ro response = match exchange(@tx, @rx, JsonValue.object(o)) {
+        Ok(v) => v
+        Err(e) => {
+            @failed = true
+            // Never try another read after a partial exchange. Kill/reap the
+            // owner now; scoped pipe cleanup remains the sole pipe owner.
+            ro stopped = @terminate()
+            return Err(e)
+        }
+    }
+    ro value = reply_value(response)
+    match value {
+        Err("backend_rejected") => { ro stopped = @terminate(); value }
+        _ => value
+    }
+}

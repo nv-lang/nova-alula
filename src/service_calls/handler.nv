@@ -1,0 +1,141 @@
+module alula.service_calls
+import std.os.{Proc}
+import std.encoding.json.{JsonValue, JsonObject}
+import std.runtime.string_builder.{StringBuilder}
+import alula.engine.{CallKey, ServiceDelivery, ServiceAcceptance, EffectUnknown, EffectResolved, ExpectationClosed, UnknownDelivery, ResolvedDelivery, ClosedDelivery, SendOutcomeUnconfirmed, RestartDuringDispatch, ResponseNotCommitted, InstanceSuspended, ConfirmedResult, ProvenNotEffected, AuthorizedRiskRetry, ApplyOriginalOutcome, RetryOriginalAppeal, ResolveClosedEffectOnly}
+
+export fn protected_bytes_hex(bytes []u8) -> str {
+    consume out = StringBuilder.new()
+    for byte in bytes { ro n = byte as int; out.append(hex_digit(n >> 4)); out.append(hex_digit(n & 15)) }
+    out.into_str()
+}
+fn arg_text(mut o JsonObject, key str, value str) -> () { o.insert(key, JsonValue.str(value)) }
+fn cas_args(c ServiceCAS) -> JsonObject {
+    mut o = JsonObject.new()
+    arg_text(o, "instance", c.call_key.instance_id); arg_text(o, "request", c.call_key.request_id)
+    arg_text(o, "fp", c.fingerprint); o.insert("generation", JsonValue.int(c.generation)); o
+}
+fn required_text(o JsonObject, key str) -> Result[str, str] {
+    match o.get(key) { Some(v) => match v.str() { Some(s) => Ok(s), None => Err("wire_schema") }, None => Err("wire_schema") }
+}
+fn required_int(o JsonObject, key str) -> Result[int, str] {
+    match o.get(key) { Some(v) => match v.int() { Some(s) => Ok(s), None => Err("wire_schema") }, None => Err("wire_schema") }
+}
+fn receipt_of(v JsonValue) -> Result[CallReceipt, str] {
+    ro o = match v.object() { Some(o) => o, None => return Err("wire_schema") }
+    ro phase = match required_text(o, "state")? {
+        "Queued" => Queued, "Dispatching" => Dispatching, "AwaitingResponse" => AwaitingResponse
+        "OutcomeReady" => OutcomeReady, "EffectUnknown" => EffectUnknownPhase, "Resolved" => Resolved
+        "Acked" => Acked, "CancelledBeforeSend" => CancelledBeforeSend, _ => return Err("wire_schema")
+    }
+    Ok(CallReceipt { call_key: CallKey { instance_id: required_text(o, "instance")?, request_id: required_text(o, "request")? },
+        fingerprint: required_text(o, "fingerprint")?, phase, generation: required_int(o, "generation")?,
+        expectation_open: required_text(o, "expectation")? == "Open", receipt: required_text(o, "receipt")? })
+}
+fn call_receipt(mut p StoreProcess, op str, args JsonObject, cap str) Proc -> Result[CallReceipt, str] {
+    receipt_of(p.request(op, JsonValue.object(args), cap)?)
+}
+fn delivery_of(v JsonValue) -> Result[Option[ServiceDelivery], str] {
+    if v == JsonValue.null() { return Ok(None) }
+    ro o = match v.object() { Some(o) => o, None => return Err("wire_schema") }
+    ro key = CallKey { instance_id: required_text(o, "instance")?, request_id: required_text(o, "request")? }
+    ro fingerprint = required_text(o, "fingerprint")?
+    ro generation = required_int(o, "generation")?
+    ro open = required_text(o, "expectation")? == "Open"
+    match required_text(o, "kind")? {
+        "effect_unknown" => {
+            ro reason = match required_text(o, "receipt")? {
+                "send_outcome_unconfirmed" => SendOutcomeUnconfirmed, "restart_during_dispatch" => RestartDuringDispatch
+                "response_not_committed" => ResponseNotCommitted, "instance_suspended" => InstanceSuspended
+                _ => return Err("wire_schema")
+            }
+            Ok(Some(UnknownDelivery(EffectUnknown { call_key: key, fingerprint, generation, expectation_open: open, reason })))
+        }
+        "expectation_closed" => Ok(Some(ClosedDelivery(ExpectationClosed { call_key: key, fingerprint, generation, receipt: required_text(o, "receipt")? })))
+        "effect_resolved" => {
+            ro value = match o.get("resolution") { Some(v) => v, None => return Err("wire_schema") }
+            ro r = match value.object() { Some(o) => o, None => return Err("wire_schema") }
+            ro disposition = match required_text(r, "disposition")? {
+                "confirmed_result" => ConfirmedResult, "proven_not_effected" => ProvenNotEffected
+                "authorized_risk_retry" => AuthorizedRiskRetry, _ => return Err("wire_schema")
+            }
+            ro continuation = match required_text(r, "continuation")? {
+                "apply_original_outcome" => ApplyOriginalOutcome, "retry_original_appeal" => RetryOriginalAppeal
+                "resolve_closed_effect_only" => ResolveClosedEffectOnly, _ => return Err("wire_schema")
+            }
+            Ok(Some(ResolvedDelivery(EffectResolved { call_key: key, fingerprint, generation, expectation_open: open,
+                resolution_id: required_text(r, "id")?, evidence_ref: required_text(r, "evidence_ref")?, disposition, continuation })))
+        }
+        // Ordinary outcomes need a protected typed decoder/route; never silently
+        // drop or acknowledge them through the uncertainty inbox.
+        _ => Err("bound_outcome_route_required")
+    }
+}
+
+// Capability handles come from p.capabilities (startup grants), NOT actor names.
+// This reusable handler is host-owned; a transport provider receives only its
+// scoped transport handle, never the engine/resolver handles.
+export fn process_service_calls(mut p StoreProcess, host_handle str) -> Effect[ServiceCalls] {
+    effect ServiceCalls {
+        admit(a) -> Result[CallReceipt, str] {
+            ro fp = service_fingerprint(a.call_key, a.typed_input, a.binding_identity)?
+            if fp != a.fingerprint { return Err("fingerprint_conflict") }
+            mut o = JsonObject.new()
+            arg_text(o, "instance", a.call_key.instance_id); arg_text(o, "request", a.call_key.request_id)
+            arg_text(o, "typed", protected_bytes_hex(a.typed_input)); arg_text(o, "binding", a.binding_identity)
+            o.insert("now", JsonValue.int(a.admitted_at_utc_ms)); o.insert("total_ms", JsonValue.int(a.expires_at_utc_ms - a.admitted_at_utc_ms))
+            call_receipt(p, "enqueue", o, a.authority_handle)
+        }
+        claim(c, now_utc_ms) -> Result[CallReceipt, str] {
+            mut o = cas_args(c); o.insert("now", JsonValue.int(now_utc_ms)); call_receipt(p, "claim", o, host_handle)
+        }
+        sent(c) -> Result[CallReceipt, str] => call_receipt(p, "sent", cas_args(c), host_handle)
+        completed(c, raw, typed) -> Result[CallReceipt, str] {
+            mut o = cas_args(c); arg_text(o, "raw", protected_bytes_hex(raw)); arg_text(o, "typed", protected_bytes_hex(typed))
+            call_receipt(p, "outcome", o, host_handle)
+        }
+        failed(c, typed_failure) -> Result[CallReceipt, str] {
+            mut o = cas_args(c); arg_text(o, "typed_failure", protected_bytes_hex(typed_failure))
+            call_receipt(p, "not_sent", o, host_handle)
+        }
+        evidence(c, raw, typed) -> Result[CallReceipt, str] {
+            mut o = cas_args(c); arg_text(o, "raw", protected_bytes_hex(raw)); arg_text(o, "typed", protected_bytes_hex(typed))
+            call_receipt(p, "evidence", o, host_handle)
+        }
+        cancel(c, deadline) -> Result[CallReceipt, str] {
+            mut o = cas_args(c); arg_text(o, "reason", if deadline { "deadline" } else { "cancelled" })
+            call_receipt(p, "cancel", o, host_handle)
+        }
+        resolve(command) -> Result[CallReceipt, str] {
+            ro r = command.decision
+            if r.call_key.instance_id != command.expected.call_key.instance_id || r.call_key.request_id != command.expected.call_key.request_id || r.fingerprint != command.expected.fingerprint || r.generation != command.expected.generation { return Err("resolution_identity_conflict") }
+            mut o = cas_args(command.expected)
+            arg_text(o, "resolution_id", r.resolution_id); arg_text(o, "principal", command.principal_handle)
+            arg_text(o, "evidence_ref", r.evidence_ref)
+            arg_text(o, "disposition", match r.disposition { ConfirmedResult => "confirmed_result", ProvenNotEffected => "proven_not_effected", AuthorizedRiskRetry => "authorized_risk_retry" })
+            arg_text(o, "continuation", match r.continuation { ApplyOriginalOutcome => "apply_original_outcome", RetryOriginalAppeal => "retry_original_appeal", ResolveClosedEffectOnly => "resolve_closed_effect_only" })
+            if command.decision_ref == "" { o.insert("decision_ref", JsonValue.null()) } else { arg_text(o, "decision_ref", command.decision_ref) }
+            if r.disposition == ConfirmedResult { arg_text(o, "typed", protected_bytes_hex(command.protected_typed_outcome)) }
+            ro resolved = p.request("resolve", JsonValue.object(o), command.authority_handle)?
+            ro ro_value = match resolved.object() { Some(x) => x, None => return Err("wire_schema") }
+            ro current = match ro_value.get("receipt") { Some(v) => v, None => return Err("wire_schema") }
+            receipt_of(current)
+        }
+        receive(instance_id) -> Result[Option[ServiceDelivery], str] {
+            mut o = JsonObject.new(); arg_text(o, "instance", instance_id)
+            delivery_of(p.request("receive", JsonValue.object(o), host_handle)?)
+        }
+        ack(a) -> Result[CallReceipt, str] {
+            mut d = JsonObject.new()
+            arg_text(d, "instance", a.delivery_id.call_key.instance_id); arg_text(d, "request", a.delivery_id.call_key.request_id)
+            arg_text(d, "kind", a.delivery_id.event_kind); d.insert("generation", JsonValue.int(a.delivery_id.generation))
+            mut o = JsonObject.new(); o.insert("delivery", JsonValue.object(d)); arg_text(o, "fingerprint", a.fingerprint)
+            o.insert("accepted_generation", JsonValue.int(a.delivery_id.generation))
+            call_receipt(p, "ack", o, host_handle)
+        }
+        archive(instance_id, authority_handle) -> Result[(), str] {
+            mut o = JsonObject.new(); arg_text(o, "instance", instance_id)
+            ro result = p.request("fence", JsonValue.object(o), authority_handle)?; Ok(())
+        }
+    }
+}
