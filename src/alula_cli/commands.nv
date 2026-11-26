@@ -9,7 +9,8 @@ import alula.machine_table.{MachineDef}
 import alula.machine_table.{load_machine, parse_machine, issue_text}
 import alula.machine_text.{translate_report_with, translate_checked_with, TranslateReport, error_text, render_summary, render_machine_libs, library_registry, is_library_text, library_paths, library_twin_path, tree_library_paths}
 import alula.machine_run.{AlulaMachine, NestedRegistry, check_registry, run_nested_test, load_alula_machine, parse_test, test_problem, run_test, run_ok, report_text}
-import alula.machine_manifest.{manifest_of, contract_id, artifact_id}
+import alula.machine_manifest.{manifest_of, contract_id, artifact_id, artifact_id_legacy1, ArtifactSourceV2, ArtifactLibrary, ArtifactCaps, ArtifactValidationHost, compiled_executor_identity, validate_compiled_executor}
+import alula.service_bindings.{BindingHost, unconfigured_binding_host, bundle_value, parse_bundle}
 import alula.machine_profiles.{check_party_profile}
 import alula.machine_typed.{canonical_json_text}
 import std.encoding.json.{Json}
@@ -97,13 +98,17 @@ fn note_lines(notes []str, file str) -> []str {
 // ---- compile -----------------------------------------------------------------------------------------------------------------------
 
 /// `alula compile`: Alula -> the JSON tree of the machine. With errors there is no JSON unless `lenient`; the code is 1 either way.
-export fn compile_command(text str, file str, no_check bool, lenient bool, registry Registry, libs []NamedText, manifest_file str, registry_text str, journal_text str) -> CmdResult {
+export fn compile_command(text str, file str, no_check bool, lenient bool, registry Registry, libs []NamedText, manifest_file str, registry_text str, journal_text str) -> CmdResult => compile_command_bound(text, file, no_check, lenient, registry, libs, manifest_file, registry_text, journal_text, "", unconfigured_binding_host())
+
+/// An embedding host supplies its concrete registered adapters and authority; the
+/// bundle alone can never grant endpoint, mapping or secret-reference permission.
+export fn compile_command_bound(text str, file str, no_check bool, lenient bool, registry Registry, libs []NamedText, manifest_file str, registry_text str, journal_text str, binding_text str, host BindingHost) -> CmdResult {
     if manifest_file != "" && no_check { return done("", "alula compile: the manifest is exported from a checked machine only (drop --no-check)\n", 2) }
     ro report = translated(text, no_check, registry, libs)
     mut lines = report_lines(report, file)
     if report.errors.len() == 0 {
         if manifest_file == "" { return done("${report.json}\n", lines_text(lines), 0) }
-        return with_manifest(report.json, registry, libs, manifest_file, registry_text, journal_text, lines)
+        return with_manifest(report.json, registry, libs, manifest_file, registry_text, journal_text, binding_text, host, lines)
     }
     lines.push("alula compile: ${report.errors.len()} errors in ${file} (${report.rows_noted} of ${report.rows_total} rows with notes)")
     ro out = if lenient { "${report.json}\n" } else { "" }
@@ -112,7 +117,7 @@ export fn compile_command(text str, file str, no_check bool, lenient bool, regis
 
 // The manifest of the compiled tree (the epic 0.29 result B): the public projection, the contract_id
 // and the artifact_id as the notes of the standard error, the manifest JSON to the file of `--manifest`.
-fn with_manifest(tree str, registry Registry, libs []NamedText, manifest_file str, registry_text str, journal_text str, mut lines []str) -> CmdResult {
+fn with_manifest(tree str, registry Registry, libs []NamedText, manifest_file str, registry_text str, journal_text str, binding_text str, host BindingHost, mut lines []str) -> CmdResult {
     match load_machine(tree, registry) {
         Err(issues) => {
             for issue in issues { lines.push("${manifest_file}:1:1: manifest: ${issue_text(issue)}") }
@@ -126,7 +131,7 @@ fn with_manifest(tree str, registry Registry, libs []NamedText, manifest_file st
                     lines.push("alula: note: manifest contract ${cid}")
                     match tree_value(tree) {
                         Err(m) => done("", "alula compile: ${m}\n", 1)
-                        Ok(tv) => match artifact_id("alula ${PROGRAM_VERSION}", tv, artifact_libraries(def), registry_text, journal_text) {
+                        Ok(tv) => match compile_artifact(def, tv, libs, registry_text, journal_text, binding_text, host) {
                             Err(m) => done("", "alula compile: the artifact_id: ${m}\n", 1)
                             Ok(aid) => {
                                 lines.push("alula: note: manifest artifact ${aid}")
@@ -154,7 +159,29 @@ fn tree_value(tree str) -> Result[Value, str] {
     }
 }
 
-// The libraries of the machine as the artifact inputs: {"hash", "name"} of every connection.
+fn cli_source_machine(v Value, bytes []u8) -> Result[(), str] => Ok(())
+fn cli_source_library(name str, bytes []u8) -> Result[(), str] => Ok(())
+
+fn compile_artifact(def MachineDef, tree Value, libs []NamedText, registry_text str, journal_text str, binding_text str, host BindingHost) -> Result[str, str] {
+    // Historical trees deliberately use the explicit legacy operation.
+    if def.alula_version != "0.33" { return artifact_id_legacy1("alula ${PROGRAM_VERSION}", tree, artifact_libraries(def), registry_text, journal_text) }
+    ro bundle = if binding_text == "" { bundle_value([]Value.new()) } else { parse_bundle(binding_text, host)? }
+    mut contents = []ArtifactLibrary.new()
+    for include in def.includes {
+        ro content = match library_named(libs, include.file) { Some(f) => f.text, None => return Err("missing library content ${include.file}") }
+        contents.push(ArtifactLibrary { name: include.name, hash: include.hash, content: content.bytes() })
+    }
+    ro source = ArtifactSourceV2 {
+        executor: compiled_executor_identity(), machine: tree, libraries: contents,
+        registry: registry_text.bytes(), journal: journal_text.bytes(), bindings: bundle,
+        validation: ArtifactValidationHost { bindings: host, validate_executor: validate_compiled_executor,
+            validate_machine: cli_source_machine, validate_library: cli_source_library },
+        caps: ArtifactCaps { component_bytes: 16777216, total_bytes: 67108864 },
+    }
+    artifact_id(source)
+}
+
+// The libraries of the machine as the artifact/1 inputs: {"hash", "name"} of every connection.
 fn artifact_libraries(def MachineDef) -> Value {
     mut out = []Value.new()
     for inc in def.includes {

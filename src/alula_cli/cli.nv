@@ -9,7 +9,8 @@ import std.os.{args}
 import std.io.{stderr, stdout}
 import std.text
 import alula.machine.{NamedText, Registry}
-import alula.machine.{load_host}
+import alula.machine.{load_host, migrate_registry_v1}
+import alula.service_bindings.{BindingHost, unconfigured_binding_host}
 fn put_out(text str) Io -> () {
     if text == "" { return }
     mut o = stdout()
@@ -33,7 +34,7 @@ fn path_of(name str) -> Path => Path.from_bytes(name.bytes())
 // The text of a file; `None` when it cannot be read.
 fn read_file(name str) Fs -> Option[str] {
     match read(path_of(name)) {
-        Ok(bytes) => Some(bytes.to_str_lossy())
+        Ok(bytes) => match bytes.to_str() { Ok(text) => Some(text), Err(_) => None }
         Err(e) => None
     }
 }
@@ -294,7 +295,7 @@ fn lib_folder_files(a Args) Fs -> []NamedText {
     }
 }
 
-fn run_file_command(command str, a Args) Fs Io -> int {
+fn run_file_command(command str, a Args, bindings BindingHost) Fs Io -> int {
     ro file = a.files[0]
     if is_former_name(file) { return usage_error(command, former_name_message(file)) }
     ro language = if a.has_language { a.language } else { "ru" }
@@ -310,7 +311,7 @@ fn run_file_command(command str, a Args) Fs Io -> int {
         Err(message) => return usage_error(command, message)
     }
     ro libs = library_files(text, file, a)
-    if command == "compile" { return compile_deliver(text, file, a, registry, libs) }
+    if command == "compile" { return compile_deliver(text, file, a, registry, libs, bindings) }
     if command == "render" { return deliver(render_command(text, file, language, a.lenient, registry, libs), command, a) }
     if command == "convert" { return convert_deliver(text, file, language, a, registry, libs) }
     if command == "check" { return deliver(check_command(text, file, a.no_check, registry, libs), command, a) }
@@ -320,7 +321,7 @@ fn run_file_command(command str, a Args) Fs Io -> int {
 // `alula compile` with `--manifest`: the tree goes by `-o` (or to the standard output), the manifest
 // JSON goes to the file of `--manifest` (the epic 0.29 result B). The manifest file must not be there
 // without `--force`, like the file of `-o`.
-fn compile_deliver(text str, file str, a Args, registry Registry, libs []NamedText) Fs Io -> int {
+fn compile_deliver(text str, file str, a Args, registry Registry, libs []NamedText, bindings BindingHost) Fs Io -> int {
     mut registry_text = ""
     mut journal_text = ""
     if a.has_manifest {
@@ -336,7 +337,12 @@ fn compile_deliver(text str, file str, a Args, registry Registry, libs []NamedTe
             return usage_error("compile", "${a.manifest_file} already exists (use --force to overwrite)")
         }
     }
-    ro made = compile_command(text, file, a.no_check, a.lenient, registry, libs, if a.has_manifest { a.manifest_file } else { "" }, registry_text, journal_text)
+    ro binding_text = if a.has_binding_bundle { match read_file(a.binding_bundle) {
+        Some(t) => t, None => return usage_error("compile", "cannot read ${a.binding_bundle}")
+    } } else { "" }
+    if a.has_binding_bundle && !a.has_manifest { return usage_error("compile", "--binding-bundle requires --manifest (ordinary compile needs only the contract)") }
+    if a.has_binding_bundle && binding_text == "" { return usage_error("compile", "empty binding bundle document") }
+    ro made = compile_command_bound(text, file, a.no_check, a.lenient, registry, libs, if a.has_manifest { a.manifest_file } else { "" }, registry_text, journal_text, binding_text, bindings)
     ro code = deliver(made, "compile", a)
     if code != 0 { return code }
     if made.manifest != "" {
@@ -386,14 +392,14 @@ fn run_folder_command(a Args) Fs Io -> int {
     }
 }
 
-fn command_function(command str, a Args) Fs Io -> int {
+fn command_function(command str, a Args, bindings BindingHost) Fs Io -> int {
     if command == "version" {
         put_out(version_text())
         return 0
     }
     if command == "run" { return run_test_command(a) }
     if command == "test" { return run_folder_command(a) }
-    run_file_command(command, a)
+    run_file_command(command, a, bindings)
 }
 
 fn is_command(word str) -> bool => command_names().contains(word)
@@ -410,13 +416,24 @@ fn rest_of(argv []str, from int) -> []str {
 }
 
 /// The whole program: the arguments of the process, the work, the exit code. No arguments is the help and the code 0 (`nova test src` runs every program of the folder with none).
-export fn execute() Os Fs Io -> int {
+export fn execute() Os Fs Io -> int => execute_with_bindings(unconfigured_binding_host())
+
+export fn execute_with_bindings(bindings BindingHost) Os Fs Io -> int {
     ro argv = args()
     if argv.len() < 2 {
         put_out(help_text())
         return 0
     }
     ro first = argv[1]
+    if first == "migrate-registry" {
+        if argv.len() != 4 || argv[2] != "--from1" { return usage_error(first, "expected --from1 registry.md") }
+        ro text = read_file(argv[3]) ?? ""
+        if text == "" { return usage_error(first, "cannot read nonempty registry") }
+        match migrate_registry_v1(text) {
+            Ok(output) => { put_out(output); return 0 }
+            Err(errors) => { put_err("${errors.join("\n")}\n"); return 1 }
+        }
+    }
     if first == "--help" || first == "-h" {
         put_out(help_text())
         return 0
@@ -451,5 +468,5 @@ export fn execute() Os Fs Io -> int {
     ro wanted_files = if first == "version" { 0 } else { 1 }
     ro files_problem = files_error(first, a, wanted_files)
     if files_problem != "" { return usage_error(first, files_problem) }
-    command_function(first, a)
+    command_function(first, a, bindings)
 }
