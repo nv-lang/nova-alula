@@ -9,7 +9,7 @@ import std.os.{args}
 import std.io.{stderr, stdout}
 import std.text
 import alula.machine.{NamedText, Registry}
-import alula.machine.{load_host, migrate_registry_v1}
+import alula.machine.{load_host_report, migrate_registry_v1}
 import alula.service_bindings.{BindingHost, unconfigured_binding_host}
 fn put_out(text str) Io -> () {
     if text == "" { return }
@@ -128,13 +128,18 @@ fn host_text(explicit bool, name str, fallback str) Fs -> Result[str, str] {
 }
 
 // The registry of the host of the command: the language and the data of the host, `registry.md` and `journal.md` beside the files (in the folder, for `test`), or the files of `--registry` and `--journal`.
-fn host_of(command str, a Args, anchor str) Fs -> Result[Registry, str] {
+fn host_of(command str, a Args, anchor str) Fs -> Result[(Registry, []str), str] {
     ro registry_text = host_text(a.has_registry, a.registry_file, "${anchor}/registry.md")?
     ro journal_text = host_text(a.has_journal, a.journal_file, "${anchor}/journal.md")?
-    match load_host(registry_text, journal_text) {
-        Ok(reg) => Ok(reg)
+    match load_host_report(registry_text, journal_text) {
+        Ok(rw) => Ok(rw)
         Err(lines) => Err(lines.join("; "))
     }
+}
+
+// The non-fatal findings of the registry load go to the standard error like the other warnings of a command; the code of the command stays its own.
+fn show_host_warnings(warnings []str) Io -> () {
+    for w in warnings { put_err("alula: registry.md: warning: ${w}\n") }
 }
 
 // What the command gave: the errors go to the standard error; the product goes to the file of `-o` (the code 2 when it cannot be written) or to the standard output.
@@ -306,10 +311,11 @@ fn run_file_command(command str, a Args, bindings BindingHost) Fs Io -> int {
         Some(t) => t
         None => return usage_error(command, "cannot read ${file}")
     }
-    ro registry = match host_of(command, a, dir_of(file)) {
-        Ok(r) => r
+    ro (registry, host_warnings) = match host_of(command, a, dir_of(file)) {
+        Ok(rw) => rw
         Err(message) => return usage_error(command, message)
     }
+    show_host_warnings(host_warnings)
     ro libs = library_files(text, file, a)
     if command == "compile" { return compile_deliver(text, file, a, registry, libs, bindings) }
     if command == "render" { return deliver(render_command(text, file, language, a.lenient, registry, libs), command, a) }
@@ -371,10 +377,11 @@ fn run_test_command(a Args) Fs Io -> int {
         Some(t) => t
         None => return usage_error("run", "cannot read ${test_file}")
     }
-    ro registry = match host_of("run", a, dir_of(machine_file)) {
-        Ok(r) => r
+    ro (registry, run_host_warnings) = match host_of("run", a, dir_of(machine_file)) {
+        Ok(rw) => rw
         Err(message) => return usage_error("run", message)
     }
+    show_host_warnings(run_host_warnings)
     deliver(run_command(machine_text, machine_file, test_text, test_file, registry, library_files(machine_text, machine_file, a)), "run", a)
 }
 
@@ -386,7 +393,10 @@ fn run_folder_command(a Args) Fs Io -> int {
         Some(files) => {
             match host_of("test", a, dir) {
                 Err(message) => usage_error("test", message)
-                Ok(registry) => deliver(test_command(files, dir, a.verbose, registry, lib_folder_files(a)), "test", a)
+                Ok((registry, folder_host_warnings)) => {
+                    show_host_warnings(folder_host_warnings)
+                    deliver(test_command(files, dir, a.verbose, registry, lib_folder_files(a)), "test", a)
+                }
             }
         }
     }
