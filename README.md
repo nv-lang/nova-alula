@@ -98,6 +98,10 @@ The samples of the methodology (the agent step and the meeting) stay in `spec/sa
 
 A host registers its own primitives and journal codes as data (the files `registry.md` and `journal.md` beside its machines, `alula check --registry --journal`); the package knows only the language (spec 7a, AL-113). The machines of the product CrewHarness (`chat`, `dialog`, the hub) and the algorithms of the methodology (`agent_step`, `cycle_check`, `session_start`, `task_runner`, 54 primitives, 73 journal codes) were samples of this package until 0.3.2; since 0.4.0 they are data of their owners and live in the CrewHarness repository (`machines/product/`, `machines/methodology/`; the second moves to the methodology repository by a later task), where `alula test` runs their tests on the pinned version of this package. The dependency goes one way: the product depends on this package (the guard `scripts/guards/check-no-product-imports.py`).
 
+## Limitations
+
+The live store backend of the `сервис` party (`tools/service_call_backend.py`) protects its ledger through Windows DPAPI and runs on Windows hosts only. This is TEMPORARY: the Linux protected-storage implementation is a separate task of the wave after 0.33.1 (owner decision 2026-11-28). The rest of the package, including the machine text, the registry, the migrator and the HTTP executor, is platform-independent.
+
 ## Build and check
 
 ```powershell
@@ -118,6 +122,7 @@ python tools/migrate-alula-228.py --alula target/alula.exe <folder>   # move the
 python tools/migrate-alula-230.py --alula target/alula.exe <folder>   # move the files of 0.29 to 0.30 (header line, section Tools, hashes, trees); --selftest is its regression test
 python tools/migrate-alula-231.py --alula target/alula.exe <folder>   # move the files of 0.30 to 0.31 (header line, lambdas, hashes, trees); --selftest is its regression test
 python tools/migrate-alula-232.py --alula target/alula.exe <folder>   # move the files of 0.31 to 0.32 (header line, hashes, trees); --selftest is its regression test
+python -c "import subprocess,sys; out=subprocess.run(['target/alula.exe','migrate-registry','--from1','src/machine/registry72_v1.fixture'],capture_output=True).stdout; sys.exit(1 if b'\r' in out else 0)"   # the migrator stdout is byte-exact LF on every OS (0.33.1)
 ```
 
 Tests are `*_test.nv` beside the sources. The output of a unit must stay under 4 KB (item 20 of the notes), hence the short names of the tests.
@@ -141,6 +146,10 @@ alula = { git = "<the repository of alula>", version = "0.32" }
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the
 package are not compiled into the consumer). The repository is not published yet: until it is, the consumer may point the dependency at a local folder.
+
+## Toolchain traps
+
+The known toolchain traps with workarounds (the uninterruptible `extern "C"` of No.2031, the pun consume-field of No.2039, the drain give-up code 70 of 0.1.9, the CRLF of the Windows stdout) are collected in [docs/toolchain-traps.md](docs/toolchain-traps.md); read it before writing timing-sensitive or FFI code.
 
 ## The marks of the Oracle workarounds
 
