@@ -293,6 +293,38 @@ class ValueCodecContractTests(unittest.TestCase):
         unresolved = {**base, "types": {**base["types"], "records": [{"name": "pkg.Pair", "fields": [{"name": "left", "type": {"record": "missing.Type"}}]}]}}
         with self.assertRaises(ValueError): canonical_manifest_bytes(unresolved)
 
+    def test_service_party_contract_types_enter_the_contract_id(self):
+        # AL-161: a service party carries the frozen nominal identity of its contract types
+        # (`<set>:<name>`, the main set spelled `standard`); a byte-identical replacement of a
+        # type by another set changes the contract_id
+        def with_types(contract_types):
+            return {
+                "alula_version": "0.33", "machine": "Example", "revision": 1,
+                "types": {"aliases": [], "records": [], "variants": []},
+                "parties": [{"name": "lookup", "kind": "service",
+                             "inputs": [{"name": "prompt", "type": "str"}], "result": "str",
+                             "contract_types": contract_types}],
+                "signals": [], "queries": [],
+                "codec": CODEC_PROJECTION, "event_envelope": ENVELOPE_PROJECTION,
+            }
+        standard = with_types(["standard:Finding", "standard:Severity"])
+        canonical_manifest_bytes(standard)
+        session = with_types(["session:Finding", "standard:Severity"])
+        self.assertNotEqual(contract_id(standard), contract_id(session))
+        self.assertEqual(contract_id(standard), contract_id(with_types(["standard:Finding", "standard:Severity"])))
+        for invalid in (with_types(["standard:Severity", "standard:Finding"]),
+                        with_types(["standard:Finding", "standard:Finding"]),
+                        with_types([""]),
+                        with_types(["standard:Finding", 1])):
+            with self.subTest(invalid=invalid["parties"][0]["contract_types"]), self.assertRaises(ValueError):
+                canonical_manifest_bytes(invalid)
+        missing = with_types(["standard:Finding"])
+        del missing["parties"][0]["contract_types"]
+        with self.assertRaises(ValueError): canonical_manifest_bytes(missing)
+        extra = with_types(["standard:Finding"])
+        extra["parties"][0]["kind"] = "human"
+        with self.assertRaises(ValueError): canonical_manifest_bytes(extra)
+
 
 if __name__ == "__main__":
     unittest.main()

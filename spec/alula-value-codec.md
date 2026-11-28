@@ -216,7 +216,10 @@ record/variant-типа, поэтому одинаковые JSON-значени
 metadata. `types` содержит ровно
 `aliases`, `records`, `variants`: массивы объявлений с точными ключами соответственно
 `name,type`; `name,fields`; `name,cases`. Поле — `{name,type}`, case — `{name,fields}`.
-`party` — `{name,kind,inputs,result}`; `signal` — `{name,party,fields}` (общий signal имеет
+`party` — `{name,kind,inputs,result}`; у party вида `service` — пятый ключ `contract_types`:
+массив строк `<набор>:<имя>` (главный набор пишется `standard`), замороженная номинальная
+идентичность типов контракта, уникально отсортированный; у прочих видов ключ запрещён, у
+`service` обязателен. `signal` — `{name,party,fields}` (общий signal имеет
 `party:null`); query — `{name,inputs,result}`. `inputs` и `fields` — массивы `{name,type}`;
 `result` — типовой дескриптор или `null` только для party без результата. Неизвестные ключи,
 дубликаты и несовпадающие типы отклоняются.
@@ -274,7 +277,8 @@ contract-manifest encoder.
 
 Record/alias/variant
 объявления упорядочиваются по qualified name; поля и cases — по техническому имени; parties и
-queries — по name; signals — по паре `(party-or-empty, name)`. Канонизатор **не сортирует**
+queries — по name; signals — по паре `(party-or-empty, name)`; `contract_types` service-party —
+по строке целиком. Канонизатор **не сортирует**
 массивы, а отвергает projection с ненормативным порядком. Позиционные tuple descriptors и любые
 значения list сохраняют свой исходный порядок. Object keys сортируются по Unicode code point.
 Дубликатные исходные JSON-ключи должны отвергаться parser-ом до projection; числа ограничены
@@ -282,7 +286,10 @@ safe integer `−2^53..2^53−1`, JSON float запрещён.
 
 Канонические manifest bytes хешируются как `SHA-256(canonical-manifest-bytes)`; `contract_id` —
 `sha256:` и нижний hex digest. Manifest содержит codec definition, поэтому изменение codec,
-event-envelope projection, версии формата, типов, ограничений или публичных деклараций меняет вход для `contract_id`. Он не содержит
+event-envelope projection, версии формата, типов, ограничений или публичных деклараций меняет вход для `contract_id`;
+номинальная идентичность типа включает набор реестра, поэтому байт-идентичная замена типа
+контракта объявлением другого набора меняет `contract_types` service-party и, значит,
+`contract_id`. Он не содержит
 `artifact_id`, адрес расположения, instance pin или конкретное envelope-событие.
 
 `contract_id` идентифицирует публичный контракт (canonical manifest); `artifact_id`

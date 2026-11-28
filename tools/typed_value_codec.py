@@ -380,9 +380,23 @@ def _manifest_projection(manifest: Any) -> None:
     if not isinstance(parties, list): raise ValueError("parties must be an array")
     party_names = []
     for party in parties:
-        if not isinstance(party, Mapping) or set(party) != {"name", "kind", "inputs", "result"}:
+        if not isinstance(party, Mapping):
+            raise ValueError("party declaration has unknown/missing keys")
+        is_service = party.get("kind") == "service"
+        # a service carries one key more: the frozen nominal identity of its contract types
+        # (`<set>:<name>`, the main set spelled `standard`; AL-161)
+        expected = {"name", "kind", "inputs", "result", "contract_types"} if is_service else {"name", "kind", "inputs", "result"}
+        if set(party) != expected:
             raise ValueError("party declaration has unknown/missing keys")
         _check_name(party["name"]); _check_name(party["kind"])
+        if is_service:
+            contract_types = party["contract_types"]
+            if not isinstance(contract_types, list) or any(
+                    not isinstance(q, str) or not q or any(0xD800 <= ord(c) <= 0xDFFF for c in q)
+                    for q in contract_types):
+                raise ValueError("the contract_types of a service are non-empty Unicode scalar texts")
+            if contract_types != sorted(contract_types) or len(contract_types) != len(set(contract_types)):
+                raise ValueError("the contract_types of a service must be uniquely sorted")
         _named_fields(party["inputs"], declared)
         for field in party["inputs"]: _validate_schema(field["type"], declared, set(), set())
         if party["result"] is not None: _validate_schema(party["result"], declared, set(), set())
