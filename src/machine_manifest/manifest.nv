@@ -440,12 +440,18 @@ fn parties_of(def MachineDef) -> Result[Value, str] {
             Err(m) => return Err(m)
             Ok(inputs) => match party_result(p) {
                 Err(m) => return Err(m)
-                Ok(result) => items.push(dict_of([
-                    kv("name", txt(p.name)),
-                    kv("kind", txt(party_kind_word(p.kind))),
-                    kv("inputs", inputs),
-                    kv("result", result),
-                ]))
+                Ok(result) => {
+                    mut pairs = [kv("name", txt(p.name)), kv("kind", txt(party_kind_word(p.kind))), kv("inputs", inputs), kv("result", result)]
+                    // 0.33 (AL-161): the nominal identity of the contract types of a service (`<set>:<name>`, the main set
+                    // spelled `standard`) is part of the contract: a byte-identical replacement of a type by another set
+                    // changes the manifest and the contract_id
+                    if p.kind == ServiceParty {
+                        mut cts = []Value.new()
+                        for q in p.contract_types { cts.push(txt(q)) }
+                        pairs.push(kv("contract_types", arr(cts)))
+                    }
+                    items.push(dict_of(pairs))
+                }
             }
         }
     }
@@ -833,10 +839,38 @@ export fn validate_manifest(m Value) -> Result[bool, str] {
                 Ok(_) => ()
             }
             for item in items {
+                ro is_service = match text_of_field(item, "kind") {
+                    Some(k) => k == "service"
+                    None => false
+                }
                 match v_entries(item) {
                     None => return Err("a party is an object")
                     Some(fs) => {
-                        if fs.len() != 4 { return Err("a party is exactly {name, kind, inputs, result}") }
+                        // a service carries one key more: the frozen nominal identity of its contract types (AL-161)
+                        if !is_service && fs.len() != 4 { return Err("a party is exactly {name, kind, inputs, result}") }
+                        if is_service && fs.len() != 5 { return Err("a party of the kind service is exactly {name, kind, inputs, result, contract_types}") }
+                    }
+                }
+                if is_service {
+                    match entry_of_dict(item, "contract_types") {
+                        None => return Err("the service has no contract_types")
+                        Some(ct) => match v_list(ct) {
+                            None => return Err("the contract_types of a service are an array")
+                            Some(qs) => {
+                                mut prev = ""
+                                mut qi = 0
+                                for q in qs {
+                                    ro word = match v_text(q) {
+                                        Some(t) => t
+                                        None => return Err("the contract_types of a service are texts")
+                                    }
+                                    if !is_scalar_text(word) { return Err("a contract type of a service is not empty") }
+                                    if qi > 0 && cmp_str(prev, word) >= 0 { return Err("the contract_types of a service must be uniquely sorted") }
+                                    prev = word
+                                    qi += 1
+                                }
+                            }
+                        }
                     }
                 }
                 match entry_of_dict(item, "inputs") {

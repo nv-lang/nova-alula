@@ -61,6 +61,76 @@ export fn service_type_place(entry ServiceEntry, name str) -> str {
     "host registry type ${name} (no source location supplied)"
 }
 
+// The names of the record and variant types that a spec uses (into `out`, in the order of their first appearance).
+fn service_spec_names(spec TypeSpec, mut out []str) -> () {
+    match spec {
+        OptionalType(s) => service_spec_names(s, out)
+        ListType(s) => service_spec_names(s, out)
+        DictType { key, value } => {
+            service_spec_names(key, out)
+            service_spec_names(value, out)
+        }
+        FullDictType { key, value } => {
+            service_spec_names(key, out)
+            service_spec_names(value, out)
+        }
+        TupleType(items) => {
+            for i in items { service_spec_names(i, out) }
+        }
+        RecordType(n) => out.push(n)
+        VariantType(n) => out.push(n)
+        DecodeOutcomeType(s) => service_spec_names(s, out)
+        _ => ()
+    }
+}
+
+/// The canonical word of a set of types in the identity of the frozen contract: the main set (the empty name) is spelled
+/// `standard` — the word the `includes:` line of the registry already uses for it — so the qualified name of a type is
+/// always `<set>:<name>` and never depends on whether the set is named.
+export fn service_set_word(set str) -> str => if set == "" { "standard" } else { set }
+
+// The set of the winning declaration of a type of the union (the empty name when the entry carries no place of it).
+fn service_type_set(entry ServiceEntry, name str) -> str {
+    for p in entry.places {
+        if p.name == name { return p.set }
+    }
+    ""
+}
+
+/// The nominal identity of the named contract types of a service (0.33, AL-161): every record or variant that the input or
+/// the result reaches, as `<set>:<name>` of the WINNING declaration (the main set spelled `standard`), sorted. The tree
+/// freezes the list in the key `contract_types` of the party and the manifest carries it into the contract_id, so a
+/// replacement of a type by a byte-identical declaration of another set still changes the identity of the machine.
+export fn service_contract_types(entry ServiceEntry) -> []str {
+    mut want = []str.new()
+    service_spec_names(entry.input, want)
+    service_spec_names(entry.result, want)
+    mut seen = []str.new()
+    mut at = 0
+    while at < want.len() {
+        ro name = want[at]
+        at += 1
+        if seen.contains(name) { continue }
+        seen.push(name)
+        for r in entry.types.records { if r.name == name { for f in r.fields { service_spec_names(f.spec, want) } } }
+        for v in entry.types.variants { if v.name == name { for c in v.cases { for f in c.fields { service_spec_names(f.spec, want) } } } }
+    }
+    mut out = []str.new()
+    for name in seen { out.push("${service_set_word(service_type_set(entry, name))}:${name}") }
+    mut i = 1
+    while i < out.len() {
+        mut j = i
+        while j > 0 && out[j - 1] > out[j] {
+            ro tmp = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
 /// Registry: the tools, in the order of registration; the services of the host (0.33, AL-161) by the ids of the parties; the codes of the journal that a machine may write (the table of the language and the table of the host, format 5, 2.12, AL-31;
 /// empty means that the codes are not checked against a table). There is no table "by role" since 2.24 (AL-131): a parse is one function per role.
 export type Registry { tools []Tool, services []ServiceEntry, journal []JournalCode }

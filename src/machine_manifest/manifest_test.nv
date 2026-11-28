@@ -8,7 +8,7 @@ module alula.machine_manifest
 
 import alula.machine.{Value, Null, Bool, Int, Text, List, Dict, DictEntry, FieldDef, TypeSpec, TypeDefs, RecordDef, CaseDef, VariantDef, EnumValue, VariantType, TextType, BoolType, OptionalType, Expr, DefFn, value_equal}
 import alula.machine_typed.{canonical_json_text}
-import alula.machine_table.{MachineDef, PartyDef, SignalDef, AgentParty, ConstDef, ParamDef, InputDef, DataDef, IncludeDef, TableRow, StateDef, EndRow, PrimDecl, ParseDef}
+import alula.machine_table.{MachineDef, PartyDef, SignalDef, AgentParty, ServiceParty, ConstDef, ParamDef, InputDef, DataDef, IncludeDef, TableRow, StateDef, EndRow, PrimDecl, ParseDef}
 
 fn mf(k str, v Value) -> DictEntry => { key: Text(k), value: v }
 
@@ -34,6 +34,7 @@ fn pilot_def() -> MachineDef {
         result_spec: [VariantType("Severity")],
         parse: []ParseDef.new(),
         counter: "attempt",
+        contract_types: []str.new(),
     }
     MachineDef {
         name: "Pilot", version: "2", alula_version: "0.33", types,
@@ -169,6 +170,83 @@ test "mv pilot from a machine def" {
     assert(d == "sha256:5ba8dc0374099bc519f50da63c4948be3e4cfb1c1a24f553feac420deb1f55c1")
 }
 
+// The Pilot machine with a party of the kind service in place of the agent: the frozen nominal identity of the contract
+// types (`contract_types`) is part of the party (0.33, AL-161).
+fn pilot_def_with_service(contract_types []str) -> MachineDef {
+    ro svc = PartyDef {
+        name: "address", id: "address", kind: ServiceParty,
+        profile: []Expr.new(),
+        signals: []SignalDef.new(),
+        progress: []SignalDef.new(),
+        setting: "", nested: "",
+        input_spec: []TypeSpec.new(),
+        input_fields: [FieldDef { name: "prompt", spec: TextType }],
+        callee_types: []str.new(),
+        result_spec: [VariantType("Severity")],
+        parse: []ParseDef.new(),
+        counter: "attempt",
+        contract_types,
+    }
+    ro base = pilot_def()
+    MachineDef {
+        name: base.name, version: base.version, alula_version: base.alula_version, types: base.types,
+        constants: base.constants, params: base.params, input: base.input, data: base.data,
+        parties: [svc],
+        request_limit: base.request_limit, signals: base.signals,
+        definitions: base.definitions, includes: base.includes,
+        initial: base.initial, error_end: base.error_end, common: base.common, states: base.states,
+        result_spec: base.result_spec, end_rows: base.end_rows, tools: base.tools,
+    }
+}
+
+test "mv a service party carries the frozen contract types into the contract_id" {
+    ro m_standard = match manifest_of(pilot_def_with_service(["standard:Finding", "standard:Severity"])) {
+        Ok(m) => m
+        Err(e) => panic("manifest: ${e}")
+    }
+    match validate_manifest(m_standard) {
+        Ok(_) => ()
+        Err(m) => panic("the service manifest is refused: ${m}")
+    }
+    // a byte-identical type of another set: the same structure, another identity
+    ro m_session = match manifest_of(pilot_def_with_service(["session:Finding", "standard:Severity"])) {
+        Ok(m) => m
+        Err(e) => panic("manifest: ${e}")
+    }
+    ro d_standard = contract_id(m_standard).unwrap()
+    ro d_session = contract_id(m_session).unwrap()
+    assert(d_standard != d_session)
+    // the same input, the same identity
+    ro again = match manifest_of(pilot_def_with_service(["standard:Finding", "standard:Severity"])) {
+        Ok(m) => contract_id(m).unwrap()
+        Err(e) => panic("manifest: ${e}")
+    }
+    assert(again == d_standard)
+    // the unsorted list is refused
+    ro unsorted = match manifest_of(pilot_def_with_service(["standard:Severity", "standard:Finding"])) {
+        Ok(m) => m
+        Err(e) => panic("manifest: ${e}")
+    }
+    match validate_manifest(unsorted) {
+        Ok(_) => panic("the unsorted contract_types are accepted")
+        Err(_) => ()
+    }
+    // a party of another kind carries no contract_types: the key on an agent is refused
+    ro with_key = manifest_with_parties(ary([
+        obj([
+            mf("name", st("agent")),
+            mf("kind", st("agent")),
+            mf("inputs", ary([obj([mf("name", st("prompt")), mf("type", st("str"))])])),
+            mf("result", obj([mf("variant", st("Severity"))])),
+            mf("contract_types", ary([st("standard:Finding")])),
+        ]),
+    ]))
+    match validate_manifest(with_key) {
+        Ok(_) => panic("an agent with contract_types is accepted")
+        Err(_) => ()
+    }
+}
+
 test "mv artifact vector" {
     // the framing of the result B pinned by literals (computed by the model over the same projection)
     ro tree = obj([
@@ -290,6 +368,20 @@ fn manifest_with_signals(signals Value) -> Value {
         mf("types", pilot_types()),
         mf("parties", pilot_parties()),
         mf("signals", signals),
+        mf("queries", ary([]Value.new())),
+        mf("codec", codec_projection()),
+        mf("event_envelope", envelope_projection()),
+    ])
+}
+
+fn manifest_with_parties(parties Value) -> Value {
+    obj([
+        mf("alula_version", st("0.33")),
+        mf("machine", st("Pilot")),
+        mf("revision", Int(2)),
+        mf("types", pilot_types()),
+        mf("parties", parties),
+        mf("signals", pilot_signals()),
         mf("queries", ary([]Value.new())),
         mf("codec", codec_projection()),
         mf("event_envelope", envelope_projection()),
