@@ -5,8 +5,8 @@ machine may use, a machine step is a pure function of the state and the event, a
 (journal, snapshots, the agent, the clock) is done by the engine through effects. This directory is the skeleton of
 the engine on Nova, built by **Nova Oracle 0.1.0 on Windows (Clang)**, with tests. Task 091
 (`doc/tasks/091-product-engine/` of the CrewHarness repository, where the engine was written and where the numbered tasks below are kept). The real handlers of the effects
-(the ACP client and the handler of `Link`, the file `Journal` and `Store`, the PostgreSQL ones) and the chat session machine `ChatSession` that the examples below
-use stay in the CrewHarness product (task 144 moved the engine here); this package has the in-memory handlers only (`memory.nv`).
+(the ACP client and the handler of `Link`, the file `Journal` and `Store`, the PostgreSQL ones) live in the CrewHarness product.
+The `ChatSession` code below describes the historical Nova demo. The package ships in-memory handlers (`memory.nv`) and a [table-based chat demo](../../examples/chat/README.md).
 Task 102 (`doc/tasks/102-align-glossary/`) brought the names to the dictionary of the methodology (version 6): `Incoming`, `Link`,
 `Transition`, `Environment`, `Waiting`, the journal event with a code and parameters, and the typed state of the machine. Task 099
 (`doc/tasks/099-session-server/`) is the session server (`src/server/`): it runs one engine per session and took three small things from the engine (below).
@@ -19,13 +19,9 @@ could not take the methodology as written, the difference is named below.
 
 ## Build and run the tests (Windows)
 
-Everything for Oracle 0.1.0 (download, SHA-256, `setup-env.ps1`, Clang) is in
-[`spikes/env/README.md`](../../spikes/env/README.md), section 1. In short, in PowerShell, once per session:
+Follow the [package build instructions](../../README.md#build-and-check) for the Oracle and Clang setup. From the package root:
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.0-windows-x86_64/setup-env.ps1     # the leading dot matters
-cd C:/work/alula                                           # the root of the repository (nova.toml is there)
-
 nova test src/engine                # the engine only (types, codec, history, nested calls)
 nova test src --jobs 4              # all units of the package
 nova test --strict-effects src      # the same, and an effect used without being declared in a signature is an error
@@ -33,7 +29,7 @@ nova test --strict-effects src      # the same, and an effect used without being
 
 `nova test` prints one line per unit (`PASS src/engine/codec`), and the checks of a unit only when one fails. To see them all,
 run with `--keep-artifacts` and start the test binaries from the newest `nova_tests-<pid>` directory in `%TEMP%` (`t-*/codec.exe`): each prints one line per check and `NN/NN passed`. The first build in a new `target/` also builds libuv (about 30 s); after that a full `nova test src`
-takes 12-15 s on the survey machine (47 s with the PostgreSQL units on a container). Lint warnings of dependency packages are not printed here: the package has no dependencies.
+takes 12-15 s on the survey machine (47 s with the PostgreSQL units on a container). The package dependencies and their versions are recorded in [the lockfile](../../nova.lock.toml).
 
 ## Layout
 
@@ -49,10 +45,9 @@ All `.nv` files are under `src/` (owner's rule 2026-09-07, as in `claude-limits`
 | `src/engine/memory.nv` | in-memory handlers for tests: `MemoryWorld`, `memory_journal`, `memory_store`, `memory_link`, `memory_time` |
 | `src/engine/types_test.nv`, `codec_test.nv` | 23 checks of the types, the environment and the text forms (the old forms of a line and of a snapshot are read) |
 
-The engine does not import any machine: it knows a machine only through the protocol. The demo machine `ChatSession` (module `chat`), the
-real handlers of the effects (file journal and snapshots, the ACP link, PostgreSQL) live in the CrewHarness product and come in at the point of start by
-`with Journal = ..., Store = ..., Link = ... { ... }`. The engine changed for them in one place only: the effect `Link` got the
-operation `ack` (see "Acknowledgement" below).
+The engine runs a machine through the `Machine[S]` protocol. The host supplies the effect handlers at startup with
+`with Journal = ..., Store = ..., Link = ... { ... }`. See [Acknowledgement of incoming events](#acknowledgement-of-incoming-events-task-095)
+for the `Link.ack` operation.
 
 ## The names
 
@@ -178,7 +173,7 @@ type Machine[S] protocol {
 ```
 
 The engine keeps the typed state (`EngineState[S].state`) and asks the machine for its text only to save a snapshot and for its
-decoding when it resumes. `ChatSession.step` maps the `Incoming` event to a `ChatEvent`, calls the typed core `chat_step` and returns the
+decoding when it resumes. In the historical Nova demo, `ChatSession.step` maps the `Incoming` event to a `ChatEvent`, calls the typed core `chat_step` and returns the
 `Transition[ChatState]`. The orders go to the environment: `write_journal(journal_event(code, params))`, `order_send(SendOrder)`,
 `order_cancel(CancelOrder)`, `order_save()`, `order_finish(Conclusion)`. The free functions of the engine are called with their type arguments
 written out: `start_engine[ChatState, ChatSession](chat_session(), "chat-1")` (see "Oracle 0.1.0").

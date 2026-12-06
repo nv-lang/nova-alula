@@ -437,7 +437,7 @@ Task 119 (`doc/tasks/119-nested-machines/`, the decision and the numbers are in 
 # The cycle check as data (task 122)
 
 Task 122 (`doc/tasks/122-cycle-check/`) wrote the machine "Cycle check" of the methodology (`task-runner-review-states.md` and the code of its automaton: 23 states, 71 rows in 19 states) as a table of Alula 2.11:
-[`machines/cycle_check.alula.md`](machines/cycle_check.alula.md) (Russian) and its translation `cycle_check.alula.json` (`alula compile`); the English file is `alula convert --language en`, the circles
+the Russian source (then `machines/cycle_check.alula.md` in the product repository) and its tree (`cycle_check.alula.json`, produced by `alula compile`). The English file came from `alula convert --language en`. The round trips
 `compile -> render -> compile` and `ru -> en -> ru` give the same tree. The machine repeats "review -> fix" of one artifact of a task (analysis, plan, implementation, delivery) until a series of clean passes, and for the
 stage "meeting" it calls the nested meeting. The runner (task 123) calls it as a party of the kind `machine cycle_check(вход ВходПроверки, итог ИтогПроверки)`: the 14 fields of the contract are its `## Вход`, the answer
 is the verdict (`clean`, `requirements`, `plan`, `question`, `restart`, `stopped`) with the source, the counters of the cycle and the findings "out of scope", or a refusal (`NoResult`, `StoppedByHuman`, `Cancelled`).

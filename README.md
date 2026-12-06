@@ -104,10 +104,19 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
+Unpack [Nova Oracle 0.1.13](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.13) and load its environment before building with Clang.
+
 ```powershell
-. C:/work/nova/oracle-016-6/nova-oracle-0.1.6-windows-x86_64/setup-env.ps1     # the leading dot matters
+. C:/work/nova/nova-oracle-0.1.13-windows-x86_64/setup-env.ps1     # the leading dot matters
 cd C:/work/alula
 
+# The live service-store tests need a separate directory and explicit paths.
+$storeDir = Join-Path $env:TEMP ("alula-store-tests-" + [guid]::NewGuid())
+$env:ALULA_STORE_TEST_DIRECTORY = (New-Item -ItemType Directory $storeDir).FullName
+$env:ALULA_STORE_TEST_PYTHON = (Get-Command python.exe).Source
+$env:ALULA_STORE_TEST_BACKEND = (Resolve-Path tools/service_call_backend.py).Path
+
+nova test src/service_calls --jobs 2 --timeout 600   # focused service-store check on Windows
 nova test src --jobs 4 --timeout 600                 # all units (the heavy ones: machine_runner about 7 minutes, alula_tests about 3)
 nova test src --jobs 4 --timeout 600 --strict-effects
 powershell -File scripts/build-alula.ps1 -Test    # builds target/alula.exe and runs it on examples/ (alula test examples)
@@ -141,11 +150,11 @@ In `nova.toml` of the consumer:
 
 ```toml
 [dependencies]
-alula = { git = "<the repository of alula>", version = "0.32" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.33.2" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the
-package are not compiled into the consumer). The repository is not published yet: until it is, the consumer may point the dependency at a local folder.
+package are not compiled into the consumer). For a local checkout, use `alula = { path = "../nova-alula" }`.
 
 ## Toolchain traps
 
