@@ -150,7 +150,7 @@ In `nova.toml` of the consumer:
 
 ```toml
 [dependencies]
-alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.33.2" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.33.3" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the
