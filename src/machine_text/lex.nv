@@ -35,12 +35,16 @@ const TK_STR = 4
 const TK_SYM = 5
 const TK_EOF = 6
 
+const LEX_TEXT = 0
+const LEX_CODE = 1
+const LEX_CELL = 2
+
 /// TxTok: a word of a line. `kind` is one of the TK_ numbers; `text` is the name, the digits (the sign `_` between digits taken off, AL-91), the content of a string (escapes read, AL-92), or the symbol.
 /// `raw` is the word as the source has it (a literal with its quotes). `interp` is a literal with an insertion `${ ... }` (AL-80): its `text` is then the content as the source has it, and the reader of expressions cuts it into parts (`lx_parts`).
-type TxTok { kind int, text str, line int, col int, raw str, interp bool }
+type TxTok { kind int, text str, line int, col int, raw str, interp bool, context int }
 
 /// A word without the raw text: the words that the translator makes itself.
-fn tk(kind int, text str, line int, col int) -> TxTok => { kind, text, line, col, raw: text, interp: false }
+fn tk(kind int, text str, line int, col int) -> TxTok => { kind, text, line, col, raw: text, interp: false, context: LEX_TEXT }
 
 const EN_HEAD = 1
 const EN_ROW = 2
@@ -128,19 +132,22 @@ fn tx_former_sign_message(sign str) -> str {
     "знак `${sign}` в формате 2.22 не бывает: знаки операторов только ASCII, пишется `${instead}` (Я-42); переходного периода нет"
 }
 
-/// The tokens of a piece of text that stands in the line `line` from the column `col0`, a comment `//` not allowed (a cell of a table, a key line, an expression: AL-90).
-fn tx_lex(text str, line int, col0 int) -> Result[[]TxTok, TranslateError] => tx_lex_in(text, line, col0, false)
+/// The tokens of a piece of text that stands in the line `line` from the column `col0`, a comment `//` not allowed (a key line or a standalone expression: AL-90).
+fn tx_lex(text str, line int, col0 int) -> Result[[]TxTok, TranslateError] => tx_lex_at(text, line, col0, LEX_TEXT)
 
 /// The same; `comments` says that the place is a block of code or a heading, where `//` outside a literal is a comment up to the end of the line and is not read (AL-90).
 /// The tokens are made from the lossless tokens of `lexer.nv`; the first broken one is the error.
-fn tx_lex_in(text str, line int, col0 int, comments bool) -> Result[[]TxTok, TranslateError] {
+fn tx_lex_in(text str, line int, col0 int, comments bool) -> Result[[]TxTok, TranslateError] =>
+    tx_lex_at(text, line, col0, if comments { LEX_CODE } else { LEX_TEXT })
+
+fn tx_lex_at(text str, line int, col0 int, context int) -> Result[[]TxTok, TranslateError] {
     ro lexed = lx_lex(text)
     mut out = []TxTok.new()
     mut col = col0
     mut line_now = line
     for t in lexed {
         ro at = lx_comment_at(t.leading)
-        if at >= 0 && !comments {
+        if at >= 0 && context != LEX_CODE {
             return Err(tx_err(line_now, col + tx_cols(t.leading, 0, at), "syntax", "комментарий `//` пишется в блоке кода и после заголовка `##`/`###`; в ячейке таблицы, в строке-ключе и в выражении его нет (AL-90): пояснение — столбец «примечание» или абзац"))
         }
         // a line break in the trivia (a text of several lines): the line goes on, the column starts again
@@ -155,27 +162,33 @@ fn tx_lex_in(text str, line int, col0 int, comments bool) -> Result[[]TxTok, Tra
         ro width = t.text.chars().count()
         if t.kind == LK_ERROR { return Err(tx_err(line_now, col, "syntax", lx_error_message(t.text))) }
         if t.kind == LK_NAME {
-            out.push(TxTok { kind: TK_NAME, text: t.text, line: line_now, col, raw: t.text, interp: false })
+            out.push(TxTok { kind: TK_NAME, text: t.text, line: line_now, col, raw: t.text, interp: false, context })
         } else if t.kind == LK_INT || t.kind == LK_FLOAT {
-            out.push(TxTok { kind: if t.kind == LK_INT { TK_INT } else { TK_FLOAT }, text: t.text.replace("_", ""), line: line_now, col, raw: t.text, interp: false })
+            out.push(TxTok { kind: if t.kind == LK_INT { TK_INT } else { TK_FLOAT }, text: t.text.replace("_", ""), line: line_now, col, raw: t.text, interp: false, context })
         } else if t.kind == LK_STR {
             // in a cell of a table `\|` is the escape of the cell (П-6): it is taken off before the literal is read
             ro cut = t.text[1..t.text.byte_len() - 1]
-            ro inner = if comments { cut } else { cut.replace("\\|", "|") }
-            if lx_has_insertion(inner) {
-                out.push(TxTok { kind: TK_STR, text: inner, line: line_now, col, raw: t.text, interp: true })
+            if lx_has_insertion(cut) {
+                out.push(TxTok { kind: TK_STR, text: cut, line: line_now, col, raw: t.text, interp: true, context })
             } else {
+                ro inner = if context == LEX_CODE { cut } else { cut.replace("\\|", "|") }
                 ro made = lx_unescape(inner)
                 if made.bad >= 0 { return Err(tx_err(line_now, col + 1 + tx_cols(inner, 0, made.bad), "syntax", made.why)) }
-                out.push(TxTok { kind: TK_STR, text: made.text, line: line_now, col, raw: t.text, interp: false })
+                out.push(TxTok { kind: TK_STR, text: made.text, line: line_now, col, raw: t.text, interp: false, context })
             }
         } else {
+            if t.text == "\\|\\|" && context != LEX_CELL {
+                return Err(tx_err(line_now, col, "syntax", "вне ячейки таблицы дизъюнкция пишется без экранирования: ||"))
+            }
+            if t.text == "||" && context == LEX_CELL {
+                return Err(tx_err(line_now, col, "syntax", "в ячейке таблицы обе черты дизъюнкции экранируются: \\|\\|"))
+            }
             ro symbol = match t.text {
                 "\\|" => "|"
                 "\\|\\|" => "||"
                 _ => t.text
             }
-            out.push(TxTok { kind: TK_SYM, text: symbol, line: line_now, col, raw: t.text, interp: false })
+            out.push(TxTok { kind: TK_SYM, text: symbol, line: line_now, col, raw: t.text, interp: false, context })
         }
         col += width
     }
