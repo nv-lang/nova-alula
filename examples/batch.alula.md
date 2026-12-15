@@ -49,7 +49,7 @@ type Job { name str, attempt int>=0 }
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: a05c21927069
+- Hash: 650274bc1573
 
 | parameter | value |
 |---|---|
@@ -115,5 +115,5 @@ type Job { name str, attempt int>=0 }
 |---|---|---|
 | Done | true | Response(length(answered)) |
 | Errored | true | Refusal(FailCode.NoResult, "a defect of the batch") |
-| Halted | has(Pause.reason) and require(Pause.reason) == PauseReason.Halted | Refusal(FailCode.StoppedByHuman, "pause_halt") |
-| Halted | has(Pause.reason) and require(Pause.reason) == PauseReason.Cancelled | Refusal(FailCode.Cancelled, "cancel_request") |
+| Halted | has(Pause.reason) && require(Pause.reason) == PauseReason.Halted | Refusal(FailCode.StoppedByHuman, "pause_halt") |
+| Halted | has(Pause.reason) && require(Pause.reason) == PauseReason.Cancelled | Refusal(FailCode.Cancelled, "cancel_request") |
