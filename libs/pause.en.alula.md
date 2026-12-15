@@ -45,11 +45,11 @@ type PauseReason enum
 
 | Event | Condition | Actions | To |
 |---|---|---|---|
-| signal(human_stop { human_word, author, source }) | not end(state) and state != Pause | journal("human_stop", author: author, source: source, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
-| signal(parent_stop { id }) | not end(state) and state != Pause and id == call_request_id | journal("pause_by_parent_stop", request: id, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
+| signal(human_stop { human_word, author, source }) | !end(state) && state != Pause | journal("human_stop", author: author, source: source, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
+| signal(parent_stop { id }) | !end(state) && state != Pause && id == call_request_id | journal("pause_by_parent_stop", request: id, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
 | signal(cancel_request { id }) | id != call_request_id | journal("cancel_discarded_foreign_request", request: id, event: event.id) | same |
-| signal(cancel_request { id }) | id == call_request_id and end(state) | journal("cancel_discarded_already_replied", request: id, event: event.id) | same |
-| signal(cancel_request { id }) | id == call_request_id and not end(state) | journal("request_cancelled", request: id, event: event.id)<br>reason = PauseReason.Cancelled<br>pass(nested, cancel)<br>cancel_open | Halted |
+| signal(cancel_request { id }) | id == call_request_id && end(state) | journal("cancel_discarded_already_replied", request: id, event: event.id) | same |
+| signal(cancel_request { id }) | id == call_request_id && !end(state) | journal("request_cancelled", request: id, event: event.id)<br>reason = PauseReason.Cancelled<br>pass(nested, cancel)<br>cancel_open | Halted |
 | signal(cancel_request { id }) | else | machine_error("cancel_parse_no_match") |  |
 
 ## States

@@ -1,4 +1,4 @@
-# Alula: specification of the language for writing state machines as tables, version 0.30
+# Alula: specification of the language for writing state machines as tables, version 0.34
 
 Translation of [spec/alula-spec.md](alula-spec.md); the Russian text is normative: on any difference the Russian text is correct.
 
@@ -344,7 +344,7 @@ A summary of what is said in sections 1–5, 7–9 and in rules 4, 12, 13, 14, 1
 
 ## 3. Expressions
 
-The words of expressions (`if`, `then`, `else`, `and`, `or`, `not`, `let`, `match`, `true`, `false`, `none`, `unreachable`) and the readable names are quoted in the English form; the Russian form is in the [word table](alula-keywords.tsv), the kinds `expr` and `readable` (1a).
+The words of expressions (`if`, `then`, `else`, `let`, `match`, `true`, `false`, `none`, `unreachable`) and the readable names are quoted in the English form; the Russian form is in the [word table](alula-keywords.tsv), the kinds `expr` and `readable` (1a).
 
 ### 3.1 Grammar
 
@@ -354,8 +354,8 @@ expr := literal | true | false | none | unreachable | name | ( expr ) | expr.fie
      | { ...expr, field: expr, ... }                        copy of a record with fields replaced
      | (expr, expr, ...)                                  tuple (from two fields)
      | [expr, ...] | [expr: expr, ...]                       list; map (the key is an expression); [] is an empty list or map by the expected type
-     | not expr | -expr | expr (+|-|*|/|%) expr | expr (==|!=|<|<=|>|>=) expr
-     | expr (and|or) expr | expr ?? expr
+     | !expr | -expr | expr (+|-|*|/|%) expr | expr (==|!=|<|<=|>|>=) expr
+     | expr "&&" expr | expr "||" expr | expr ?? expr
      | expr..expr                                       a range: half-open [a, b)
      | expr..=expr                                      an inclusive range [a, b]: a..(b + 1)
      | if expr then { expr } else { expr }
@@ -368,11 +368,12 @@ expr := literal | true | false | none | unreachable | name | ( expr ) | expr.fie
 alt := Type.Value | Value | Form | Form { field, field: name, ... } | Type.Form { field, field: name, ... } | literal     Value is a bare element name, looked up among the declared enumerations
 ```
 
-- **Precedence and associativity** (highest first; since version 2.24 brought in line with Nova, D49): parentheses `( )`, postfix `.` `[]` and call; unary `-` and `not` (a strong prefix, like `!` of Nova); `* / %` (left-associative); `+ -` (left-associative); `??` (right-associative: `a ?? b ?? c` is `a ?? (b ?? c)`; above comparisons, below `+ -`); `< <= > >=`; `== !=`; `and` (left-associative); `or` (left-associative); `..` and `..=` are the weakest: `a..b + 1` is `a..(b + 1)`, `0..n ?? 0` is `0..(n ?? 0)`, `a..b == c` is `a..(b == c)` (so a comparison with a range is written in parentheses); `..` and `..=` are not chained: `a..b..c`, `a..=b..c` are errors. Comparisons and equalities are not chained (below). `match` captures everything to the right; the branches of `if` and a block expression are blocks, their boundary is the closing `}`.
-- **Check errors asking to put parentheses.** Any combination of two comparison or equality operators without parentheses: `a < b < c`, `a == b != c`, `a == b < c` (by precedence this is `a == (b < c)`, but Alula requires parentheses); one writes `a < b and b < c` or `(a < b) == c`. `not` over a comparison without parentheses: `not a == b` is an error (`not` binds stronger than a comparison, that is `(not a) == b`); one writes `(not a) == b` or `not (a == b)`.
-- **A readability recommendation** (not an error): a mix of `??` with a comparison, `and` or `or` is parsed by precedence (`a ?? b == c` is `(a ?? b) == c`, `a and b ?? c` is `a and (b ?? c)`), but is written with parentheses.
+- **Boolean operators.** Both locales use prefix `!` and infix `&&` and `||`. The six former words are rejected in operator positions. In Markdown table cells write both bars escaped as `\|\|`. Outside table cells write `||`. Adjacent cell delimiters still delimit an empty cell. The tree keeps the operation tags `not`, `and` and `or`.
+- **Precedence and associativity** (highest first; since version 2.24 brought in line with Nova, D49): parentheses `( )`, postfix `.` `[]` and call; unary `-` and `!` (a strong prefix, like `!` of Nova); `* / %` (left-associative); `+ -` (left-associative); `??` (right-associative: `a ?? b ?? c` is `a ?? (b ?? c)`; above comparisons, below `+ -`); `< <= > >=`; `== !=`; `&&` (left-associative); `||` (left-associative); `..` and `..=` are the weakest: `a..b + 1` is `a..(b + 1)`, `0..n ?? 0` is `0..(n ?? 0)`, `a..b == c` is `a..(b == c)` (so a comparison with a range is written in parentheses); `..` and `..=` are not chained: `a..b..c`, `a..=b..c` are errors. Comparisons and equalities are not chained (below). `match` captures everything to the right; the branches of `if` and a block expression are blocks, their boundary is the closing `}`.
+- **Check errors asking to put parentheses.** Any combination of two comparison or equality operators without parentheses: `a < b < c`, `a == b != c`, `a == b < c` (by precedence this is `a == (b < c)`, but Alula requires parentheses); one writes `a < b && b < c` or `(a < b) == c`. `!` over a comparison without parentheses: `!a == b` is an error (`!` binds stronger than a comparison, that is `(!a) == b`); one writes `(!a) == b` or `!(a == b)`.
+- **A readability recommendation** (not an error): a mix of `??` with a comparison, `&&` or `||` is parsed by precedence (`a ?? b == c` is `(a ?? b) == c`, `a && b ?? c` is `a && (b ?? c)`), but is written with parentheses.
 - **Literals:** integer `12`, float `0.0`, text `"…"` (with insertions `"…${expr}…"`, below); `true`, `false`; `none` — the absence of a value of `?T`. **Numbers** (D44 of Nova, `decimal-int` and `float`): an integer is `[0-9] (_? [0-9])*` (`12`, `1_000`: the sign `_` only between two digits); a float is an integer, `.` and an integer (`0.5`, `1_000.25`) with an optional exponent, or an integer with an exponent; an exponent is `e` or `E`, an optional sign `+`/`-` and an integer (`1.5e-3`, `1e-7`, `2E5`, `1.5e+3`); hexadecimal, binary, octal literals and type suffixes are not introduced (as Nova rejected suffixes). **The lexing order of a number** (as the Nova lexer `novac/src/lex/lex.nv`): the digits of the integer part with `_` between digits; a dot enters the number only if a digit follows it right away — therefore `1..n` is `1`, `..`, `n`, `0..3` is `0`, `..`, `3`, `1_000..2_000` is `1_000`, `..`, `2_000`, and `1.` without a digit after the dot and `1..` are not a float; then an exponent, if a digit stands after `e`/`E` (and a sign) — `1e3` and `1.5e3` are one float number; no letter, digit or `_` of a name touches a number: `1__0`, `1_`, `1_e5`, `1.5_`, `1e`, `1e+`, `0x1F` are errors; `_1` is a name, not a number. **Escapes** in a text literal (a closed list, as D467 §2 of Nova): `\"` — a quote, `\\` — a backslash, `\$` — the sign `$` (`\${` is `\$` and `{`: no insertion), `\n`, `\t`, `\r` — a line feed, a tab, a carriage return, `\0` — the null sign, `\u{HEX}` — a Unicode sign by one to six hexadecimal digits (the surrogates `D800`…`DFFF` and values above `10FFFF` are an error); any other sign after `\` is a check error; `\xNN` of Nova is not taken (covered by `\u{…}`), there is no line continuation `\` + a line break — a literal stands in one line; in a table cell `\|` is the escaping of the cell, parsing removes it before parsing the literal. The word “no” (Russian `нет`) is not a literal (rule 30: the “no” of the specification is `none` of `?T`). `unreachable` is an expression of any type: a program defect, the evaluation is stopped by the engine, like `require(none)` (3.3); it stands in the `match` branch for a form that by the contract does not arrive.
-- **Names.** A name is a datum, a constant, a parameter, a function, a binding. A state reads any name named in its expressions (the reads are derived by the check, 4.1; for an appeal — also in the `Request` table). An event field binding, `let` and a lambda parameter are visible only in their scope; an event field binding does not coincide with the name of a machine datum (4.3). A callable and a value lie in different namespaces: an author function occupies the call namespace together with the catalog functions and the tools (1a, namespace 11), while data, constants, parameters and bindings are the value namespace; therefore a bound field `text` and a call `text(x)` do not interfere, and an author function coincides neither with a catalog function nor with an tool. **Reserved words** are never the name of a binding, a datum or a field: `in`, `then`, `else`, `and`, `or`, `not`, `let`, `match`, `if`, `for`, `true`, `false`, `none`, `unreachable`.
+- **Names.** A name is a datum, a constant, a parameter, a function, a binding. A state reads any name named in its expressions (the reads are derived by the check, 4.1; for an appeal — also in the `Request` table). An event field binding, `let` and a lambda parameter are visible only in their scope; an event field binding does not coincide with the name of a machine datum (4.3). A callable and a value lie in different namespaces: an author function occupies the call namespace together with the catalog functions and the tools (1a, namespace 11), while data, constants, parameters and bindings are the value namespace; therefore a bound field `text` and a call `text(x)` do not interfere, and an author function coincides neither with a catalog function nor with an tool. **Reserved words** are never the name of a binding, a datum or a field: `in`, `then`, `else`, `let`, `match`, `if`, `for`, `true`, `false`, `none`, `unreachable`.
 - **Field binding with a colon**. A field of a signal or a form is declared in the Nova notation through a space (`findings []Finding`, section 2); a binding in a pattern of a transition row is `field: name`, the colon is read “field → name” (`signal(counted { findings: new_findings })`, `response: Finished { text, artifact, usage: received }`, the alternative `Finished { text, usage: u } => …`); if the name coincides with the field, the single name is written.
 - **A lambda** is unary (binary only in `fold`); a parameter that is not needed is written `_`; lambdas stand only in an argument of a list function. The record is Nova's: `|x| expr`, a binary lambda has its parameters through a comma: `|m, _| m * 2`; the body expression may be a block expression: `|x| { let y = x * 2; y + 1 }` — as in a `match` branch and unlike the body of a function, where `=> {` is an error (a decision of the methodology for 2.21, confirmed by the owner (methodology chat, 2026-10-22: «по рекомендации»)). The form of the sign is the owner's decision of 2026-11-19 (methodology chat: «лямбду Алулы свести к форме Новы `|…|`», after an audit of the reasons): the former objections to Nova's form are withdrawn as not objective — the escaping of `\|` in cells is already paid for by literal sets since 2.5, and the overloading of the sign `|` in Nova does not interfere (the roles are distinguishable syntactically); `=>` no longer stands in a lambda (it stays in a `match` branch and in the body of a function of one expression), `->` stands only before a result type. There is no zero-argument lambda `||`: a lambda stands only as an argument of a list function, and all of them are unary or binary — the language has no place for a zero-argument lambda (a consequence of the scope, not a gap).
 - **Readable names of the engine** (not computations, rule 11): `input`; `event.id` (of any event); `event.at` (of any event: the stamp of the event, an integer — milliseconds since 1970-01-01 UTC at the moment the event arrived; the engine sets it once, when a step is repeated (rules 12–13) it is the same; for a held reply it is the stamp of the step that plays it; a field of a signal or form named `at` or with the JSON name `at` (for example the Russian `время`, if the glossary gives it `at`) is a check error: the name is taken); `event.<field>` (a field of the event data of a row or a chain, rule 13); `party` (for a set — the identifier of the event's party; in the “profile” and “Request” of a set — the current party); `reason` — the failure code of the event `failure(reason)` (4.3; visible to the row and the chain); `state` (section 9; type `State`); `transition_note` (type `JournalEvent`; in “On entry” and in the “response” of ends; defined when the machine has entered ERROR, and ERROR is entered in two ways: by `machine_error` — the record of this action and by an engine machine error (3.3) — the record `machine_error`; both ways give a record); `all_data` (a record of the machine data; the composition is in section 2; in the action `journal(all_data)` the same name is an abbreviation of the event `machine_data`, section 5). `previous` and `call_request_id` are not engine names but data of the “Pause” library (section 9). The JSON name of a readable name is the `en` word of the word table, the kind `readable` (`party`, `reason`; 1a). The names `trace` and `step` (the envelope, rule 31) are available **only** in the “Request” expressions of a party of kind `machine` — this is the envelope of a nested machine call (rule 35, item 1); in conditions and actions the envelope is not read.
@@ -441,7 +442,7 @@ refusal_text = "turn ${turn_count} of ${turn_limit}"          // insertions: the
 ### 3.3 Evaluation
 
 - `?x` evaluates `x` and wraps the value in one optional layer: a bare value becomes present, an optional — a double optional; the layers are not taken off. `?none` is a present none, not equal to the none value (the equality is strict, section 2).
-- Evaluation is strict, left to right: function arguments, record fields, list and map elements — in the order of writing; `match` branches — top to bottom, the `if` guard — after the alternative matches; a `let` binding in a block — first the value, then the rest of the block. **Lazy** are only `if`, `and`, `or`, `??`: an unselected branch and a right part that is not needed are not evaluated.
+- Evaluation is strict, left to right: function arguments, record fields, list and map elements — in the order of writing; `match` branches — top to bottom, the `if` guard — after the alternative matches; a `let` binding in a block — first the value, then the rest of the block. **Lazy** are only `if`, `&&`, `||`, `??`: an unselected branch and a right part that is not needed are not evaluated.
 - **A call of a volatile function inside `if`/`match`**: the selected branch evaluates the call, the unselected one does not (laziness above); the read of the call enters the reads of the state unconditionally, by the `reads` list of the function. Calls in arguments are evaluated in the order of writing.
 - **The language is not total.** Two kinds of partial operations.
   - **A program defect**: `require(x)` with an empty `x`, `require_non_empty("")` and `unreachable` — the process is stopped by the engine (not the table); there is no transition to ERROR, the machine state is not rolled back; the call response is an end with `NoResult`; the journal of the defect is at the engine's discretion (this is how `required` of the automata behaves).
@@ -686,8 +687,8 @@ Example (the “Agent step” pilot). There is no `else` row: the exhaustion is 
 ```
 ### Retry — fork
 
-| retry_count < RETRIES and turn != "retry" | retry_count += 1<br>turn_before_retry = turn<br>turn = "retry"<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
-| retry_count < RETRIES and turn == "retry" | retry_count += 1<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
+| retry_count < RETRIES && turn != "retry" | retry_count += 1<br>turn_before_retry = turn<br>turn = "retry"<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
+| retry_count < RETRIES && turn == "retry" | retry_count += 1<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
 | retry_count >= RETRIES | stop_reason = "no_result"<br>journal("agent_transient_error_exhausted", retries: text(RETRIES)) | Accounting |
 
 ### ReplyValidation — fork
@@ -695,8 +696,8 @@ Example (the “Agent step” pilot). There is no `else` row: the exhaustion is 
 
 | validation == ReplyCheck.Valid |  | Accounting |
 | validation == ReplyCheck.Empty | stop_reason = "no_result"<br>journal("agent_no_result") | Accounting |
-| validation == ReplyCheck.Violated and return_count < FORM_RETURNS | return_count += 1<br>turn = "fix"<br>journal("reply_form_violated") | Budget |
-| validation == ReplyCheck.Violated and return_count >= FORM_RETURNS | stop_reason = "form_not_fixed"<br>journal("reply_form_not_fixed") | Accounting |
+| validation == ReplyCheck.Violated && return_count < FORM_RETURNS | return_count += 1<br>turn = "fix"<br>journal("reply_form_violated") | Budget |
+| validation == ReplyCheck.Violated && return_count >= FORM_RETURNS | stop_reason = "form_not_fixed"<br>journal("reply_form_not_fixed") | Accounting |
 ```
 
 (In ReplyValidation the third and fourth rows read both the enumeration `validation` and the number `return_count`: the exhaustion by a type is not proven, and an uncovered combination leads to ERROR by `fork_no_match`. If the conditions were only `validation == ReplyCheck.Valid`, `… .Empty`, `… .Violated` — a row per element — the exhaustion would be proven, and a written `else` would be a warning.)
@@ -709,9 +710,9 @@ Example of a nested call of a volatile function (the “Meeting” pilot, Compar
   - let was_read = proposal_read();
   - let fingerprint = if was_read then { proposal_fingerprint() } else { none }
 
-| was_read and fingerprint == copy_fingerprint |  | Filter |
-| was_read and fingerprint != copy_fingerprint |  | Changed |
-| not was_read |  | Changed |
+| was_read && fingerprint == copy_fingerprint |  | Filter |
+| was_read && fingerprint != copy_fingerprint |  | Changed |
+| !was_read |  | Changed |
 ```
 
 Example of a fork of a set chain (the “Meeting” pilot, LensRefusal): `event.party` is from the event of the set Lenses. Two rows are shown; the others are in the sample.
@@ -750,7 +751,7 @@ Example (the “Agent step” pilot). In the code `Time.now()` is read inside a 
 - On entry:
   - let current_time = event.at;
   - close_agent_turn();
-  - if not has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, current_time))) };
+  - if !has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, current_time))) };
   - journal("agent_step_stopped", reason: stop_reason)
 - Except: stop_reason in [""]
 
@@ -758,7 +759,7 @@ Example (the “Agent step” pilot). In the code `Time.now()` is read inside a 
 - On entry:
   - let current_time = event.at;
   - close_agent_turn();
-  - if not has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, current_time))) };
+  - if !has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, current_time))) };
   - journal(transition_note);
   - journal(all_data)
 
@@ -994,7 +995,7 @@ Example (pilots; `usage_event` instead of the event function of the code, a tupl
 
 ```
 fn sum_ints(a ?int, b ?int) -> ?int =>
-  if has(a) and has(b) then { (a ?? 0) + (b ?? 0) } else { a ?? b }
+  if has(a) && has(b) then { (a ?? 0) + (b ?? 0) } else { a ?? b }
 
 fn yes_no_word(b bool) -> str =>
   if b then { "yes" } else { "no" }
@@ -1026,7 +1027,7 @@ A library (rule 36) is an included file of the format `library`; the former “f
 
 ### Pause
 - File: libs/pause.alula.md
-- Hash: 042bcf5854f5
+- Hash: 650274bc1573
 - As: Pause2             // optional
 
 | parameter | value |
@@ -1048,7 +1049,7 @@ Includes of the pilots. “Agent step” has one library, “Meeting” two (the
 
 ### Pause
 - File: libs/pause.alula.md
-- Hash: 042bcf5854f5
+- Hash: 650274bc1573
 
 | parameter | value |
 |---|---|
@@ -1064,7 +1065,7 @@ Includes of the pilots. “Agent step” has one library, “Meeting” two (the
 
 ### Pause
 - File: libs/pause.alula.md
-- Hash: 042bcf5854f5
+- Hash: 650274bc1573
 
 | parameter | value |
 |---|---|
@@ -1155,11 +1156,11 @@ type PauseReason enum
 
 | Event | Condition | Actions | To |
 |---|---|---|---|
-| signal(human_stop { human_word, author, source }) | not end(state) and state != Pause | journal("human_stop", author: author, source: source, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
-| signal(parent_stop { id }) | not end(state) and state != Pause and id == call_request_id | journal("pause_by_parent_stop", request: id, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
+| signal(human_stop { human_word, author, source }) | !end(state) && state != Pause | journal("human_stop", author: author, source: source, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
+| signal(parent_stop { id }) | !end(state) && state != Pause && id == call_request_id | journal("pause_by_parent_stop", request: id, event: event.id)<br>previous = state<br>pass(nested, stop)<br>cancel_open(except: nested) | Pause |
 | signal(cancel_request { id }) | id != call_request_id | journal("cancel_discarded_foreign_request", request: id, event: event.id) | same |
-| signal(cancel_request { id }) | id == call_request_id and end(state) | journal("cancel_discarded_already_replied", request: id, event: event.id) | same |
-| signal(cancel_request { id }) | id == call_request_id and not end(state) | journal("request_cancelled", request: id, event: event.id)<br>reason = PauseReason.Cancelled<br>pass(nested, cancel)<br>cancel_open | Halted |
+| signal(cancel_request { id }) | id == call_request_id && end(state) | journal("cancel_discarded_already_replied", request: id, event: event.id) | same |
+| signal(cancel_request { id }) | id == call_request_id && !end(state) | journal("request_cancelled", request: id, event: event.id)<br>reason = PauseReason.Cancelled<br>pass(nested, cancel)<br>cancel_open | Halted |
 | signal(cancel_request { id }) | else | machine_error("cancel_parse_no_match") |  |
 
 ## States

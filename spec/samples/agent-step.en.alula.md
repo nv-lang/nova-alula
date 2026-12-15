@@ -125,10 +125,10 @@ The agent profile lies inside `agent_request.profile` and goes to the party as p
 
 ```
 fn sum_ints(a ?int, b ?int) -> ?int =>
-  if has(a) and has(b) then { (a ?? 0) + (b ?? 0) } else { a ?? b }
+  if has(a) && has(b) then { (a ?? 0) + (b ?? 0) } else { a ?? b }
 
 fn sum_floats(a ?f64, b ?f64) -> ?f64 =>
-  if has(a) and has(b) then { (a ?? 0.0) + (b ?? 0.0) } else { a ?? b }
+  if has(a) && has(b) then { (a ?? 0.0) + (b ?? 0.0) } else { a ?? b }
 
 fn add_tokens(a TokenUsage, b TokenUsage) -> TokenUsage =>
   TokenUsage { input: sum_ints(a.input, b.input), output: sum_ints(a.output, b.output),
@@ -152,16 +152,16 @@ fn cost_spent(tu ?TransportUsage) -> f64 =>
   if has(tu) then { require(tu).cost ?? 0.0 } else { 0.0 }
 
 fn token_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
-  has(req.limits.token_budget) and tokens_spent(tu) >= (req.limits.token_budget ?? 0)
+  has(req.limits.token_budget) && tokens_spent(tu) >= (req.limits.token_budget ?? 0)
 
 fn cost_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
-  has(req.limits.cost_budget) and cost_spent(tu) >= (req.limits.cost_budget ?? 0.0)
+  has(req.limits.cost_budget) && cost_spent(tu) >= (req.limits.cost_budget ?? 0.0)
 
 fn turn_limit_reached(req AgentRequest, turns int>=0) -> bool =>
   turns >= (req.limits.turn_limit ?? TURN_LIMIT)
 
 fn interactive(call_kind CallerKind) -> bool =>
-  call_kind == CallerKind.CycleSession or call_kind == CallerKind.ChatTurn
+  call_kind == CallerKind.CycleSession || call_kind == CallerKind.ChatTurn
 
 fn needs_elevated_attention(action ActionKind) -> bool =>
   match action {
@@ -171,7 +171,7 @@ fn needs_elevated_attention(action ActionKind) -> bool =>
 
 fn decision_by_policy(action ActionKind, call_kind CallerKind) -> "allow" | "deny" | "ask" {
   let by_table = if needs_elevated_attention(action) then { "ask" } else { PERMISSION_POLICY[action] };
-  if by_table == "ask" and not interactive(call_kind) then { "deny" } else { by_table }
+  if by_table == "ask" && !interactive(call_kind) then { "deny" } else { by_table }
 }
 
 fn retry_pause(n int>=0) -> int =>
@@ -209,7 +209,7 @@ Correspondence to the automaton code: the names of the functions are the names o
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: a05c21927069
+- Hash: 650274bc1573
 
 | parameter | value |
 |---|---|
@@ -262,8 +262,8 @@ The appeal has no "On accept" (in the code `on_accept` is empty). A form fix goe
 
 | Condition | Actions | To |
 |---|---|---|
-| retry_count < RETRIES and turn != "retry" | retry_count += 1<br>turn_before_retry = turn<br>turn = "retry"<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
-| retry_count < RETRIES and turn == "retry" | retry_count += 1<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
+| retry_count < RETRIES && turn != "retry" | retry_count += 1<br>turn_before_retry = turn<br>turn = "retry"<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
+| retry_count < RETRIES && turn == "retry" | retry_count += 1<br>journal("agent_transient_error", retry: text(retry_count)) | Budget |
 | retry_count >= RETRIES | stop_reason = "no_result"<br>journal("agent_transient_error_exhausted", retries: text(RETRIES)) | Accounting |
 | else | machine_error("fork_no_match", fork: "Retry") |  |
 
@@ -282,8 +282,8 @@ The appeal has no "On accept" (in the code `on_accept` is empty). A form fix goe
 |---|---|---|
 | validation == ReplyCheck.Valid |  | Accounting |
 | validation == ReplyCheck.Empty | stop_reason = "no_result"<br>journal("agent_no_result") | Accounting |
-| validation == ReplyCheck.Violated and return_count < FORM_RETURNS | return_count += 1<br>turn = "fix"<br>journal("reply_form_violated") | Budget |
-| validation == ReplyCheck.Violated and return_count >= FORM_RETURNS | stop_reason = "form_not_fixed"<br>journal("reply_form_not_fixed") | Accounting |
+| validation == ReplyCheck.Violated && return_count < FORM_RETURNS | return_count += 1<br>turn = "fix"<br>journal("reply_form_violated") | Budget |
+| validation == ReplyCheck.Violated && return_count >= FORM_RETURNS | stop_reason = "form_not_fixed"<br>journal("reply_form_not_fixed") | Accounting |
 | else | machine_error("fork_no_match", fork: "ReplyValidation") |  |
 
 ### Policy — fork
@@ -323,9 +323,9 @@ The request field `permission_request` is named as the data but with another exp
 | Condition | Actions | To |
 |---|---|---|
 | tokens_exhausted | stop_reason = "max_tokens"<br>journal("token_limit", spent: text(tokens_spent(transport_usage))) | Accounting |
-| not tokens_exhausted and cost_exhausted | stop_reason = "cost_limit"<br>journal("cost_limit", spent: text(cost_spent(transport_usage))) | Accounting |
-| not tokens_exhausted and not cost_exhausted and turns_exhausted | stop_reason = "max_turn_requests"<br>journal("turn_limit", sent: text(turn_count)) | Accounting |
-| not tokens_exhausted and not cost_exhausted and not turns_exhausted | turn_count += 1 | AgentTurn |
+| !tokens_exhausted && cost_exhausted | stop_reason = "cost_limit"<br>journal("cost_limit", spent: text(cost_spent(transport_usage))) | Accounting |
+| !tokens_exhausted && !cost_exhausted && turns_exhausted | stop_reason = "max_turn_requests"<br>journal("turn_limit", sent: text(turn_count)) | Accounting |
+| !tokens_exhausted && !cost_exhausted && !turns_exhausted | turn_count += 1 | AgentTurn |
 | else | machine_error("fork_no_match", fork: "Budget") |  |
 
 ### Accounting — operation
@@ -355,7 +355,7 @@ The Pause state is brought by the "Pause" fragment (section "Includes"); it is n
   - let stop_with_pause = if Pause.reason == PauseReason.Halted then { "pause_halt" } else { stop_or_cancel };
   - let now = event.at;
   - close_agent_turn();
-  - if not has(usage) then { journal(usage_event(collect_usage(agent_request, stop_with_pause, transport_usage, started, now))) };
+  - if !has(usage) then { journal(usage_event(collect_usage(agent_request, stop_with_pause, transport_usage, started, now))) };
   - journal("agent_step_stopped", reason: stop_with_pause)
 - Except: stop_reason in ["", "pause_halt", "cancel_request"]
 
@@ -363,7 +363,7 @@ The Pause state is brought by the "Pause" fragment (section "Includes"); it is n
 - On entry:
   - let now = event.at;
   - close_agent_turn();
-  - if not has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, now))) };
+  - if !has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, now))) };
   - journal(transition_note);
   - journal(all_data)
 

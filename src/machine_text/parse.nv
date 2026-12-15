@@ -222,10 +222,10 @@ fn p_end(p TxP) -> Result[(), TranslateError] {
     Err(p_fail(p, "лишний текст после конструкции"))
 }
 
-/// The reserved words of the language of the file (format 3.1, СГ12): `then`, `else`, `and`, `or`, `not`, `let`, `match`, `if`, `true`, `false`, `none`, `unreachable`, the words of the loop `for` and `in`
+/// The reserved words of the language of the file (format 3.1, СГ12): `then`, `else`, `let`, `match`, `if`, `true`, `false`, `none`, `unreachable`, the words of the loop `for` and `in`
 /// and the sign of the membership (Russian `в`, English `in`, AL-100).
 fn tx_keywords(w TxWords) -> []str {
-    mut out = kw_all(w, "expr", ["then", "else", "and", "or", "not", "let", "match", "if", "true", "false", "none", "unreachable"])
+    mut out = kw_all(w, "expr", ["then", "else", "let", "match", "if", "true", "false", "none", "unreachable"])
     for word in [kw(w, "action", "for"), kw(w, "action", "in"), kw(w, "operator", "in")] {
         if !out.contains(word) { out.push(word) }
     }
@@ -822,13 +822,12 @@ fn ex_match(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
 
 // ---- the operators -----------------------------------------------------------------------------------------------------------
 
-// The priorities of the operators follow Nova (D49), from the weakest to the strongest: the range `..`/`..=` (not chained); `или`; `и`; the comparisons and the equalities (`==`, `!=`, `<`, `<=`, `>`, `>=`, the membership
-// `в […]`) one level that does not chain; `??` (right to left); `+ -`; `* / %`; the prefix `-` and `не` (strong, like `!` of Nova); the postfix forms. AL-132: two comparisons in a row without brackets and `не` over
+// The priorities of the operators follow Nova (D49), from the weakest to the strongest: the range `..`/`..=` (not chained); `||`; `&&`; the comparisons and the equalities (`==`, `!=`, `<`, `<=`, `>`, `>=`, the membership
+// `в […]`) one level that does not chain; `??` (right to left); `+ -`; `* / %`; the prefix `-` and `!` (strong, like `!` of Nova); the postfix forms. AL-132: two comparisons in a row without brackets and `!` over
 // a comparison without brackets are errors.
 fn ex_or(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
     mut left = ex_and(p, cx, sc)?
-    while p_is_kw(p, cx.words, "expr", "or") {
-        p_eat_kw(p, cx.words, "expr", "or")
+    while p_eat(p, "||") {
         ro right = ex_and(p, cx, sc)?
         left = x_bin("or", left, right)
     }
@@ -837,8 +836,7 @@ fn ex_or(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
 
 fn ex_and(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
     mut left = ex_cmp(p, cx, sc)?
-    while p_is_kw(p, cx.words, "expr", "and") {
-        p_eat_kw(p, cx.words, "expr", "and")
+    while p_eat(p, "&&") {
         ro right = ex_cmp(p, cx, sc)?
         left = x_bin("and", left, right)
     }
@@ -852,7 +850,7 @@ fn cmp_op(t TxTok) -> str {
 }
 
 /// A comparison: one at a time (AL-132). A second comparison or a membership `в […]` after a comparison (`a < b < c`, `a == b != c`, `a == b < c`, `a < b == c`) is an error: the chain is bracketed. The left operand
-/// `не x` that is not bracketed is an error too: `не a == b` would be `(не a) == b`, and the brackets say which one is meant.
+/// `!x` that is not bracketed is an error too: `!a == b` would be `(!a) == b`, and the brackets say which one is meant.
 fn ex_cmp(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
     ro from = p.pos
     mut left = ex_coalesce(p, cx, sc)?
@@ -861,7 +859,7 @@ fn ex_cmp(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
         ro t = p_tok(p)
         if is_member_sign(p, cx.words) {
             if seen > 0 { return Err(cmp_chain_error(t)) }
-            not_over_cmp_check(p, cx.words, from, left, t)?
+            not_over_cmp_check(p, from, left, t)?
             p_adv(p)
             left = ex_member(p, cx, sc, left)?
             seen += 1
@@ -874,7 +872,7 @@ fn ex_cmp(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
         ro op = cmp_op(t)
         if op == "" { break }
         if seen > 0 { return Err(cmp_chain_error(t)) }
-        not_over_cmp_check(p, cx.words, from, left, t)?
+        not_over_cmp_check(p, from, left, t)?
         p_adv(p)
         ro right = ex_coalesce(p, cx, sc)?
         left = x_bin(op, left, right)
@@ -885,11 +883,11 @@ fn ex_cmp(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
 
 fn cmp_chain_error(t TxTok) -> TranslateError => tx_err(t.line, t.col, "syntax", "цепочка сравнений без скобок: поставьте скобки (AL-132)")
 
-/// The first operand of a comparison is `не x` written without brackets: an error (AL-132).
-fn not_over_cmp_check(p TxP, w TxWords, from int, left TxJ, sign TxTok) -> Result[(), TranslateError] {
+/// The first operand of a comparison is `!x` written without brackets: an error (AL-132).
+fn not_over_cmp_check(p TxP, from int, left TxJ, sign TxTok) -> Result[(), TranslateError] {
     if el_str(left, "op") != "not" || from >= p.toks.len() { return Ok(()) }
-    if !t_is_kw(p.toks[from], w, "expr", "not") { return Ok(()) }
-    Err(tx_err(sign.line, sign.col, "syntax", "`${kw(w, "expr", "not")}` над сравнением без скобок: поставьте скобки (AL-132)"))
+    if !t_is(p.toks[from], "!") { return Ok(()) }
+    Err(tx_err(sign.line, sign.col, "syntax", "`!` над сравнением без скобок: поставьте скобки (AL-132)"))
 }
 
 /// `a ?? b`: right to left, stronger than the comparisons and weaker than `+ -`, so `a ?? b + 1` is `a ?? (b + 1)` and `a + 1 ?? b` is `(a + 1) ?? b`.
@@ -929,7 +927,7 @@ fn member_former(p TxP, w TxWords) -> Option[TranslateError] {
     None
 }
 
-// `x в [a, b]` is `x == a или x == b` (AL-79); the elements are values of a closed type, bare names of the elements too (AL-88).
+// `x в [a, b]` is `x == a || x == b` (AL-79); the elements are values of a closed type, bare names of the elements too (AL-88).
 fn ex_member(mut p TxP, mut cx TxCx, sc TxScope, left TxJ) -> Result[TxJ, TranslateError] {
     p_expect(p, "[")?
     mut result = x_lit(TxBool(false))
@@ -971,7 +969,7 @@ fn ex_mul(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
 }
 
 fn ex_unary(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
-    if p_eat_kw(p, cx.words, "expr", "not") {
+    if p_eat(p, "!") {
         ro inner = ex_unary(p, cx, sc)?
         return Ok(x_un("not", inner))
     }

@@ -2,6 +2,7 @@
 module alula.machine_text
 
 import std.text
+import alula.machine.{parse_expr, eval, empty_scope, value_equal, Bool}
 
 fn scope_data() -> []str => piece_entries()
 
@@ -153,22 +154,22 @@ test "ex compare" {
 }
 
 test "ex logic" {
-    assert(ex("истина и ложь") == tx_text(x_bin("and", x_lit(TxBool(true)), x_lit(TxBool(false)))))
-    assert(ex("истина или ложь") == tx_text(x_bin("or", x_lit(TxBool(true)), x_lit(TxBool(false)))))
-    assert(ex("не истина") == tx_text(x_un("not", x_lit(TxBool(true)))))
-    assert(ex("не ложь и истина") == tx_text(x_bin("and", x_un("not", x_lit(TxBool(false))), x_lit(TxBool(true)))))
-    assert(ex("ложь или истина и ложь") == tx_text(x_bin("or", x_lit(TxBool(false)), x_bin("and", x_lit(TxBool(true)), x_lit(TxBool(false))))))
-    assert(ex("1 < 2 и 3 < 4") == tx_text(x_bin("and", x_bin("<", li(1), li(2)), x_bin("<", li(3), li(4)))))
-    assert(is_err("не 1 < 2"))
-    assert(ex("не (1 < 2)") == tx_text(x_un("not", x_bin("<", li(1), li(2)))))
+    assert(ex("истина && ложь") == tx_text(x_bin("and", x_lit(TxBool(true)), x_lit(TxBool(false)))))
+    assert(ex("истина || ложь") == tx_text(x_bin("or", x_lit(TxBool(true)), x_lit(TxBool(false)))))
+    assert(ex("!истина") == tx_text(x_un("not", x_lit(TxBool(true)))))
+    assert(ex("!ложь && истина") == tx_text(x_bin("and", x_un("not", x_lit(TxBool(false))), x_lit(TxBool(true)))))
+    assert(ex("ложь || истина && ложь") == tx_text(x_bin("or", x_lit(TxBool(false)), x_bin("and", x_lit(TxBool(true)), x_lit(TxBool(false))))))
+    assert(ex("1 < 2 && 3 < 4") == tx_text(x_bin("and", x_bin("<", li(1), li(2)), x_bin("<", li(3), li(4)))))
+    assert(is_err("!1 < 2"))
+    assert(ex("!(1 < 2)") == tx_text(x_un("not", x_bin("<", li(1), li(2)))))
 }
 
 test "ex coalesce" {
     assert(ex("ход ?? \"x\"") == tx_text(x_bin("??", nm("turn"), x_lit(js("x")))))
     assert(ex("ход ?? остановка ?? \"x\"") == tx_text(x_bin("??", nm("turn"), x_bin("??", nm("stop_reason"), x_lit(js("x"))))))
     assert(ex("(ход ?? 0) + 1") == tx_text(x_bin("+", x_bin("??", nm("turn"), li(0)), li(1))))
-    assert(ex("1 или 2 ?? 3") == tx_text(x_bin("or", li(1), x_bin("??", li(2), li(3)))))
-    assert(ex("(1 или 2) ?? 3") == tx_text(x_bin("??", x_bin("or", li(1), li(2)), li(3))))
+    assert(ex("1 || 2 ?? 3") == tx_text(x_bin("or", li(1), x_bin("??", li(2), li(3)))))
+    assert(ex("(1 || 2) ?? 3") == tx_text(x_bin("??", x_bin("or", li(1), li(2)), li(3))))
 }
 
 test "ex member" {
@@ -264,7 +265,7 @@ test "ex call tool" {
 // ---- errors ------------------------------------------------------------------------------------------------------------------
 
 test "ex errors syntax" {
-    for t in ["", "1 +", "(1", "[1", "{ }", "{}", "{ 1: 2 }", "1 2", "если истина то 1", "пусть а = 1 а", "выбор ход { }", "выбор ход { Закончен 1 }", "f(", "а.", "а[", "не", "1 ==", "\"a", "в", "то"] {
+    for t in ["", "1 +", "(1", "[1", "{ }", "{}", "{ 1: 2 }", "1 2", "если истина то 1", "пусть а = 1 а", "выбор ход { }", "выбор ход { Закончен 1 }", "f(", "а.", "а[", "!", "1 ==", "\"a", "в", "то"] {
         assert(is_err(t))
     }
 }
@@ -305,4 +306,43 @@ test "ex named args of another callee are refused by its name" {
     assert(two.len() == 2 && two[0].message.contains("`длина` не принимает") && two[1].message.contains("`г: …`"))
     ro dup = errs("событие_журнала(\"x\", a: 1, a: 2)")
     assert(dup.len() == 1 && dup[0].message.contains("параметр `a` повторён в вызове `событие_журнала`"))
+}
+
+test "0.34 logical signs use the same tree in both locales" {
+    ro yes = x_lit(TxBool(true))
+    ro no = x_lit(TxBool(false))
+    ro want = tx_text(x_bin("or", x_un("not", no), x_bin("and", yes, no)))
+    assert(exr222("!ложь || истина && ложь", "ru") == want)
+    assert(exr222("!false || true && false", "en") == want)
+}
+
+test "0.34 former words are refused in operator positions" {
+    for lang in ["ru", "en"] {
+        ro yes = if lang == "ru" { "истина" } else { "true" }
+        for word in ["не", "not"] {
+            assert(exr222("${word} ${yes}", lang).starts_with("ERR"))
+        }
+        for word in ["и", "and", "или", "or"] {
+            assert(exr222("${yes} ${word} ${yes}", lang).starts_with("ERR"))
+        }
+    }
+}
+
+test "0.34 migrated logic short circuits and round trips in both locales" {
+    for lang in ["ru", "en"] {
+        ro yes = if lang == "ru" { "истина" } else { "true" }
+        ro no = if lang == "ru" { "ложь" } else { "false" }
+        ro fail = if lang == "ru" { "недостижимо" } else { "unreachable" }
+        for item in [("${no} && ${fail}", false), ("${yes} || ${fail}", true), ("!(1 >= 2)", true)] {
+            ro tree = exr222(item.0, lang)
+            ro rendered = render_expression_in(tree, lang, [])
+            assert(exr222(rendered, lang) == tree)
+            assert(value_equal(eval(parse_expr(tree).unwrap(), empty_scope()).unwrap(), Bool(item.1)))
+        }
+    }
+}
+
+test "0.34 former words can be names" {
+    assert(!exr222("{ let not = true; not && true }", "en").starts_with("ERR"))
+    assert(!exr222("{ пусть или = истина; или && истина }", "ru").starts_with("ERR"))
 }

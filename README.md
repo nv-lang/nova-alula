@@ -47,7 +47,7 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
 The package has no dependencies except Nova's `std` (`std.io`, `std.os` and `std.fs` are used only in `src/alula_cli/` and `src/alula.nv`).
-Built and tested with **Nova Oracle 0.1.6** and Clang (0.1.4 was the leading point 2026-11-14 … 2026-11-17; since the word of the owner «более ранние использовать нельзя» the toolchain is **0.1.6**), see [spikes/env/README.md](spikes/env/README.md).
+Alula 0.34.0 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
 
 ## What is here
 
@@ -104,10 +104,10 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
-Unpack [Nova Oracle 0.1.13](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.13) and load its environment before building with Clang.
+Load the Nova Oracle 0.1.18 environment before building with Clang. On Selectel, run heavy checks through `nova-heavy-slot`.
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.13-windows-x86_64/setup-env.ps1     # the leading dot matters
+. C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1     # the leading dot matters
 cd C:/work/alula
 
 # The live service-store tests need a separate directory and explicit paths.
