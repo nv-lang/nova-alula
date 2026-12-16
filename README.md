@@ -102,7 +102,7 @@ A host registers its own primitives and journal codes as data (the files `regist
 
 ## Limitations
 
-The live store backend of the `сервис` party (`tools/service_call_backend.py`) protects its ledger through Windows DPAPI and runs on Windows hosts only. This is TEMPORARY: the Linux protected-storage implementation is a separate task of the wave after 0.33.1 (owner decision 2026-11-28). The rest of the package, including the machine text, the registry, the migrator and the HTTP executor, is platform-independent.
+The live store backend of the `сервис` party (`tools/service_call_backend.py`) supports Windows user DPAPI and [Linux protected storage](docs/linux-service-store.md). The host selects the provider in the initial `open` frame. Linux requires a private key file and Python with `cryptography`.
 
 ## Build and check
 

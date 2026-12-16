@@ -12,7 +12,7 @@ import sys
 # configured deployment-owned backend directory supplies companion modules.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from service_call_store import Store, Rejected, MAX_FRAME
-from service_call_protection import WindowsUserProtection
+from service_call_protection import select_protection
 
 # IPC is deliberately capped at 1 MiB of serialized JSON (hex doubles private
 # bytes); the journal's separate 16 MiB cap is not an IPC promise. Reject, never
@@ -89,11 +89,14 @@ class AuthorityRegistry:
 
 class Backend:
     def __init__(self, init):
-        if set(init) != {'version', 'op', 'path', 'now', 'queue_cap', 'replay_ms', 'retention_ms', 'grants'} or init['op'] != 'open':
+        # Existing Windows hosts used the original v2 open frame.
+        if sys.platform == 'win32' and 'protection' not in init:
+            init = dict(init, protection={'provider': 'windows-dpapi'})
+        if set(init) != {'version', 'op', 'protection', 'path', 'now', 'queue_cap', 'replay_ms', 'retention_ms', 'grants'} or init['op'] != 'open':
             raise Rejected('wire_schema')
         if not os.path.isabs(init['path']): raise Rejected('path_absolute_required')
         self.registry = AuthorityRegistry(init['grants'])
-        self.store = Store(init['path'], WindowsUserProtection(), self.registry, now=init['now'],
+        self.store = Store(init['path'], select_protection(init['protection']), self.registry, now=init['now'],
             queue_cap=init['queue_cap'], replay_ms=init['replay_ms'], retention_ms=init['retention_ms'])
 
     def dispatch(self, frame):

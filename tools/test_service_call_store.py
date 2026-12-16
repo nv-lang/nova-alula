@@ -7,18 +7,32 @@ import threading
 import unittest
 from pathlib import Path
 from service_call_store import Store, Rejected, call_fingerprint, remote_key
-from service_call_protection import WindowsUserProtection
+from service_call_protection import select_protection
 
 BINDING = 'sha256:' + '0' * 64
 
 def authorize(cap, operation, key, detail):
     return cap == 'owner' or (cap == 'resolver' and operation == 'resolve')
 
+def provider_config(path):
+    if os.name == 'nt':
+        return {'provider': 'windows-dpapi'}
+    return {'provider': 'linux-aesgcm', 'key_path': str(Path(path).with_name('service.key'))}
+
+
+def provision(path):
+    config = provider_config(path)
+    if 'key_path' in config:
+        with os.fdopen(os.open(config['key_path'], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as f:
+            f.write(os.urandom(32))
+    return config
+
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / 'ledger'
-        self.crypto = WindowsUserProtection()
+        self.crypto = select_protection(provision(self.path))
         self.store = self.open()
         self.store.register('A'); self.store.register('B')
     def tearDown(self):
@@ -206,8 +220,8 @@ class StoreTests(unittest.TestCase):
         self.enqueue(); self.store.close()
         script = '''import os,sys
 from service_call_store import Store
-from service_call_protection import WindowsUserProtection
-s=Store(sys.argv[1],WindowsUserProtection(),lambda *a:True,now=1000,queue_cap=8,replay_ms=10,retention_ms=100)
+from test_service_call_store import provider_config, select_protection
+s=Store(sys.argv[1],select_protection(provider_config(sys.argv[1])),lambda *a:True,now=1000,queue_cap=8,replay_ms=10,retention_ms=100)
 c=s._find(s.data,'A','r')
 s.claim('A','r',c['fingerprint'],0,now=1000)
 os._exit(23)
@@ -219,8 +233,8 @@ os._exit(23)
     def test_single_owner_second_process_cannot_start(self):
         script = '''import sys
 from service_call_store import Store
-from service_call_protection import WindowsUserProtection
-try: Store(sys.argv[1],WindowsUserProtection(),lambda *a:True,now=1000,queue_cap=8,replay_ms=10,retention_ms=100)
+from test_service_call_store import provider_config, select_protection
+try: Store(sys.argv[1],select_protection(provider_config(sys.argv[1])),lambda *a:True,now=1000,queue_cap=8,replay_ms=10,retention_ms=100)
 except OSError: sys.exit(17)
 sys.exit(99)
 '''
@@ -342,6 +356,7 @@ class BackendProcessTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / 'ledger'
+        self.protection = provision(self.path)
         self.children = []
         self.backend = Path(__file__).with_name('service_call_backend.py')
     def tearDown(self):
@@ -354,7 +369,7 @@ class BackendProcessTests(unittest.TestCase):
         return dict(principal='trusted-host', instance=instance, request=request, binding=binding,
                     operations=operations or ['admit', 'transport', 'receive', 'ack', 'cancel', 'resolve', 'save_engine', 'read_private'])
     def init(self, grants=None):
-        return dict(version=2, op='open', path=str(self.path), now=1000, queue_cap=8,
+        return dict(version=2, op='open', protection=self.protection, path=str(self.path), now=1000, queue_cap=8,
                     replay_ms=10, retention_ms=100, grants=grants or [self.grant()])
     def start(self, grants=None):
         from service_call_backend import write_frame, read_frame
@@ -447,6 +462,72 @@ class BackendProcessTests(unittest.TestCase):
                     self.assertEqual(self.ok(p, h, 'receive', instance='A'), d)
                 self.kill(p)
                 p, (h,) = self.start(); self.assertEqual(self.ok(p, h, 'receive', instance='A'), d)
+    def assert_open_failed(self, init):
+        from io import BytesIO
+        from service_call_backend import write_frame, read_frame
+        packet = BytesIO()
+        write_frame(packet, init)
+        result = subprocess.run([sys.executable, '-I', '-u', str(self.backend)], env={},
+                                input=packet.getvalue(), capture_output=True, timeout=10)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(read_frame(BytesIO(result.stdout)), {'version': 2, 'error': 'backend_open_failed'})
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux key file')
+    def test_linux_cipher_authenticates_data_and_context(self):
+        crypto = select_protection(self.protection)
+        sealed = crypto.seal(b'private', b'context')
+        self.assertNotEqual(sealed, crypto.seal(b'private', b'context'))
+        self.assertEqual(crypto.open(sealed, b'context'), b'private')
+        for bad in (b'', sealed[:-1], bytes([sealed[0] ^ 1]) + sealed[1:]):
+            with self.assertRaises(OSError):
+                crypto.open(bad, b'context')
+        with self.assertRaises(OSError):
+            crypto.open(sealed, b'other')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux key file')
+    def test_linux_backend_requires_private_key_and_explicit_provider(self):
+        key = Path(self.protection['key_path'])
+        init = self.init()
+        del init['protection']
+        self.assert_open_failed(init)
+        for config in ({'provider': 'plaintext'}, {'provider': 'windows-dpapi'},
+                       {'provider': 'linux-aesgcm'}, dict(self.protection, key_path='relative')):
+            self.assert_open_failed(dict(self.init(), protection=config))
+        link = key.with_suffix('.link')
+        link.symlink_to(key)
+        self.assert_open_failed(dict(self.init(), protection=dict(self.protection, key_path=str(link))))
+        key.chmod(0o644)
+        self.assert_open_failed(self.init())
+        key.chmod(0o600)
+        key.write_bytes(b'short')
+        self.assert_open_failed(self.init())
+        key.unlink()
+        self.assert_open_failed(self.init())
+        self.assertFalse(self.path.exists())
+        self.assertFalse(key.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux key file')
+    def test_linux_backend_rejects_wrong_key_and_corrupt_journal(self):
+        key = Path(self.protection['key_path'])
+        original = key.read_bytes()
+        p, (h,) = self.start()
+        self.admit(p, h)
+        self.kill(p)
+        journal = self.path.read_bytes()
+        key.unlink()
+        self.assert_open_failed(self.init())
+        provision(self.path)
+        self.assert_open_failed(self.init())
+        self.assertEqual(self.path.read_bytes(), journal)
+        key.write_bytes(original)
+        p, _ = self.start()
+        self.kill(p)
+        bad = bytearray(self.path.read_bytes())
+        bad[-1] ^= 1
+        self.path.write_bytes(bad)
+        self.assert_open_failed(self.init())
+        self.assertEqual(self.path.read_bytes(), bad)
+
     def test_backend_strict_startup_request_cap_and_truncated_pipe(self):
         import json, struct
         invalid = [json.dumps(dict(self.init(), extra=True)).encode(),
@@ -495,6 +576,19 @@ class BackendProcessTests(unittest.TestCase):
                     self.assertNotIn(b'probe: opened', result.stdout)
                 # Inspect only the fixture child that this test started, not user
                 # processes/credentials. A live child is a resource leak.
+                if sys.platform == 'linux':
+                    import time
+                    child = Path('/proc') / marker.read_text()
+                    for _ in range(100):
+                        try:
+                            if ') Z ' in (child / 'stat').read_text():
+                                break
+                        except FileNotFoundError:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail('leaked backend child')
+                    continue
                 import ctypes
                 kernel = ctypes.WinDLL('kernel32', use_last_error=True)
                 kernel.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
