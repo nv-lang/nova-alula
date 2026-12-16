@@ -1,7 +1,7 @@
 """Upgrade Alula 0.33 sources and trees to 0.34. Run on a clean copy with its libraries.
 
 Only code takes operators: code blocks, action lists, the lines `- Инвариант:`/`- Кроме:` and the
-columns `Condition`/`Условие`, `when`/`когда`, `expression`/`выражение`; the words `не`/`not`, `и`/`and`, `или`/`or` become `!`, `&&`, `||`.
+columns `Condition`/`Условие`, `when`/`когда`, `expression`/`выражение`, `Actions` и `Действия`; the words `не`/`not`, `и`/`and`, `или`/`or` become `!`, `&&`, `||`.
 `registry.md` gets only the header. Prose, names, descriptions, titles and signals stay as written.
 A tree keeps its bytes except `alula_version` and the hashes of the includes; a paired tree is
 rebuilt with `alula compile` and the whole rebuilt tree must equal the original with those changes,
@@ -23,7 +23,7 @@ header = re.compile(r'^((?:- )?alula_version:[ \t]*)0\.33([ \t]*)$', re.M)
 tree_version = re.compile(r'("alula_version"\s*:\s*)"0\.33"')
 words = re.compile(r'\w+')
 operators = {'не': '!', 'not': '!', 'и': '&&', 'and': '&&', 'или': '||', 'or': '||'}
-condition_columns = ('condition', 'условие', 'when', 'когда', 'expression', 'выражение')
+condition_columns = ('condition', 'условие', 'when', 'когда', 'expression', 'выражение', 'actions', 'действия')
 expression_keys = ('Инвариант', 'Invariant', 'Кроме', 'Except')
 file_line = re.compile(r'^- (?:File|Файл): (\S+)\s*$')
 hash_line = re.compile(r'^- (Хеш|Hash): ([0-9a-f]{12})\s*$')
@@ -61,7 +61,7 @@ def expression(line, table):
         elif match := words.match(line, i):
             word = match[0]
             before, after = line[:i].rstrip(), line[match.end():].lstrip()
-            if (word in operators and not before.endswith(('сигнал(', 'signal(')) and not before.endswith('.') and after
+            if (word in operators and not before.endswith(('сигнал(', 'signal(')) and not before.endswith('.') and (after or (not table and before))
                     and not after.startswith(('|', ':', ',', ')', ']', '}'))
                     and not (word == 'не' and after.startswith('убывает'))
                     and (word in ('не', 'not') or before or table)):

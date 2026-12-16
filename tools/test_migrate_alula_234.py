@@ -69,6 +69,15 @@ class Migration(unittest.TestCase):
         self.assertEqual(migration['migrate_md']('- alula_version: 0.34\n| a | b |\n', True),
                          '- alula_version: 0.34\n| a | b |\n')
 
+    def test_wrapped_conditions_and_action_cells(self):
+        for op, actions in [('или', 'Действия'), ('or', 'Actions')]:
+            source = ('- alula_version: 0.33\n~~~\na ' + op + '\n b\n~~~\n'
+                      '| ' + actions + ' | title |\n|---|---|\n'
+                      '| ok = a ' + op + ' b | a ' + op + ' b |')
+            out = migration['migrate_md'](source)
+            self.assertIn('a ||\n b', out)
+            self.assertIn(r'| ok = a \|\| b | a ' + op + ' b |', out)
+
     def test_scanner_gaps(self):
         old = ('- alula_version: 0.33\n| Event | Condition | To |\n| --- | --- | --- |\n'
                '| стоп | и b |\n| go | or b |\n| call | сигнал(не засчитан) |\n'
