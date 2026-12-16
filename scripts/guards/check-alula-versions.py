@@ -8,6 +8,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / 'lib'))
 import guardlib
 
+# The older versions every reader of this release keeps; a reader may keep more.
+OLDER = ('0.32', '0.33')
+# The version of the trees whose compiled artifacts are still accepted.
+LEGACY = ('0.33',)
+
 
 def check(files, report):
     def one(path, pattern, expected=None):
@@ -27,10 +32,22 @@ def check(files, report):
     version = package.rsplit('.', 1)[0]
     one('src/alula_cli/help.nv', r'^export const PROGRAM_VERSION = "([^"]+)"', package)
     one('README.md', r'^alula\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', package)
-    one('README.md', r'^Alula ([\d.]+) targets Nova Oracle ', package)
-    oracle = one('README.md', r'^Alula [\d.]+ targets Nova Oracle ([\d.]+) with Clang')
-    one('README.md', r'^Load the Nova Oracle ([\d.]+) environment', oracle)
-    one('README.md', r'^\. .*/nova-oracle-([\d.]+)-windows-x86_64/setup-env\.ps1', oracle)
+    one('README.md', r'^alula\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', package)
+    # The Oracle version is compared between the current instructions and the path, not tied to their wording.
+    pairs = re.findall(r'^Alula (\d+(?:\.\d+)+)[^\n]*?Nova Oracle (\d+(?:\.\d+)+)', files.get('README.md', ''), re.M)
+    if len(pairs) != 1 or pairs[0][0] != package:
+        report('README.md', f'expected one line "Alula {package} ... Nova Oracle <version>", found {pairs}')
+    oracle = pairs[0][1] if len(pairs) == 1 else ''
+    loads = set(re.findall(r'Nova Oracle (\d+(?:\.\d+)+)', files.get('README.md', '')))
+    paths = set(re.findall(r'nova-oracle-(\d+(?:\.\d+)+)-[\w-]+/setup-env\.ps1', files.get('README.md', '')))
+    if not loads:
+        report('README.md', 'no Nova Oracle version in the current instructions')
+    elif loads != {oracle}:
+        report('README.md', f'Nova Oracle in the instructions: expected {oracle}, found {sorted(loads)}')
+    if not paths:
+        report('README.md', 'no nova-oracle-<version>/setup-env.ps1 path')
+    elif paths != {oracle}:
+        report('README.md', f'Nova Oracle in the setup-env path: expected {oracle}, found {sorted(paths)}')
     for suffix in ('', '.en'):
         path = 'spec/alula-spec' + suffix + '.md'
         one(path, r'^# .* (?:версия|version) ([\d.]+)\s*$', version)
@@ -39,34 +56,49 @@ def check(files, report):
     table = 'src/machine_table/json.nv'
     one(table, r'^export const ALULA_VERSION = "([^"]+)"', version)
     one(table, r'^export fn alula_versions\(\).*=> \[(.*)\]$', 'ALULA_VERSION')
+    # Every reader must keep every older version; more older versions and history are free.
+    # `const`: the current version must come from ALULA_VERSION, so a release bump moves the reader.
+    def accepted(path, pattern, required, const):
+        hits = re.findall(pattern, files.get(path, ''), re.M)
+        found = {a or b for a, b in re.findall(r'"([\d.]+)"|(ALULA_VERSION)', hits[0] if hits else '')}
+        values = found | ({version} if 'ALULA_VERSION' in found else set())
+        if len(hits) != 1 or not set(required) <= values or (const and 'ALULA_VERSION' not in found):
+            report(path, f'must accept {sorted(required)}{" through ALULA_VERSION" if const else ""}, found {sorted(found)}')
+
     for path, name in [(table, 'alula_versions_read'), ('src/machine_text/lang.nv', 'format_versions')]:
-        values = one(path, rf'^(?:export )?fn {name}\(\).*=> \[(.*)\]$')
-        if 'ALULA_VERSION' not in [v.strip() for v in values.split(',')]:
-            report(path, f'{name} must read ALULA_VERSION')
-    one('src/machine_text/machine.nv', r'kv\("kind", js\("machine"\)\), kv\("alula_version", js\(([^)]+)\)\)', 'ALULA_VERSION')
-    one('src/machine_text/render_states.nv', r'out.push\("- alula_version: (.*)"\)', '$' + '{ALULA_VERSION}')
-    one('src/machine_text/library.nv', r'^    if format != (\S+) .*&& !old \{', 'ALULA_VERSION')
-    one('src/machine/host.nv', r'\\nalula_version: ([\d.]+)\\nlanguage:', version)
-    one('src/machine/host.nv', r'key == "alula_version" && value != "([^"]+)"', version)
-    one('src/machine_text/lang.nv', r'^fn version_strict\(version str\).*=> (.*)$', 'format_versions().contains(version)')
-    one('src/machine_text/jname.nv', r'\|\| format == (\S+) \{ return "[0-9a-f]+"', 'ALULA_VERSION')
-    one('src/machine/spec.nv', r'parse_spec_version\(text, defs, "([^"]+)"\)', version)
-    one('src/syntax/types.nv', r'if version != .*version != "([^"]+)" \{ return Err', version)
-    one('src/machine_text/render_states.nv', r'tree_version != "" && tree_version != (\S+)', 'ALULA_VERSION')
-    one('src/machine_text/machine.nv', r'!([a-z_]+)\(\).contains\(format\)', 'format_versions')
-    one('src/machine_table/json.nv', r'!([a-z_]+)\(\).contains\(language_version\)', 'alula_versions_read')
+        accepted(path, rf'^.*fn {name}\(\).*=> \[(.*)\]$', OLDER, True)
+    accepted('src/machine_text/library.nv', r'^    if format != .*&& !old \{', OLDER, True)
+    accepted('src/machine_text/render_states.nv', r'^.*tree_version != "" && tree_version != .* \{', OLDER, True)
+    accepted('src/syntax/types.nv', r'^    if version != .* \{ return Err\(SyntaxError', OLDER + (version,), False)
+    accepted('src/machine/host.nv', r'^.*if key == "alula_version" && .* \{', LEGACY + (version,), False)
     for path in ('src/alula_cli/commands.nv', 'src/machine_manifest/artifact_v2.nv'):
-        one(path, r'if def.alula_version != "([^"]+)"', version)
-    for pattern in (r'executor.version != "([^"]+)"', r'ExecutorIdentity \{ name: "alula", version: "([^"]+)"'):
+        accepted(path, r'^.*if def\.alula_version != .* \{', LEGACY + (version,), False)
+    jname = re.findall(r'"([\d.]+)"', files.get('src/machine_text/jname.nv', '').split('format_versions()', 1)[0])
+    if not set(OLDER) | {'2.25'} <= set(jname):
+        report('src/machine_text/jname.nv', f'must hash the versions {sorted(OLDER)}, found {sorted(set(jname))}')
+    one('src/machine_text/jname.nv', r'\|\| format == (\S+) \{ return "[0-9a-f]+"', 'ALULA_VERSION')
+    one('src/machine_text/machine.nv', r'kv\("kind", js\("machine"\)\), kv\("alula_version", js\(([^)]+)\)\)', 'ALULA_VERSION')
+    one('src/machine_text/render_states.nv', r'out\.push\("- alula_version: (.*)"\)', '$' + '{ALULA_VERSION}')
+    one('src/machine_text/lang.nv', r'^fn version_strict\(version str\).*=> (.*)$', 'format_versions().contains(version)')
+    one('src/machine_text/machine.nv', r'!([a-z_]+)\(\)\.contains\(format\)', 'format_versions')
+    one(table, r'!([a-z_]+)\(\)\.contains\(language_version\)', 'alula_versions_read')
+    one('src/syntax/source.nv', r'parse_tree_type\("int>=\$\{text\}", "([^"]+)"\)', version)
+    one('src/machine/spec.nv', r'parse_spec_version\(text, defs, "([^"]+)"\)', version)
+    one('src/machine/host.nv', r'\\nalula_version: ([\d.]+)\\nlanguage:', version)
+    one('src/machine/host.nv', r'required headers: registry_version: 2, alula_version: ([\d.]+),', version)
+    for pattern in (r'executor\.version != "([^"]+)"', r'ExecutorIdentity \{ name: "alula", version: "([^"]+)"'):
         one('src/machine_manifest/artifact_v2.nv', pattern, package)
 
     schema = 'src/machine/schema/machine-2.schema.json'
     try:
         versions = json.loads(files[schema])['properties']['alula_version']['enum']
-        if versions[0] != version:
-            report(schema, f'expected current version {version} first')
+        if versions[0] != version or not set(OLDER) <= set(versions):
+            report(schema, f'expected current version {version} first, then {sorted(OLDER)}')
     except (ValueError, KeyError, TypeError, IndexError):
         report(schema, 'missing version enum')
+    for path in ('src/thin_host/registry.md', 'src/machine/registry72_v2.fixture'):
+        one(path, r'^alula_version:\s*(\S+)\s*$', version)
+    # The shipped kit names its version explicitly; a tree of a user may omit `alula_version` (the spec allows it).
     for path, text in files.items():
         if not path.startswith(('libs/', 'examples/', 'spec/samples/')):
             continue
@@ -75,17 +107,23 @@ def check(files, report):
         elif path.endswith('.alula.json'):
             try:
                 root = json.loads(text)
-                if root.get('alula_version') != version:
-                    report(path, f'expected alula_version {version}')
-            except (ValueError, AttributeError):
+            except ValueError:
                 report(path, 'invalid machine JSON')
+                continue
+            if not isinstance(root, dict):
+                report(path, 'invalid machine JSON')
+            elif 'alula_version' not in root:
+                report(path, f'the shipped tree must name alula_version {version} explicitly')
+            elif root['alula_version'] != version:
+                report(path, f'expected alula_version {version}')
 
 
 def relevant(path):
     if path.startswith(('libs/', 'examples/', 'spec/samples/')):
         return path.endswith(('.alula.md', '/registry.md', '.alula.json'))
     return path in {
-        'README.md', 'nova.toml', 'spec/alula-spec.md', 'spec/alula-spec.en.md',
+        'README.md', 'nova.toml', 'src/thin_host/registry.md', 'src/machine/registry72_v2.fixture',
+        'src/syntax/source.nv', 'spec/alula-spec.md', 'spec/alula-spec.en.md',
         'src/alula_cli/help.nv', 'src/alula_cli/commands.nv', 'src/machine/host.nv',
         'src/machine/spec.nv', 'src/syntax/types.nv', 'src/machine_manifest/artifact_v2.nv',
         'src/machine/schema/machine-2.schema.json', 'src/machine_table/json.nv',
@@ -99,8 +137,12 @@ def judge(source, args, rep):
     for entry in source.entries():
         if relevant(entry.path):
             data = source.read(entry)
-            if data is not None:
+            if data is None:
+                continue
+            try:
                 files[entry.path] = data.decode('utf-8-sig').replace('\\r\\n', '\\n')
+            except UnicodeDecodeError as error:
+                rep.add(entry.path, None, 'release-version', f'not UTF-8: {error}')
     check(files, lambda p, msg: rep.add(p, None, 'release-version', msg))
     return guardlib.Outcome(count=len(files))
 

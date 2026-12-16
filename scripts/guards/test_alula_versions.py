@@ -12,8 +12,15 @@ files = {p: (root / p).read_text(encoding='utf-8-sig') for p in paths if guard['
 
 def errors(snapshot):
     failures = []
-    guard['check'](snapshot, lambda path, msg: failures.append(path))
+    guard['check'](snapshot, lambda path, msg: failures.append((path, msg)))
     return failures
+
+
+def refused(path, changed):
+    """The mutation of `path` must be reported against `path` and, as a rule, only against it."""
+    found = {p for p, _ in errors({**files, path: changed})}
+    if found != {path} and found != {'README.md', 'src/alula_cli/help.nv', 'src/machine_manifest/artifact_v2.nv'}:
+        raise AssertionError(f'{path}: reported {sorted(found)}')
 
 
 class ReleaseGuard(unittest.TestCase):
@@ -21,25 +28,55 @@ class ReleaseGuard(unittest.TestCase):
         self.assertEqual(errors(files), [])
 
     def test_mutations(self):
+        """Every mutation was accepted by the guard before the fix and is refused after it."""
+        table = 'src/machine_table/json.nv'
+        lang = 'src/machine_text/lang.nv'
         cases = [
+            # the read lists per surface
+            (table, '"0.33", ALULA_VERSION', 'ALULA_VERSION'),
+            (table, '"0.32", "0.33",', '"0.33",'),
+            (table, '=> ["2.25", "0.32", "0.33", ALULA_VERSION]', '=> [ALULA_VERSION]'),
+            (lang, '"0.33", ALULA_VERSION', 'ALULA_VERSION'),
+            (lang, '"0.32", "0.33",', '"0.33",'),
+            ('src/syntax/types.nv', 'version != "0.32" && ', ''),
+            ('src/syntax/types.nv', ' && version != "0.33"', ''),
+            ('src/syntax/types.nv', 'version != "0.34"', 'version != "0.35"'),
+            ('src/machine_text/render_states.nv', ' && tree_version != "0.33"', ''),
+            ('src/machine_text/render_states.nv', ' && tree_version != "0.32"', ''),
+            ('src/machine_text/library.nv', ' && format != "0.33"', ''),
+            ('src/machine_text/library.nv', ' && format != "0.32"', ''),
+            ('src/machine/host.nv', ' && value != "0.33"', ''),
+            ('src/alula_cli/commands.nv', ' && def.alula_version != "0.33"', ''),
+            ('src/machine_manifest/artifact_v2.nv', ' && def.alula_version != "0.33"', ''),
+            ('src/machine_text/jname.nv', 'format == "0.33" || ', ''),
+            ('src/machine/schema/machine-2.schema.json', '["0.34", "0.33", "0.32"]', '["0.34", "0.33"]'),
+            ('src/machine/schema/machine-2.schema.json', '["0.34", "0.33", "0.32"]', '["0.34", "0.32"]'),
+            # the former set
             ('README.md', 'nova-oracle-0.1.18-windows', 'nova-oracle-0.1.13-windows'),
             ('README.md', 'Load the Nova Oracle 0.1.18', 'Load the Nova Oracle 0.1.13'),
             ('nova.toml', '0.34.0', '0.34.1'),
             ('src/alula_cli/help.nv', '0.34.0', '0.34.1'),
             ('README.md', 'version = "0.34.0"', 'version = "0.34.1"'),
-            ('src/machine_table/json.nv', 'ALULA_VERSION = "0.34"', 'ALULA_VERSION = "0.33"'),
-            ('src/machine_table/json.nv', '=> [ALULA_VERSION]', '=> ["0.33"]'),
-            ('src/machine_table/json.nv', ', ALULA_VERSION]', ']'),
-            ('src/machine_text/lang.nv', ', ALULA_VERSION]', ']'),
-            ('src/machine_text/library.nv', 'format != ALULA_VERSION', 'format != "0.33"'),
+            (table, 'ALULA_VERSION = "0.34"', 'ALULA_VERSION = "0.33"'),
+            (table, '=> [ALULA_VERSION]', '=> ["0.33"]'),
+            (table, ', ALULA_VERSION]', ']'),
+            (lang, ', ALULA_VERSION]', ']'),
+            ('src/machine_text/library.nv', 'format != ALULA_VERSION', 'format != "0.34"'),
             ('src/machine_text/machine.nv', 'js(ALULA_VERSION)', 'js("0.33")'),
             ('src/machine_text/render_states.nv', 'alula_version: $' + '{ALULA_VERSION}', 'alula_version: 0.33'),
-            ('src/machine_text/render_states.nv', 'tree_version != ALULA_VERSION', 'tree_version != "0.33"'),
-            ('src/machine/schema/machine-2.schema.json', '["0.34",', '["0.33",'),
+            ('src/machine_text/render_states.nv', 'tree_version != ALULA_VERSION', 'tree_version != "0.34"'),
+            ('src/machine_text/jname.nv', 'format == ALULA_VERSION {', 'format == "0.34" {'),
             ('src/machine_manifest/artifact_v2.nv', '0.34.0', '0.34.1'),
             ('src/machine/host.nv', r'\nalula_version: 0.34', r'\nalula_version: 0.33'),
+            # the sources out of the former set
+            ('src/thin_host/registry.md', 'alula_version: 0.34', 'alula_version: 0.33'),
+            ('src/machine/registry72_v2.fixture', 'alula_version: 0.34', 'alula_version: 0.33'),
+            ('src/syntax/source.nv', 'parse_tree_type("int>=${text}", "0.34")', 'parse_tree_type("int>=${text}", "0.33")'),
+            # the shipped kit must name the current version explicitly
             ('examples/echo.alula.json', '0.34', '0.33'),
+            ('examples/echo.alula.json', '"alula_version":"0.34",', ''),
             ('examples/echo.alula.md', '0.34', '0.33'),
+            ('examples/echo.alula.md', '- alula_version: 0.34\n', ''),
             ('spec/samples/agent-step.en.alula.md', '0.34', '0.33'),
             ('libs/pause.alula.md', '0.34', '0.33'),
         ]
@@ -49,22 +86,54 @@ class ReleaseGuard(unittest.TestCase):
         for path, old, new in cases:
             with self.subTest(path=path, old=old):
                 self.assertIn(old, files[path])
-                changed = dict(files)
-                changed[path] = files[path].replace(old, new, 1)
-                result = errors(changed)
-                if path == 'nova.toml':
-                    self.assertIn('src/alula_cli/help.nv', result)
-                else:
-                    self.assertIn(path, result)
+                refused(path, files[path].replace(old, new, 1))
 
-    def test_non_release_fields(self):
-        changed = dict(files)
-        changed['examples/echo.alula.md'] = changed['examples/echo.alula.md'].replace('revision: 1', 'revision: 87')
-        changed['examples/echo.alula.json'] = changed['examples/echo.alula.json'].replace('"revision":1', '"revision":87')
-        changed['src/machine_table/json.nv'] = changed['src/machine_table/json.nv'].replace('"2.25",', '"2.24", "2.25",')
-        changed['src/machine_text/v227_test.nv'] = '- alula_version: 0.32'
-        changed['spec/alula-changelog.md'] = 'version 0.31'
-        self.assertEqual(errors(changed), [])
+    def test_controls(self):
+        """More older versions, history, revision and the wording of the README are free."""
+        table = 'src/machine_table/json.nv'
+        lang = 'src/machine_text/lang.nv'
+        cases = [
+            ('examples/echo.alula.md', 'revision: 1', 'revision: 87'),
+            ('examples/echo.alula.json', '"revision":1', '"revision":87'),
+            (table, '"2.25",', '"2.25", "0.31",'),
+            (lang, '"2.25",', '"2.25", "0.31",'),
+            ('src/syntax/types.nv', 'version != "0.32" && ', 'version != "0.31" && version != "0.32" && '),
+            ('src/machine_text/library.nv', ' && format != "0.32"', ' && format != "0.32" && format != "0.31"'),
+            ('src/machine_text/render_states.nv', ' && tree_version != "0.32"', ' && tree_version != "0.32" && tree_version != "0.31"'),
+            ('src/machine/host.nv', ' && value != "0.33"', ' && value != "0.33" && value != "0.31"'),
+            ('src/alula_cli/commands.nv', ' && def.alula_version != "0.33"', ' && def.alula_version != "0.33" && def.alula_version != "0.31"'),
+            ('src/machine_text/jname.nv', 'format == "0.33" || ', 'format == "0.33" || format == "0.26" || '),
+            ('src/machine/schema/machine-2.schema.json', '"0.32"]', '"0.32", "0.31"]'),
+            ('README.md', 'Load the Nova Oracle 0.1.18 environment', 'Load Nova Oracle 0.1.18 first'),
+            ('README.md', 'Alula 0.34.0 targets Nova Oracle 0.1.18 with Clang.', 'Alula 0.34.0 is built with Clang of Nova Oracle 0.1.18.'),
+            ('README.md', 'Alula 0.34.0 targets Nova Oracle 0.1.18 with Clang.', 'Alula 0.34.0 works against Nova Oracle 0.1.18 and Clang.'),
+            ('README.md', 'C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1', 'D:/sdk/nova-oracle-0.1.18-linux-x86_64/setup-env.ps1'),
+        ]
+        for path, old, new in cases:
+            with self.subTest(path=path, old=old):
+                self.assertEqual(files[path].count(old), 1, old)
+                self.assertEqual(errors({**files, path: files[path].replace(old, new, 1)}), [])
+        # The history is out of the set; a tree of a user (any folder outside the kit) is not judged.
+        self.assertEqual(guard['relevant']('spec/alula-changelog.md'), False)
+        self.assertEqual(guard['relevant']('src/machine_text/v227_test.nv'), False)
+        self.assertEqual(guard['relevant']('src/machine/registry72_v1.fixture'), False)
+        for path in ('tests/user/echo.alula.md', 'src/alula_cli/echo.alula.json'):
+            self.assertEqual(guard['relevant'](path), False)
+
+    def test_broken_bytes(self):
+        """A file that is not UTF-8 is reported by its path, not by a traceback."""
+        class Entry:
+            def __init__(self, path):
+                self.path = path
+        class Source:
+            def entries(self):
+                return [Entry(p) for p in files]
+            def read(self, entry):
+                return b'\xff\xfe alula_version' if entry.path == 'examples/echo.alula.md' else files[entry.path].encode()
+        found = []
+        outcome = guard['judge'](Source(), None, type('Rep', (), {'add': staticmethod(lambda p, line, rule, msg: found.append(p))})())
+        self.assertEqual(found, ['examples/echo.alula.md'])
+        self.assertEqual(outcome.count, len(files) - 1)
 
 
 if __name__ == '__main__':
