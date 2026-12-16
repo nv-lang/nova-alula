@@ -120,6 +120,12 @@ class ReleaseGuard(unittest.TestCase):
         for path in ('tests/user/echo.alula.md', 'src/alula_cli/echo.alula.json'):
             self.assertEqual(guard['relevant'](path), False)
 
+    def test_readme_history_and_missing_build_version(self):
+        doc = files['README.md']
+        history = '\n## History\nAlula 0.32.0 used Nova Oracle 0.1.13.\n'
+        self.assertEqual(errors({**files, 'README.md': doc + history}), [])
+        refused('README.md', doc.replace('Load the Nova Oracle 0.1.18 environment', 'Load the environment'))
+
     def test_broken_bytes(self):
         """A file that is not UTF-8 is reported by its path, not by a traceback."""
         class Entry:
