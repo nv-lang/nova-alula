@@ -183,6 +183,7 @@ def migrate(paths, cli=None, dry=False):
                 if header.search(disk):
                     raise ValueError(f'{place}: library of 0.33 outside the migration, include it: {lib}')
                 continue
+            resolve(lib)
             lines[i + 1] = f'- {mh[1]}: {previous["lib_hash"](sources[lib][0])}'
         sources[p][0] = '\n'.join(lines)
         pending.remove(p)

@@ -199,6 +199,18 @@ class Migration(unittest.TestCase):
                 migration['migrate']([folder], str(cli))
             self.assertEqual(before, (p.read_bytes(), p.with_suffix('.md').read_bytes()))
 
+    def test_nested_hashes_do_not_depend_on_filename_order(self):
+        digest = migration['previous']['lib_hash']
+        header = '- alula_version: 0.33\n'
+        with tempfile.TemporaryDirectory() as folder:
+            a, b, c = [Path(folder, name + '.alula.md') for name in 'abc']
+            c.write_text(header)
+            b.write_text(header + '- File: c.alula.md\n- Hash: ' + digest(c.read_text()))
+            a.write_text(header + '- File: b.alula.md\n- Hash: ' + digest(b.read_text()))
+            self.assertEqual(migration['migrate']([folder]), 3)
+            self.assertIn(digest(b.read_text()), a.read_text())
+            self.assertIn(digest(c.read_text()), b.read_text())
+
     def test_library_hashes(self):
         lib_hash, lib_text = migration['previous']['lib_hash'], 'library: Пауза\n- alula_version: 0.33\n'
         machine = '- alula_version: 0.33\n- library: pause\n- File: pause.alula.md\n- Hash: %s\n'
