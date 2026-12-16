@@ -67,6 +67,7 @@ run_one() {
 }
 
 : > "$tmp/table"
+# check-alula-versions.py входит в общий набор check-* для дерева, индекса и CI.
 # порядок стражей не зависит от локали (вывод двух прогонов под разными локалями совпадает построчно)
 for guard in "$guards_dir"/check-*; do
   [ -f "$guard" ] && printf '%s\n' "$guard"

@@ -79,7 +79,10 @@ def migrated(text, origin):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     out = mod.migrate_md(os.path.join(ROOT, origin), text, mod.Run(True))
-    return text if out is None else out
+    text = text if out is None else out
+    import runpy
+    migrate = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-234.py"))
+    return migrate["migrate_md"](text)
 
 LINK = re.compile(r'\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)\s]*(?:\s+"[^"]*")?\)')
 
