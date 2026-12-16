@@ -1,13 +1,20 @@
-"""Windows host ProtectedStorage implementation using user-scoped DPAPI.
+"""Host ProtectedStorage providers for Windows and Linux.
 No key export/discovery, no ambient HTTP credentials, no plaintext fallback.
 The deployment must still protect ledger access and declare retention/principal.
 """
 import ctypes
+import hashlib
+import hmac
+import stat
+import sys
 import os
 from ctypes import wintypes
 
 class WindowsUserProtection:
     authenticated_encryption = True
+
+    def journal_checksum(self, packet):
+        return hashlib.sha256(packet).digest()  # Existing DPAPI journal format.
 
     def __init__(self):
         if os.name != 'nt':
@@ -41,3 +48,57 @@ class WindowsUserProtection:
 
     def seal(self, data, associated_data): return self._transform(data, associated_data, True)
     def open(self, data, associated_data): return self._transform(data, associated_data, False)
+
+
+class LinuxKeyProtection:
+    """One deployment-owned master key per ledger, independent encryption and MAC keys."""
+    authenticated_encryption = True
+
+    def __init__(self, path):
+        if sys.platform != 'linux' or not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError('linux_key_configuration')
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            meta = os.fstat(fd)
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or stat.S_IMODE(meta.st_mode) not in (0o400, 0o600)
+                    or meta.st_nlink != 1 or meta.st_size != 32):
+                raise ValueError('linux_key_file')
+            key = os.read(fd, 33)
+            if len(key) != 32:
+                raise ValueError('linux_key_size')
+        finally:
+            os.close(fd)
+        material = HKDF(algorithm=hashes.SHA256(), length=64, salt=None,
+                        info=b'alula-service-call/2/linux-aesgcm/v1').derive(key)
+        self.cipher = AESGCM(material[:32])
+        self._mac_key = material[32:]
+
+    def seal(self, data, associated_data):
+        nonce = os.urandom(12)
+        return nonce + self.cipher.encrypt(nonce, data, associated_data)
+
+    def open(self, data, associated_data):
+        from cryptography.exceptions import InvalidTag
+        if len(data) < 28:
+            raise OSError('protected_storage_invalid')
+        try:
+            return self.cipher.decrypt(data[:12], data[12:], associated_data)
+        except InvalidTag:
+            raise OSError('protected_storage_invalid') from None
+
+    def journal_checksum(self, packet):
+        return hmac.digest(self._mac_key, packet, 'sha256')
+
+
+def select_protection(config):
+    if isinstance(config, dict):
+        if config == {'provider': 'windows-dpapi'}:
+            return WindowsUserProtection()
+        if set(config) == {'provider', 'key_path'} and config['provider'] == 'linux-aesgcm':
+            return LinuxKeyProtection(config['key_path'])
+    raise ValueError('protected_storage_configuration')

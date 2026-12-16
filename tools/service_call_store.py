@@ -7,6 +7,7 @@ fsync. A failed commit poisons the handle: recovery requires reopening it.
 from __future__ import annotations
 import copy
 import hashlib
+import hmac
 import json
 import os
 import struct
@@ -25,6 +26,7 @@ class Rejected(Exception):
 class ProtectedStorage(Protocol):
     # Implemented by the host's key service, NEVER a plaintext/no-op codec.
     authenticated_encryption: bool
+    def journal_checksum(self, packet: bytes) -> bytes: ...
     def seal(self, data: bytes, associated_data: bytes) -> bytes: ...
     def open(self, data: bytes, associated_data: bytes) -> bytes: ...
 
@@ -143,7 +145,7 @@ class Store:
             body = self.journal.read(size)
             checksum = self.journal.read(32)
             if len(body) != size or len(checksum) != 32: break
-            if hashlib.sha256(head + body).digest() != checksum:
+            if not hmac.compare_digest(self.protection.journal_checksum(head + body), checksum):
                 # Complete corrupt frame isn't a torn tail: never discard it.
                 raise Rejected('journal_checksum')
             data = json.loads(body)
@@ -160,7 +162,7 @@ class Store:
         body = canonical(draft)
         if len(body) > MAX_FRAME: raise Rejected('journal_byte_cap')
         head = MAGIC + struct.pack('>Q', len(body))
-        packet = head + body + hashlib.sha256(head + body).digest()
+        packet = head + body + self.protection.journal_checksum(head + body)
         try:
             self.fault('before_commit')
             self.journal.seek(0, 2)
@@ -182,7 +184,7 @@ class Store:
         # dictionary. Owner lock lives in a separate inode/handle across replace.
         body = canonical(self.data)
         head = MAGIC + struct.pack('>Q', len(body))
-        packet = head + body + hashlib.sha256(head + body).digest()
+        packet = head + body + self.protection.journal_checksum(head + body)
         temp = Path(str(self.path) + '.compact')
         try:
             with open(temp, 'wb', buffering=0) as out:
