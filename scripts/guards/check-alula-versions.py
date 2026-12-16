@@ -32,14 +32,14 @@ def check(files, report):
     version = package.rsplit('.', 1)[0]
     one('src/alula_cli/help.nv', r'^export const PROGRAM_VERSION = "([^"]+)"', package)
     one('README.md', r'^alula\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', package)
-    one('README.md', r'^alula\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', package)
+    build = files.get('README.md', '').partition('## Build and check\n')[2].split('\n## ', 1)[0]
     # The Oracle version is compared between the current instructions and the path, not tied to their wording.
-    pairs = re.findall(r'^Alula (\d+(?:\.\d+)+)[^\n]*?Nova Oracle (\d+(?:\.\d+)+)', files.get('README.md', ''), re.M)
+    pairs = re.findall(r'^Alula (\d+(?:\.\d+)+)[^\n]*?Nova Oracle (\d+(?:\.\d+)+)', files.get('README.md', '').split('## What is here', 1)[0], re.M)
     if len(pairs) != 1 or pairs[0][0] != package:
         report('README.md', f'expected one line "Alula {package} ... Nova Oracle <version>", found {pairs}')
     oracle = pairs[0][1] if len(pairs) == 1 else ''
-    loads = set(re.findall(r'Nova Oracle (\d+(?:\.\d+)+)', files.get('README.md', '')))
-    paths = set(re.findall(r'nova-oracle-(\d+(?:\.\d+)+)-[\w-]+/setup-env\.ps1', files.get('README.md', '')))
+    loads = set(re.findall(r'Nova Oracle (\d+(?:\.\d+)+)', build))
+    paths = set(re.findall(r'nova-oracle-(\d+(?:\.\d+)+)-[\w-]+/setup-env\.ps1', build))
     if not loads:
         report('README.md', 'no Nova Oracle version in the current instructions')
     elif loads != {oracle}:
