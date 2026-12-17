@@ -54,9 +54,9 @@ class ReleaseGuard(unittest.TestCase):
             # the former set
             ('README.md', 'nova-oracle-0.1.18-windows', 'nova-oracle-0.1.13-windows'),
             ('README.md', 'Load the Nova Oracle 0.1.18', 'Load the Nova Oracle 0.1.13'),
-            ('nova.toml', '0.34.1', '0.34.2'),
-            ('src/alula_cli/help.nv', '0.34.1', '0.34.2'),
-            ('README.md', 'version = "0.34.1"', 'version = "0.34.2"'),
+            ('nova.toml', '0.34.2', '0.34.3'),
+            ('src/alula_cli/help.nv', '0.34.2', '0.34.3'),
+            ('README.md', 'version = "0.34.2"', 'version = "0.34.3"'),
             (table, 'ALULA_VERSION = "0.34"', 'ALULA_VERSION = "0.33"'),
             (table, '=> [ALULA_VERSION]', '=> ["0.33"]'),
             (table, ', ALULA_VERSION]', ']'),
@@ -66,7 +66,7 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/render_states.nv', 'alula_version: $' + '{ALULA_VERSION}', 'alula_version: 0.33'),
             ('src/machine_text/render_states.nv', 'tree_version != ALULA_VERSION', 'tree_version != "0.34"'),
             ('src/machine_text/jname.nv', 'format == ALULA_VERSION {', 'format == "0.34" {'),
-            ('src/machine_manifest/artifact_v2.nv', '0.34.1', '0.34.2'),
+            ('src/machine_manifest/artifact_v2.nv', '0.34.2', '0.34.3'),
             ('src/machine/host.nv', r'\nalula_version: 0.34', r'\nalula_version: 0.33'),
             # the sources out of the former set
             ('src/thin_host/registry.md', 'alula_version: 0.34', 'alula_version: 0.33'),
@@ -105,8 +105,8 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/jname.nv', 'format == "0.33" || ', 'format == "0.33" || format == "0.26" || '),
             ('src/machine/schema/machine-2.schema.json', '"0.32"]', '"0.32", "0.31"]'),
             ('README.md', 'Load the Nova Oracle 0.1.18 environment', 'Load Nova Oracle 0.1.18 first'),
-            ('README.md', 'Alula 0.34.1 targets Nova Oracle 0.1.18 with Clang.', 'Alula 0.34.1 is built with Clang of Nova Oracle 0.1.18.'),
-            ('README.md', 'Alula 0.34.1 targets Nova Oracle 0.1.18 with Clang.', 'Alula 0.34.1 works against Nova Oracle 0.1.18 and Clang.'),
+            ('README.md', 'Alula 0.34.2 targets Nova Oracle 0.1.18 with Clang.', 'Alula 0.34.2 is built with Clang of Nova Oracle 0.1.18.'),
+            ('README.md', 'Alula 0.34.2 targets Nova Oracle 0.1.18 with Clang.', 'Alula 0.34.2 works against Nova Oracle 0.1.18 and Clang.'),
             ('README.md', 'C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1', 'D:/sdk/nova-oracle-0.1.18-linux-x86_64/setup-env.ps1'),
         ]
         for path, old, new in cases:
