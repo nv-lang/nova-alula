@@ -61,6 +61,10 @@ mkdir -p "$sandbox/src/neg179" "$sandbox/src/host"
 cp nova.toml "$sandbox/nova.toml"
 if [ -d src/machine ] && [ -d src/host ]; then
   cp -r src/machine "$sandbox/src/machine"
+  cp -r src/syntax "$sandbox/src/syntax"
+  mkdir -p "$sandbox/src/machine_text"
+  cp src/machine_text/alula-keywords.tsv "$sandbox/src/machine_text/"
+  rm -f "$sandbox"/src/syntax/*_test.nv
   rm -f "$sandbox"/src/machine/*_test.nv
   for f in src/host/*.nv; do
     case "$f" in *_test.nv) ;; *) cp "$f" "$sandbox/src/host/" ;; esac
