@@ -2,7 +2,9 @@
 //
 // Registry v2 requires registry_version: 2, alula_version: 0.34, language: en or ru;
 // Types and Tools use fenced alula native declarations, Tool metadata is name | reads | writes,
-// Services is id | input | result. Only explicit *_legacy_v1 APIs read the former tables below.
+// Services is id | input | result. Names (`## Names`, Russian `## Имена`) is `name | json_name` (0.34.1, AL-161): the Russian names of the types, of the forms and of the fields
+// take their Latin JSON names from its rows as in a machine (the qualified `Тип.поле`, `Тип.Форма.поле` is stronger than the simple name), so that the contract of the registry is
+// the one of the English registry and a machine that declares the same names meets it. Only explicit *_legacy_v1 APIs read the former tables below.
 // The language names one tool (`new_id`) and 35 journal codes; former v1 data used two Markdown files beside its machines:
 //   `registry.md`  the tables of the section 7: the tools `name | parameters | result | class | reads | writes`, and the
 //                  records and the variants that the signatures use `type | kind | members`. The names are the JSON names of the registry of the host; the types are written as the tree
@@ -149,6 +151,9 @@ fn hs_set_name(heading str) -> Option[str] {
 type HostTypeRow { set str, name str, kind str, members str, line int }
 type HostPrimRow { cells []str, line int }
 type HostServiceRow { cells []str, line int }
+
+/// HsNameRow: a row of `## Names` (`| имя | JSON-имя |`): the name or the qualified name as written, the JSON name, the line.
+type HsNameRow { key str, json str, line int }
 
 fn hs_err(line int, message str) -> str => "registry.md:${line}: ${message}"
 
@@ -692,6 +697,197 @@ fn hs_service_source_type(text str, defs TypeDefs, language str) -> Result[TypeS
     resolve_type_ast(ast, defs)
 }
 
+// ---- the section `## Names` (`## Имена`) --------------------------------------------------------------------------------
+
+// The Latin identifier `[A-Za-z_][A-Za-z0-9_]*`.
+fn hs_is_latin_name(text str) -> bool {
+    mut first = true
+    for c in text.chars() {
+        ro n = c as int
+        ro letter = (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+        if !(letter || n == 95 || (!first && n >= 48 && n <= 57)) { return false }
+        first = false
+    }
+    !first
+}
+
+// The first word of a name where Cyrillic and Latin letters are mixed (AL-59, as in a machine), "" when there is none; the words are the parts between `_` and `.`.
+fn hs_mixed_word(text str) -> str {
+    for word in text.split("_") {
+        mut cyr = false
+        mut lat = false
+        for c in word.chars() {
+            ro n = c as int
+            if n >= 0x0400 && n <= 0x052F { cyr = true }
+            if (n >= 65 && n <= 90) || (n >= 97 && n <= 122) { lat = true }
+            if cyr && lat { return word }
+        }
+    }
+    ""
+}
+
+// One row of `## Names`: the name is not empty and its parts are not empty and are of one alphabet, the JSON name is a Latin identifier, the name stands once.
+fn hs_name_row(rows []HsNameRow, key str, json str, line int) -> Result[HsNameRow, str] {
+    if key == "" { return Err(hs_err(line, "the name of a row of `## Names` is empty")) }
+    for part in key.split(".") {
+        if part.trim_ascii() == "" { return Err(hs_err(line, "the name `${key}` of `## Names` has an empty part: a qualified name is `Тип.поле` or `Тип.Форма.поле`")) }
+        ro mixed = hs_mixed_word(part)
+        if mixed != "" { return Err(hs_err(line, "the word `${mixed}` of the name `${key}` of `## Names` mixes Cyrillic and Latin letters: they are mixed through `_` only (AL-59)")) }
+    }
+    if !hs_is_latin_name(json) { return Err(hs_err(line, "the JSON name `${json}` of the row `## Names` for `${key}` is not a Latin identifier `[A-Za-z_][A-Za-z0-9_]*`")) }
+    for r in rows {
+        if r.key == key { return Err(hs_err(line, "the name `${key}` stands twice in `## Names` (the first time at line ${r.line})")) }
+    }
+    Ok(HsNameRow { key, json, line })
+}
+
+// The last part of a qualified name (`Тип.Форма.поле` -> `поле`).
+fn hs_simple_name(path str) -> str {
+    mut last = path
+    for part in path.split(".") { last = part }
+    last
+}
+
+// The row that names the declaration at `path`: the qualified path (`Тип.Форма.поле`) first, else the simple name (the last part, which renames every declaration of the
+// name), -1 when no row names it.
+fn hs_name_lookup(rows []HsNameRow, path str) -> int {
+    ro simple = hs_simple_name(path)
+    mut k = 0
+    for r in rows {
+        if r.key == path { return k }
+        k += 1
+    }
+    k = 0
+    for r in rows {
+        if r.key == simple { return k }
+        k += 1
+    }
+    -1
+}
+
+// The JSON name of the declaration at `path` (a type, a form, a field): the row gives it, else the name as written. `touched` collects the rows that were asked for a declaration,
+// `changed` the rows whose name differs from the written one.
+fn hs_name_of(rows []HsNameRow, path str, mut touched []int, mut changed []int) -> str {
+    ro simple = hs_simple_name(path)
+    ro at = hs_name_lookup(rows, path)
+    if at < 0 { return simple }
+    touched.push(at)
+    if rows[at].json != simple { changed.push(at) }
+    rows[at].json
+}
+
+// The JSON name of the type `written` (the name as written when no row names it).
+fn hs_type_name(rows []HsNameRow, written str) -> str {
+    ro at = hs_name_lookup(rows, written)
+    if at < 0 { written } else { rows[at].json }
+}
+
+// The line of the row that gave the type `written` its JSON name (1 when no row did).
+fn hs_name_line(rows []HsNameRow, written str) -> int {
+    ro at = hs_name_lookup(rows, written)
+    if at < 0 { 1 } else { rows[at].line }
+}
+
+// A name of one space of the registry: the JSON name and the name as written.
+type HsSeen { name str, written str }
+
+// Two declarations of one set (its types, the forms of one of its variants, the fields of one of its records or forms) share no JSON name: the message names both declarations and
+// the row that made them meet.
+fn hs_check_seen(seen []HsSeen, name str, written str, what str, of str, rows []HsNameRow, mut errors []str) -> () {
+    for s in seen {
+        if s.name == name && s.written != written {
+            ro line = if written != name { hs_name_line(rows, written) } else if s.written != name { hs_name_line(rows, s.written) } else { 1 }
+            errors.push(hs_err(line, "the JSON name `${name}` of the ${what} `${written}`${of} is the name of the ${what} `${s.written}` already: two declarations of one set share no JSON name"))
+        }
+    }
+}
+
+fn hs_rename_fields(fields []FieldDef, owner str, shown str, rows []HsNameRow, mut touched []int, mut changed []int, mut errors []str) -> []FieldDef {
+    mut out = []FieldDef.new()
+    mut seen = []HsSeen.new()
+    for f in fields {
+        ro name = hs_name_of(rows, "${owner}.${f.name}", touched, changed)
+        hs_check_seen(seen, name, f.name, "field", shown, rows, errors)
+        seen.push(HsSeen { name, written: f.name })
+        out.push(FieldDef { name, spec: f.spec })
+    }
+    out
+}
+
+// The types, the forms, the enum values and the fields of the sets with the JSON names of the rows of `## Names`; the references inside the declarations are renamed by the pass of the
+// signatures (`hs_rename_spec`): every set keeps its own names.
+fn hs_rename_sets(sets []HostTypeSet, rows []HsNameRow, mut touched []int, mut changed []int, mut errors []str) -> []HostTypeSet {
+    mut out = []HostTypeSet.new()
+    for s in sets {
+        ro of = if s.name == "" { " of the main set" } else { " of the set ${s.name}" }
+        mut seen = []HsSeen.new()
+        mut records = []RecordDef.new()
+        mut variants = []VariantDef.new()
+        for r in s.defs.records {
+            ro name = hs_name_of(rows, r.name, touched, changed)
+            hs_check_seen(seen, name, r.name, "type", of, rows, errors)
+            seen.push(HsSeen { name, written: r.name })
+            records.push(RecordDef { name, fields: hs_rename_fields(r.fields, r.name, " of the type `${r.name}`", rows, touched, changed, errors) })
+        }
+        for v in s.defs.variants {
+            ro name = hs_name_of(rows, v.name, touched, changed)
+            hs_check_seen(seen, name, v.name, "type", of, rows, errors)
+            seen.push(HsSeen { name, written: v.name })
+            mut case_seen = []HsSeen.new()
+            mut cases = []CaseDef.new()
+            mut values = []EnumValue.new()
+            for c in v.cases {
+                ro cname = hs_name_of(rows, "${v.name}.${c.name}", touched, changed)
+                hs_check_seen(case_seen, cname, c.name, "form", " of the type `${v.name}`", rows, errors)
+                case_seen.push(HsSeen { name: cname, written: c.name })
+                cases.push(CaseDef { name: cname, fields: hs_rename_fields(c.fields, "${v.name}.${c.name}", " of the form `${v.name}.${c.name}`", rows, touched, changed, errors) })
+                for w in v.values { if w.name == c.name { values.push(EnumValue { name: cname, value: w.value }) } }
+            }
+            variants.push(VariantDef { name, cases, values })
+        }
+        out.push(HostTypeSet { name: s.name, defs: TypeDefs { records, variants }, includes: s.includes })
+    }
+    out
+}
+
+// The type as the signatures and the rows of the services use it after the names: a record or a variant is named by its JSON name.
+fn hs_rename_spec(spec TypeSpec, rows []HsNameRow) -> TypeSpec {
+    match spec {
+        RecordType(n) => RecordType(hs_type_name(rows, n))
+        VariantType(n) => VariantType(hs_type_name(rows, n))
+        OptionalType(s) => OptionalType(hs_rename_spec(s, rows))
+        ListType(s) => ListType(hs_rename_spec(s, rows))
+        DictType { key, value } => DictType { key: hs_rename_spec(key, rows), value: hs_rename_spec(value, rows) }
+        FullDictType { key, value } => FullDictType { key: hs_rename_spec(key, rows), value: hs_rename_spec(value, rows) }
+        TupleType(items) => {
+            mut out = []TypeSpec.new()
+            for item in items { out.push(hs_rename_spec(item, rows)) }
+            TupleType(out)
+        }
+        DecodeOutcomeType(s) => DecodeOutcomeType(hs_rename_spec(s, rows))
+        _ => spec
+    }
+}
+
+// Does the row name a declaration of the sets as written: a type, a form (`Тип.Форма`), a field of a record (`Тип.поле`) or of a form (`Тип.Форма.поле`), by its path or by its simple name?
+fn hs_row_names(row HsNameRow, sets []HostTypeSet) -> bool {
+    for s in sets {
+        for r in s.defs.records {
+            if r.name == row.key { return true }
+            for f in r.fields { if f.name == row.key || row.key == "${r.name}.${f.name}" { return true } }
+        }
+        for v in s.defs.variants {
+            if v.name == row.key { return true }
+            for c in v.cases {
+                if c.name == row.key || row.key == "${v.name}.${c.name}" { return true }
+                for f in c.fields { if f.name == row.key || row.key == "${v.name}.${c.name}.${f.name}" { return true } }
+            }
+        }
+    }
+    false
+}
+
+
 /// Registry v2 uses precisely the source declaration/signature parser and full lexer.
 export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
     if text.trim_ascii() == "" { return Ok(host_registry_empty()) }
@@ -700,6 +896,7 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
     mut blocks = []HostSourceBlock.new()
     mut metadata = []HostPrimRow.new()
     mut services = []HostServiceRow.new()
+    mut name_rows = []HsNameRow.new()
     mut inc_sets = []str.new()
     mut inc_words = []str.new()
     mut section = ""
@@ -733,29 +930,41 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
                     section = "Types"; set = name
                 }
                 None => {
-                    section = if heading == "Инструменты" { "Tools" } else if heading == "Метаданные инструментов" { "Tool metadata" } else if heading == "Сервисы" { "Services" } else { heading }
+                    section = if heading == "Инструменты" { "Tools" } else if heading == "Метаданные инструментов" { "Tool metadata" } else if heading == "Сервисы" { "Services" } else if heading == "Имена" { "Names" } else { heading }
                     set = ""
                 }
             }
-            if section != "Types" && section != "Tools" && section != "Tool metadata" && section != "Services" { return Err([hs_err(line_no, "unknown registry section ${section}")]) }
+            if section != "Types" && section != "Tools" && section != "Tool metadata" && section != "Services" && section != "Names" { return Err([hs_err(line_no, "unknown registry section ${section}")]) }
             table_header = false
             continue
         }
         if line.starts_with("|") {
             ro cells = hs_cells(line)
             if hs_is_separator(cells) { continue }
-            if section != "Tool metadata" && section != "Services" { return Err([hs_err(line_no, "v2 declarations are fenced alula, not structured tables")]) }
+            if section != "Tool metadata" && section != "Services" && section != "Names" { return Err([hs_err(line_no, "v2 declarations are fenced alula, not structured tables")]) }
             if !table_header {
-                ro expected = if section == "Services" { ["id", "input", "result"] } else { ["name", "reads", "writes"] }
-                ro russian = if section == "Services" { ["ид", "вход", "результат"] } else { ["имя", "читает", "пишет"] }
+                ro expected = if section == "Services" { ["id", "input", "result"] } else if section == "Names" { ["name", "json_name"] } else { ["name", "reads", "writes"] }
+                ro russian = if section == "Services" { ["ид", "вход", "результат"] } else if section == "Names" { ["имя", "JSON-имя"] } else { ["имя", "читает", "пишет"] }
                 if cells != expected && !(language == "ru" && cells == russian) { return Err([hs_err(line_no, "unknown or duplicate metadata columns")]) }
                 table_header = true
+                continue
+            }
+            if section == "Names" {
+                if cells.len() != 2 { return Err([hs_err(line_no, "a row of `## Names` is `name | json_name`, two cells, got ${cells.len()}")]) }
+                match hs_name_row(name_rows, cells[0], cells[1], line_no) {
+                    Ok(row) => name_rows.push(row)
+                    Err(message) => return Err([message])
+                }
                 continue
             }
             if cells.len() != 3 { return Err([hs_err(line_no, "metadata has exactly three cells")]) }
             if section == "Services" { services.push(HostServiceRow { cells, line: line_no }) }
             else { metadata.push(HostPrimRow { cells, line: line_no }) }
             continue
+        }
+        // the section of the names is its table only: no prose line that could be taken for a declaration
+        if section == "Names" && line != "" && !line.starts_with(">") && !line.starts_with("<!--") {
+            return Err([hs_err(line_no, "the section `## Names` holds its table only (`| name | json_name |`); the declarations stand under Types inside an alula fence")])
         }
         if line.starts_with("# ") { continue }
         mut header = "${line}"
@@ -922,6 +1131,29 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
             }
         }
     }
+    // The section `## Names` (0.34.1, AL-161): the declarations keep the names as written while they are resolved against each other (the checks above are made on them), then the types,
+    // the forms and the fields take their JSON names, and the signatures and the rows of the services follow. Every row names a declaration of the file and gives a name that the
+    // declaration would not have without it (AL-60). The sets stay the namespaces they were: a JSON name meets the rules of the written names (a same-named type of a
+    // derived set replaces the included one, the union of the services resolves it as before).
+    if name_rows.len() > 0 {
+        ro written_sets = data.type_sets
+        mut touched = []int.new()
+        mut changed = []int.new()
+        mut errors = []str.new()
+        data.type_sets = hs_rename_sets(data.type_sets, name_rows, touched, changed, errors)
+        mut k = 0
+        for row in name_rows {
+            if touched.contains(k) {
+                if !changed.contains(k) { errors.push(hs_err(row.line, "the row `## Names` for `${row.key}` changes nothing: `${row.json}` is the name the declaration gets without it (AL-60)")) }
+            } else if hs_row_names(row, written_sets) {
+                errors.push(hs_err(row.line, "the row `## Names` for `${row.key}` changes nothing: every declaration of the name takes its JSON name from a qualified row (AL-60)"))
+            } else {
+                errors.push(hs_err(row.line, "the row `## Names` for `${row.key}` names no declaration of the file: the rows name a type, a form (`Тип.Форма`) or a field (`Тип.поле`, `Тип.Форма.поле`) of Types"))
+            }
+            k += 1
+        }
+        if errors.len() > 0 { return Err(errors) }
+    }
     mut meta_names = []str.new()
     for row in metadata {
         if row.cells[1] == "" || row.cells[1] == "-" || row.cells[2] == "" || row.cells[2] == "-" { return Err([hs_err(row.line, "empty reads/writes must be the explicit em dash —")]) }
@@ -941,10 +1173,10 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
         for p in sig.params {
             if names.contains(p.name.text) { return Err(["duplicate parameter ${p.name.text}"]) }
             names.push(p.name.text)
-            ro spec = match resolve_type_ast(p.spec, known) { Ok(s) => s, Err(e) => return Err([hs_err(p.name.line, e)]) }
+            ro spec = match resolve_type_ast(p.spec, known) { Ok(s) => hs_rename_spec(s, name_rows), Err(e) => return Err([hs_err(p.name.line, e)]) }
             params.push(ParamSpec { name: p.name.text, spec, tail: p.tail })
         }
-        ro result = match resolve_type_ast(sig.result, known) { Ok(s) => s, Err(e) => return Err([hs_err(sig.name.line, e)]) }
+        ro result = match resolve_type_ast(sig.result, known) { Ok(s) => hs_rename_spec(s, name_rows), Err(e) => return Err([hs_err(sig.name.line, e)]) }
         data.tools.push(Tool { name: sig.name.text, params, result, class, reads, writes })
     }
     ro all = hs_all_defs(data.type_sets) ?? known
@@ -952,7 +1184,7 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
     mut places = []ServiceTypePlace.new()
     for w in hs_union_winners(data.type_sets) {
         for d in declarations {
-            if d.set == w.set && d.decl.name.text == w.name {
+            if d.set == w.set && hs_type_name(name_rows, d.decl.name.text) == w.name {
                 places.push(ServiceTypePlace { name: w.name, set: w.set, line: d.decl.name.line, col: d.decl.name.col })
             }
         }
@@ -962,11 +1194,15 @@ export fn parse_registry_table(text str) -> Result[HostRegistryData, []str] {
         ro c = row.cells
         if c[0] == "" || ids.contains(c[0]) { return Err([hs_err(row.line, "empty or duplicate service id")]) }
         ids.push(c[0])
-        ro input = match hs_service_source_type(c[1], all, language) { Ok(s) => s, Err(e) => return Err([hs_err(row.line, e)]) }
+        // the cell names the type as it is written in the file (the Russian name too); the contract gets its JSON name
+        ro input = match hs_service_source_type(c[1], known, language) { Ok(s) => hs_rename_spec(s, name_rows), Err(e) => return Err([hs_err(row.line, e)]) }
         match input { RecordType(_) => (), _ => return Err([hs_err(row.line, "service input must be a declared record")]) }
-        ro result = match hs_service_source_type(c[2], all, language) { Ok(s) => s, Err(e) => return Err([hs_err(row.line, e)]) }
+        ro result = match hs_service_source_type(c[2], known, language) { Ok(s) => hs_rename_spec(s, name_rows), Err(e) => return Err([hs_err(row.line, e)]) }
+        // the row shows the type as the registry names it: the cells as written while no row renames anything, the JSON names after `## Names`
+        ro shown_input = if name_rows.len() == 0 { c[1] } else { hs_source_spec(input) }
+        ro shown_result = if name_rows.len() == 0 { c[2] } else { hs_source_spec(result) }
         data.services.push(ServiceEntry { id: c[0], input, result, types: all, places })
-        data.service_rows.push(HostService { id: c[0], input: c[1], result: c[2], line: row.line })
+        data.service_rows.push(HostService { id: c[0], input: shown_input, result: shown_result, line: row.line })
     }
     Ok(data)
 }

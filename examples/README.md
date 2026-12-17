@@ -28,6 +28,7 @@ one primitive (`new_id`) and 35 journal codes; the host of the examples adds the
 | `Pausable` | `pausable.alula.md` | the library "Pause": stop, continue, halt | `pause-*` 3 |
 | `Keeper` | `keeper.alula.md` | a gate (the kind `gatekeeper`, the column `setting`) with two signals | `keeper-*` 3 |
 | `Batch` | `batch.alula.md` | a set of nested calls to the machine `callee`, the limit 2 | `batch-*` 3 |
+| `Спросить` | [service-ru/ask.alula.md](service-ru/README.md) | a party of the kind service against a Russian registry v2 whose types and fields take their JSON names from `## Имена` (its own folder with its `registry.md`; the live proof is a test of `src/service_link`) | — |
 | `ChatSession` | `chat/chat.alula.md` | the demo machine: one conversation with an agent, waiting, answer, refusal, cancel, timeout (its own folder, [chat/README.md](chat/README.md)) | `chat/tests/chat-*` 39 |
 
 The new tables (`Echo` ... `Batch`) are written in English; the tests are `test/0`. Run one: `target/alula.exe run examples/echo.alula.json examples/tests/echo-signals.alula.test.json`.

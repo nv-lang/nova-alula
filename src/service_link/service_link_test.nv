@@ -1,10 +1,12 @@
 // service_link_test.nv - 0.33, AL-161: the transport of the parties of the service. The live probe: a machine of one service party runs against a real HTTP/1.1 server in the same
 // process (a fiber of std.net); the link sends the typed request, reads the answer, and the engine ends the machine with the answer's text. The negatives of the transport: a
 // non-2xx status and an endpoint that cannot be opened are the failures of the link.
+// The Russian registry (registry v2, the section `## Имена`): the types and the fields of the host are written in Russian and take their JSON names from its rows; the machine
+// writes the request by its Russian word and the tree carries the JSON name.
 module alula.service_link
 
 import std.net.{Net, real_net, TcpListener, SocketAddr}
-import alula.machine.{load_host_legacy_v1, Registry, NamedText}
+import alula.machine.{load_host, load_host_legacy_v1, Registry, NamedText}
 import alula.machine_text.{translate_checked_with}
 import alula.machine_run.{load_alula_machine, AlulaMachine, AlulaState, alula_step}
 import alula.engine.{Engine, Incoming, EventKind, Answer, PartyResponse, MemoryWorld, memory_journal, memory_store, memory_time, start_engine_in}
@@ -382,4 +384,115 @@ test "sl the link remembers the cancel and the ack of the engine" {
     }
     assert(world.transport_errors == 0)
     assert(world.inbox.len() == 1)
+}
+
+// ---- the Russian registry v2 with the section `## Имена` -----------------------------------------------------------------------------------------
+
+
+
+// The registry of the example without its rows of `## Имена`: the Russian names stay as written.
+fn svc_ru_registry_text() -> str {
+    ro fence = "```"
+    "# Реестр хозяина\n\nregistry_version: 2\nalula_version: 0.33\nlanguage: ru\n\n## Типы\n\n${fence}alula\nтип ЗапросСервиса { операция строка }\n${fence}\n## Сервисы\n\n| ид | вход | результат |\n|---|---|---|\n| lookup | ЗапросСервиса | строка |\n"
+}
+
+// The same registry in English: the contract that the Russian one gives.
+fn svc_en_registry_text() -> str {
+    ro fence = "```"
+    "# Host registry\n\nregistry_version: 2\nalula_version: 0.33\nlanguage: en\n\n## Types\n\n${fence}alula\ntype Query { operation str }\n${fence}\n## Services\n\n| id | input | result |\n|---|---|---|\n| lookup | Query | str |\n"
+}
+
+// The machine of the example `examples/service-ru/` (its registry.md is beside it): the file is embedded, the test proves the example.
+fn svc_ru_machine_text() -> str => embed_str("../../examples/service-ru/ask.alula.md")
+
+// The registry of the Russian probe by the text of the host.
+fn svc_registry_v2(text str) -> Registry {
+    match load_host(text, "") {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the probe: ${errors.join(" | ")}")
+    }
+}
+
+// The machine of the Russian probe against the registry: the tree and the loaded machine.
+fn svc_ru_load(registry Registry) -> (str, AlulaMachine) {
+    ro report = translate_checked_with(svc_ru_machine_text(), registry, []NamedText.new())
+    if report.errors.len() > 0 { panic("translation: ${report.errors[0].line}:${report.errors[0].col} ${report.errors[0].message}") }
+    match load_alula_machine(report.json, registry) {
+        Ok(m) => (report.json, m)
+        Err(e) => panic("load: ${e}")
+    }
+}
+
+test "sl the Russian registry v2 with Имена: the request of the machine carries the JSON name of the Russian field" {
+    with Net = real_net() {
+        ro ch_port = Channel[int].new(1)
+        supervised {
+            spawn {
+                svc_server(ch_port.tx, 200, "эхо")
+            }
+            ro port = match ch_port.rx.recv() {
+                Some(p) => p
+                None => 0
+            }
+            assert(port > 0)
+            ro (tree, machine) = svc_ru_load(svc_registry_v2(embed_str("../../examples/service-ru/registry.md")))
+            // the wire: the field of the request is its JSON name, never the Russian word
+            ro routes = [HttpRoute { id: "lookup", endpoint: "http://127.0.0.1:${port}/lookup", method: "POST", headers: []str.new() }]
+            mut world = new_service_world(routes)
+            mut mem = MemoryWorld.at(1000)
+            with Journal = memory_journal(mem), Store = memory_store(mem), Link = service_link(world), Time = memory_time(mem) {
+                match svc_run(machine) {
+                    Some(response) => match response {
+                        Answer(reply) => {
+                            if reply.result != "эхо" { panic("the answer of the service is `${reply.result}`") }
+                        }
+                        _ => panic("the machine answered not with the answer of the service")
+                    }
+                    None => panic("the machine did not end: sent=${world.sent.len()} status=${world.last_status} errors=${world.transport_errors}")
+                }
+            }
+            assert(world.sent.len() == 1 && world.transport_errors == 0)
+            // the codec of a record of one field sends the value itself; the JSON names are in the tree: the field of the request, never the Russian word
+            ro wire = world.sent[0].input
+            if wire != "привет" { panic("the request of the service is `${wire}`") }
+            if !tree.contains("\"operation\"") { panic("the tree of the machine does not name the field by its JSON name") }
+            if tree.contains("операция") || tree.contains("ЗапросСервиса") { panic("the tree of the machine carries a Russian name") }
+            // the former contract: the English registry of the same contract gives the same tree and the same request
+            ro (tree_en, machine_en) = svc_ru_load(svc_registry_v2(svc_en_registry_text()))
+            if tree_en != tree { panic("the tree of the Russian registry differs from the tree of the English one") }
+            // the server of the probe answers one connection: the English run gets its own
+            ro ch_en = Channel[int].new(1)
+            spawn {
+                svc_server(ch_en.tx, 200, "эхо")
+            }
+            ro port_en = match ch_en.rx.recv() {
+                Some(p) => p
+                None => 0
+            }
+            assert(port_en > 0)
+            ro routes_en = [HttpRoute { id: "lookup", endpoint: "http://127.0.0.1:${port_en}/lookup", method: "POST", headers: []str.new() }]
+            mut world_en = new_service_world(routes_en)
+            mut mem_en = MemoryWorld.at(1000)
+            with Journal = memory_journal(mem_en), Store = memory_store(mem_en), Link = service_link(world_en), Time = memory_time(mem_en) {
+                match svc_run(machine_en) {
+                    Some(response) => match response {
+                        Answer(reply) => { if reply.result != "эхо" { panic("the English probe answered `${reply.result}`") } }
+                        _ => panic("the English probe answered not with the answer of the service")
+                    }
+                    None => panic("the English probe did not end: errors=${world_en.transport_errors}")
+                }
+            }
+            if world_en.sent.len() != 1 || world_en.sent[0].input != wire { panic("the request of the English registry differs: `${world_en.sent[0].input}` versus `${wire}`") }
+        }
+    }
+}
+
+test "sl the Russian registry without Имена keeps the names as written and does not meet the machine" {
+    // the negative control: no rows — the type of the registry stays `ЗапросСервиса`, the machine that names `Query` is refused before the network
+    ro registry = svc_registry_v2(svc_ru_registry_text())
+    assert(registry.services.len() == 1)
+    ro report = translate_checked_with(svc_ru_machine_text(), registry, []NamedText.new())
+    mut refused = report.errors.len() > 0
+    if !refused { refused = load_alula_machine(report.json, registry).is_err() }
+    if !refused { panic("the registry without the rows of `## Имена` met the machine that names the type by its JSON name") }
 }

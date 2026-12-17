@@ -43,6 +43,20 @@ The language names one primitive, `new_id` (`language_registry()`; the time is t
 
 `host_registry(data, journal)` and `load_host(registry_text, journal_text)` join them with the language: a primitive or a code of the host that repeats one of the language, a name twice are errors (`registry.md:<line>: ...`, `journal.md: ...`), and the check of a table runs against the union. `without_journal(registry)` is the same registry with the codes not checked (the samples of the specification). The program `alula` reads the two files beside the file of its command (in the folder, for `test`) or from `--registry` and `--journal`. The hosts of this package: `examples/` (the example machines; `registry.md`: `close_agent_turn`; `journal.md`: 51 codes of the machines of the examples), `spec/samples/registry.md` (the 22 primitives of the pilots that the samples of the specification call, with the three parse functions by role). The registry of the methodology (54 primitives, the roles, the sets of the types) and the journals of the methodology (73 codes) and of the product (10) are the data of their owners (`machines/methodology/`, `machines/product/` of the CrewHarness repository).
 
+## Registry v2: the section `## Names` (0.34, AL-161)
+
+A registry of the version 2 (`registry_version: 2`, `alula_version: 0.34`, `language: en` or `ru`) reads `## Types` / `## Types: <set>` and `## Tools` as fenced alula declarations, `## Tool metadata` as `name | reads | writes` and
+`## Services` as `id | input | result`. The section `## Names` (Russian `## Имена`) is the table `name | json_name` (`имя | JSON-имя`) of the machine (spec 1a, AL-53, AL-58 ... AL-60) brought to the host: the types, the
+forms of the variants and the fields are declared as the host writes them — in Russian under `language: ru` — and take their Latin JSON names from its rows.
+
+- A row names a type by its name, a form by `Тип.Форма` or its name, a field by `Тип.поле`, `Тип.Форма.поле` or its name. The qualified name is stronger than the simple one; a simple row renames every declaration of the name.
+- The declarations, the signatures of the tools and the cells of `## Services` are read against the names as written; then the contract takes the JSON names: `parse_registry_table` gives the same `tools`, `type_sets` and
+  `services` as the English registry that declares the JSON names, `service_type_place` names the place of the Russian declaration, `encode_registry_v2` writes the English file.
+- A registry without the section is read as before: the names stay as written (a Russian name without a row keeps its Russian word and meets no machine that names the type by a JSON name).
+- Refused with the line of the row: a name that names no declaration of the file, a name twice, a JSON name that is not a Latin identifier, a word of two alphabets (AL-59), an empty part of a name, a row that changes nothing (AL-60),
+  two declarations of one set (its types, the forms of one variant, the fields of one record or form) that share a JSON name; a prose line in the section. The names of the tools and of their parameters are not renamed.
+- The working example: [examples/service-ru/](../../examples/service-ru/README.md); the live proof: `sl the Russian registry v2 with Имена` in `src/service_link/service_link_test.nv` (the tests of the section are in `registry_v2_test.nv`).
+
 ## Alula 2.14 in the core (task 149)
 
 The rules AL-38 ... AL-49 of the format 2.13 touch the core as follows (the translator is described in `src/machine_text/README.md`):
