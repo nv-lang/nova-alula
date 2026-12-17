@@ -228,3 +228,151 @@ test "registry v1 named sets include the main set as data and the migration keep
 }
 
 fn registry_v2_of(old str) -> str => migrate_registry_v1(old).unwrap()
+
+// ---- the section `## Names` (`## Имена`): the Russian names of types and fields get their Latin JSON names ------------------------------------
+
+fn rvn_header() -> str => "# Реестр хозяина\nregistry_version: 2\nalula_version: 0.34\nlanguage: ru\n"
+
+fn rvn_names_block() -> str {
+    ro fence = rv2_fence()
+    "## Имена\n\n| имя | JSON-имя |\n|---|---|\n| ЗапросСервиса | Query |\n| операция | operation |\n| число | count |\n| ОтветСервиса | Answer |\n| ОтветСервиса.Готово | Done |\n| ОтветСервиса.Готово.текст | text |\n| Пусто | Empty |\n"
+}
+
+// The Russian registry: the types are written in Russian, the rows of `## Имена` give the JSON names, the services name the types as they are written.
+fn rvn_source(names str) -> str {
+    ro fence = rv2_fence()
+    "${rvn_header()}\n## Типы\n${fence}alula\nтип ЗапросСервиса { операция строка, число число>=0 }\nтип ОтветСервиса перечисление\n    | Готово { текст строка }\n    | Пусто\n${fence}\n## Инструменты\n${fence}alula\necho(запрос ЗапросСервиса) -> ОтветСервиса\n${fence}\n## Метаданные инструментов\n| имя | читает | пишет |\n|---|---|---|\n| echo | — | — |\n## Сервисы\n| ид | вход | результат |\n|---|---|---|\n| lookup | ЗапросСервиса | ?ОтветСервиса |\n${names}"
+}
+
+// The same registry written in English: the contract that the Russian one must give.
+fn rvn_english() -> str {
+    ro fence = rv2_fence()
+    "${rv2_header()}\n## Types\n${fence}alula\ntype Query { operation str, count int>=0 }\ntype Answer enum\n    | Done { text str }\n    | Empty\n${fence}\n## Tools\n${fence}alula\necho(запрос Query) -> Answer\n${fence}\n## Tool metadata\n| name | reads | writes |\n|---|---|---|\n| echo | — | — |\n## Services\n| id | input | result |\n|---|---|---|\n| lookup | Query | ?Answer |\n"
+}
+
+fn rvn_errors(text str) -> []str {
+    match parse_registry_table(text) {
+        Ok(_) => panic("the registry is accepted: ${text.replace("\n", " / ")}")
+        Err(errors) => errors
+    }
+}
+
+test "registry v2 ru names: Russian types and fields take their JSON names, the contract is the English one" {
+    ro data = rvn_ok(rvn_source(rvn_names_block()))
+    ro set = data.type_sets[0]
+    assert(set.name == "")
+    assert(set.defs.records.len() == 1 && set.defs.records[0].name == "Query")
+    assert(set.defs.records[0].fields[0].name == "operation" && set.defs.records[0].fields[0].spec == TextType)
+    assert(set.defs.records[0].fields[1].name == "count" && set.defs.records[0].fields[1].spec == IntMin(0))
+    assert(set.defs.variants[0].name == "Answer")
+    assert(set.defs.variants[0].cases[0].name == "Done" && set.defs.variants[0].cases[0].fields[0].name == "text")
+    assert(set.defs.variants[0].cases[1].name == "Empty")
+    assert(data.tools[0].params[0].spec == RecordType("Query") && data.tools[0].result == VariantType("Answer"))
+    assert(data.services.len() == 1 && data.services[0].id == "lookup")
+    assert(data.services[0].input == RecordType("Query"))
+    assert(data.services[0].result == OptionalType(VariantType("Answer")))
+    // the row of the services shows the JSON name: the canonical encoder writes a file that parses back to the same data
+    assert(data.service_rows[0].input == "Query" && data.service_rows[0].result == "?Answer")
+    // the place of the frozen contract is the place of the Russian declaration in the file
+    assert(service_type_place(data.services[0], "Query").contains("registry.md:8:5"))
+    assert(service_type_place(data.services[0], "Answer").contains("registry.md:9:5"))
+    // the former contract: the same tools, the same types, the same services as the English registry
+    ro en = parse_registry_table(rvn_english()).unwrap()
+    assert(data.tools == en.tools)
+    assert(data.type_sets == en.type_sets)
+    assert(data.services[0].id == en.services[0].id)
+    assert(data.services[0].input == en.services[0].input && data.services[0].result == en.services[0].result)
+    assert(data.services[0].types == en.services[0].types)
+    ro again = parse_registry_table(encode_registry_v2(data)).unwrap()
+    assert(again.tools == data.tools && again.type_sets == data.type_sets)
+    assert(again.service_rows[0].id == data.service_rows[0].id && again.service_rows[0].input == data.service_rows[0].input && again.service_rows[0].result == data.service_rows[0].result)
+    assert(again.services[0].input == RecordType("Query") && again.services[0].types == data.services[0].types)
+    assert(data.warnings.len() == 0)
+}
+
+test "registry v2 ru names: a qualified row names one declaration, a simple row renames every one; Names in English too" {
+    ro fence = rv2_fence()
+    ro names = "## Names\n\n| name | json_name |\n|---|---|\n| First.second | other |\n| second | shared |\n"
+    ro en = "${rv2_header()}\n## Types\n${fence}alula\ntype First { second str, third str }\ntype Second { second int }\n${fence}\n"
+    ro data = parse_registry_table("${en}${names}").unwrap()
+    assert(data.type_sets[0].defs.records[0].fields[0].name == "other")
+    assert(data.type_sets[0].defs.records[1].fields[0].name == "shared")
+    // the Russian heading in a Russian registry and the English one name the same section
+    ro ru_head = parse_registry_table(rvn_source(rvn_names_block()).replace("## Имена", "## Names").replace("| имя | JSON-имя |", "| name | json_name |")).unwrap()
+    assert(ru_head.type_sets == parse_registry_table(rvn_source(rvn_names_block())).unwrap().type_sets)
+    assert(ru_head.tools[0] == parse_registry_table(rvn_source(rvn_names_block())).unwrap().tools[0])
+}
+
+test "registry v2 ru names: wrong rows are refused with the line of the row" {
+    ro good = rvn_names_block()
+    // a row that names no declaration of the file
+    ro unknown = rvn_errors(rvn_source(good.replace("| Пусто | Empty |", "| НетТакого | Missing |")))
+    assert(unknown.len() == 1 && unknown[0].contains("registry.md:35:") && unknown[0].contains("НетТакого"))
+    // a row that names nothing inside a declared type
+    assert(rvn_errors(rvn_source(good.replace("| число | count |", "| ЗапросСервиса.нет | nothing |")))[0].contains("ЗапросСервиса.нет"))
+    // a repeated row
+    assert(rvn_errors(rvn_source("${good}| операция | field |"))[0].contains("twice"))
+    // a JSON name that is not a Latin identifier
+    for bad in ["Операция", "op eration", "2operation", "", "operation-2"] {
+        ro message = rvn_errors(rvn_source(good.replace("| операция | operation |", "| операция | ${bad} |")))[0]
+        assert(message.contains("registry.md:30:") && message.contains("Latin identifier"))
+    }
+    // a row that changes nothing: the declaration gets that name without it
+    ro latin = "## Names\n\n| name | json_name |\n|---|---|\n| Request | Request |\n"
+    ro extra = rvn_errors("${rv17_source("type Finding { severity str, evidence str }", false)}${latin}")
+    assert(extra[0].contains("Request") && extra[0].contains("nothing"))
+    // an empty name, a name with an empty part, a word of two alphabets
+    assert(rvn_errors(rvn_source(good.replace("| число | count |", "|  | count |")))[0].contains("registry.md:31:"))
+    assert(rvn_errors(rvn_source(good.replace("| число | count |", "| ЗапросСервиса. | count |")))[0].contains("registry.md:31:"))
+    assert(rvn_errors(rvn_source(good.replace("| число | count |", "| RequestЗапрос | count |")))[0].contains("mixes Cyrillic"))
+    // the header and the shape of the table
+    assert(rvn_errors(rvn_source(good.replace("| имя | JSON-имя |", "| имя | имя |")))[0].contains("columns"))
+    assert(rvn_errors(rvn_source(good.replace("| число | count |", "| число | count | ещё |")))[0].contains("two cells"))
+    // two types of one set that take one JSON name, two fields of one record, two cases of one variant
+    ro clash = "## Names\n\n| name | json_name |\n|---|---|\n| Extra | Finding |\n| evidence | severity |\n"
+    ro errors = rvn_errors("${rv17_source("type Finding { verdict bool }", false)}${clash}")
+    assert(errors.len() == 2)
+    assert(errors[0].contains("`severity`") && errors[0].contains("evidence") && errors[0].contains("registry.md:33:"))
+    assert(errors[1].contains("`Finding`") && errors[1].contains("Extra") && errors[1].contains("registry.md:32:"))
+    ro fence = rv2_fence()
+    // the check is made per set: the forms of one variant and the fields of one form are checked like the fields of a record
+    ro forms = "${rv2_header()}\n## Types\n${fence}alula\ntype Choice enum\n    | Yes { текст str }\n    | No { текст str }\n${fence}\n## Names\n\n| name | json_name |\n|---|---|\n| Yes | Same |\n| No | Same |\n"
+    assert(rvn_errors(forms)[0].contains("`Same`") && rvn_errors(forms)[0].contains("form"))
+    // the path of a field of a form is `Тип.Форма.поле`: `Форма.поле` names nothing
+    ro case_fields = "${rv2_header()}\n## Types\n${fence}alula\ntype Choice enum\n    | Yes { a str, b str }\n${fence}\n## Names\n\n| name | json_name |\n|---|---|\n| Choice.Yes.a | same |\n| Choice.Yes.b | same |\n"
+    ro form_clash = rvn_errors(case_fields)[0]
+    assert(form_clash.contains("`a`") && form_clash.contains("`b`") && form_clash.contains("of the form `Choice.Yes`"))
+    ro short_path = rvn_errors(case_fields.replace("Choice.Yes.a", "Yes.a").replace("Choice.Yes.b |", "Choice.Yes.b |"))
+    assert(short_path.len() == 1 && short_path[0].contains("`Yes.a`") && short_path[0].contains("names no declaration"))
+    // a renamed type that takes the name of another type of the same set
+    ro taken = rvn_errors("${rv17_source("type Finding { severity str, evidence str }", false)}## Names\n\n| name | json_name |\n|---|---|\n| Extra | Request |\n")
+    assert(taken[0].contains("`Request`"))
+    // the sets stay the namespaces: a JSON name of a derived set replaces the same-named type of the included set, as a written name does
+    ro two_sets = rv17_source("type Verdict { verdict bool }", true)
+    ro by_name = parse_registry_table("${two_sets}## Names\n\n| name | json_name |\n|---|---|\n| Verdict | Finding |\n").unwrap()
+    mut count = 0
+    for r in by_name.services[0].types.records { if r.name == "Finding" { count += 1; assert(r.fields[0].name == "verdict") } }
+    assert(count == 1)
+    assert(service_type_place(by_name.services[0], "Finding").contains("set session"))
+
+}
+
+test "registry v2 ru names: a registry without the section is read as before, Russian or English" {
+    // no section: the names are as written (the former reading of a Russian registry does not change)
+    ro plain = parse_registry_table(rvn_source("")).unwrap()
+    assert(plain.type_sets[0].defs.records[0].name == "ЗапросСервиса")
+    assert(plain.type_sets[0].defs.records[0].fields[0].name == "операция")
+    assert(plain.services[0].input == RecordType("ЗапросСервиса") && plain.service_rows[0].input == "ЗапросСервиса")
+    assert(service_type_place(plain.services[0], "ЗапросСервиса").contains("registry.md:8:5"))
+    // the English registries of the package are read as before
+    ro universal = parse_registry_table(embed_str("../thin_host/registry.md")).unwrap()
+    assert(universal.tools.len() == 13 && universal.type_sets.len() == 1)
+    assert(parse_registry_table(embed_str("registry72_v2.fixture")).unwrap().tools.len() == 72)
+    // the section is a registry section: no declarations outside a fence, no unknown heading beside it
+    assert(rvn_errors("${rvn_source(rvn_names_block())}type Злоба { умысел строка }\n")[0].contains("fence"))
+    assert(rvn_errors("${rvn_source(rvn_names_block())}## Имена лишние\n").len() == 1)
+}
+
+fn rvn_ok(text str) -> HostRegistryData {
+    match parse_registry_table(text) { Ok(d) => d, Err(errors) => panic("the registry is refused: ${errors.join(" | ")}") }
+}
