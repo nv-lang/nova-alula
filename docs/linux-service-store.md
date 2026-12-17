@@ -1,5 +1,7 @@
 # Linux service-call store
 
+[По-русски](linux-service-store.ru.md)
+
 The trusted host starts an absolute Python executable with `-I -u` and the absolute
 path to `tools/service_call_backend.py`. Keep both companion modules alongside it.
 On Ubuntu install `python3-cryptography` for the system interpreter, or install
