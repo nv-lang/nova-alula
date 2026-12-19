@@ -227,6 +227,9 @@ def migrate(paths, cli=None, dry=False):
             if p in pairs:
                 subprocess.run([cli, 'compile', stage(pairs[p]), '-o', target], check=True)
                 rebuilt = json.loads(target.read_bytes())
+                # A newer compiler writes its own header. Keep the migration target at 0.34.
+                if rebuilt.get('alula_version') == '0.35' and expected.get('alula_version') == '0.34':
+                    rebuilt['alula_version'] = '0.34'
                 if rebuilt != expected:
                     raise ValueError(f'rebuilt tree differs from the original beyond alula_version and library '
                                      f'hashes: {p}: {difference(rebuilt, expected)}')

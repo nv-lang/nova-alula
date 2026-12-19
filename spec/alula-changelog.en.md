@@ -8,6 +8,8 @@ Before 0.27 the numbers were written with a leading two: 2.26 is the previous re
 
 Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я-NN, the number is the same (the owner's word, 2026-10-22: «AL- — ОК»).
 
+**Package 0.35.0.** Free input gains transition receipts and per-wait addresses. Snapshots retain the address and receipts of keyed signals. Writers use format 0.35 and readers still accept 0.34 trees.
+
 **Package 0.34.2.** On Linux the host explicitly selects [linux-aesgcm](../docs/linux-service-store.md) for the service call journal. A missing key or failed authentication prevents opening the journal. Windows retains user DPAPI. The machine format remains 0.34.
 
 **Against version 0.33.** Alula 0.34 aligns the logical operators with Oracle 0.1.18 (plan 295). Both locales use `!`, `&&` and `||` without word aliases. Precedence, comparison parentheses, short circuiting and JSON operations are preserved. In table cells write `\|\|`.

@@ -45,7 +45,7 @@ The language names one primitive, `new_id` (`language_registry()`; the time is t
 
 ## Registry v2: the section `## Names` (0.34, AL-161)
 
-A registry of the version 2 (`registry_version: 2`, `alula_version: 0.34`, `language: en` or `ru`) reads `## Types` / `## Types: <set>` and `## Tools` as fenced alula declarations, `## Tool metadata` as `name | reads | writes` and
+A registry of the version 2 (`registry_version: 2`, `alula_version: 0.35`, `language: en` or `ru`) reads `## Types` / `## Types: <set>` and `## Tools` as fenced alula declarations, `## Tool metadata` as `name | reads | writes` and
 `## Services` as `id | input | result`. The section `## Names` (Russian `## Имена`) is the table `name | json_name` (`имя | JSON-имя`) of the machine (spec 1a, AL-53, AL-58 ... AL-60) brought to the host: the types, the
 forms of the variants and the fields are declared as the host writes them — in Russian under `language: ru` — and take their Latin JSON names from its rows.
 

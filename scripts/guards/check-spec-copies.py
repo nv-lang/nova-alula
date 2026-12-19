@@ -82,7 +82,7 @@ def migrated(text, origin):
     text = text if out is None else out
     import runpy
     migrate = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-234.py"))
-    return migrate["migrate_md"](text)
+    return migrate["migrate_md"](text).replace("- alula_version: 0.34\n", "- alula_version: 0.35\n", 1)
 
 LINK = re.compile(r'\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)\s]*(?:\s+"[^"]*")?\)')
 
