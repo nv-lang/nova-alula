@@ -1,56 +1,21 @@
-// A receipt describes one committed input. It is neither a transport ACK nor
-// evidence that an external effect has run.
 module alula.engine
 
-import std.crypto.sha256.{Sha256}
-
-export type IgnoreReason enum NoMatchingRow | UnknownSignal | StaleWait | ClosedInstance
+export type IgnoreReason enum NoMatchingRow | UnknownSignal | ClosedInstance
 export type EventDisposition enum Applied | Ignored(IgnoreReason)
-export type SignalReceipt { event_id str, step int, disposition EventDisposition }
+export type WaitChange enum Unchanged | Opened | Closed
+export type SignalOutcome { disposition EventDisposition, wait_change WaitChange }
 
-/// The optional route keeps existing Machine implementations source compatible.
-/// A successful Go means that a row ran, including a transition to the same state.
 export type SignalRoute[M, S] protocol {
-    @signal_address() -> Option[int]
     @evaluate_signal(machine M, current S, event Incoming, mut environment StepEnvironment) -> Result[SignalEvaluation[S], str]
 }
-export type SignalEvaluation[S] { transition Transition[S], disposition EventDisposition }
+export type SignalEvaluation[S] { transition Transition[S], outcome SignalOutcome }
 
-// The host scopes source keys to a producer and instance. The address is part
-// of the command, unlike the channel or the delivery timestamp.
-fn signal_fingerprint(raw Incoming, wait_id Option[int]) -> str {
-    ro address = match wait_id { Some(w) => "${w}", None => "-" }
-    Sha256.hash_str("signal/1:${address}:${raw.name.byte_len()}:${raw.name}${raw.input}".bytes())
-}
-
-/// Stage input without dispatch. Hosts using an outer transaction must publish
-/// the receipt only together with the checkpoint and pending orders.
-export fn accept_signal[S, M Machine[S], R SignalRoute[M, S]](mut e Engine[M, S], route R, raw Incoming) Journal Store Time -> Result[SignalReceipt, str] {
-    if raw.kind != EventKind.Input || !raw.request.is_none() || raw.name == "start" || raw.name == "" { return Err("not_a_signal") }
-    // Check committed duplicates BEFORE looking at today's wait or terminal state.
-    ro source = "alula.signal/1"
-    mut fingerprint = ""
-    if raw.id != "" {
-        fingerprint = signal_fingerprint(raw, route.signal_address())
-        for seen in e.engine_state.seen_events {
-            if seen.producer == source && seen.event_id == raw.id {
-                if seen.fingerprint != fingerprint { return Err("signal_id_conflict") }
-                match seen.signal {
-                    Some(saved) => return Ok(saved)
-                    None => return Err("missing_signal_receipt")
-                }
-            }
-        }
-    }
+/// Apply and save one local input. The caller owns correlation, deduplication
+/// and dispatch. A transport input belongs on the ordinary feed/pump path.
+export fn accept_signal[S, M Machine[S], R SignalRoute[M, S]](mut e Engine[M, S], route R, raw Incoming) Journal Store Time -> Result[SignalOutcome, str] {
+    if raw.kind != EventKind.Input || !raw.request.is_none() || raw.name == "start" || raw.name == "" || raw.id != "" { return Err("not_a_direct_signal") }
     if e.is_suspended() { return Err("instance_suspended") }
-    if e.is_finished() {
-        ro closed = SignalReceipt { event_id: raw.id, step: e.step_number(), disposition: Ignored(ClosedInstance) }
-        if raw.id != "" {
-            e.engine_state.seen_events.push(EventRecord { producer: source, event_id: raw.id, fingerprint, signal: Some(closed) })
-            e.commit(closed.step, []JournalEntry.new())
-        }
-        return Ok(closed)
-    }
+    if e.is_finished() { return Ok(SignalOutcome { disposition: Ignored(ClosedInstance), wait_change: Unchanged }) }
     ro now = now_ms()
     ro step = e.engine_state.step + 1
     ro counter = e.engine_state.event_counter + 1
@@ -58,14 +23,15 @@ export fn accept_signal[S, M Machine[S], R SignalRoute[M, S]](mut e Engine[M, S]
         name: raw.name, request: None, input: raw.input, at: now }
     mut environment = StepEnvironment.carrying([]SignalOrder.new())
     ro evaluated = route.evaluate_signal(e.machine, e.engine_state.state, event, environment)?
-    ro receipt = SignalReceipt { event_id: raw.id, step, disposition: evaluated.disposition }
-    if raw.id != "" {
-        e.engine_state.seen_events.push(EventRecord { producer: source, event_id: raw.id, fingerprint, signal: Some(receipt) })
-    }
     e.engine_state.event_counter = counter
-    mut entries = []JournalEntry.new()
-    entries.push(arrival_entry(event, raw.id, "", route.signal_address(), disposition_word(receipt.disposition)))
+    mut entries = [input_entry(event)]
     e.fresh.push(event)
     e.commit_transition(event, evaluated.transition, environment, entries)
-    Ok(receipt)
+    Ok(evaluated.outcome)
+}
+
+fn input_entry(event Incoming) -> JournalEntry {
+    mut fields = [param("kind", event.kind.name()), param("name", event.name)]
+    if event.input != "" { fields.push(param("input", event.input)) }
+    entry_of(event.trace, event.step, event.id, "", event.at, journal_event("event_accepted", fields))
 }
