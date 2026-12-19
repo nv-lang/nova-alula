@@ -2,7 +2,7 @@
 
 - machine: Pausable
 - revision: 1
-- alula_version: 0.34
+- alula_version: 0.35
 - language: en
 
 The library `Pause` (spec 9, `libs/pause.en.alula.md`): a human stops the machine in the middle of the work of the agent, the open request is cancelled and the machine waits in `Pause`; `continue` enters the state it was stopped
@@ -28,7 +28,7 @@ in again, with a new request; `halt` ends the machine with its own reason `Pause
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: 607bff765757
+- Hash: 9621bbde08f6
 
 | parameter | value |
 |---|---|

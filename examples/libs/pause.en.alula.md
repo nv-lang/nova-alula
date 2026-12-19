@@ -1,7 +1,7 @@
 # Library: Pause
 
 - library: pause
-- alula_version: 0.34
+- alula_version: 0.35
 - language: en
 
 ## Parameters

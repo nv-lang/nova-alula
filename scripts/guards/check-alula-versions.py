@@ -9,9 +9,9 @@ sys.path.insert(0, str(Path(__file__).parent / 'lib'))
 import guardlib
 
 # The older versions every reader of this release keeps; a reader may keep more.
-OLDER = ('0.32', '0.33')
+OLDER = ('0.32', '0.33', '0.34')
 # The version of the trees whose compiled artifacts are still accepted.
-LEGACY = ('0.33',)
+LEGACY = ('0.33', '0.34')
 
 
 def check(files, report):

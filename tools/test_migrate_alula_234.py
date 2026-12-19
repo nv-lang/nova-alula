@@ -128,7 +128,7 @@ class Migration(unittest.TestCase):
 
     def test_paired_tree(self):
         tree = dict(kind='machine', machine='Verdict', alula_version='0.33', title='Hand-written')
-        rebuilt = '{\n  "machine": "Verdict",\n  "kind": "machine",\n  "alula_version": "0.34",\n  "title": "Hand-written"\n}\n'
+        rebuilt = '{\n  "machine": "Verdict",\n  "kind": "machine",\n  "alula_version": "0.35",\n  "title": "Hand-written"\n}\n'
         hand = json.dumps(tree, indent=2, ensure_ascii=False) + '\n'
         with tempfile.TemporaryDirectory() as folder:
             cli = Path(folder) / 'alula'

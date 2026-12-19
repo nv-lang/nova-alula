@@ -40,7 +40,9 @@ The header of a machine is `machine`, `revision` (the revision of the machine it
 Since task 245 (stream P2 of 0.27) the examples and the samples of 2.26 moved by the script equal the files of the package, the copies of the sets pass after the script (the methodology 514 of 514, the product 81 of 81), and the places the script leaves to the owners are named in [docs/owner-places-0.27.md](docs/owner-places-0.27.md); `tools/check-alula-keywords.py --selftest` spoils the samples and the libraries with the forms before 0.27. The criterion is `scripts/accept-245.sh`.
 Since task 253 the program is **0.28.0**, the language **0.28** (AL-148 ... AL-152): `alula version` prints `alula 0.28.0 (Алула 0.28)`. 0.28 is a breaking version without a transition period: the table of the parties has eight columns with `настройка` and `разбор` (`setting`, `parse`) after `вид`, the kind `gatekeeper` takes its setting by name without a type, `human(итог …)` with `—` in `счётчик` is the kind `свободный_ввод` (`free_input`), the keys `Набор` and `Проверка` stand one per item of a list (`;` between keys is an error), the rerun mode is the column `заново` of the table of the rows, the destination `то же` is one word `то_же`, `полный словарь` is `полный_словарь` (`full_map`), `<br>` is the only separator of the actions in a cell, `- Имя:` of a connection is `- Экземпляр:` (`- As:`), `Начальное состояние` is an item of a list; the tree writes `"kind": "free_input"`, `"restart": true` and `"parse": {"primitive": "<name>"}` without `type`. **The move to 0.28**: files of 0.27 are moved by [tools/migrate-alula-228.py](tools/migrate-alula-228.py) (`python tools/migrate-alula-228.py [--dry-run] [--alula target/alula.exe] <file or folder>…`); one run moves a folder «machine + libraries» whole (the hashes of the connections are counted over the new texts of the libraries of the same run), with `--alula` the trees are rebuilt by `alula compile`, a repeated run changes nothing, `--selftest` is the regression test of that; the code 0 means moved, 1 names the places the script does not decide, 2 is an error of the start. A file or a tree of 0.27 or older is refused with the hint that names the script; the seam of 2.25 is still read. The examples, the samples of the specification and the libraries in [libs/](libs/) are of 0.28 (moved by the script; the chat of task 251 is in the release, the 107 tests of the examples pass).
 
-Alula 0.34.2 writes format 0.34 and reads compiled JSON trees from 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
+For addressed free input and transition receipts see the [engine guide](src/engine/README.md#signal-receipts).
+
+Alula 0.35.0 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
 For Markdown with `не`, `и`, `или`, `not`, `and` or `or` as operators, migrate the complete source set including its libraries. Start with a copy. For 0.32 sources, first run the 0.32 to 0.33 migration. For 0.33 run `python3 tools/migrate-alula-234.py --alula /path/to/alula folder`. The script updates library hashes and keeps the machine revision. Review the diff, run the scenarios and repeat the migration to check for zero further changes.
 
@@ -49,7 +51,7 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
 The package has no dependencies except Nova's `std` (`std.io`, `std.os` and `std.fs` are used only in `src/alula_cli/` and `src/alula.nv`).
-Alula 0.34.2 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
+Alula 0.35.0 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
 
 ## What is here
 
@@ -65,8 +67,8 @@ One folder under `src/` is one module `alula.<folder>` and one unit of tests (Or
 | `alula.battle_host` | the battle host of the thin tools (П-2): the real FS tree (since П-2а — several independent mounting points; the child's dir and log may be in different points), the real `run_command` over `Os` (exit code; the stdout capture is the D453 deferral), locks, sha256, and the REAL process primitives over the `Proc` effect (`start_process` spawns a process group, `process_running` is a `try_wait` on the held child, `stop_process` kills and waits); acting — through the outbox |
 | `alula.machine` | the core of the machines: the dynamic `Value`, the types, the tree of an expression, the pure evaluator, the registry of the primitives of the host and the table of the journal codes (the language names two primitives and 35 codes, a host gives the rest as data: `registry.md`, `journal.md`), and the schemas `schema/` compiled in ([README](src/machine/README.md)) |
 | `alula.examples` | tests only: the examples (`examples/`: 15 machines as JSON, 10 as tables, 68 tests, `registry.md`, `journal.md`) and the registry of the samples of the specification, embedded into the tests |
-| `alula.machine_table` | the model of a machine, the decoder of the tree `machine/2`, the type syntax, the checks of a table (0.34) |
-| `alula.machine_text` | the translator of tables (Russian and English, Alula 0.34; 2.25 for the texts of the tests) to the JSON and the reverse generator ([README](src/machine_text/README.md)) |
+| `alula.machine_table` | the model of a machine, the decoder of the tree `machine/2`, the type syntax, the checks of a table (0.35) |
+| `alula.machine_text` | the translator of tables (Russian and English, Alula 0.35; 2.25 for the texts of the tests) to the JSON and the reverse generator ([README](src/machine_text/README.md)) |
 | `alula.machine_run` | the interpreter `AlulaMachine`, the state, the host of the primitives, nested machines (`machine` parties), the runner of tests |
 | `alula.host`, `alula.host_impls` | the contract of the host of the tools (spec 7a, AL-130): `bind_pure`, `bind_volatile`, `bind_acting`, the records `ReadEnv` and `ActEnv`, the test host with counters by class and the check of the version of the world; the implementations in a separate module under the guard of the imports ([README](src/host/README.md)) |
 | `alula.alula_cli`, program `alula` | the commands `compile`, `render`, `convert`, `check`, `summary`, `run`, `test`, `version` ([README](src/alula_cli/README.md)); `src/alula.nv` is the program |
@@ -152,7 +154,7 @@ In `nova.toml` of the consumer:
 
 ```toml
 [dependencies]
-alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.34.2" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.35.0" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the

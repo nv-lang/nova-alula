@@ -241,6 +241,13 @@ export fn encode_snapshot[S, M Machine[S]](machine M, state EngineState[S]) -> S
         put(eo, "producer", JsonValue.str(e.producer))
         put(eo, "event_id", JsonValue.str(e.event_id))
         put(eo, "fingerprint", JsonValue.str(e.fingerprint))
+        match e.signal {
+            Some(r) => {
+                put(eo, "signal_step", JsonValue.int(r.step))
+                put(eo, "signal_result", JsonValue.str(disposition_word(r.disposition)))
+            }
+            None => ()
+        }
         seen.push(JsonValue.object(eo))
     }
     put(o, "seen_events", JsonValue.array(seen))
@@ -313,7 +320,15 @@ fn engine_state_of[S](o JsonObject, snapshot_step int, state S) -> Option[Engine
     if list_of(o, "seen_events").is_some() {
         for item in list_of(o, "seen_events")? {
             ro eo = item.object()?
-            seen_events.push(EventRecord { producer: text_of(eo, "producer")?, event_id: text_of(eo, "event_id")?, fingerprint: text_of(eo, "fingerprint")? })
+            ro id = text_of(eo, "event_id")?
+            mut signal Option[SignalReceipt] = None
+            if eo.contains("signal_step") || eo.contains("signal_result") {
+                ro n = int_of(eo, "signal_step")?
+                if n < 1 || n > step { return None }
+                ro result = read_disposition(text_of(eo, "signal_result")?)?
+                signal = Some(SignalReceipt { event_id: id, step: n, disposition: result })
+            }
+            seen_events.push(EventRecord { producer: text_of(eo, "producer")?, event_id: id, fingerprint: text_of(eo, "fingerprint")?, signal })
         }
     }
     mut suspended = false
@@ -370,4 +385,23 @@ export fn decode_snapshot[S, M Machine[S]](machine M, snapshot Snapshot) -> Opti
         None => None
         Some(state) => engine_state_of[S](o, snapshot.step, state)
     }
+}
+
+fn disposition_word(d EventDisposition) -> str => match d {
+    Applied => "applied"
+    Ignored(reason) => match reason {
+        NoMatchingRow => "no_matching_row"
+        UnknownSignal => "unknown_signal"
+        StaleWait => "stale_wait"
+        ClosedInstance => "closed_instance"
+    }
+}
+
+fn read_disposition(word str) -> Option[EventDisposition] {
+    if word == "applied" { return Some(Applied) }
+    if word == "no_matching_row" { return Some(Ignored(NoMatchingRow)) }
+    if word == "unknown_signal" { return Some(Ignored(UnknownSignal)) }
+    if word == "stale_wait" { return Some(Ignored(StaleWait)) }
+    if word == "closed_instance" { return Some(Ignored(ClosedInstance)) }
+    None
 }

@@ -1,0 +1,64 @@
+// Addressed inputs share the interpreter and the engine commit with legacy feed.
+module alula.machine_run
+
+import alula.engine.{Engine, Incoming, StepEnvironment, Journal, Store, Link, Time, SignalEvaluation, SignalReceipt, EventDisposition, IgnoreReason, Stay, accept_signal}
+
+type TableSignals { wait_id Option[int] }
+
+fn TableSignals @signal_address() -> Option[int] => @wait_id
+
+// No order escapes a failed evaluation. A miss is an ordinary committed input.
+fn TableSignals @evaluate_signal(machine AlulaMachine, current AlulaState, event Incoming, mut environment StepEnvironment) -> Result[SignalEvaluation[AlulaState], str] {
+    match @wait_id {
+        Some(w) => if w <= 0 || w != current.wait_id {
+            return Ok(signal_miss(IgnoreReason.StaleWait))
+        }
+        None => ()
+    }
+    if !current.started { return Err("instance_not_started") }
+    mut ctx = new_ctx(machine, current, event)
+    match read_event(ctx, event) {
+        ReadUnknown => return Ok(signal_miss(IgnoreReason.UnknownSignal))
+        ReadMalformed => return Err("malformed_signal")
+        ReadReady(ev) => { ctx.event = ev }
+    }
+    mut replies = []ScriptedReply.new()
+    for r in machine.replies { replies.push(r) }
+    mut host = ScriptedHost { at: event.at, replies, ids: 0 }
+    ro before = ctx.data
+    match run_event(ctx, host) {
+        Err(f) => return Err(signal_fault(f))
+        Ok(u) => ()
+    }
+    ro applied = ctx.fired
+    match replay_held(ctx, host) {
+        Err(f) => return Err(signal_fault(f))
+        Ok(u) => ()
+    }
+    match check_bounds(ctx, before, host) {
+        Err(f) => return Err(signal_fault(f))
+        Ok(u) => ()
+    }
+    flush(ctx, environment)
+    ro disposition = if applied { EventDisposition.Applied } else { EventDisposition.Ignored(IgnoreReason.NoMatchingRow) }
+    Ok(SignalEvaluation { transition: result_of(ctx, current), disposition })
+}
+
+fn signal_fault(f Fault) -> str => if f.defect { f.kind } else { f.code }
+
+fn signal_miss(reason IgnoreReason) -> SignalEvaluation[AlulaState] => {
+    transition: Stay, disposition: EventDisposition.Ignored(reason)
+}
+
+/// Commit a signal without calling Link. Use this when the host owns dispatch.
+export fn accept_table_signal(mut e Engine[AlulaMachine, AlulaState], raw Incoming, wait_id Option[int]) Journal Store Time -> Result[SignalReceipt, str] {
+    accept_signal[AlulaState, AlulaMachine, TableSignals](e, TableSignals { wait_id }, raw)
+}
+
+/// Commit, then dispatch pending orders. None keeps ordinary free input.
+export fn feed_signal(mut e Engine[AlulaMachine, AlulaState], raw Incoming, wait_id Option[int]) Journal Store Link Time -> Result[SignalReceipt, str] {
+    ro before = e.step_number()
+    ro receipt = accept_table_signal(e, raw, wait_id)?
+    if e.step_number() != before && receipt.disposition == EventDisposition.Applied { e.dispatch() }
+    Ok(receipt)
+}
