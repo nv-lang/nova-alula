@@ -267,37 +267,15 @@ tests: [`src/acp/README.md`](https://github.com/unitcraft/crew-harness/blob/main
 
 ## Signal receipts
 
-Use `alula.machine_run.accept_table_signal` to stage a table input without calling Link.
-Use `feed_signal` for immediate dispatch after a new applied step. Existing `feed` is unchanged.
+`alula.machine_run.accept_table_signal` takes a direct signal and returns the
+handling outcome without dispatch. Use `Incoming.signal` for this entry point.
+A source key belongs to transport input through the existing feed or pump path.
 
-```nova
-ro address = e.state().wait_id
-ro input = Incoming.from_source("client42:E1", Incoming.signal("message", "hello"))
-ro receipt = accept_table_signal(e, input, Some(address))?
-```
+`Applied` includes an empty self-transition. The result reports `Unchanged`,
+`Opened` or `Closed` for free-input waits. An actual return to the same state
+can open a new wait. Restoring a checkpoint preserves the host's current address.
 
-Capture a positive address when presenting the wait to the client. Send that original
-address back. Looking up the latest address on delivery could accept a late response.
-Zero denotes no address, including a pre-0.35 snapshot until the next entry. Pass
-`None` for ordinary free input. Never downgrade a mismatched address to `None`.
-Include the instance incarnation in the host routing key if names can be reused.
-
-`SignalReceipt` contains the caller's `event_id`, the engine step and a disposition.
-`Applied` includes an empty self-transition. An ignored input may still advance the
-journal step. Inspect `Ignored(NoMatchingRow | UnknownSignal | StaleWait | ClosedInstance)`
-instead of comparing counters or state names. Malformed input and evaluation faults
-return errors. A business refusal can itself be an applied transition.
-
-Use a stable, producer-scoped source ID for retries. Empty IDs disable deduplication.
-The snapshot retains keyed receipts for the lifetime of the instance under reserved
-producer `alula.signal/1`. A duplicate returns the original receipt without dispatch.
-Changes to name, raw input bytes or address under that ID return `signal_id_conflict`.
-Hosts constructing records directly must initialize `AlulaState.wait_id` to zero
-when inactive and `EventRecord.signal` to `None` for ordinary events.
-
-The host authenticates callers, serializes writers and commits the snapshot, journal,
-receipt and outgoing intents together before ACK. Stage Journal and Store in that
-transaction. Store.save has no error result. On failed commit discard the staged
-engine and restore the last durable snapshot. On uncertain commit reconcile by key.
-Dispatch committed pending work separately after recovery. External effect deduplication
-and business confirmation remain the host's responsibility.
+The host stages Journal and Store, checks its address and commits the new address,
+checkpoint, receipt and intents together. After commit it can acknowledge delivery
+and arrange dispatch. On failure it discards the staged engine. Authorize every
+retry and look up the stored receipt before checking the current address.

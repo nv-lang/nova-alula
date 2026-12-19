@@ -1,53 +1,28 @@
 module alula.machine_run
 
 import std.text
-import alula.engine.{Journal, Store, Link, Time, MemoryWorld, memory_journal, memory_store, memory_link, memory_time, start_engine, resume_engine, Incoming, EventDisposition, IgnoreReason}
+import alula.engine.{Journal, Store, Link, Time, MemoryWorld, memory_journal, memory_store, memory_link, memory_time, start_engine, resume_engine, Incoming, EventDisposition, IgnoreReason, WaitChange}
 
-test "receipt: same keeps the wait, actual re-entry replaces it even at the same name" {
-    ro m = build("echo.alula.json")
-    mut w = MemoryWorld.at(1000)
-    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
-        mut e = start_engine[AlulaState, AlulaMachine](m, "x")
-        ro first = e.state().wait_id
-        assert(first > 0)
-        ro r = feed_signal(e, Incoming.from_source("E1", Incoming.signal("message", "hello")), Some(first)).unwrap()
-        assert(r.disposition == EventDisposition.Applied)
-        assert(r.event_id == "E1" && r.step == e.step_number())
-        assert(e.state().wait_id == first)
-        assert(feed_signal(e, Incoming.signal("missing", ""), None).unwrap().disposition == EventDisposition.Ignored(IgnoreReason.UnknownSignal))
-        assert(feed_signal(e, Incoming.signal("close", ""), None).unwrap().disposition == EventDisposition.Applied)
-        assert(e.is_finished())
-    }
+test "direct signal reports reopening with no transport acknowledgement" {
+    ro plain = build("echo.alula.json")
     ro reopened = build_from(machine_text("echo.alula.json").replace("\"@same\"", "\"Idle\""))
     mut world = MemoryWorld.at(1000)
     with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
-        mut e = start_engine[AlulaState, AlulaMachine](reopened, "y")
-        ro old = e.state().wait_id
-        ro original = Incoming.from_source("m1", Incoming.signal("message", "one"))
-        ro r = feed_signal(e, original, Some(old)).unwrap()
-        assert(r.disposition == EventDisposition.Applied)
-        ro fresh = e.state().wait_id
-        assert(fresh != old && fresh > 0)
-        mut restored = resume_engine[AlulaState, AlulaMachine](reopened, "y").unwrap()
-        assert(restored.state().wait_id == fresh)
-        ro step = restored.step_number()
-        ro duplicate = feed_signal(restored, original, Some(old)).unwrap()
-        assert(duplicate.step == r.step && duplicate.disposition == EventDisposition.Applied)
-        assert(feed_signal(restored, original, Some(fresh)).is_err())
-        assert(restored.step_number() == step)
-        assert(feed_signal(restored, Incoming.from_source("m1", Incoming.signal("message", "changed")), Some(old)).is_err())
-        ro delayed = Incoming.from_source("m2", Incoming.signal("close", ""))
-        ro late = feed_signal(restored, delayed, Some(old)).unwrap()
-        assert(late.disposition == EventDisposition.Ignored(IgnoreReason.StaleWait))
-        assert(!restored.is_finished() && restored.state().wait_id == fresh)
-        mut again = resume_engine[AlulaState, AlulaMachine](reopened, "y").unwrap()
-        ro resumed_step = again.step_number()
-        assert(resumed_step == late.step + 1)
-        assert(feed_signal(again, delayed, Some(old)).unwrap().step == late.step)
-        assert(again.step_number() == resumed_step && again.state().wait_id == fresh)
-        assert(feed_signal(again, Incoming.signal("close", ""), Some(fresh)).unwrap().disposition == EventDisposition.Applied)
-        assert(feed_signal(again, original, Some(old)).unwrap().step == r.step)
-        assert(feed_signal(again, Incoming.signal("close", ""), None).unwrap().disposition == EventDisposition.Ignored(IgnoreReason.ClosedInstance))
+        ro pulse = Incoming.signal("message", "one")
+        mut a = start_engine[AlulaState, AlulaMachine](plain, "a")
+        mut b = start_engine[AlulaState, AlulaMachine](reopened, "b")
+        ro first = accept_table_signal(a, pulse).unwrap()
+        ro second = accept_table_signal(b, pulse).unwrap()
+        assert(first.disposition == EventDisposition.Applied && second.disposition == EventDisposition.Applied)
+        assert(first.wait_change == WaitChange.Unchanged && second.wait_change == WaitChange.Opened)
+        assert(a.state().name == b.state().name)
+        assert(accept_table_signal(b, Incoming.from_source("logical-one", pulse)).is_err())
+        mut restored = resume_engine[AlulaState, AlulaMachine](reopened, "b").unwrap()
+        restored.dispatch()
+        assert(world.acked.len() == 0)
+        assert(accept_table_signal(restored, Incoming.signal("missing", "")).unwrap().disposition == EventDisposition.Ignored(IgnoreReason.UnknownSignal))
+        assert(accept_table_signal(restored, Incoming.signal("close", "")).unwrap().wait_change == WaitChange.Closed)
+        assert(restored.is_finished())
     }
 }
 
@@ -62,18 +37,18 @@ test "receipt: matching no-op row is applied, no matching guard is ignored" {
     with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
         mut e = start_engine[AlulaState, AlulaMachine](machine, "noop")
         ro before = e.state()
-        ro applied = accept_table_signal(e, Incoming.signal("message", "test"), None).unwrap()
+        ro applied = accept_table_signal(e, Incoming.signal("message", "test")).unwrap()
         assert(applied.disposition == EventDisposition.Applied)
-        assert(e.state().name == before.name && e.state().wait_id == before.wait_id)
+        assert(e.state().name == before.name)
         assert(datum_json(e.state(), "messages") == "0")
-        assert(feed_signal(e, Incoming.signal("start", ""), None).is_err())
-        assert(e.step_number() == applied.step)
+        assert(accept_table_signal(e, Incoming.signal("start", "")).is_err())
+        assert(applied.wait_change == WaitChange.Unchanged)
     }
     ro guarded = build_from(no_op.replace("\"actions\":[],", "\"cond\":{\"op\":\"lit\",\"value\":false},\"actions\":[],"))
     mut g = MemoryWorld.at(201)
     with Journal = memory_journal(g), Store = memory_store(g), Link = memory_link(g), Time = memory_time(g) {
         mut e = start_engine[AlulaState, AlulaMachine](guarded, "guard")
-        ro miss = feed_signal(e, Incoming.signal("message", "test"), None).unwrap()
+        ro miss = accept_table_signal(e, Incoming.signal("message", "test")).unwrap()
         assert(miss.disposition == EventDisposition.Ignored(IgnoreReason.NoMatchingRow))
     }
 }
