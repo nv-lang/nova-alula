@@ -2,17 +2,26 @@
 #
 #   powershell -File scripts/build-alula.ps1             build
 #   powershell -File scripts/build-alula.ps1 -Test       build, then run the program on the examples (`alula test examples`)
+#   powershell -File scripts/build-alula.ps1 -Release -AlulaJs <checkout>   build, test examples and verify the shared profile
 #
 # It needs Nova Oracle and Clang (see Build and check in README.md): the environment of Nova is set up by its `setup-env.ps1` (NOVA_STD_PATH is set),
 # run it with a leading dot in the same console before this script. The script installs nothing and does not change PATH or any setting of the machine:
 # the program is one file in target/ (it is not committed; .gitignore).
 param(
-    [switch]$Test
+    [switch]$Test,
+    [switch]$Release,
+    [string]$AlulaJs
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-Set-Location $root
+if ($Release) {
+    if (-not $AlulaJs) { throw "-Release requires -AlulaJs <checkout>" }
+    $AlulaJs = (Resolve-Path -LiteralPath $AlulaJs).Path
+} elseif ($AlulaJs) {
+    throw "Use -Release with -AlulaJs"
+}
+Set-Location -LiteralPath $root
 
 if (-not (Get-Command nova -ErrorAction SilentlyContinue)) {
     Write-Error "nova is not on PATH: dot-source the Nova Oracle setup-env.ps1 first, see Build and check in README.md"
@@ -24,8 +33,13 @@ $exe = Join-Path $root 'target/alula.exe'
 if ($LASTEXITCODE -ne 0) { Write-Error "nova build failed"; exit $LASTEXITCODE }
 if (-not (Test-Path -LiteralPath $exe)) { Write-Error "the build did not leave $exe"; exit 1 }
 
-if ($Test) {
+if ($Test -or $Release) {
     & $exe test (Join-Path $root 'examples')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+if ($Release) {
+    & python scripts/check-admission-release.py --alula $exe --alula-js $AlulaJs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 

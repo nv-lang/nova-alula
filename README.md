@@ -160,6 +160,22 @@ python -c "import subprocess,sys; out=subprocess.run(['target/alula.exe','migrat
 
 Tests are `*_test.nv` beside the sources. The output of a unit must stay under 4 KB (item 20 of the notes), hence the short names of the tests.
 
+### Release acceptance for shared profiles
+
+Before releasing a supported profile, run its cross-runtime check on the exact release CLI and the matching Alula.js sources. For tree 0.35 this covers [Admission on `loadDecision`](examples/admission/README.md#release-check). It requires Python 3.11 or later and Node.js (tested with 24). Use the Alula.js repository or its source archive with tests.
+
+```powershell
+powershell -File scripts/build-alula.ps1 -Release -AlulaJs ../alula-js
+```
+
+On Linux, after building the CLI and running `alula test examples`, use the same release check directly.
+
+```sh
+python3 scripts/check-admission-release.py --alula ./target/alula --alula-js ../alula-js
+```
+
+Keep the JSON report and both commit IDs with the release evidence. A missing check or a mismatch blocks release. The ordinary `-Test` build and the source guards remain available without JavaScript. Neither command publishes artifacts.
+
 ## The contract of the host
 
 The text of the specification, section 7a (version 2.25, AL-130), word for word:

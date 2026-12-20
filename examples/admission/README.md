@@ -45,3 +45,25 @@ Suppose a user confirms an action on a set of tasks. Replacing one task with ano
 After a lost reply the host reconciles by the original key. Without evidence the outcome stays unknown. A confirmed reservation alone does not establish that execution started. The process machine chooses how to proceed from the observations, including conflicts. The one-shot machine here ends when it returns a plan.
 
 The table is independent of the host language. Each runtime must support the tree version and the constructs it uses. A JavaScript decision profile alone does not provide service calls.
+
+## Release check
+
+A release that supports this shared profile must pass the [Admission check](../../scripts/check-admission-release.py) in both runtimes. The reference pair is the eight machine and test files from `nova-alula` commit `93b67fc734` and Alula.js commit `18bfe6f496`. Use the release CLI and an Alula.js checkout or unpacked source archive. Run from the Alula root.
+
+```sh
+python3 scripts/check-admission-release.py --alula ./target/alula --alula-js ../alula-js
+```
+
+The [guard](../../scripts/guards/check-admission.py) pins the two Markdown sources and six original tests, allowing CRLF and LF. A compiled tree placed beside the source can shadow it and fails the check. The release command runs the six tests by name and invokes `node scripts/verify-admission.mjs` in Alula.js with explicit `ALULA_CLI` and `ALULA_SRC`. That verifier compiles both machines and compares the trees with its pinned fixtures. Never edit a version in a generated tree to obtain a match.
+
+| Check | Native CLI | Alula.js |
+|---|---|---|
+| `Admission` revision 1, tree 0.35 | Four test inputs with named variants and empty `fields` | `loadDecision` with profile `alula/decision/1` takes the variant names |
+| Result | End and typed `Plan` from each test | Same end and typed result, plus the expected row from `explain` |
+| Missing `capacity` | `input_rejected` with reason `missing`, then `refusal:NoResult` | `TypeError` |
+| Extra top-level `allowed: true` on `Waiting` and `Full` | The start reader takes declared fields and returns `Defer` | The closed profile raises `TypeError` |
+| `SplitAdmission` | The restart scenario yields `Reserve` | Loading this machine is unsupported |
+
+The extra field is a separate probe derived from the waiting test. For portable calls supply only declared facts. The native start reader and the external agent reply codec have distinct rules in [section 1](../../spec/alula-spec.en.md). The row check concerns the JS explanation. Native assertions cover the end and answer.
+
+Only `loadDecision` is covered for 0.35. The result makes no claim about `load`, sessions, checkpoints or effects. Keep the single JSON report with both revisions. A missing tool, skipped case, unsupported version or report mismatch blocks the release. When the shared profile changes, update the source pin and the JS fixtures together, then rerun both suites.
