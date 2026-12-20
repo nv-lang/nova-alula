@@ -54,6 +54,8 @@ fn fixture_provider(mut world BranchFixture) -> Effect[LocalServiceProvider] {
         lookup(call) -> Result[LocalResult, str] {
             world.probes += 1
             if world.created == "" || world.effect_key != call.effect_key { return Ok(LocalUnknown) }
+            ro fields = match call.input { Record { name, fields } => fields, _ => return Err("record expected") }
+            if record_get(fields, "sha") != Some(Text(world.created)) { return Ok(LocalUnknown) }
             Ok(LocalAnswer(make_variant("BranchResult", "Created", [RecordField { name: "sha", value: Text(world.created) }])))
         }
     }
@@ -97,4 +99,26 @@ test "local conflict and lost response use typed outcomes and lookup" {
         assert(answer.wire.contains("Created"))
         assert(world.creates == 1 && world.probes == 1 && world.created == "wanted")
     }
+}
+
+test "local lookup keeps a changed branch unknown after a lost response" {
+    mut world = BranchFixture { occupied: "foreign-sha", created: "", effect_key: "", creates: 0, probes: 0 }
+    ro create = prepare_branch("changed", `{"branch":"new","sha":"wanted"}`, 1).unwrap()
+    with LocalServiceProvider = fixture_provider(world) {
+        assert(dispatch_local(create, receipt_for(create, CallPhase.Dispatching)).unwrap().is_none())
+    }
+    assert(world.created == "wanted" && world.creates == 1)
+    // Another writer moved the branch while the host was down.
+    world.created = "other-sha"
+    ro recovered = prepare_branch("changed", `{"sha":"wanted","branch":"new"}`, 2).unwrap()
+    ro unknown = receipt_for(create, CallPhase.EffectUnknownPhase)
+    ro changed = prepare_branch("changed", `{"branch":"new","sha":"other-sha"}`, 2).unwrap()
+    assert(changed.effect_key == create.effect_key && changed.admission.fingerprint != create.admission.fingerprint)
+    with LocalServiceProvider = fixture_provider(world) {
+        // A different intent cannot use the old receipt, even if it matches the new tip.
+        assert(reconcile_local(changed, unknown).is_err())
+        assert(world.probes == 0)
+        assert(reconcile_local(recovered, unknown).unwrap().is_none())
+    }
+    assert(world.created == "other-sha" && world.creates == 1 && world.probes == 1)
 }

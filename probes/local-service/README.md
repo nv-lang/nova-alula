@@ -5,9 +5,12 @@ and for an HTTP binding. Its conflict row receives a typed outcome. It models
 publication as a fixture and performs no repository operation.
 
 The [local adapter tests](../../src/service_local/local_test.nv) provide the
-handler implementation used for this example. The test simulates a foreign
-branch and a successful creation whose response was lost. The latter is
-reconciled using the same stable effect key.
+handler implementation used for this example. An occupied branch returns
+`Conflict`. After a lost response, the handler looks up the original effect key
+and compares the current branch tip with the SHA in the original request.
+A changed tip leaves the outcome unknown. The handler neither overwrites the
+branch nor retries creation. Changing the requested SHA also changes the
+fingerprint, so the original receipt cannot authorize that lookup.
 
 From the package root, run:
 
