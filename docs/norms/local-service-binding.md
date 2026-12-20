@@ -45,6 +45,37 @@ The host commits evidence and applies the existing explicit resolution and
 acknowledgement protocol. This module does not implement a second ledger or
 promise exactly-once execution.
 
+## From a machine request to the service input
+
+`prepare_local_call` takes the service contract's [typed JSON](../../spec/alula-value-codec.md).
+The host passes a frozen contract and a matching service ID. A raw
+`PartyRequest[str].input` can use a different representation. There is currently
+no public function that projects an arbitrary party request to this contract.
+
+The [interpreter](../../src/machine_run/chain.nv) writes an empty body for no
+fields, a single text value verbatim, and otherwise an internal `Request` record.
+In the example, `BranchInput` has two string fields. The validated `fields`
+object happens to match the service input. With a single required string field,
+use the exact text as that field's value, including empty text and JSON-looking
+text. A single non-text value still uses the internal wrapper. Nested records
+and variants carry internal type tags. The integration codec expects record
+objects and variants with `case` and `fields`, even for a case with no fields.
+It encodes an i64 as a decimal string.
+
+A proposed adapter, tentatively called `service_input`, should use the checked
+service party, its input type, field names, nominal type identities and
+reachable declarations. Validate the value recursively before producing
+typed JSON and canonical bytes. If the representation is ambiguous, stop
+before admission and I/O. Do not infer the representation by trying multiple decoders. A future
+adapter could take the typed value before the interpreter turns it into text.
+This recommendation adds no API and leaves the HTTP body unchanged.
+
+For cross-runtime tests compare the canonical bytes and rejection cases on
+the same frozen schema, including a restart. Cover empty and JSON-looking text,
+nested records, variants with and without fields, an i64 above the JavaScript
+safe integer range, reordered fields, extra or missing fields and a mismatched
+nominal type. A runtime lacking a service profile must report it as unsupported.
+
 The [example](../../probes/local-service/README.md) exercises the binding
 against a fixture. External authorization, protected storage, crash recovery,
 timing enforcement and side-effect idempotency remain responsibilities of the

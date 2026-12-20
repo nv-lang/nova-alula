@@ -1,12 +1,11 @@
 # examples: the examples of the language
 
-The examples of the package `alula` (task 158): small machines that show one construct of the language each, with the tests that prove them. They are the corpus of regression of the translator and of the interpreter
-(the tests embed them through the module `alula.examples`) and the first thing to read.
+These small machines and their tests illustrate the language. The Nova test module `alula.examples` embeds the core examples. The CLI also runs the scenarios in `chat/` and `admission/`.
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.0-windows-x86_64/setup-env.ps1
+. C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1
 nova build src/alula.nv -o target/alula.exe
-target/alula.exe test examples        # 107 of 107 tests passed (68 here and 39 of chat/)
+target/alula.exe test examples        # 113 tests (68 in tests/, 39 in chat/, 6 in admission/)
 ```
 
 `registry.md` and `journal.md` are the host "examples": the program takes them from the folder of the machines (spec 7a, AL-113; the form is in [src/machine/README.md](../src/machine/README.md)). The language itself holds
@@ -14,6 +13,7 @@ one primitive (`new_id`) and 35 journal codes; the host of the examples adds the
 
 | Machine | File | What it shows | Tests (`tests/`) |
 |---|---|---|---|
+| `Admission`, `SplitAdmission` | [admission/](admission/README.md) | a single decision over a snapshot and a counterexample with flags from different observations | 6 in `admission/` |
 | `Calc` | `calc.alula.json` | operations, forks, every kind of action, a definition, a parameter of the project | `calc-*` 4 |
 | `Gate` | `gate.alula.json` | an agent turn, the library "Pause" written out, a stop and a halt of a human | `gate-*` 5 |
 | `Lenses` | `lenses.alula.json` | a set of parties | `lenses-*` 3 |
