@@ -6,6 +6,9 @@
 
 Слово владельца: «цель — переработать сервис по согласованным шести пунктам, форму контракта и синтаксис согласуй с методикой»; «цель должна быть выполнена без упрощений как для прода».
 
+The candidate extension for an explicit host-local provider is specified in
+[Local service binding](local-service-binding.md). The HTTP binding remains defined below.
+
 ## Полный объём
 
 1. Одна грамматика типов и сигнатур машины и реестра.

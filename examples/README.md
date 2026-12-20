@@ -33,3 +33,5 @@ one primitive (`new_id`) and 35 journal codes; the host of the examples adds the
 
 The new tables (`Echo` ... `Batch`) are written in English; the tests are `test/0`. Run one: `target/alula.exe run examples/echo.alula.json examples/tests/echo-signals.alula.test.json`.
 The machines of the product CrewHarness and of the methodology are not here: they are the data of their owners (the CrewHarness repository, `machines/`).
+
+The [local service example](../probes/local-service/README.md) has its own typed registry and fixture tests.
