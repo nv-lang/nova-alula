@@ -1,0 +1,100 @@
+module alula.service_local
+
+import std.encoding.json.{Json}
+import alula.engine.{CallKey}
+import alula.machine.{Value, Text, Record, RecordField, make_variant, record_get, value_from_json}
+import alula.service_bindings.{BindingHost, AdapterMeta, parse_bundle, binding_field, binding_text, select_bindings}
+import alula.service_calls.{CallReceipt, CallPhase}
+
+fn lv(s str) -> Value => value_from_json(Json.parse(s).unwrap()).unwrap()
+fn ldigest() -> str => "sha256:${"a".repeat(64)}"
+fn deny_local_url(s str, origin bool) -> Result[str, str] => Err("unexpected HTTP")
+fn allow_local_binding(v Value) -> Result[(), str] {
+    if binding_text(v, "provider_kind")? == "local" && binding_text(v, "handler")? == "branch" { return Ok(()) }
+    Err("not authorized")
+}
+fn deny_local_policy(v Value) -> Result[(), str] => Err("unexpected HTTP policy")
+fn deny_local_secret(s str) -> Result[(), str] => Err("unexpected secret")
+fn lh() -> BindingHost => {
+    adapters: []AdapterMeta.new(), canonical_url: deny_local_url, authorize: allow_local_binding,
+    validate_trust: deny_local_policy, validate_retry: deny_local_policy, authorize_secret_ref: deny_local_secret
+}
+fn lb() -> Value => lv(`{"service_id":"create_branch","provider_kind":"local","handler":"branch","implementation_digest":"${ldigest()}","total_ms":1000}`)
+fn lc() -> LocalContract => {
+    service_id: "create_branch", input: lv(`{"record":"BranchInput"}`), output: lv(`{"variant":"BranchResult"}`),
+    declarations: lv(`{"BranchInput":{"kind":"record","fields":{"branch":"str","sha":"str"}},"BranchResult":{"kind":"variant","cases":{"Created":{"sha":"str"},"Conflict":{"reason":"str"}}}}`)
+}
+fn prepare_branch(request str, input str, now int) -> Result[LocalCall, str] {
+    ro handler LocalHandler = { id: "branch", implementation_digest: ldigest() }
+    prepare_local_call(lb(), lh(), [handler], lc(), CallKey { instance_id: "job-117", request_id: request }, input, now, "host")
+}
+fn receipt_for(call LocalCall, phase CallPhase) -> CallReceipt => {
+    call_key: call.admission.call_key, fingerprint: call.admission.fingerprint,
+    phase, generation: 1, expectation_open: true, receipt: "test"
+}
+
+type BranchFixture { occupied str, created str, effect_key str, creates int, probes int }
+
+fn fixture_provider(mut world BranchFixture) -> Effect[LocalServiceProvider] {
+    effect LocalServiceProvider {
+        invoke(call) -> Result[LocalResult, str] {
+            ro fields = match call.input { Record { name, fields } => fields, _ => return Err("record expected") }
+            if record_get(fields, "branch") == Some(Text("taken")) {
+                return Ok(LocalAnswer(make_variant("BranchResult", "Conflict", [RecordField { name: "reason", value: Text("occupied") }])))
+            }
+            if world.created != "" { return Err("repeated creation") }
+            match record_get(fields, "sha") {
+                Some(Text(sha)) => { world.created = sha }
+                _ => return Err("malformed typed input")
+            }
+            world.creates += 1
+            world.effect_key = call.effect_key
+            Ok(LocalUnknown)
+        }
+        lookup(call) -> Result[LocalResult, str] {
+            world.probes += 1
+            if world.created == "" || world.effect_key != call.effect_key { return Ok(LocalUnknown) }
+            Ok(LocalAnswer(make_variant("BranchResult", "Created", [RecordField { name: "sha", value: Text(world.created) }])))
+        }
+    }
+}
+
+test "local binding selects exact handler before effects" {
+    ro document = `{"bindings_version":1,"bindings":[{"service_id":"create_branch","provider_kind":"local","handler":"branch","implementation_digest":"${ldigest()}","total_ms":1000}]}`
+    ro selected = select_bindings(parse_bundle(document, lh()).unwrap(), ["create_branch"], lh()).unwrap()
+    match binding_field(selected, "bindings").unwrap() {
+        List(items) => assert(binding_text(items[0], "provider_kind").unwrap() == "local")
+        _ => panic("expected bundle")
+    }
+    ro key CallKey = { instance_id: "job-117", request_id: "first" }
+    match prepare_local_call(lb(), lh(), []LocalHandler.new(), lc(), key, "{}", 1, "host") {
+        Err(message) => assert(message == "local handler missing")
+        Ok(_) => panic("missing handler accepted")
+    }
+    assert(parse_bundle(document.replace("branch\",\"implementation", "missing\",\"implementation"), lh()).is_err())
+    assert(prepare_branch("first", `{"branch":"taken","sha":42}`, 1).is_err())
+}
+
+test "local conflict and lost response use typed outcomes and lookup" {
+    mut world = BranchFixture { occupied: "foreign-sha", created: "", effect_key: "", creates: 0, probes: 0 }
+    ro occupied = prepare_branch("first", `{"branch":"taken","sha":"wanted"}`, 1).unwrap()
+    ro create = prepare_branch("second", `{"branch":"new","sha":"wanted"}`, 1).unwrap()
+    with LocalServiceProvider = fixture_provider(world) {
+        assert(dispatch_local(occupied, receipt_for(occupied, CallPhase.Queued)).is_err())
+        assert(dispatch_local(occupied, receipt_for(create, CallPhase.Dispatching)).is_err())
+        ro conflict = dispatch_local(occupied, receipt_for(occupied, CallPhase.Dispatching)).unwrap().unwrap()
+        assert(conflict.wire.contains("Conflict"))
+        assert(world.occupied == "foreign-sha" && world.creates == 0)
+        assert(dispatch_local(create, receipt_for(create, CallPhase.Dispatching)).unwrap().is_none())
+    }
+    ro recovered = prepare_branch("second", `{"sha":"wanted","branch":"new"}`, 2).unwrap()
+    assert(recovered.effect_key == create.effect_key)
+    assert(recovered.admission.fingerprint == create.admission.fingerprint)
+    with LocalServiceProvider = fixture_provider(world) {
+        ro unknown = receipt_for(recovered, CallPhase.EffectUnknownPhase)
+        assert(dispatch_local(recovered, unknown).is_err())
+        ro answer = reconcile_local(recovered, unknown).unwrap().unwrap()
+        assert(answer.wire.contains("Created"))
+        assert(world.creates == 1 && world.probes == 1 && world.created == "wanted")
+    }
+}

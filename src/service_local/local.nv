@@ -1,0 +1,88 @@
+// Explicit in-process provider for the host side of service-call/2.
+module alula.service_local
+
+import alula.engine.{CallKey}
+import alula.machine.{Value}
+import alula.machine_typed.{typed_json_decode, typed_json_encode, typed_bytes}
+import alula.service_bindings.{BindingHost, validate_binding, binding_text, binding_field, binding_identity}
+import alula.service_calls.{CallReceipt, CallPhase, ServiceAdmission, service_admission, service_remote_key}
+
+export type LocalHandler { id str, implementation_digest str }
+
+/// Schemas come from the frozen service contract in the embedding host.
+export type LocalContract { service_id str, input Value, output Value, declarations Value }
+
+export type LocalCall {
+    handler LocalHandler, contract LocalContract, input Value, effect_key str, admission ServiceAdmission
+}
+
+export type LocalInvocation { handler LocalHandler, input Value, effect_key str }
+export type LocalEvidence { wire str, typed []u8 }
+export type LocalResult enum LocalAnswer(Value) | LocalUnknown
+
+/// Implementations bind the handler explicitly. Lookup must never start the effect.
+export type LocalServiceProvider effect {
+    fn invoke(call LocalInvocation) -> Result[LocalResult, str]
+    fn lookup(call LocalInvocation) -> Result[LocalResult, str]
+}
+
+export fn prepare_local_call(binding Value, authority BindingHost, handlers []LocalHandler,
+    contract LocalContract, key CallKey, input str, now int, authority_handle str) -> Result[LocalCall, str] {
+    ro checked = validate_binding(binding, authority)?
+    if binding_text(checked, "provider_kind")? != "local" { return Err("local binding required") }
+    if binding_text(checked, "service_id")? != contract.service_id { return Err("local contract mismatch") }
+    ro id = binding_text(checked, "handler")?
+    ro digest = binding_text(checked, "implementation_digest")?
+    mut found = false
+    for handler in handlers {
+        if handler.id == id {
+            if found { return Err("duplicate local handler") }
+            if handler.implementation_digest != digest { return Err("local handler digest mismatch") }
+            found = true
+        }
+    }
+    if !found { return Err("local handler missing") }
+    ro total = match binding_field(checked, "total_ms")? { Int(ms) => ms, _ => return Err("local deadline") }
+    ro decoded = typed_json_decode(input, contract.input, contract.declarations)?
+    ro typed = typed_bytes(decoded, contract.input, contract.declarations)?
+    ro admission = service_admission(key, typed, binding_identity(checked, authority)?, now, total, authority_handle)?
+    Ok(LocalCall { handler: LocalHandler { id, implementation_digest: digest }, contract, input: decoded,
+        effect_key: service_remote_key(key)?, admission })
+}
+
+fn matches_call(call LocalCall, receipt CallReceipt) -> bool {
+    receipt.call_key.instance_id == call.admission.call_key.instance_id &&
+    receipt.call_key.request_id == call.admission.call_key.request_id && receipt.fingerprint == call.admission.fingerprint
+}
+
+fn validate_result(call LocalCall, outcome LocalResult) -> Result[Option[LocalEvidence], str] {
+    match outcome {
+        LocalUnknown => Ok(None)
+        LocalAnswer(answer) => {
+            ro wire = typed_json_encode(answer, call.contract.output, call.contract.declarations)?
+            ro typed = typed_bytes(answer, call.contract.output, call.contract.declarations)?
+            Ok(Some(LocalEvidence { wire, typed }))
+        }
+    }
+}
+
+/// The host passes a fresh, exclusively owned durable claim, once. A provider
+/// error leaves the outcome uncertain for recovery. This function never retries.
+export fn dispatch_local(call LocalCall, claim CallReceipt) LocalServiceProvider -> Result[Option[LocalEvidence], str] {
+    if !matches_call(call, claim) || claim.phase != CallPhase.Dispatching || !claim.expectation_open {
+        return Err("local dispatch requires matching open claim")
+    }
+    validate_result(call, LocalServiceProvider.invoke(invocation(call))?)
+}
+
+/// Recovery uses lookup even when the original provider reply was lost.
+export fn reconcile_local(call LocalCall, receipt CallReceipt) LocalServiceProvider -> Result[Option[LocalEvidence], str] {
+    if !matches_call(call, receipt) || receipt.phase != CallPhase.EffectUnknownPhase {
+        return Err("local lookup requires matching unknown call")
+    }
+    validate_result(call, LocalServiceProvider.lookup(invocation(call))?)
+}
+
+fn invocation(call LocalCall) -> LocalInvocation => {
+    handler: call.handler, input: call.input, effect_key: call.effect_key
+}
