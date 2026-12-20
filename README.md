@@ -7,6 +7,20 @@
 
 # alula
 
+**Alula governs application behavior and processes. The host connects the application to the outside world.**
+The host can be written in Nova, JavaScript or another language. Each runtime supports a specific set of machine features.
+
+Give a machine the facts it needs. Let its table decide what should happen next. For example, a waiting task and a free slot
+are observations. `Reserve` is the machine’s proposal. The host checks current permissions and attempts the reservation
+atomically. A successful reservation still leaves the task to be started. The host reports what happened, and the machine
+chooses how to proceed. Keep that choice in one place so a policy change requires no matching edit to a host `if` or `switch`.
+
+- For one decision over a coherent snapshot, use `Input` and a fork. Run the [six admission tests](examples/admission/README.md) with `alula test examples/admission`.
+- For events that arrive independently, use signals. The [Echo machine](examples/echo.alula.md) handles each message as it arrives.
+- For external calls, see the [service binding guide](docs/norms/local-service-binding.md) and the [machine, engine and host boundary](spec/alula-spec.en.md#7b-boundary-between-the-machine-engine-and-host).
+
+## The package
+
 The core of the language of state machines written as data, on [Nova](https://github.com/nv-lang/nova): a machine is a table of states and
 rows (a file in Russian or in English, or its JSON tree, `"kind": "machine"`); one interpreter runs it, and a test (`"kind": "test"`) proves it. The package
 was written inside the CrewHarness product (`unitcraft/crew-harness`, tasks 106-126) and extracted from it by task 144 of that repository; the
@@ -17,6 +31,10 @@ product now depends on this package.
 The language is called **Alula** (the owner, 2026-10-21: "Alula - ОК"; the history of the choice is in [docs/history.md](docs/history.md)). Two meanings: the
 star Alula in the paw of the Great Bear, from the Arabic "first leap" (a leap is the move of a machine from a state to a state), and the English *alula*, the small group of
 feathers on the first digit of a bird's wing (from the Latin *ala*, "wing") that helps the bird to steer at a low speed. Until the format 2.14 the language was called Portolan. <!-- guard-allow(legacy-name): the history of the name -->
+
+## Earlier versions
+
+The following notes describe previous releases. For current files see [Current format](#current-format).
 
 The program is `alula`, the files of machines are `*.alula.md` (`.txt`) and `*.alula.json`, the key of the version of a tree is `alula_version`, the line of the version of
 a machine is `machine_version: alula-2.25`, the table of the words is a copy of [spec/alula-keywords.tsv](spec/alula-keywords.tsv). There is no transition period (the owner, 2026-10-20):
@@ -40,6 +58,8 @@ The header of a machine is `machine`, `revision` (the revision of the machine it
 Since task 245 (stream P2 of 0.27) the examples and the samples of 2.26 moved by the script equal the files of the package, the copies of the sets pass after the script (the methodology 514 of 514, the product 81 of 81), and the places the script leaves to the owners are named in [docs/owner-places-0.27.md](docs/owner-places-0.27.md); `tools/check-alula-keywords.py --selftest` spoils the samples and the libraries with the forms before 0.27. The criterion is `scripts/accept-245.sh`.
 Since task 253 the program is **0.28.0**, the language **0.28** (AL-148 ... AL-152): `alula version` prints `alula 0.28.0 (Алула 0.28)`. 0.28 is a breaking version without a transition period: the table of the parties has eight columns with `настройка` and `разбор` (`setting`, `parse`) after `вид`, the kind `gatekeeper` takes its setting by name without a type, `human(итог …)` with `—` in `счётчик` is the kind `свободный_ввод` (`free_input`), the keys `Набор` and `Проверка` stand one per item of a list (`;` between keys is an error), the rerun mode is the column `заново` of the table of the rows, the destination `то же` is one word `то_же`, `полный словарь` is `полный_словарь` (`full_map`), `<br>` is the only separator of the actions in a cell, `- Имя:` of a connection is `- Экземпляр:` (`- As:`), `Начальное состояние` is an item of a list; the tree writes `"kind": "free_input"`, `"restart": true` and `"parse": {"primitive": "<name>"}` without `type`. **The move to 0.28**: files of 0.27 are moved by [tools/migrate-alula-228.py](tools/migrate-alula-228.py) (`python tools/migrate-alula-228.py [--dry-run] [--alula target/alula.exe] <file or folder>…`); one run moves a folder «machine + libraries» whole (the hashes of the connections are counted over the new texts of the libraries of the same run), with `--alula` the trees are rebuilt by `alula compile`, a repeated run changes nothing, `--selftest` is the regression test of that; the code 0 means moved, 1 names the places the script does not decide, 2 is an error of the start. A file or a tree of 0.27 or older is refused with the hint that names the script; the seam of 2.25 is still read. The examples, the samples of the specification and the libraries in [libs/](libs/) are of 0.28 (moved by the script; the chat of task 251 is in the release, the 107 tests of the examples pass).
 
+## Current format
+
 For direct free input and transition outcomes see the [engine guide](src/engine/README.md#signal-receipts).
 
 Alula 0.35.0 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
@@ -50,7 +70,7 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 130 texts in 57 files of the tests of the package keep that form, and the tests of the readings and of the generator of 2.25 that take an example apart read the examples as they were, the snapshot [src/examples/v225/](src/examples/v225/); the scripts `tools/check-alula-*.py` read 2.26 only. The product set needs its owner: its machines send the signal of the machine `отмена` in an appeal of the agent, which 2.26 can not declare (only the signals of the protocol of a call); the script names the place.
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
-The package has no dependencies except Nova's `std` (`std.io`, `std.os` and `std.fs` are used only in `src/alula_cli/` and `src/alula.nv`).
+The [package manifest](nova.toml) lists the external HTTP dependency used by the service transport.
 Alula 0.35.0 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
 
 ## What is here
@@ -80,7 +100,7 @@ One folder under `src/` is one module `alula.<folder>` and one unit of tests (Or
 | Folder | What it is |
 |---|---|
 | `spec/` | the source of the language: [alula-spec.md](spec/alula-spec.md) (Russian, normative), [alula-spec.en.md](spec/alula-spec.en.md) (the English translation), [alula-changelog.md](spec/alula-changelog.md) and [alula-changelog.en.md](spec/alula-changelog.en.md) (the changelog: what changed in each version, the marks AL-NN, the open questions), [alula-keywords.tsv](spec/alula-keywords.tsv) (the table of the words of both file languages); `spec/samples/` - the samples of the notation: the agent step in Russian and in English, the machine "Meeting" with its notes |
-| `examples/` | the examples of the language: 15 machines as JSON (10 of them also as tables), their 68 tests, `registry.md` and `journal.md` of the host "examples" ([README](examples/README.md)); the demo machine `chat` in its own folder `examples/chat/` with 39 tests |
+| `examples/` | [Language examples](examples/README.md) with 68 core tests, 39 chat tests and 6 tests of [application decisions](examples/admission/README.md) |
 | `tools/` | the checks of the language, plain Python: `check-alula-keywords.py` (the table of words and the samples against it; the dictionary of the methodology is read from `--glossary <path>` or `ALULA_GLOSSARY`, without it that part is skipped with a message), `check-alula-samples.py` (the two samples of the agent step against each other), `check-alula-translation.py` (the English text of the specification against the Russian) |
 | `docs/` | for readers: [overview.md](docs/overview.md), [data-types.md](docs/data-types.md), [debugging.md](docs/debugging.md), [history.md](docs/history.md) (the history of the language and its name), `diagrams/` (five SVG) |
 | `assets/` | `logo/`: the mark, the wordmarks, the social picture ([README](assets/logo/README.md)) |
@@ -94,7 +114,7 @@ The copies that the tests embed (`src/machine_text/alula-keywords.tsv`, `src/mac
 
 ## The samples
 
-The package holds the language and its own examples. The examples are in [examples/](examples/): the tables `*.alula.md`, the compiled `*.alula.json`, the tests `examples/tests/*.alula.test.json`, and the host of the examples, `registry.md` and `journal.md` (the primitive `close_agent_turn` and 51 journal codes). The smallest ones to start from: the caller and the callee (`caller`, `callee`), `echo` (a free input), `retry` (`same` and `same, rerun`), `verdict` (an enumeration with fields), `router` (the exhaustion of a fork), `pausable` (the library Pause), `keeper` (a gate), `batch` (a set of nested calls). The demo machine `chat` (one conversation with an agent: waiting, answer, refusal, cancel, timeout) has its own folder, [examples/chat/](examples/chat/README.md). `alula test examples` runs all 107 tests (68 and the 39 of `chat/`).
+The package holds the language and its own examples. The examples are in [examples/](examples/): the tables `*.alula.md`, the compiled `*.alula.json`, the tests `examples/tests/*.alula.test.json`, and the host of the examples, `registry.md` and `journal.md` (the primitive `close_agent_turn` and 51 journal codes). The smallest ones to start from: the caller and the callee (`caller`, `callee`), `echo` (a free input), `retry` (`same` and `same, rerun`), `verdict` (an enumeration with fields), `router` (the exhaustion of a fork), `pausable` (the library Pause), `keeper` (a gate), `batch` (a set of nested calls). The demo machine `chat` (one conversation with an agent: waiting, answer, refusal, cancel, timeout) has its own folder, [examples/chat/](examples/chat/README.md). [Admission](examples/admission/README.md) compares one snapshot with a stream of flags. `alula test examples` runs 113 tests (68 core, 39 chat, 6 admission).
 
 The samples of the methodology (the agent step and the meeting) stay in `spec/samples/` as texts: the tests translate them, check the hashes and the numbers; the registry of their pilots is `spec/samples/registry.md`.
 

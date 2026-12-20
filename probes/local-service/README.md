@@ -12,7 +12,13 @@ A changed tip leaves the outcome unknown. The handler neither overwrites the
 branch nor retries creation. Changing the requested SHA also changes the
 fingerprint, so the original receipt cannot authorize that lookup.
 
-From the package root, run:
+This example has exactly two string fields. A host can validate the interpreter's
+`$record` wrapper for `Request` and pass its `fields` object as typed JSON here.
+That shortcut fails for a single raw string and for nested typed values. Read
+[the input boundary](../../docs/norms/local-service-binding.md#from-a-machine-request-to-the-service-input)
+before adapting another contract.
+
+Run these checks from the package root.
 
 ```sh
 alula check probes/local-service/branch.alula.md --registry probes/local-service/registry.md
