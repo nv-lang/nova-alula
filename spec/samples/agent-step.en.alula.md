@@ -125,10 +125,10 @@ The agent profile lies inside `agent_request.profile` and goes to the party as p
 
 ```
 fn sum_ints(a ?int, b ?int) -> ?int =>
-  if has(a) && has(b) then { (a ?? 0) + (b ?? 0) } else { a ?? b }
+  if has(a) && has(b) { (a ?? 0) + (b ?? 0) } else { a ?? b }
 
 fn sum_floats(a ?f64, b ?f64) -> ?f64 =>
-  if has(a) && has(b) then { (a ?? 0.0) + (b ?? 0.0) } else { a ?? b }
+  if has(a) && has(b) { (a ?? 0.0) + (b ?? 0.0) } else { a ?? b }
 
 fn add_tokens(a TokenUsage, b TokenUsage) -> TokenUsage =>
   TokenUsage { input: sum_ints(a.input, b.input), output: sum_ints(a.output, b.output),
@@ -137,7 +137,7 @@ fn add_tokens(a TokenUsage, b TokenUsage) -> TokenUsage =>
 
 fn add_usage(previous ?TransportUsage, new TransportUsage) -> TransportUsage =>
   if has(previous)
-  then { let p = require(previous);
+  { let p = require(previous);
         TransportUsage { model: new.model, tokens: add_tokens(p.tokens, new.tokens),
                          cost: sum_floats(p.cost, new.cost),
                          context_used: new.context_used, request_started: new.request_started } }
@@ -145,11 +145,11 @@ fn add_usage(previous ?TransportUsage, new TransportUsage) -> TransportUsage =>
 
 fn tokens_spent(tu ?TransportUsage) -> int =>
   if has(tu)
-  then { let p = require(tu); (p.tokens.input ?? 0) + (p.tokens.output ?? 0) + (p.tokens.reasoning ?? 0) }
+  { let p = require(tu); (p.tokens.input ?? 0) + (p.tokens.output ?? 0) + (p.tokens.reasoning ?? 0) }
   else { 0 }
 
 fn cost_spent(tu ?TransportUsage) -> f64 =>
-  if has(tu) then { require(tu).cost ?? 0.0 } else { 0.0 }
+  if has(tu) { require(tu).cost ?? 0.0 } else { 0.0 }
 
 fn token_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
   has(req.limits.token_budget) && tokens_spent(tu) >= (req.limits.token_budget ?? 0)
@@ -170,30 +170,30 @@ fn needs_elevated_attention(action ActionKind) -> bool =>
   }
 
 fn decision_by_policy(action ActionKind, call_kind CallerKind) -> "allow" | "deny" | "ask" {
-  let by_table = if needs_elevated_attention(action) then { "ask" } else { PERMISSION_POLICY[action] };
-  if by_table == "ask" && !interactive(call_kind) then { "deny" } else { by_table }
+  let by_table = if needs_elevated_attention(action) { "ask" } else { PERMISSION_POLICY[action] };
+  if by_table == "ask" && !interactive(call_kind) { "deny" } else { by_table }
 }
 
 fn retry_pause(n int>=0) -> int =>
   (1..n).fold(RETRY_PAUSE, |m, _| m * 2)
 
 fn turn_term(req AgentRequest, request_turn str, retries int>=0) -> int {
-  let extra = if request_turn == "retry" then { retry_pause(retries) } else { 0 };
+  let extra = if request_turn == "retry" { retry_pause(retries) } else { 0 };
   let term = req.limits.silence_term;
-  if has(term) then { (term ?? 0) + extra } else { 0 }
+  if has(term) { (term ?? 0) + extra } else { 0 }
 }
 
 fn collect_usage(req AgentRequest, stopped str, tu ?TransportUsage, began ?int, updated int) -> Usage {
-  let step_result = if stopped == "" then { "reply" } else { stopped };
+  let step_result = if stopped == "" { "reply" } else { stopped };
   Usage {
     session: req.session, result: step_result, family: req.profile.family,
-    model: (if has(tu) then { require(tu).model }
+    model: (if has(tu) { require(tu).model }
             else { AgentModel { id: req.profile.model, provider: "", variant: req.profile.effort } }),
-    tokens: (if has(tu) then { require(tu).tokens }
+    tokens: (if has(tu) { require(tu).tokens }
              else { TokenUsage { input: none, output: none, reasoning: none, cache_read: none, cache_write: none } }),
-    cost: (if has(tu) then { require(tu).cost } else { none }),
+    cost: (if has(tu) { require(tu).cost } else { none }),
     created: began ?? updated, updated: updated,
-    context_used: (if has(tu) then { require(tu).context_used } else { none }),
+    context_used: (if has(tu) { require(tu).context_used } else { none }),
     trace: req.trace, step: req.step }
 }
 
@@ -351,11 +351,11 @@ The Pause state is brought by the "Pause" fragment (section "Includes"); it is n
 
 ### Halted — end
 - On entry:
-  - let stop_or_cancel = if Pause.reason == PauseReason.Cancelled then { "cancel_request" } else { stop_reason };
-  - let stop_with_pause = if Pause.reason == PauseReason.Halted then { "pause_halt" } else { stop_or_cancel };
+  - let stop_or_cancel = if Pause.reason == PauseReason.Cancelled { "cancel_request" } else { stop_reason };
+  - let stop_with_pause = if Pause.reason == PauseReason.Halted { "pause_halt" } else { stop_or_cancel };
   - let now = event.at;
   - close_agent_turn();
-  - if !has(usage) then { journal(usage_event(collect_usage(agent_request, stop_with_pause, transport_usage, started, now))) };
+  - if !has(usage) { journal(usage_event(collect_usage(agent_request, stop_with_pause, transport_usage, started, now))) };
   - journal("agent_step_stopped", reason: stop_with_pause)
 - Except: stop_reason in ["", "pause_halt", "cancel_request"]
 
@@ -363,7 +363,7 @@ The Pause state is brought by the "Pause" fragment (section "Includes"); it is n
 - On entry:
   - let now = event.at;
   - close_agent_turn();
-  - if !has(usage) then { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, now))) };
+  - if !has(usage) { journal(usage_event(collect_usage(agent_request, stop_reason, transport_usage, started, now))) };
   - journal(transition_note);
   - journal(all_data)
 
@@ -375,7 +375,7 @@ Errored is entered from the `else` rows of the forks (`machine_error("fork_no_ma
 
 | end | when | response |
 |---|---|---|
-| End | true | Response(AgentReply { text: reply_text, artifact: reply_artifact, usage: require(usage), request_started: if has(transport_usage) then { require(transport_usage).request_started } else { none } }) |
+| End | true | Response(AgentReply { text: reply_text, artifact: reply_artifact, usage: require(usage), request_started: if has(transport_usage) { require(transport_usage).request_started } else { none } }) |
 | Errored | true | Refusal(FailCode.NoResult, "agent step defect: " + transition_note.code) |
 | Halted | stop_reason == "no_result" | Refusal(FailCode.NoResult, stop_reason) |
 | Halted | stop_reason == "model_refused" | Refusal(FailCode.ModelRefused, stop_reason) |

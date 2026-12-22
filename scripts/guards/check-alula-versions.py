@@ -1,5 +1,6 @@
 """AL-144/147. Check current release surfaces, never machine revisions or historical fixtures."""
 import json
+import runpy
 import tomllib
 import re
 import sys
@@ -12,6 +13,9 @@ import guardlib
 OLDER = ('0.32', '0.33', '0.34')
 # The version of the trees whose compiled artifacts are still accepted.
 LEGACY = ('0.33', '0.34')
+
+
+migrate_md = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'tools/migrate-alula-235.py'))['migrate_md']
 
 
 def check(files, report):
@@ -52,6 +56,10 @@ def check(files, report):
         path = 'spec/alula-spec' + suffix + '.md'
         one(path, r'^# .* (?:версия|version) ([\d.]+)\s*$', version)
         one(path, r'^\*\*(?:Версия языка в дереве|The language version in the tree)\*\*.*?`"([^"]+)"`', version)
+
+        # Check the grammar and examples, not historical changelog entries.
+        if re.search(r'\b(?:then|то)\s*\{|\.(?:filter|фильтр|map|отобразить|any|любой|all|все|count|количество|first_where|первый_где)\(\s*(?:\||\w+\s*=>)', files.get(path, '')):
+            report(path, 'retired conditional or lambda syntax in the specification')
 
     table = 'src/machine_table/json.nv'
     one(table, r'^export const ALULA_VERSION = "([^"]+)"', version)
@@ -104,6 +112,8 @@ def check(files, report):
             continue
         if path.endswith(('.alula.md', '/registry.md')):
             one(path, r'^(?:- )?alula_version:\s*(\S+)\s*$', version)
+            if path.endswith('.alula.md') and migrate_md(text) != text:
+                report(path, 'source still needs tools/migrate-alula-235.py')
         elif path.endswith('.alula.json'):
             try:
                 root = json.loads(text)

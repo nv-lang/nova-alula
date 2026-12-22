@@ -64,6 +64,10 @@ For direct free input and transition outcomes see the [engine guide](src/engine/
 
 Alula 0.35.0 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
+In 0.35 write `if xs.any{|x| x > 1} { 1 } else { 0 }`. Remove `then` and `то` from conditions. Use braced blocks for single-lambda list methods, including chains. Keep `xs.fold(0, |a, x| a + x)` and `xs.dict(|x| text(x), |x| x)`. Escape bars in Markdown cells.
+
+Run `python3 tools/migrate-alula-235.py --alula /path/to/alula --dry-run machines libs` on a clean copy of 0.34 or preview 0.35, then repeat without `--dry-run`. Include registries, journals and libraries in the input directories. Paired trees are checked by recompilation. For source-only machines run the project tests after migration.
+
 For Markdown with `не`, `и`, `или`, `not`, `and` or `or` as operators, migrate the complete source set including its libraries. Start with a copy. For 0.32 sources, first run the 0.32 to 0.33 migration. For 0.33 run `python3 tools/migrate-alula-234.py --alula /path/to/alula folder`. The script updates library hashes and keeps the machine revision. Review the diff, run the scenarios and repeat the migration to check for zero further changes.
 
 The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history.md)): the translator and the decoder still read a file and a tree of 2.25, because about

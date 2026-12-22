@@ -222,10 +222,10 @@ fn p_end(p TxP) -> Result[(), TranslateError] {
     Err(p_fail(p, "лишний текст после конструкции"))
 }
 
-/// The reserved words of the language of the file (format 3.1, СГ12): `then`, `else`, `let`, `match`, `if`, `true`, `false`, `none`, `unreachable`, the words of the loop `for` and `in`
+/// The reserved words of the language of the file (format 3.1, СГ12): `else`, `let`, `match`, `if`, `true`, `false`, `none`, `unreachable`, the words of the loop `for` and `in`
 /// and the sign of the membership (Russian `в`, English `in`, AL-100).
 fn tx_keywords(w TxWords) -> []str {
-    mut out = kw_all(w, "expr", ["then", "else", "let", "match", "if", "true", "false", "none", "unreachable"])
+    mut out = kw_all(w, "expr", ["else", "let", "match", "if", "true", "false", "none", "unreachable"])
     for word in [kw(w, "action", "for"), kw(w, "action", "in"), kw(w, "operator", "in")] {
         if !out.contains(word) { out.push(word) }
     }
@@ -556,9 +556,10 @@ fn ex_lambda(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] 
 fn lambda_nova_needed(t TxTok) -> TranslateError =>
     tx_err(t.line, t.col, "syntax", "лямбда 0.30 `x => выр` в 0.31 не пишется: `|x| выр` (двухместная — `|a, b| выр`); файл 0.30 переносит tools/migrate-alula-231.py")
 
-fn ex_lambda_nova(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+fn ex_lambda_nova(mut p TxP, mut cx TxCx, sc TxScope, braced bool = false) -> Result[TxJ, TranslateError] {
     p_expect(p, "|")?
     mut names = []TxTok.new()
+    if p_tok(p).kind != TK_NAME { return Err(p_fail(p, "expected a lambda parameter")) }
     names.push(p_tok(p))
     p_adv(p)
     if p_eat(p, ",") {
@@ -577,7 +578,8 @@ fn ex_lambda_nova(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateEr
         inner = sc_with(inner, n.text, en)
     }
     // the body is an expression, a block expression `|x| { пусть у = x * 2; у + 1 }` too (AL-84)
-    ro body = ex_expr(p, cx, inner)?
+    if braced && params.len() != 1 { return Err(p_fail(p, "expected one lambda parameter")) }
+    ro body = if braced { ex_block_items(p, cx, inner)? } else { ex_expr(p, cx, inner)? }
     Ok(x_lambda(params, body))
 }
 
@@ -665,8 +667,8 @@ fn ex_block_items(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateEr
 fn ex_if(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
     p_adv(p)
     ro cond = ex_expr(p, cx, sc)?
-    p_expect_kw(p, cx.words, "expr", "then")?
-    if !p_is(p, "{") { return Err(p_fail(p, "после `${kw(cx.words, "expr", "then")}` ожидается блок `{ … }` (AL-71)")) }
+    if !cx.v226 { p_expect_kw(p, cx.words, "expr", "then")? }
+    if !p_is(p, "{") { return Err(p_fail(p, "после условия ожидается блок `{ … }`")) }
     ro a = ex_block(p, cx, sc)?
     if !p_is_kw(p, cx.words, "expr", "else") { return Err(p_fail(p, "ожидается `${kw(cx.words, "expr", "else")}`: у условного выражения ветка `${kw(cx.words, "expr", "else")}` обязательна (AL-71)")) }
     p_adv(p)
@@ -1015,11 +1017,26 @@ fn ex_postfix(mut p TxP, mut cx TxCx, sc TxScope, e TxJ) -> Result[TxJ, Translat
             return ex_postfix(p, cx, sc, x_field(x_field(e, t.text[..at]), t.text[at + 1..]))
         }
         if t.kind == TK_NAME {
+            if cx.v226 && t_is(p_ahead(p, 1), "{") && t_is(p_ahead(p, 2), "|") {
+                if t.line != p_ahead(p, 1).line { return Err(p_fail(p, "lambda must start on method line")) }
+                match macro_key(cx.words, t.text) {
+                    Some(key) => {
+                        if key == "dict" || key == "fold" { return Err(p_fail(p, "multiple arguments require parentheses")) }
+                        p_adv(p)
+                        p_adv(p)
+                        ro lam = ex_lambda_nova(p, cx, sc, braced: true)?
+                        p_expect(p, "}")?
+                        return ex_postfix(p, cx, sc, x_call(key, [e, lam]))
+                    }
+                    None => return Err(p_fail(p, "unknown method"))
+                }
+            }
             if t_is(p_ahead(p, 1), "(") {
                 // a name with a bracket after a dot is a method; only the eight list functions are methods
                 match macro_key(cx.words, t.text) {
                     Some(key) => {
                         p_adv(p)
+                        if cx.v226 && key != "dict" && key != "fold" { return Err(p_fail(p, "use a braced lambda .method{|x| …} (tools/migrate-alula-235.py)")) }
                         ro args = ex_args(p, cx, sc)?
                         if args.named.len() > 0 { return Err(tx_err(args.named_tokens[0].line, args.named_tokens[0].col, "syntax", "у метода `${t.text}` именованных аргументов нет")) }
                         mut all = [e]
@@ -1477,7 +1494,10 @@ fn bare_case(mut cx TxCx, t TxTok) -> Option[TxJ] {
 }
 
 /// Is the name written alone, as a value: no `.Имя` and no `{` after it, and it is no type.
-fn is_bare_use(p TxP, cx TxCx, w str) -> bool => !(p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME) && !p_is(p, "{") && !pair_has(cx.env.types, w)
+fn ctor_open(p TxP) -> bool =>
+    p_is(p, "{") && (t_is(p_ahead(p, 1), "}") || (p_ahead(p, 1).kind == TK_NAME && t_is(p_ahead(p, 2), ":")))
+
+fn is_bare_use(p TxP, cx TxCx, w str) -> bool => !(p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME) && !ctor_open(p) && !pair_has(cx.env.types, w)
 
 /// AL-104: a bare name that an enumeration declares and that is also a binding, a datum, a constant or a parameter is an error of the check (the translator does not guess which one is meant); the element is
 /// written `Тип.Эл`.
@@ -1493,7 +1513,7 @@ fn bare_clash(mut cx TxCx, sc TxScope, t TxTok) -> bool {
 /// A name that looks like a type: `Тип { поле: выр }`, `Тип.Форма`, `Тип.Форма { поле: выр }`.
 fn ex_typed(mut p TxP, mut cx TxCx, sc TxScope, t TxTok) -> Result[TxJ, TranslateError] {
     // a bare name of an element of an enumeration or of a form without fields (AL-88): no `.` and no `{` after a name that is no type
-    if !(p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME) && !p_is(p, "{") && !pair_has(cx.env.types, t.text) {
+    if !(p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME) && !ctor_open(p) && !pair_has(cx.env.types, t.text) {
         match bare_case(cx, t) {
             Some(j) => return Ok(j)
             None => ()
@@ -1505,7 +1525,7 @@ fn ex_typed(mut p TxP, mut cx TxCx, sc TxScope, t TxTok) -> Result[TxJ, Translat
         ro c = p_tok(p)
         p_adv(p)
         ro case_en = tr_case_name(cx, c)
-        if p_is(p, "{") {
+        if ctor_open(p) {
             p_adv(p)
             ro fields = ex_field_pairs(p, cx, sc, false, c.text)?
             p_expect(p, "}")?
@@ -1513,7 +1533,7 @@ fn ex_typed(mut p TxP, mut cx TxCx, sc TxScope, t TxTok) -> Result[TxJ, Translat
         }
         return Ok(x_variant(type_en, case_en, []))
     }
-    if p_is(p, "{") {
+    if ctor_open(p) {
         p_adv(p)
         ro fields = ex_field_pairs(p, cx, sc, false, t.text)?
         p_expect(p, "}")?
