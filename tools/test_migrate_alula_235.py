@@ -47,6 +47,17 @@ then { ok }
         self.assertEqual(upgrade(expected), expected)
         self.assertEqual(upgrade(old, registry=True), old)
 
+    def test_state_and_party_keys(self):
+        for key in ('Набор', 'Set', 'Срок тишины', 'Idle term', 'Предел запросов',
+                    'Request limit', 'При входе', 'On entry', 'При приёме', 'On accept'):
+            with self.subTest(key=key):
+                old = '- alula_version: 0.35\n- ' + key + r': ветви.фильтр(\|э\| э != "C" || открыт)'
+                new = old.replace('фильтр(', 'фильтр{')[:-1] + '}'
+                self.assertEqual(upgrade(old), new)
+                self.assertEqual(upgrade(new), new)
+        prose = '- alula_version: 0.35\n- Title: xs.filter(|x| x)'
+        self.assertEqual(upgrade(prose), prose)
+
     def test_pair(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / 'x.alula.md'

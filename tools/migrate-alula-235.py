@@ -16,7 +16,9 @@ previous = runpy.run_path(str(Path(__file__).with_name('migrate-alula-233.py')))
 header = re.compile(r'^((?:- )?alula_version:[ \t]*)0\.3[45]([ \t]*)$', re.M)
 tree_version = re.compile(r'("alula_version"\s*:\s*)"0\.3[45]"')
 condition_columns = ('condition', 'условие', 'when', 'когда', 'expression', 'выражение', 'actions', 'действия')
-expression_keys = ('Инвариант', 'Invariant', 'Кроме', 'Except')
+expression_keys = ('Инвариант', 'Invariant', 'Кроме', 'Except', 'Набор', 'Set',
+                   'Срок тишины', 'Idle term', 'Предел запросов', 'Request limit',
+                   'При входе', 'On entry', 'При приёме', 'On accept')
 file_line = re.compile(r'^- (?:File|Файл): (\S+)\s*$')
 hash_line = re.compile(r'^- (Хеш|Hash): ([0-9a-f]{12})\s*$')
 fence = re.compile(r'(`{3,}|~{3,})')
