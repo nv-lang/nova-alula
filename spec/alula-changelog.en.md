@@ -8,7 +8,7 @@ Before 0.27 the numbers were written with a leading two: 2.26 is the previous re
 
 Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я-NN, the number is the same (the owner's word, 2026-10-22: «AL- — ОК»).
 
-**Package 0.35.0.** The free-input API reports the outcome and wait change. The host owns addresses and receipts. A typed service accepts an explicit host-local binding. Writers use format 0.35 and readers still accept 0.34.
+**Package 0.35.0.** The free-input API reports the outcome and wait change. The host owns addresses and receipts. A typed service accepts an explicit host-local binding. Writers use format 0.35 and readers still accept 0.34. Use `if x > 0 { x } else { 0 }` and `xs.map{|x| x + 1}`. Migrate Markdown from 0.34 or an earlier 0.35 preview with `tools/migrate-alula-235.py`. Stored tree keys stay unchanged.
 
 **Application design, section 7b.** Clarified which decisions belong to the machine and which responsibilities belong to the host. The [task admission example](../examples/admission/README.md) compares input and a fork with sending one snapshot as separate signals. Machine reading and execution rules are unchanged.
 
