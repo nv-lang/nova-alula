@@ -86,20 +86,31 @@ def migrate_md(text, registry=False):
     if not header.search(text):
         return text
     lines = header.sub(r'\g<1>0.35\2', text, count=1).split('\n')
-    if registry:
-        return '\n'.join(lines)
+    section = ''
     code = None
     columns = ()
     for i, line in enumerate(lines):
         trimmed = line.lstrip()
         if match := fence.match(trimmed):
             if code and match[1][0] == code[0] and len(match[1]) >= len(code):
-                lines[begin:i] = expression('\n'.join(lines[begin:i])).split('\n') if i > begin else []
+                if section:
+                    for j in range(begin, i):
+                        lines[j] = re.sub(r'^([ \t]*)' + section, r'\1', lines[j])
+                if not registry:
+                    lines[begin:i] = expression('\n'.join(lines[begin:i])).split('\n') if i > begin else []
                 code = None
             elif not code:
                 begin = i + 1
                 code = match[1]
         elif code:
+            continue
+        elif trimmed.startswith('#'):
+            section = ''
+            if re.fullmatch(r'##\s+(?:Типы|Types)(?:\s*:.*)?\s*', trimmed):
+                section = r'(?:тип|type)[ \t]+(?=\w+[ \t]*(?:\{|enum\b|перечисление\b))'
+            elif not registry and re.fullmatch(r'##\s+(?:Функции|Functions)\s*', trimmed):
+                section = r'(?:функция|fn)[ \t]+(?=\w+[ \t]*\()'
+        elif registry:
             continue
         elif trimmed.startswith('|'):
             cells = re.split(r'(?<!\\)\|', line)

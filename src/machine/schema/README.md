@@ -119,9 +119,9 @@ file says `map[K, V]`/`словарь[K, V]`), `full {K: V}`, `(T1, T2)`, or the
 
 | Node | Key | Type | Req. | Meaning |
 |---|---|---|---|---|
-| record | `name` | string | yes | `type Name { … }` |
+| record | `name` | string | yes | `Name { … }` |
 | | `fields` | `[]field` | yes | the fields in the order of the declaration |
-| variant (also an enumeration) | `name` | string | yes | `type Name enum …` — one node kind for every enumeration, with or without fields at its forms (AL-99); there is no `enum` node |
+| variant (also an enumeration) | `name` | string | yes | `Name enum …` — one node kind for every enumeration, with or without fields at its forms (AL-99); there is no `enum` node |
 | | `cases` | `[]{name, fields?}` (min 1) | yes | the forms; a form without fields has no `fields` |
 | | `values` | `[][name, value]` | no | the element values `El = "value"`: pairs [JSON name of the element, value], value `^[a-z][a-z0-9_]*$`, in the order of the declaration; only forms without fields; absent when no element has a value (spec AL-41, П-7) |
 | field | `name` | string | yes | the JSON name of the field |
@@ -167,7 +167,7 @@ declaration `s` or `s { field T, … }`.
 
 | Node | Key | Type | Req. | Meaning |
 |---|---|---|---|---|
-| definition | `name` | string | yes | `fn name(…)`/`функция имя(…)` — the name is internal (as written) |
+| definition | `name` | string | yes | `name(…)`/`имя(…)` — the name is internal (as written) |
 | | `params` | `[]field` | yes | the parameters (internal names) |
 | | `result` | type | yes | `-> Type` |
 | | `body` | E | yes | `=> expr`, or a block body `{ let …; expr }` as nested `let` nodes |
@@ -269,9 +269,9 @@ One object per node with the key `op` (the list is the top of `src/machine/expr.
 
 | Construct (English form / Russian form) | Tree |
 |---|---|
-| record `type Name { f T }` / `тип Имя { п Т }` | `types.records[]` `{name, fields}` |
-| enumeration `type Name enum A \| B` / `тип Имя перечисление А \| Б` | `types.variants[]` `{name, cases: [{name: "A"}, {name: "B"}]}` |
-| enumeration with values, header `type Name enum` and lines `\| El = "value"` | the same node plus `values: [["El", "value"], …]` (the key only at a node with values) |
+| record `Name { f T }` / `Имя { п Т }` | `types.records[]` `{name, fields}` |
+| enumeration `Name enum A \| B` / `Имя перечисление А \| Б` | `types.variants[]` `{name, cases: [{name: "A"}, {name: "B"}]}` |
+| enumeration with values, header `Name enum` and lines `\| El = "value"` | the same node plus `values: [["El", "value"], …]` (the key only at a node with values) |
 | enumeration with fields (a variant) `\| Var { f T }` | `cases: [{name: "Var", fields: [{name, type}]}]` |
 | datum row of `## Data` | `data[]` `{name, type, initial, monotonic, writes}` |
 | party row of `## Parties` | `parties[]`; signals of the column "signals" → `signals[]` |

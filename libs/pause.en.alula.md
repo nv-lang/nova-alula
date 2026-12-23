@@ -29,7 +29,7 @@
 ## Types
 
 ```
-type PauseReason enum
+PauseReason enum
   | Halted = "pause_halt"
   | Cancelled = "cancel_request"
 ```

@@ -28,7 +28,7 @@ in again, with a new request; `halt` ends the machine with its own reason `Pause
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: 9621bbde08f6
+- Hash: 5536f6224875
 
 | parameter | value |
 |---|---|

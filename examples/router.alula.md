@@ -12,7 +12,7 @@ journals `fork_no_match`. The tests: `router-*`.
 ## Types
 
 ```
-type Mode enum A | B
+Mode enum A | B
 ```
 
 ## Input

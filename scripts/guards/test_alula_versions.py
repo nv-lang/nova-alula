@@ -94,6 +94,10 @@ class ReleaseGuard(unittest.TestCase):
             ('examples/echo.alula.md', '- alula_version: 0.35\n', ''),
             ('spec/samples/agent-step.en.alula.md', '0.35', '0.33'),
             ('libs/pause.alula.md', '0.35', '0.33'),
+            ('libs/pause.alula.md', 'ПричинаПаузы перечисление', 'тип ПричинаПаузы перечисление'),
+            ('libs/cycle_arithmetic.en.alula.md', 'ceiling_reached(', 'fn ceiling_reached('),
+            ('src/thin_host/registry.md', 'ExecResult {', 'type ExecResult {'),
+            ('examples/service-ru/registry.md', 'ЗапросСервиса {', 'тип ЗапросСервиса {'),
         ]
         for suffix in ('', '.en'):
             spec = 'spec/alula-spec' + suffix + '.md'

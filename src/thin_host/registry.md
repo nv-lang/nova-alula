@@ -7,7 +7,7 @@ language: en
 ## Types
 
 ```alula
-type ExecResult { code int, stdout str }
+ExecResult { code int, stdout str }
 ```
 
 ## Tools

@@ -11,7 +11,7 @@ and the losses are collected in the order they come; the fork `Join` waits for a
 ## Types
 
 ```
-type Job { name str, attempt int>=0 }
+Job { name str, attempt int>=0 }
 ```
 
 ## Constants
@@ -49,7 +49,7 @@ type Job { name str, attempt int>=0 }
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: 9621bbde08f6
+- Hash: 5536f6224875
 
 | parameter | value |
 |---|---|

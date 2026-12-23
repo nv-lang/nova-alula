@@ -64,6 +64,8 @@ For direct free input and transition outcomes see the [engine guide](src/engine/
 
 Alula 0.35.0 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
+In 0.35 the section determines the declaration kind. In `## Types` start a record with its name, e.g. `Order { number int }`, and keep the kind after the name of an enumeration, e.g. `Status enum New | Accepted`. In `## Functions` write `bit(n int) -> bool => n == 0 || n == 1`. A tool in `## Tools` has no body. The prefixes `type` and `fn` are rejected. This also applies to libraries and type sets in v2 registries.
+
 In 0.35 write `if xs.any{|x| x > 1} { 1 } else { 0 }`. Remove `then` and `то` from conditions. Use braced blocks for single-lambda list methods, including chains. Keep `xs.fold(0, |a, x| a + x)` and `xs.dict(|x| text(x), |x| x)`. Escape bars in Markdown cells.
 
 Run `python3 tools/migrate-alula-235.py --alula /path/to/alula --dry-run machines libs` on a clean copy of 0.34 or preview 0.35, then repeat without `--dry-run`. Include registries, journals and libraries in the input directories. Paired trees are checked by recompilation. For source-only machines run the project tests after migration.

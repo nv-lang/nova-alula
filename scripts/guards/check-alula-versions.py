@@ -105,6 +105,8 @@ def check(files, report):
     except (ValueError, KeyError, TypeError, IndexError):
         report(schema, 'missing version enum')
     for path in ('src/thin_host/registry.md', 'src/machine/registry72_v2.fixture'):
+        if path in files and migrate_md(files[path], True) != files[path]:
+            report(path, 'registry still needs tools/migrate-alula-235.py')
         one(path, r'^alula_version:\s*(\S+)\s*$', version)
     # The shipped kit names its version explicitly; a tree of a user may omit `alula_version` (the spec allows it).
     for path, text in files.items():
@@ -112,7 +114,7 @@ def check(files, report):
             continue
         if path.endswith(('.alula.md', '/registry.md')):
             one(path, r'^(?:- )?alula_version:\s*(\S+)\s*$', version)
-            if path.endswith('.alula.md') and migrate_md(text) != text:
+            if migrate_md(text, path.endswith('/registry.md')) != text:
                 report(path, 'source still needs tools/migrate-alula-235.py')
         elif path.endswith('.alula.json'):
             try:

@@ -615,8 +615,8 @@ fn defs_register(entries []TxEntry, sec TxSection, mut cx TxCx) -> () {
             mut k = 0
             while k + 1 < p0.toks.len() {
                 // `внешняя функция имя` declares an external function (AL-123), not a function of the author: the word before `функция` tells
-                if t_is_kw(p0.toks[k], cx.words, "decl", "fn") && p0.toks[k + 1].kind == TK_NAME && !(k > 0 && t_is_kw(p0.toks[k - 1], cx.words, "decl", "external")) {
-                    ro n = p0.toks[k + 1]
+                if def_header(p0, k, cx) {
+                    ro n = p0.toks[if cx.v226 { k } else { k + 1 }]
                     ro en = decl_internal(cx, n)
                     call_clash(cx, n, en)
                     if pair_has(cx.env.defs, n.text) {
@@ -632,7 +632,7 @@ fn defs_register(entries []TxEntry, sec TxSection, mut cx TxCx) -> () {
     }
 }
 
-// One function after `функция` (AL-83): `имя(арг тип, …) -> тип => выр` or `имя(арг тип, …) -> тип { пусть …; выр }` (AL-67, AL-84).
+// One function (only the legacy reader consumes the prefix) `функция` (AL-83): `имя(арг тип, …) -> тип => выр` or `имя(арг тип, …) -> тип { пусть …; выр }` (AL-67, AL-84).
 fn def_one(mut p TxP, mut cx TxCx) -> Result[TxJ, TranslateError] {
     ro n = p_tok(p)
     if n.kind != TK_NAME { return Err(p_fail(p, "после `${kw(cx.words, "decl", "fn")}` ожидается имя")) }
@@ -677,10 +677,29 @@ fn def_one(mut p TxP, mut cx TxCx) -> Result[TxJ, TranslateError] {
     Ok(jobj([kv("name", js(en)), kv("params", TxArr(params)), kv("result", js(result)), kv("body", body)]))
 }
 
-// Does a function of the author start under the reader? The word `функция` after `внешняя` begins a declaration of an external function, not this.
-fn fn_starts(p TxP, cx TxCx) -> bool => p_is_kw(p, cx.words, "decl", "fn") && !(p.pos > 0 && t_is_kw(p.toks[p.pos - 1], cx.words, "decl", "external"))
+// Only a parameter list followed by an arrow declares a function. Calls in bodies do not.
+fn def_header(p TxP, k int, cx TxCx) -> bool {
+    if k + 1 >= p.toks.len() { return false }
+    if !cx.v226 {
+        return t_is_kw(p.toks[k], cx.words, "decl", "fn") && p.toks[k + 1].kind == TK_NAME && !(k > 0 && t_is_kw(p.toks[k - 1], cx.words, "decl", "external"))
+    }
+    if p.toks[k].kind != TK_NAME || !t_is(p.toks[k + 1], "(") { return false }
+    mut i = k + 2
+    mut depth = 1
+    while i + 1 < p.toks.len() {
+        if t_is(p.toks[i], "(") { depth += 1 }
+        if t_is(p.toks[i], ")") {
+            depth -= 1
+            if depth == 0 { return tx_arrow(p.toks[i + 1]) }
+        }
+        i += 1
+    }
+    false
+}
 
-/// The section `## Функции`: `функция имя(арг тип, …) -> тип => выр` or with a block body (AL-83, AL-84).
+fn fn_starts(p TxP, cx TxCx) -> bool => def_header(p, p.pos, cx)
+
+/// The section `## Функции`: `имя(арг тип, …) -> тип => выр` or with a block body (AL-83, AL-84).
 fn decl_definitions(entries []TxEntry, sec TxSection, mut cx TxCx) -> []TxJ {
     mut out = []TxJ.new()
     ro segs = def_segs(entries, sec, cx)
@@ -689,7 +708,7 @@ fn decl_definitions(entries []TxEntry, sec TxSection, mut cx TxCx) -> []TxJ {
             mut p = p_copy(p0)
             while !p_done(p) {
                 ro head = p_tok(p)
-                if !t_is_kw(head, cx.words, "decl", "fn") {
+                if !fn_starts(p, cx) {
                     match former_find(cx.words.lang, "decl", head.text) {
                         Some(f) => note(cx, tx_err(head.line, head.col, "syntax", former_message(f)))
                         None => {
@@ -698,7 +717,7 @@ fn decl_definitions(entries []TxEntry, sec TxSection, mut cx TxCx) -> []TxJ {
                             } else if t_is_kw(head, cx.words, "decl", "external") {
                                 note(cx, tx_err(head.line, head.col, "syntax", "внешняя функция объявляется в разделе `## ${kw(cx.words, "section", "Tools")}`, в `## ${kw(cx.words, "section", "Functions")}` пишутся функции с телом (AL-123)"))
                             } else {
-                                note(cx, tx_err(head.line, head.col, "syntax", "ожидается `${kw(cx.words, "decl", "fn")}`, найдено: ${t_shown(head)}"))
+                                note(cx, tx_err(head.line, head.col, "syntax", if cx.v226 { "ожидается объявление имя(…) -> тип без префикса, найдено: ${t_shown(head)}" } else { "ожидается `${kw(cx.words, "decl", "fn")}`, найдено: ${t_shown(head)}" }))
                             }
                         }
                     }
@@ -706,7 +725,7 @@ fn decl_definitions(entries []TxEntry, sec TxSection, mut cx TxCx) -> []TxJ {
                     while !p_done(p) && !(fn_starts(p, cx) || (p_tok(p).col == 1 && p_tok(p).kind == TK_NAME && former_is(cx.words.lang, "decl", p_tok(p).text))) { p_adv(p) }
                     continue
                 }
-                p_adv(p)
+                if !cx.v226 { p_adv(p) }
                 cx.rows_total += 1
                 ro before = cx.errors.len()
                 match def_one(p, cx) {

@@ -14,8 +14,8 @@ This is an **illustration**: the "Agent step" machine in full, written in the Al
 ## Types
 
 ```
-type CallerKind enum Lens | CycleSession | ChatTurn | Gatekeeper
-type ActionKind enum
+CallerKind enum Lens | CycleSession | ChatTurn | Gatekeeper
+ActionKind enum
   | Read = "read"
   | Write = "write"
   | Delete = "delete"
@@ -26,20 +26,20 @@ type ActionKind enum
   | Think = "think"
   | SwitchMode = "switch_mode"
   | Other = "other"
-type ReplyCheck enum Valid | Violated | Empty
-type AgentModel { id str, provider str, variant ?str }
-type TokenUsage { input ?int, output ?int, reasoning ?int, cache_read ?int, cache_write ?int }
-type AgentProfile { family str, model str, effort ?str }
-type AgentLimits { silence_term ?int, token_budget ?int, cost_budget ?f64, turn_limit ?int }
-type AgentRequest { kind CallerKind, profile AgentProfile, session str, dialog_kind str, context str,
+ReplyCheck enum Valid | Violated | Empty
+AgentModel { id str, provider str, variant ?str }
+TokenUsage { input ?int, output ?int, reasoning ?int, cache_read ?int, cache_write ?int }
+AgentProfile { family str, model str, effort ?str }
+AgentLimits { silence_term ?int, token_budget ?int, cost_budget ?f64, turn_limit ?int }
+AgentRequest { kind CallerKind, profile AgentProfile, session str, dialog_kind str, context str,
                     limits AgentLimits, trace str, step int }
-type TransportUsage { model AgentModel, tokens TokenUsage, cost ?f64, context_used ?int, request_started int }
-type Usage { session str, result str, family str, model AgentModel, tokens TokenUsage, cost ?f64,
+TransportUsage { model AgentModel, tokens TokenUsage, cost ?f64, context_used ?int, request_started int }
+Usage { session str, result str, family str, model AgentModel, tokens TokenUsage, cost ?f64,
              created int, updated int, context_used ?int, trace str, step int }
-type AgentReply { text ?str, artifact ?str, usage Usage, request_started ?int }
-type PermissionRequest { action ActionKind, description str }
+AgentReply { text ?str, artifact ?str, usage Usage, request_started ?int }
+PermissionRequest { action ActionKind, description str }
 
-type TurnResult enum
+TurnResult enum
   | Finished { text ?str, artifact ?str, transport_usage TransportUsage }
   | Truncated { transport_usage TransportUsage }
   | TurnRequestLimit { transport_usage TransportUsage }
@@ -124,18 +124,18 @@ The agent profile lies inside `agent_request.profile` and goes to the party as p
 ## Functions
 
 ```
-fn sum_ints(a ?int, b ?int) -> ?int =>
+sum_ints(a ?int, b ?int) -> ?int =>
   if has(a) && has(b) { (a ?? 0) + (b ?? 0) } else { a ?? b }
 
-fn sum_floats(a ?f64, b ?f64) -> ?f64 =>
+sum_floats(a ?f64, b ?f64) -> ?f64 =>
   if has(a) && has(b) { (a ?? 0.0) + (b ?? 0.0) } else { a ?? b }
 
-fn add_tokens(a TokenUsage, b TokenUsage) -> TokenUsage =>
+add_tokens(a TokenUsage, b TokenUsage) -> TokenUsage =>
   TokenUsage { input: sum_ints(a.input, b.input), output: sum_ints(a.output, b.output),
                reasoning: sum_ints(a.reasoning, b.reasoning),
                cache_read: sum_ints(a.cache_read, b.cache_read), cache_write: sum_ints(a.cache_write, b.cache_write) }
 
-fn add_usage(previous ?TransportUsage, new TransportUsage) -> TransportUsage =>
+add_usage(previous ?TransportUsage, new TransportUsage) -> TransportUsage =>
   if has(previous)
   { let p = require(previous);
         TransportUsage { model: new.model, tokens: add_tokens(p.tokens, new.tokens),
@@ -143,47 +143,47 @@ fn add_usage(previous ?TransportUsage, new TransportUsage) -> TransportUsage =>
                          context_used: new.context_used, request_started: new.request_started } }
   else { new }
 
-fn tokens_spent(tu ?TransportUsage) -> int =>
+tokens_spent(tu ?TransportUsage) -> int =>
   if has(tu)
   { let p = require(tu); (p.tokens.input ?? 0) + (p.tokens.output ?? 0) + (p.tokens.reasoning ?? 0) }
   else { 0 }
 
-fn cost_spent(tu ?TransportUsage) -> f64 =>
+cost_spent(tu ?TransportUsage) -> f64 =>
   if has(tu) { require(tu).cost ?? 0.0 } else { 0.0 }
 
-fn token_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
+token_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
   has(req.limits.token_budget) && tokens_spent(tu) >= (req.limits.token_budget ?? 0)
 
-fn cost_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
+cost_limit_reached(req AgentRequest, tu ?TransportUsage) -> bool =>
   has(req.limits.cost_budget) && cost_spent(tu) >= (req.limits.cost_budget ?? 0.0)
 
-fn turn_limit_reached(req AgentRequest, turns int>=0) -> bool =>
+turn_limit_reached(req AgentRequest, turns int>=0) -> bool =>
   turns >= (req.limits.turn_limit ?? TURN_LIMIT)
 
-fn interactive(call_kind CallerKind) -> bool =>
+interactive(call_kind CallerKind) -> bool =>
   call_kind == CallerKind.CycleSession || call_kind == CallerKind.ChatTurn
 
-fn needs_elevated_attention(action ActionKind) -> bool =>
+needs_elevated_attention(action ActionKind) -> bool =>
   match action {
     ActionKind.Delete | ActionKind.Move | ActionKind.Execute | ActionKind.Network | ActionKind.SwitchMode => true
     else => false
   }
 
-fn decision_by_policy(action ActionKind, call_kind CallerKind) -> "allow" | "deny" | "ask" {
+decision_by_policy(action ActionKind, call_kind CallerKind) -> "allow" | "deny" | "ask" {
   let by_table = if needs_elevated_attention(action) { "ask" } else { PERMISSION_POLICY[action] };
   if by_table == "ask" && !interactive(call_kind) { "deny" } else { by_table }
 }
 
-fn retry_pause(n int>=0) -> int =>
+retry_pause(n int>=0) -> int =>
   (1..n).fold(RETRY_PAUSE, |m, _| m * 2)
 
-fn turn_term(req AgentRequest, request_turn str, retries int>=0) -> int {
+turn_term(req AgentRequest, request_turn str, retries int>=0) -> int {
   let extra = if request_turn == "retry" { retry_pause(retries) } else { 0 };
   let term = req.limits.silence_term;
   if has(term) { (term ?? 0) + extra } else { 0 }
 }
 
-fn collect_usage(req AgentRequest, stopped str, tu ?TransportUsage, began ?int, updated int) -> Usage {
+collect_usage(req AgentRequest, stopped str, tu ?TransportUsage, began ?int, updated int) -> Usage {
   let step_result = if stopped == "" { "reply" } else { stopped };
   Usage {
     session: req.session, result: step_result, family: req.profile.family,
@@ -197,7 +197,7 @@ fn collect_usage(req AgentRequest, stopped str, tu ?TransportUsage, began ?int, 
     trace: req.trace, step: req.step }
 }
 
-fn usage_event(u Usage) -> JournalEvent =>
+usage_event(u Usage) -> JournalEvent =>
   journal_event("agent_usage", session: u.session, result: u.result, model: u.model.id,
                 input: text(u.tokens.input), output: text(u.tokens.output), reasoning: text(u.tokens.reasoning),
                 cache_read: text(u.tokens.cache_read), cache_write: text(u.tokens.cache_write), cost: text(u.cost))
@@ -209,7 +209,7 @@ Correspondence to the automaton code: the names of the functions are the names o
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: 9621bbde08f6
+- Hash: 5536f6224875
 
 | parameter | value |
 |---|---|
