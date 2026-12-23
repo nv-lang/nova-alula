@@ -11,7 +11,7 @@ observations. A restart preserves both the flags and the mistake.
 ## Types
 
 ```alula
-type Plan enum Idle | Defer | Reserve
+Plan enum Idle | Defer | Reserve
 ```
 
 ## Data
