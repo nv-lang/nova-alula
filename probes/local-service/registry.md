@@ -7,8 +7,8 @@ language: en
 ## Types
 
 ```alula
-type BranchInput { branch str, sha str }
-type BranchResult enum
+BranchInput { branch str, sha str }
+BranchResult enum
   | Created { sha str }
   | Conflict { reason str }
 ```

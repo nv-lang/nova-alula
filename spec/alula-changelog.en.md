@@ -10,6 +10,8 @@ Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я
 
 **Package 0.35.0.** The free-input API reports the outcome and wait change. The host owns addresses and receipts. A typed service accepts an explicit host-local binding. Writers use format 0.35 and readers still accept 0.34. Use `if x > 0 { x } else { 0 }` and `xs.map{|x| x + 1}`. Migrate Markdown from 0.34 or an earlier 0.35 preview with `tools/migrate-alula-235.py`. Stored tree keys stay unchanged.
 
+In 0.35 the section determines the declaration kind. In `## Types` start a record with its name, e.g. `Order { number int }`, and keep the kind after the name of an enumeration, e.g. `Status enum New | Accepted`. In `## Functions` write `bit(n int) -> bool => n == 0 || n == 1`. A tool in `## Tools` has no body. The prefixes `type` and `fn` are rejected. This also applies to libraries and type sets in v2 registries.
+
 **Application design, section 7b.** Clarified which decisions belong to the machine and which responsibilities belong to the host. The [task admission example](../examples/admission/README.md) compares input and a fork with sending one snapshot as separate signals. Machine reading and execution rules are unchanged.
 
 **Package 0.34.2.** On Linux the host explicitly selects [linux-aesgcm](../docs/linux-service-store.md) for the service call journal. A missing key or failed authentication prevents opening the journal. Windows retains user DPAPI. The machine format remains 0.34.

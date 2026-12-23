@@ -192,6 +192,13 @@ def callee_types_of(path, name):
         except (OSError, UnicodeDecodeError):
             continue
         if re.search(r'^(-\s+)?machine:\s*%s\s*$' % re.escape(name), text, re.M):
+            # A neighbouring machine may already have the section-based 0.35 spelling.
+            if re.search(r'^(- )?alula_version: 0\.35\s*$', text, re.M):
+                types = set()
+                for section in re.findall(r'^## (?:Типы|Types)[ \t]*\n(.*?)(?=^## |\Z)', text, re.M | re.S):
+                    for code in re.findall(r'^(?:~{3,}|\x60{3,})[^\n]*\n(.*?)^(?:~{3,}|\x60{3,})', section, re.M | re.S):
+                        types.update(re.findall(r'^[ \t]*(?:(?:тип|type)[ \t]+)?(\w+)[ \t]*(?=\{|enum\b|перечисление\b)', code, re.M))
+                return types
             return set(re.findall(r'^\s*(?:тип|type)\s+(\S+)', text, re.M))
     return None
 

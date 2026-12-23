@@ -7,35 +7,35 @@ language: en
 ## Types
 
 ```alula
-type Finding { severity Severity, evidence str, repeat bool, question bool }
-type Summary { critical int>=0, probes int>=0 }
-type AgentProfile { family str, model str, effort ?str }
-type AgentModel { id str, provider str, variant ?str }
-type TokenUsage { input ?int, output ?int, reasoning ?int, cache_read ?int, cache_write ?int }
-type Usage { session str, result str, family str, model AgentModel, tokens TokenUsage, cost ?f64, created int, updated int, context_used ?int, trace str, step int }
-type AgentReply { text ?str, artifact ?str, usage Usage, request_started ?int }
-type Claim { kind str, statement str, source str, excerpt ?str, check Check }
-type LensResult { findings []Finding, probes int>=0 }
-type JournalEvent { code str, params [](str, str) }
-type Severity enum
+Finding { severity Severity, evidence str, repeat bool, question bool }
+Summary { critical int>=0, probes int>=0 }
+AgentProfile { family str, model str, effort ?str }
+AgentModel { id str, provider str, variant ?str }
+TokenUsage { input ?int, output ?int, reasoning ?int, cache_read ?int, cache_write ?int }
+Usage { session str, result str, family str, model AgentModel, tokens TokenUsage, cost ?f64, created int, updated int, context_used ?int, trace str, step int }
+AgentReply { text ?str, artifact ?str, usage Usage, request_started ?int }
+Claim { kind str, statement str, source str, excerpt ?str, check Check }
+LensResult { findings []Finding, probes int>=0 }
+JournalEvent { code str, params [](str, str) }
+Severity enum
     | Critical
     | Significant
     | Desirable
-type Check enum
+Check enum
     | Confirmed
     | ChannelDistortion
     | NotConfirmed
-type ReplyCheck enum
+ReplyCheck enum
     | Valid
     | Violated
     | Empty
-type WitnessAnswer enum
+WitnessAnswer enum
     | Answered { claim Claim }
     | NotMeasured { claim str }
-type EditResult enum
+EditResult enum
     | Done { proposal str }
     | Question { proposal str, question str }
-type RoleContext enum
+RoleContext enum
     | WitnessContext { author_question ?str, findings ?[]Finding, proposal str }
     | LensContext { proposal str, witness_answers ?[]WitnessAnswer }
     | FixContext { proposal str, gate3_findings []Finding, author_guidance ?str }

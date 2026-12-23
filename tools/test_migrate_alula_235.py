@@ -13,6 +13,17 @@ migrate = api['migrate']
 
 
 class Syntax(unittest.TestCase):
+    def test_declarations(self):
+        old = 'alula_version: 0.34\n## Types: session\n~~~alula\n  type A enum B | C\n~~~\n## Функции\n~~~\nфункция ф() -> строка => "тип А"\n~~~\n## Tools\n~~~\nfn other\n~~~'
+        new = old.replace('0.34', '0.35').replace('type A', 'A').replace('функция ф', 'ф')
+        self.assertEqual(upgrade(old), new)
+        self.assertEqual(upgrade(new), new)
+        self.assertEqual(upgrade(old, True), new.replace('ф()', 'функция ф()'))
+
+    def test_field_is_not_a_prefix(self):
+        src = 'alula_version: 0.35\n## Types\n~~~\ntype T {\n  type str\n}\n~~~\n## Tools\n~~~\nfn(x str) -> str\n~~~'
+        self.assertEqual(upgrade(src), src.replace('type T', 'T'))
+
     def test_nested(self):
         old = 'if xs.filter(|x| x > 1).any(|x| if x > 2 then { true } else { false }) && ok then { yes }'
         new = 'if xs.filter{|x| x > 1}.any{|x| if x > 2 { true } else { false }} && ok { yes }'

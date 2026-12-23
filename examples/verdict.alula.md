@@ -11,7 +11,7 @@ form that came; a form without fields is written without brackets. The tests: `v
 ## Types
 
 ```
-type Verdict enum
+Verdict enum
   | Accepted { score int>=0 }
   | Rejected { reason str }
   | Unsure
