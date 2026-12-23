@@ -11,9 +11,9 @@ to try to acquire a slot for the observed task. Only the host can confirm it.
 ## Types
 
 ```alula
-type Backlog enum Empty | Waiting
-type Capacity enum Full | Available
-type Plan enum Idle | Defer | Reserve
+Backlog enum Empty | Waiting
+Capacity enum Full | Available
+Plan enum Idle | Defer | Reserve
 ```
 
 ## Input
