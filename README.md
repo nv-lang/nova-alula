@@ -19,6 +19,28 @@ chooses how to proceed. Keep that choice in one place so a policy change require
 - For events that arrive independently, use signals. The [Echo machine](examples/echo.alula.md) handles each message as it arrives.
 - For external calls, see the [service binding guide](docs/norms/local-service-binding.md) and the [machine, engine and host boundary](spec/alula-spec.en.md#7b-boundary-between-the-machine-engine-and-host).
 
+## Designing an application
+
+**Acceptance criterion.** Once the required operations are registered and available, adding a scenario should require no host code changes. Try a second application with the same host. Configure permissions and resources separately for each application.
+
+1. Start with the goal, terminal outcomes and evidence for each outcome. Work backwards to the facts, events and actions needed. Agree on a list of processes and map every application function as in the table below.
+2. Give facts and results explicit types. Use a fork for a single decision, a pure function for repeated computation, a state machine for a sequence of events and machine calls for independent processes. Check the runtime profile first.
+3. Put sequencing, allowed parallelism, retry rules, failure handling and recovery decisions in Alula. The host checks arguments, permissions and object versions, enforces resource limits, performs operations and reports observations. It stores and restores state and receipts and delivers events.
+4. Move a whole process and remove duplicate host transitions in the same change. If an operation is missing, describe its inputs, result, failures and use in a second scenario. Register only the capability needed, such as launching an approved command by ID with validated arguments.
+
+The first row uses [Admission](examples/admission/README.md). The second sketches a possible continuation.
+
+| Application function | Machine | Role | Host operations |
+|---|---|---|---|
+| Choose the next action | Admission | Choose idle, defer or reserve from backlog and capacity | None during the decision. The host supplies a snapshot |
+| Start a task | Launch machine | Request launch after reservation and reconcile a lost response | Conditional reservation, launch, receipt lookup by key |
+
+**Verification.** Test success, refusal and conflict. Change one table rule and verify the expected behavior change with the same host. Interrupt execution after an effect but before its response. On recovery, reconcile an unknown outcome before retrying. Duplicate confirmation must not repeat the effect. The same starting state and input sequence, including time observations, must yield the same decisions.
+
+**Migration metrics.** Projects retiring runtime scripts should target zero Bash and Python lines across startup, background work, monitoring and cleanup. Before and after each stage, record physical lines of Alula, Nova, Bash and Python over a consistent file inventory, registered operation count and the fraction of agreed processes fully migrated. Count tests and build tools separately. A process still partly directed by the host counts as partial.
+
+Report a limitation with a minimal machine, input, expected and actual outcomes, a reusable language or library proposal and an acceptance test. See also the [Russian guide](docs/overview.md#как-перенести-процесс-на-алулу).
+
 ## The package
 
 The core of the language of state machines written as data, on [Nova](https://github.com/nv-lang/nova): a machine is a table of states and
