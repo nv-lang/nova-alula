@@ -48,7 +48,7 @@ The table is independent of the host language. Each runtime must support the tre
 
 ## Release check
 
-A release that supports this shared profile must pass the [Admission check](../../scripts/check-admission-release.py) in both runtimes. The reference pair is the eight machine and test files from `nova-alula` commit `8bfa711a1b` and an Alula.js checkout pinned to that corpus. Use the release CLI and an Alula.js checkout or unpacked source archive. Run from the Alula root.
+A release that supports this shared profile must pass the [Admission check](../../scripts/check-admission-release.py) in both runtimes. The reference pair is the eight machine and test files from `nova-alula` commit `674e907c39` and an Alula.js checkout pinned to that corpus. Use the release CLI and an Alula.js checkout or unpacked source archive. Run from the Alula root.
 
 ```sh
 python3 scripts/check-admission-release.py --alula ./target/alula --alula-js ../alula-js

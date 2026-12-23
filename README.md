@@ -84,7 +84,7 @@ Since task 253 the program is **0.28.0**, the language **0.28** (AL-148 ... AL-1
 
 For direct free input and transition outcomes see the [engine guide](src/engine/README.md#signal-receipts).
 
-Alula 0.35.0 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
+Alula 0.35.1 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
 In 0.35 the section determines the declaration kind. In `## Types` start a record with its name, e.g. `Order { number int }`, and keep the kind after the name of an enumeration, e.g. `Status enum New | Accepted`. In `## Functions` write `bit(n int) -> bool => n == 0 || n == 1`. A tool in `## Tools` has no body. The prefixes `type` and `fn` are rejected. This also applies to libraries and type sets in v2 registries.
 
@@ -99,7 +99,8 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
 The [package manifest](nova.toml) lists the external HTTP dependency used by the service transport.
-Alula 0.35.0 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
+Alula 0.35.1 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
+The Windows CLI was also tested with Oracle 0.1.19 RC11 and Clang.
 
 ## What is here
 
@@ -199,6 +200,7 @@ powershell -File scripts/build-alula.ps1 -Release -AlulaJs ../alula-js
 On Linux, after building the CLI and running `alula test examples`, use the same release check directly.
 
 ```sh
+python3 tools/test_ordered_comparison.py ./target/alula
 python3 scripts/check-admission-release.py --alula ./target/alula --alula-js ../alula-js
 ```
 
@@ -218,7 +220,7 @@ In `nova.toml` of the consumer:
 
 ```toml
 [dependencies]
-alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.35.0" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.35.1" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the
