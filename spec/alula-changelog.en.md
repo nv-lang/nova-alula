@@ -8,6 +8,8 @@ Before 0.27 the numbers were written with a leading two: 2.26 is the previous re
 
 Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я-NN, the number is the same (the owner's word, 2026-10-22: «AL- — ОК»).
 
+**Package 0.35.1.** Static checking detects invalid numeric ordering before execution. Build compatibility with Nova Oracle 0.1.19 was updated. The tree format remains 0.35.
+
 **Package 0.35.0.** The free-input API reports the outcome and wait change. The host owns addresses and receipts. A typed service accepts an explicit host-local binding. Writers use format 0.35 and readers still accept 0.34. Use `if x > 0 { x } else { 0 }` and `xs.map{|x| x + 1}`. Migrate Markdown from 0.34 or an earlier 0.35 preview with `tools/migrate-alula-235.py`. Stored tree keys stay unchanged.
 
 In 0.35 the section determines the declaration kind. In `## Types` start a record with its name, e.g. `Order { number int }`, and keep the kind after the name of an enumeration, e.g. `Status enum New | Accepted`. In `## Functions` write `bit(n int) -> bool => n == 0 || n == 1`. A tool in `## Tools` has no body. The prefixes `type` and `fn` are rejected. This also applies to libraries and type sets in v2 registries.

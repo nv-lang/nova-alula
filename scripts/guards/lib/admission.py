@@ -3,7 +3,7 @@
 from hashlib import sha256
 
 DIRECTORY = 'examples/admission'
-CORPUS = '8bfa711a1b5209790a97c1280528d6601c2b846f'
+CORPUS = '674e907c3923e6b4d1fd387d31b3cd33d48ca5dc'
 # Keep the source pin independent of a local git history. Only line endings vary.
 DIGESTS = {
     'choose.alula.md': '3be2ad45a1052868d8e447654939a51eed54809e0ecffc04b0f4aea9fc3f8462',
