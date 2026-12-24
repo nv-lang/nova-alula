@@ -84,7 +84,7 @@ Since task 253 the program is **0.28.0**, the language **0.28** (AL-148 ... AL-1
 
 For direct free input and transition outcomes see the [engine guide](src/engine/README.md#signal-receipts).
 
-Alula 0.35.1 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
+Alula 0.35.2 writes format 0.35 and reads compiled JSON trees from 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
 In 0.35 the section determines the declaration kind. In `## Types` start a record with its name, e.g. `Order { number int }`, and keep the kind after the name of an enumeration, e.g. `Status enum New | Accepted`. In `## Functions` write `bit(n int) -> bool => n == 0 || n == 1`. A tool in `## Tools` has no body. The prefixes `type` and `fn` are rejected. This also applies to libraries and type sets in v2 registries.
 
@@ -99,8 +99,8 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
 The [package manifest](nova.toml) lists the external HTTP dependency used by the service transport.
-Alula 0.35.1 targets Nova Oracle 0.1.18 with Clang. Use the standard library from the same Oracle revision.
-The Windows CLI was also tested with Oracle 0.1.19 RC11 and Clang.
+Alula 0.35.2 targets Nova Oracle 0.1.19 with Clang. Use the standard library from the same Oracle release.
+The Windows CLI of 0.35.1 was also tested with Oracle 0.1.19 RC11 and Clang; 0.35.2 was checked on Linux with the official Oracle 0.1.19.
 
 ## What is here
 
@@ -157,10 +157,10 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
-Load the Nova Oracle 0.1.18 environment and matching std before building with Clang. On Selectel, run heavy checks through `nova-heavy-slot`.
+Load the Nova Oracle 0.1.19 environment and matching std before building with Clang. On Selectel, run heavy checks through `nova-heavy-slot`.
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1     # the leading dot matters
+. C:/work/nova/nova-oracle-0.1.19-windows-x86_64/setup-env.ps1     # the leading dot matters
 cd C:/work/alula
 
 # The live service-store tests need a separate directory and explicit paths.
@@ -220,7 +220,7 @@ In `nova.toml` of the consumer:
 
 ```toml
 [dependencies]
-alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.35.1" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.35.2" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the

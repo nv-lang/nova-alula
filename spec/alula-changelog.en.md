@@ -8,6 +8,8 @@ Before 0.27 the numbers were written with a leading two: 2.26 is the previous re
 
 Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я-NN, the number is the same (the owner's word, 2026-10-22: «AL- — ОК»).
 
+**Package 0.35.2.** The engine gives the host its open requests (`Engine.open_request`, `Engine.open_requests`, `EngineState.open_of`). A request cancelled before its first send is not sent. `cancel_open(party: name)` cancels the requests of one declared party in machines and libraries. `Value` and its field types derive `Clone`. The package builds with the official Nova Oracle 0.1.19. The tree format remains 0.35.
+
 **Package 0.35.1.** Static checking detects invalid numeric ordering before execution. Build compatibility with Nova Oracle 0.1.19 was updated. The tree format remains 0.35.
 
 **Package 0.35.0.** The free-input API reports the outcome and wait change. The host owns addresses and receipts. A typed service accepts an explicit host-local binding. Writers use format 0.35 and readers still accept 0.34. Use `if x > 0 { x } else { 0 }` and `xs.map{|x| x + 1}`. Migrate Markdown from 0.34 or an earlier 0.35 preview with `tools/migrate-alula-235.py`. Stored tree keys stay unchanged.
