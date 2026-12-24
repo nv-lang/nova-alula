@@ -1,0 +1,131 @@
+// open_request_test.nv - the open requests of an engine seen from another module (0.35.2): `Engine.open_request` by id
+// (None for an unknown id and for a closed request), `Engine.open_requests` as a list of the caller in the order of opening,
+// the same after a restart. The host needs them to show a request it did not send itself; the fields of a request belong
+// to the engine module, so the machine here is a small native one.
+module alula.thin_host
+
+import alula.engine.{Engine, Incoming, EventKind, Environment, Transition, SendOrder, CancelOrder, MemoryWorld, OpenRequest, PartyRequest, SignalOrder, Journal, Store, Link, Time, start_engine, resume_engine, memory_journal, memory_store, memory_link, memory_time}
+
+type OpenMachine { unused int }
+
+fn OpenMachine @name() -> str => "Open"
+fn OpenMachine @initial() -> str => "idle"
+fn OpenMachine @state_name(state str) -> str => state
+fn OpenMachine @encode_state(state str) -> str => state
+fn OpenMachine @decode_state(text str) -> Option[str] => Some(text)
+
+fn OpenMachine @step(current str, event Incoming, mut environment Environment) -> Transition[str] {
+    if event.name == "ask_callee" {
+        environment.order_send(SendOrder { party: "callee", input: "one", idle_term: 5000 })
+        return Stay
+    }
+    if event.name == "ask_other" {
+        environment.order_send(SendOrder { party: "other", input: "two", idle_term: 0 })
+        return Stay
+    }
+    if event.name == "drop_callee" {
+        environment.order_cancel(CancelOrder { party: "callee" })
+        return Stay
+    }
+    Stay
+}
+
+fn open_machine() -> OpenMachine => { unused: 0 }
+
+fn open_begin(mut world MemoryWorld) -> Engine[OpenMachine, str] {
+    with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
+        start_engine[str, OpenMachine](open_machine(), "o-1")
+    }
+}
+
+fn open_resumed(mut world MemoryWorld) -> Engine[OpenMachine, str] {
+    with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
+        match resume_engine[str, OpenMachine](open_machine(), "o-1") {
+            Some(e) => e
+            None => panic("no snapshot")
+        }
+    }
+}
+
+fn open_accept(mut e Engine[OpenMachine, str], mut world MemoryWorld, name str) -> () {
+    with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
+        e.on_arrival(Incoming.signal(name, ""))
+    }
+}
+
+fn open_dispatch(mut e Engine[OpenMachine, str], mut world MemoryWorld) -> () {
+    with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
+        e.dispatch()
+    }
+}
+
+fn open_answer(mut e Engine[OpenMachine, str], mut world MemoryWorld, request str) -> () {
+    with Journal = memory_journal(world), Store = memory_store(world), Link = memory_link(world), Time = memory_time(world) {
+        e.feed(Incoming.incoming(EventKind.Answered, "answer", Some(request), "ok"))
+    }
+}
+
+fn sent_ids(world MemoryWorld) -> []str {
+    mut out = []str.new()
+    for r in world.sent { out.push(r.id) }
+    out
+}
+
+test "open request: by id, unknown and closed" {
+    mut world = MemoryWorld.at(3000)
+    mut e = open_begin(world)
+    assert(e.open_request("callee-1").is_none())
+    assert(e.open_requests().len() == 0)
+    open_accept(e, world, "ask_callee")
+    ro r = match e.open_request("callee-1") {
+        Some(r) => r
+        None => panic("the request is not open")
+    }
+    assert(r.id == "callee-1")
+    assert(r.party == "callee")
+    assert(r.attempt == 1)
+    assert(r.step == 2)
+    assert(r.input == "one")
+    assert(r.waiting.sent == 3000)
+    assert(r.waiting.term == 5000)
+    assert(e.open_request("nobody-1").is_none())
+    open_answer(e, world, "callee-1")
+    assert(e.open_request("callee-1").is_none())
+    assert(e.open_requests().len() == 0)
+}
+
+test "open requests: the order of opening, a list of the caller" {
+    mut world = MemoryWorld.at(3000)
+    mut e = open_begin(world)
+    open_accept(e, world, "ask_other")
+    open_accept(e, world, "ask_callee")
+    mut own = e.open_requests()
+    assert(own.len() == 2)
+    assert(own[0].id == "other-1")
+    assert(own[1].id == "callee-1")
+    own.remove(0)
+    own.remove(0)
+    assert(own.len() == 0)
+    assert(e.open_requests().len() == 2)
+    assert(e.open_request("other-1").is_some())
+}
+
+test "open requests: the same after a restart" {
+    mut world = MemoryWorld.at(3000)
+    mut e = open_begin(world)
+    open_accept(e, world, "ask_callee")
+    open_accept(e, world, "drop_callee")
+    open_accept(e, world, "ask_other")
+    mut again = open_resumed(world)
+    ro before = e.open_requests()
+    ro after = again.open_requests()
+    assert(before.len() == 1)
+    assert(after.len() == 1)
+    assert(after[0].id == "other-1")
+    assert(after[0].input == "two")
+    assert(after[0].step == before[0].step)
+    assert(again.open_request("callee-1").is_none())
+    open_dispatch(again, world)
+    assert(sent_ids(world) == ["other-1"])
+    assert(world.cancelled == ["callee-1"])
+}
