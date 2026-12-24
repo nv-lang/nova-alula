@@ -57,12 +57,41 @@ export type BattleThinHost consume {
     mut tree HostTree,
     mut effects EffectHost,
     producer str,
-    consume procs []Child
+    consume procs []HeldProc
+}
+
+/// HeldProc: a started child and its OS pid. Oracle 0.1.19 (D133) counts a move into the `consume` field of a record
+/// as the consumption of a child binding, and a linear list is filled with values; the pid is kept beside the child.
+type HeldProc consume {
+    consume child Child,
+    pid int
+}
+
+/// The held child leaves with its holder (the cleanup of the registry of the host calls it): a stopped child is reaped.
+export fn HeldProc consume @cleanup(outcome ScopeOutcome) Proc -> () {
+    @child.cleanup(outcome)
+    consume @
 }
 
 /// The held children are released by the cleanup of the registry: a still-running child is killed
 /// when the host leaves its scope (D492: no orphan outlives its owner); a stopped one is reaped.
-export fn BattleThinHost consume @cleanup(_outcome ScopeOutcome) -> () { }
+/// Oracle 0.1.19 (D133): an empty consuming method is refused; the owned children are taken out of the list and
+/// released one by one before the ownership of the host ends.
+export fn BattleThinHost consume @cleanup(outcome ScopeOutcome) Proc -> () {
+    release_children(@procs, outcome)
+    consume @
+}
+
+fn release_children(consume procs []HeldProc, outcome ScopeOutcome) Proc -> () {
+    for consume held in procs {
+        match held.child.try_wait() {
+            Ok(None) => { held.child.kill(Signal.Kill) }
+            _ => ()
+        }
+        held.child.wait()
+        held.cleanup(outcome)
+    }
+}
 
 /// A battle host over a REAL tree root (the folder must be creatable/existing) and a trusted
 /// producer (self-granted — the battle host is the runner of the machines).
@@ -70,7 +99,7 @@ export fn new_battle_host(root str, producer str) Fs -> BattleThinHost {
     ro made = create_dir_all(Path.posix(root))
     mut effects = new_effect_host()
     effects.grant("", producer)
-    { tree: new_tree(root), effects, producer, procs: []Child.new() }
+    { tree: new_tree(root), effects, producer, procs: []HeldProc.new() }
 }
 
 /// A battle host over several INDEPENDENT mounting points (П-2а): the folders are created (as the
@@ -88,7 +117,7 @@ export fn new_battle_host_mounts(roots []Root, producer str) Fs -> Result[Battle
     }
     mut effects = new_effect_host()
     effects.grant("", producer)
-    Ok({ tree, effects, producer, procs: []Child.new() })
+    Ok({ tree, effects, producer, procs: []HeldProc.new() })
 }
 
 // The unique identity per acting call: a counter in the effects world (shared through copies).
@@ -143,23 +172,23 @@ fn is_acting(name str) -> bool {
 fn proc_index(h BattleThinHost, pid int) Proc -> int {
     mut i = 0
     while i < h.procs.len() {
-        if h.procs[i].pid() == pid { return i }
+        if h.procs[i].pid == pid { return i }
         i += 1
     }
     -1
 }
 
-// Spawn without a Result: the consume handle is bound and stored in one shape the ownership
-// checker accepts (a pattern-bound Child in a Result-returning function trips D133 on 0.1.6).
-// 0 = the process did not start; the caller turns it into a StepFailure.
-fn spawn_child(mut procs []Child, command str, dir_abs str, log_abs str) Proc -> int {
+// Spawn without a Result: the started child moves into the list of the held children, and the list travels with it
+// (Oracle 0.1.19, D133/D156: the child binding is consumed by the holder, the linear list is returned whole).
+// Nothing is added = the process did not start; the caller turns it into a StepFailure.
+fn spawn_child(consume procs []HeldProc, command str, dir_abs str, log_abs str) Proc -> []HeldProc {
     ro line = if log_abs == "" { command } else { shell_line(command, log_abs) }
     match Command.new("cmd").arg("/c").arg(line).dir(Path.posix(dir_abs)).tree(Tree.Group).start() {
-        Err(_) => 0
+        Err(_) => return procs
         Ok(consume c) => {
             ro pid = c.pid()
-            procs.push(c)
-            pid
+            procs.push(HeldProc { child: c, pid })
+            return procs
         }
     }
 }
@@ -178,23 +207,24 @@ fn battle_start_process(mut h BattleThinHost, command str, dir str, log_path str
             Err(e) => return Err(e)
         }
     }
-    ro pid = spawn_child(h.procs, command, dir_abs, log_abs)
-    if pid < 1 { return fail("the process did not start: ${command}") }
-    Ok(Int(pid))
+    ro before = h.procs.len()
+    h.procs = spawn_child(h.procs, command, dir_abs, log_abs)
+    if h.procs.len() == before { return fail("the process did not start: ${command}") }
+    Ok(Int(h.procs[before].pid))
 }
 
 fn battle_stop_process(mut h BattleThinHost, pid int) Proc -> Result[Value, StepFailure] {
     ro at = proc_index(h, pid)
     if at < 0 { return fail("an unknown pid: ${pid}") }
-    match h.procs[at].try_wait() {
+    match h.procs[at].child.try_wait() {
         Ok(Some(_)) => Ok(Null)
         Ok(None) => {
-            match h.procs[at].kill(Signal.Kill) {
+            match h.procs[at].child.kill(Signal.Kill) {
                 Err(_) => return fail("the process ${pid} did not stop")
                 Ok(_) => ()
             }
             // wait for the death: stop is synchronous, so process_running is false right after
-            match h.procs[at].wait() {
+            match h.procs[at].child.wait() {
                 Ok(_) => Ok(Null)
                 Err(_) => fail("the process ${pid} did not stop")
             }
@@ -206,7 +236,7 @@ fn battle_stop_process(mut h BattleThinHost, pid int) Proc -> Result[Value, Step
 fn battle_process_running(mut h BattleThinHost, pid int) Proc -> Result[Value, StepFailure] {
     ro at = proc_index(h, pid)
     if at < 0 { return fail("an unknown pid: ${pid}") }
-    match h.procs[at].try_wait() {
+    match h.procs[at].child.try_wait() {
         Ok(Some(_)) => Ok(Bool(false))
         Ok(None) => Ok(Bool(true))
         Err(_) => fail("the process ${pid} cannot be checked")
