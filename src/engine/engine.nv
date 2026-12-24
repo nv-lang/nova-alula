@@ -95,7 +95,8 @@ fn EngineState[S] mut @renew(id str, sent int) -> () {
     @open_requests = rest
 }
 
-fn EngineState[S] @open_of(id str) -> Option[OpenRequest] {
+/// The open request with the id `id` (None: the id is unknown or its request is closed).
+export fn EngineState[S] @open_of(id str) -> Option[OpenRequest] {
     for r in @open_requests {
         if r.id == id { return Some(r) }
     }
@@ -486,7 +487,8 @@ fn Engine[M Machine[S], S] @mark(code str, request str, params []JournalParam) T
 }
 
 /// Tell the handler of the link which incoming events are committed (after a restart), then send what the commits have ordered
-/// and nobody has sent yet: the requests, then the cancels.
+/// and nobody has sent yet: the requests, then the cancels. A request that is among the cancels (it was ordered and cancelled
+/// before any send) is left out: it is closed, the cancel alone goes out, and no line `request_sent` is written for it.
 /// Every send leaves a mark in the journal ("request_sent", "cancel_sent"); the marks tell a restart what is done.
 export fn Engine[M Machine[S], S] mut @dispatch() Journal Link Time -> () {
     ro acks = @to_ack
@@ -499,13 +501,15 @@ export fn Engine[M Machine[S], S] mut @dispatch() Journal Link Time -> () {
     @to_send = []PartyRequest[str].new()
     ro repeats = @to_repeat
     @to_repeat = []str.new()
+    ro cancels = @to_cancel
+    @to_cancel = []str.new()
     for request in requests {
+        // A request cancelled before its first send is not sent: the party would get the request and its cancel together (0.35.2)
+        if cancels.contains(request.id) { continue }
         Link.send(request)
         ro code = if repeats.contains(request.id) { "request_repeated" } else { "request_sent" }
         Journal.write(@mark(code, request.id, [param("attempt", "${request.attempt}")]))
     }
-    ro cancels = @to_cancel
-    @to_cancel = []str.new()
     for rid in cancels {
         Link.cancel(rid)
         Journal.write(@mark("cancel_sent", rid, []JournalParam.new()))
@@ -802,6 +806,16 @@ export fn Engine[M Machine[S], S] @open_ids() -> []str {
     mut ids = []str.new()
     for r in @engine_state.open_requests { ids.push(r.id) }
     ids
+}
+
+/// The open request with the id `id` (None: the id is unknown or its request is closed). The same before and after a restart.
+export fn Engine[M Machine[S], S] @open_request(id str) -> Option[OpenRequest] => @engine_state.open_of(id)
+
+/// The open requests, in the order of opening. The list is the caller's own: a change of it does not touch the engine.
+export fn Engine[M Machine[S], S] @open_requests() -> []OpenRequest {
+    mut out = []OpenRequest.new()
+    for r in @engine_state.open_requests { out.push(r) }
+    out
 }
 
 /// The number of the open requests — the describe of the local host contract (the result F) reads
