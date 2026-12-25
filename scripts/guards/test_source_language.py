@@ -60,7 +60,7 @@ class SourceLanguage(unittest.TestCase):
 
     def test_user_files_are_not_judged(self):
         """The guard judges the paths of the kit only: a user's folder is outside the roots, whatever it holds."""
-        for outside in ('machines/user.alula.md', 'spec/samples/agent-step.alula.md', 'src/examples/data.nv', 'examples.md'):
+        for outside in ('machines/user.alula.md', 'scripts/accept-175/probe.ru.alula.md', 'src/examples/data.nv', 'examples.md'):
             self.assertFalse(outside.startswith(ROOTS), outside)
         self.assertEqual(lines('examples/x.alula.md', RU + '\n## Данные\n\n| имя | тип | начальное |\n|---|---|---|\n| answered | строка | "" |\n'), [10])
         self.assertEqual(language_of('machines/user.alula.md', RU), 'ru')
@@ -74,7 +74,23 @@ class SourceLanguage(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(lines(path, (root / path).read_text(encoding='utf-8-sig')), [])
         # the three libraries of the kit, the machines of the examples, the probes: the kit is judged, not one file of it
-        self.assertGreaterEqual(judged, 20)
+        self.assertGreaterEqual(judged, 26)
+
+    def test_the_pinned_samples_keep_their_external_names(self):
+        """The samples of the methodology are originals outside the package: their journal parameters are listed by name."""
+        step = (root / 'spec/samples/agent-step.alula.md').read_text(encoding='utf-8')
+        self.assertEqual(lines('spec/samples/agent-step.alula.md', step), [])
+        # a parameter of the sample that is not in the list is a name of the file and is caught
+        extra = step.replace('журнал("turn_failed", reason:', 'журнал("turn_failed", foo: 1, reason:', 1)
+        self.assertNotEqual(extra, step)
+        found = lines('spec/samples/agent-step.alula.md', extra)
+        self.assertEqual(len(found), 1)
+        # the same name in a machine of the package is not exempt
+        own = RU + '\n| a |  | журнал("x", reason: 1) | b |\n'
+        self.assertEqual(lines('examples/x.alula.md', own), [6])
+        # the list is per file
+        self.assertEqual(lines('spec/samples/libs/pause.alula.md', RU + '\n| a |  | журнал("x", party: 1) | b |\n'), [6])
+        self.assertEqual(lines('spec/samples/meeting-definitions.alula.md', RU + '\n| a |  | журнал("x", party: 1) | b |\n'), [])
         # a mutation of every kind in the tree is caught: the datum of fan back in Latin
         back = FAN.replace('| ответившие | []строка | [] | — |', '| answered | []строка | [] | — |')
         self.assertNotEqual(back, FAN)

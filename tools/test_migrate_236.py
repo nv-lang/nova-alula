@@ -40,6 +40,10 @@ def state(folder):
             for p in sorted(folder.rglob('*')) if p.is_file()}
 
 
+def callee_read(folder, name):
+    return (Path(folder) / name).read_text(encoding='utf-8')
+
+
 class Migrate(unittest.TestCase):
     def test_kit_of_the_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,6 +254,58 @@ class Forms(unittest.TestCase):
         self.assertEqual(form((ROOT / 'examples/fan.alula.md').read_text(encoding='utf-8'), False), (ROOT / 'examples/fan.alula.md').read_text(encoding='utf-8'))
         self.assertIsNone(table('# Машина: Веер\n\n- machine: fan\n- alula_version: 0.36\n'))
         self.assertIsNone(table((ROOT / 'examples/batch.alula.md').read_text(encoding='utf-8')))
+
+    def test_the_names_never_reach_another_file(self):
+        """The review of 5ac1ec5: the step is gated by the content, not by an identifier. A byte that differs is another file."""
+        form = FORMS['official_names']
+        names_only = FORMS['names_only']
+        fan = FORMS['appends_form'](FORMS['header'].sub(r'\g<1>0.36\2', subprocess.check_output(
+            ['git', 'show', f'{BASE}:examples/fan.alula.md'], cwd=ROOT).decode('utf-8')), False)
+        # the profile of a party holds a line that looks like a key of the file: in the kit nothing of it is a declaration
+        touched = fan.replace('"lens:" + сторона', '"- Сторона: lens" + сторона')
+        self.assertNotEqual(touched, fan)
+        # ... and a file that is not the kit (one byte differs) is not renamed at all: not the profile, not a datum, not a name
+        self.assertEqual(form(touched, False), touched)
+        self.assertEqual(form(fan + '\n', False), fan + '\n')
+        self.assertEqual(form(fan.replace('| answered | []строка | [] | — |', '| answered | []строка | [1] | — |'), False),
+                         fan.replace('| answered | []строка | [] | — |', '| answered | []строка | [1] | — |'))
+        # in the kit itself the profile keeps its text and only the party is renamed
+        self.assertIn('"- Сторона: lens" + сторона' if '"- Сторона: lens" + сторона' in fan else '"lens:" + сторона', form(fan, False))
+        self.assertIn('| линза | — | machine callee |', form(fan, False))
+        # a foreign library that says `- library: pause` and has the same field is another file
+        foreign = '# Библиотека: Чужая\n\n- library: pause\n- alula_version: 0.36\n\n## Данные\n\n| имя | тип | начальное |\n|---|---|---|\n| author | строка | "" |\n'
+        self.assertEqual(form(foreign, False), foreign)
+        # the paired tree: a difference is allowed in the places of internal names and in references by name, by the words of the table
+        words = {'ASK_TERM': 'СРОК_ЗАПРОСА', 'to_send': 'к_отправке', 'agent': 'агент'}
+        self.assertTrue(names_only({'params': [{'name': 'СРОК_ЗАПРОСА'}], 'a': {'op': 'name', 'name': 'k_otpravke'}},
+                                   {'params': [{'name': 'ASK_TERM'}], 'a': {'op': 'name', 'name': 'to_send'}}, words))
+        self.assertTrue(names_only({'parties': [{'name': 'агент'}], 'states': [{'party': 'агент'}]},
+                                   {'parties': [{'name': 'agent'}], 'states': [{'party': 'agent'}]}, words))
+        # ... and nowhere else: another place with a word of the table, a word the table does not know, a reference that is not
+        # the same reference, a list of another length
+        self.assertFalse(names_only({'machine': 'СРОК_ЗАПРОСА'}, {'machine': 'ASK_TERM'}, words))
+        self.assertFalse(names_only({'params': [{'name': 'ИНОЕ'}]}, {'params': [{'name': 'ASK_TERM'}]}, words))
+        self.assertFalse(names_only({'params': [{'name': 'СРОК_ЗАПРОСА', 'type': 'число'}]}, {'params': [{'name': 'ASK_TERM', 'type': 'строка'}]}, words))
+        self.assertFalse(names_only({'params': [{'name': 'СРОК_ЗАПРОСА'}]}, {}, words))
+        self.assertFalse(names_only({'a': {'op': 'lit', 'name': 'СРОК_ЗАПРОСА'}}, {'a': {'op': 'lit', 'name': 'ASK_TERM'}}, words))
+        self.assertFalse(names_only({'ends': [{'answer': {'text': 'СРОК_ЗАПРОСА'}}]}, {'ends': [{'answer': {'text': 'ASK_TERM'}}]}, words))
+
+    def test_a_file_that_is_not_the_kit_is_migrated_without_the_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            base_files(folder)
+            # a note of the owner in two files of the pair: they are not the kit any more, and they stay as they were, in agreement
+            for name in ('callee.alula.md', 'caller.alula.md'):
+                own = folder / name
+                own.write_bytes(own.read_bytes() + '\nЗаметка владельца файла.\n'.encode('utf-8'))
+            self.assertEqual(migrate([str(folder)], CLI), len(MOVED))
+            moved = callee_read(folder, 'callee.alula.md')
+            self.assertIn('- alula_version: 0.36', moved)
+            self.assertIn('| label | строка | вход.label | — |', moved)
+            self.assertIn('| agent | agent | agent(итог строка) |', moved)
+            self.assertIn('| label | task |', callee_read(folder, 'caller.alula.md'))
+            self.assertIn('журнал("child_answered", answer: итог.answer', callee_read(folder, 'caller.alula.md'))
+            # the pair that is the kit is renamed in the same run
 
     def test_the_whole_action(self):
         """The review of b9eff93: the action is read whole, with its brackets, keys, calls and nested literals."""

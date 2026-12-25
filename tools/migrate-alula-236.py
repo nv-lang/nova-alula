@@ -12,6 +12,7 @@ and the libraries may depend on it. Use --alula with the compiler of 0.36 to che
 trees before writing.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -268,52 +269,64 @@ def appends_form(text, english):
 
 # ---- the names of the official kit ------------------------------------------------------------------------------------------
 # The official machines and libraries are named in the language of their file since 0.36 (design 5.1 (3)): the words an author
-# declared in Latin in a Russian file are Russian, and what leaves the machine keeps its key by a row of `## Имена`. A table per
-# machine: the identifiers outside strings (`words`), the literal edits (`fix`: a party name beside its Latin id and kind), the
-# rows after the marker row (`rows`), the names changed only by `fix` (`inner`: what the paired tree may differ in). The table
-# is applied to a source that has the machine of its key and every anchor of `fix` and `rows`: another file is left as it is.
+# declared in Latin in a Russian file are Russian, and what leaves the machine keeps its key by a row of `## Имена`. The step is
+# gated by content, never by an identifier: the key is the digest (sha256, 16 hex) of the source as the migration reads it — the
+# 0.35 source with the version of 0.36 in its header and its rows in the form of the action. A file that differs in one byte is
+# not the kit and is not renamed, whatever its `- machine:` or `- library:` says. A table: the identifiers outside strings
+# (`words`), the literal edits (`fix`: a party name beside its Latin id and kind), the rows after the marker row (`rows`), the
+# names changed only by `fix` (`inner`), `prose`: the words are renamed in the paragraphs too (the description names the data).
 IDENT_WORD = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 OFFICIAL_NAMES = {
-    'callee': {
+    'de74b6e4f4fafb49': {  # examples/callee.alula.md of 0.35
         'words': {'label': 'метка', 'count': 'счёт', 'profile': 'профиль', 'agent_attempt': 'agent_attempt', 'agent_text': 'текст_агента',
                   'ASK_TERM': 'СРОК_ЗАПРОСА', 'CallOutput': 'РезультатВызова', 'answer': 'ответ', 'score': 'оценка', 'reason': 'причина'},
         'fix': [('| agent | agent | agent(', '| агент | agent | agent('), ('- Сторона: agent', '- Сторона: агент')],
         # the party beside its Latin id and kind: renamed by `fix`, judged by the tree
         'inner': {'agent': 'агент'},
+        'prose': False,
         'rows': ('| КОНЕЦ | Done |', ['| РезультатВызова | CallOutput |', '| РезультатВызова.ответ | answer |',
                                       '| РезультатВызова.оценка | score |', '| счёт | count |', '| текст_агента | agent_text |']),
     },
-    'caller': {
+    '493493d47fa8d9e4': {  # examples/caller.alula.md of 0.35
         'words': {'task': 'задание', 'child_result': 'результат_ребёнка', 'child_code': 'код_ребёнка', 'child_attempt': 'child_attempt',
                   'CallOutput': 'РезультатВызова', 'label': 'метка', 'count': 'счёт', 'answer': 'ответ', 'score': 'оценка', 'code': 'код'},
         'fix': [('| child | callee | machine callee |', '| ребёнок | callee | machine callee |'), ('- Сторона: child', '- Сторона: ребёнок')],
         'inner': {'child': 'ребёнок'},
+        'prose': False,
         'rows': ('| ОТКАЗ | Failed |', ['| задание | task |', '| результат_ребёнка | child_result |', '| код_ребёнка | child_code |',
                                         '| ответ | answer |', '| оценка | score |']),
     },
-    'fan': {
+    'ee14971437b5569c': {  # examples/fan.alula.md of 0.35
         'words': {'order': 'заказ', 'to_send': 'к_отправке', 'lenses': 'линзы', 'Lens': 'Линза', 'name': 'название', 'attempt': 'попытка',
                   'answered': 'ответившие', 'lost': 'потерянные', 'label': 'метка', 'count': 'счёт', 'LIMIT': 'ПРЕДЕЛ',
                   'party': 'участник', 'answer': 'ответ', 'code': 'код', 'reason': 'причина'},
-        'fix': [('| lens | — | machine callee |', '| линза | — | machine callee |'), ('- Сторона: lens', '- Сторона: линза')],
+        # ... and the description: the names of the data in the paragraph of the file (in backticks: not declarations)
+        'fix': [('| lens | — | machine callee |', '| линза | — | machine callee |'), ('- Сторона: lens', '- Сторона: линза'),
+                ('`order`', '`заказ`'), ('`LIMIT`', '`ПРЕДЕЛ`'), ('`lenses[элемент].attempt`', '`линзы[элемент].попытка`'),
+                ('`lenses[*].attempt`', '`линзы[*].попытка`'), ('`answered`', '`ответившие`'), ('`lost`', '`потерянные`'),
+                ('`to_send`', '`к_отправке`')],
         'inner': {'lens': 'линза'},
+        'prose': False,
         'rows': ('| КОНЕЦ | Done |', ['| заказ | order |', '| Линза.название | name |', '| ответившие | answered |',
                                       '| потерянные | lost |', '| участник | party |', '| ответ | answer |']),
     },
-    'pause': {
+    '4e1d0bf04ec0ee30': {  # examples/libs/pause.alula.md of 0.35
         'words': {'author': 'автор', 'request': 'запрос', 'previous': 'предыдущее'},
         'fix': [],
         'rows': None,
+        'prose': False,
     },
-    'ChatSession': {
+    '4d7a1e261e3a0c22': {  # examples/chat/chat.alula.md of 0.35
         'words': {},
         'fix': [('text: сообщение)', 'текст: сообщение)'), ('text: кусок)', 'текст: кусок)'), ('code: строка(код))', 'код: строка(код))')],
         'rows': None,
+        'prose': False,
     },
-    'AskRu': {
+    '203fd44764b00dfe': {  # examples/service-ru/ask.alula.md of 0.35
         'words': {'str': 'строка'},
         'fix': [],
         'rows': None,
+        'prose': False,
     },
 }
 
@@ -345,19 +358,13 @@ HEADER_KEY = re.compile(r'^\s*-\s*(machine|library|alula_version|revision|File|H
 
 
 def official_table(text):
-    """The table of the official names of this source (its machine or library is the key and every anchor is in place), or None."""
-    m = re.search(r'^-\s*(?:machine|library)\s*:\s*(\S+)', text, re.M)
-    table = OFFICIAL_NAMES.get(m[1]) if m else None
-    if table is None:
-        return None
-    marker = table['rows'][0] if table['rows'] else None
-    if any(old not in text for old, _ in table['fix']) or (marker is not None and text.count(marker) != 1):
-        return None
-    return table
+    """The table of the official names of a source that is, byte for byte, a source of the kit of 0.35 in its form of 0.36; None
+    for any other source: the step never renames by an identifier or by a part of a file."""
+    return OFFICIAL_NAMES.get(hashlib.sha256(text.encode('utf-8')).hexdigest()[:16])
 
 
 def official_names(text, english):
-    """The source of an official machine or library with the names of 0.36; another source is returned as it is."""
+    """The source of the official kit with the names of 0.36; another source is returned as it is."""
     table = None if english else official_table(text)
     if table is None:
         return text
@@ -370,7 +377,7 @@ def official_names(text, english):
             out.append(line)
             continue
         # the declarations are in the tables, the keys of the lists and the blocks of code; a paragraph is prose and stays
-        if HEADER_KEY.match(line) or not fence and not line.lstrip().startswith(('|', '- ')):
+        if HEADER_KEY.match(line) or not fence and not table['prose'] and not line.lstrip().startswith(('|', '- ')):
             out.append(line)
             continue
         masked, spans = _outside_strings(line)
@@ -405,29 +412,65 @@ def internal_name(word):
     return ''.join(out)
 
 
-def leaves(x, y, path='', out=None):
-    """The leaves that differ: `(path, old, new)`."""
-    if out is None:
-        out = []
+# Where the name of a declaration that stays inside the machine lives in the tree, and the leaf it is compared by: the name of
+# a parameter or a datum, of a party, the party of a state, the parameter of a limit or of a term, and a reference by name.
+INTERNAL_PLACES = (
+    r'^\.params\[\d+\]\.name$',
+    r'^\.parties\[\d+\]\.name$',
+    r'^\.states\[\d+\]\.party$',
+    r'^\.(states\[\d+\]\.(silence|idle_term)|request_limit)\.name$',
+    r'^\.data\[\d+\]\.name$',
+)
+def _walk(x, y, path, out):
+    """The differing leaves with their containers: `(path, container, key, new, old)`."""
     if isinstance(x, dict) and isinstance(y, dict):
+        if x.get('op') == 'name' and y.get('op') == 'name':
+            # a reference by name: the two nodes are the same reference, or they are not compared as one
+            rest = lambda d: {k: v for k, v in d.items() if k != 'name'}  # noqa: E731
+            if rest(x) == rest(y):
+                _leaf(x['name'], y['name'], y, 'name', path + '.name', out)
+                return
         for k in sorted(set(x) | set(y)):
             if k not in x or k not in y:
-                out.append((f'{path}.{k}', x.get(k), y.get(k)))
+                out.append((f'{path}.{k}', None, k, x.get(k), y.get(k)))
             else:
-                leaves(x[k], y[k], f'{path}.{k}', out)
-    elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
-        for i, (a, b) in enumerate(zip(x, y)):
-            leaves(a, b, f'{path}[{i}]', out)
-    elif x != y:
-        out.append((path, x, y))
-    return out
+                _walk(x[k], y[k], f'{path}.{k}', out)
+    elif isinstance(x, list) and isinstance(y, list):
+        if len(x) != len(y):
+            out.append((path, None, None, x, y))
+        else:
+            for i, (a, b) in enumerate(zip(x, y)):
+                _walk(a, b, f'{path}[{i}]', out)
+    else:
+        _leaf(x, y, None, None, path, out)
+
+
+def _leaf(new, old, container, key, path, out):
+    if new != old:
+        out.append((path, container, key, new, old))
+
+
+def leaves(x, y):
+    """The leaves that differ: `(path, old, new)` (for the messages)."""
+    out = []
+    _walk(x, y, '', out)
+    return [(path, old, new) for path, _, _, new, old in out]
 
 
 def names_only(rebuilt, expected, words):
-    """Whether the rebuilt tree differs from the expected one by the names of the table only: every differing leaf is a string
-    that was a word of the table and is now the same declaration under its Russian name (as the tree writes an internal name)."""
-    for _, new, old in leaves(rebuilt, expected):
+    """Whether the rebuilt tree differs from the expected one by the names of the table only. A differing leaf must stand in a
+    place where the tree keeps the name of a declaration that stays inside the machine (INTERNAL_PLACES) or be the `name` of a
+    node `{"op": "name"}` — a reference by name whose other parts are the same —, and its two values must be a word of the table
+    and the same declaration under its Russian name (as the tree writes an internal name). Anything else — another place, a
+    value the table does not know, a list of another length, a structure — is a difference."""
+    out = []
+    _walk(rebuilt, expected, '', out)
+    for path, container, key, new, old in out:
         if not isinstance(old, str) or not isinstance(new, str):
+            return False
+        # a reference by name (a node `op: name` whose other parts are the same) or a place of an internal name
+        reference = container is not None and container.get('op') == 'name' and key == 'name'
+        if not reference and not any(re.match(place, path) for place in INTERNAL_PLACES):
             return False
         # a constant or a parameter of upper-case letters keeps its letters; the rest is written in Latin ones
         if not any(old == o and new in (n, internal_name(n)) for o, n in words.items()):

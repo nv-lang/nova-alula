@@ -14,8 +14,8 @@
     (`(|имя| выр`), параметр журнала после `журнал("код",` и `ошибка_машины("код",`; (3) в английском файле те же имена не
     содержат кириллицы. Имя реестра хозяина (блок кода `registry.md` комплекта) и параметр протокола `fork` — внешние:
     пропускаются.
-Не проверяет: файлы пользователя (страж судит только пути ROOTS: `examples/`, `libs/`, `probes/`); образцы методологии
-    `spec/samples/` (копии закреплены эталоном имён); слова
+Не проверяет: файлы пользователя (страж судит только пути ROOTS: `examples/`, `libs/`, `probes/`, `spec/samples/`); в образцах
+    методологии — параметры журнала из явного списка PINNED (внешние имена первоисточника, который пакет не меняет); слова
     внутри строк и комментариев; колонки таблицы кроме первой; латинские слова вне перечисленных мест (внешние идентификаторы,
     ключевые слова, каталог); смысл причины.
 Правило: замысел 0.36, раздел 5.1 (3–4); спецификация, правило 1а (JSON-имя).
@@ -32,9 +32,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib
 import guardlib  # noqa: E402
 
 GUARD = "check-source-language"
-# `spec/samples/` вне корней: образцы методологии держат копии, закреплённые эталоном имён (`src/machine_agent/cases/`, тесты v217),
-# и их параметры журнала (`reason`, `fork`…) меняются вместе с методологией, не с пакетом.
-ROOTS = ("examples/", "libs/", "probes/")
+ROOTS = ("examples/", "libs/", "probes/", "spec/samples/")
 CYR = re.compile(r"[А-Яа-яЁё]")
 IDENT = r"[A-Za-zА-Яа-яЁё_][A-Za-z0-9А-Яа-яЁё_]*"
 WORD = re.compile(IDENT)
@@ -44,6 +42,13 @@ TYPE_SECTIONS = {"типы", "types"}
 ENUM_WORDS = {"перечисление", "enum"}
 # параметр протокола события развилки: имя состояния на проводе
 PROTOCOL_PARAMS = {"fork"}
+# Образцы методологии (`spec/samples/`): копии внешних первоисточников, закреплённые эталоном имён (`src/machine_agent/cases/`,
+# тесты v217). Параметры их журнала — внешние имена образца: перечислены явно, по файлу; имя вне списка — нарушение.
+PINNED = {
+    "spec/samples/agent-step.alula.md": {"reason", "retry", "retries", "action", "spent", "sent"},
+    "spec/samples/meeting-definitions.alula.md": {"reason", "party", "pass", "severity", "decision"},
+    "spec/samples/libs/pause.alula.md": set(),
+}
 JOURNAL = re.compile(r'\b(?:журнал|journal|ошибка_машины|machine_error)\s*\(\s*"[a-z0-9_]+"\s*((?:,\s*' + IDENT + r'\s*:)*)')
 
 
@@ -157,7 +162,7 @@ def judge_text(path, text, external=frozenset()):
                 check(no, m.group(0), "объявление в `%s`" % section)
         for m in JOURNAL.finditer(s):
             for pm in re.finditer(IDENT, m.group(1)):
-                if pm.group(0) in PROTOCOL_PARAMS:
+                if pm.group(0) in PROTOCOL_PARAMS or pm.group(0) in PINNED.get(path, ()):
                     continue
                 check(no, pm.group(0), "параметр журнала")
     # локальные имена и функции: по всему тексту вне заборов и строк
