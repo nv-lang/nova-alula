@@ -2,7 +2,7 @@
 
 - machine: SplitAdmission
 - revision: 1
-- alula_version: 0.35
+- alula_version: 0.36
 - language: en
 
 Counterexample for a one-shot decision. These flags can come from different

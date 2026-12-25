@@ -2,7 +2,7 @@
 
 - machine: Admission
 - revision: 1
-- alula_version: 0.35
+- alula_version: 0.36
 - language: en
 
 The host supplies observations from one queue revision. Reserve asks the host

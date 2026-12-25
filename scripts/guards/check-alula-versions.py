@@ -120,10 +120,6 @@ def check(files, report):
     for path, text in files.items():
         if not path.startswith(('libs/', 'examples/', 'spec/samples/')):
             continue
-        # The Admission corpus is pinned by its digests (lib/admission.py) and stays in the version of its owner until
-        # the owner moves it; the reader accepts that version. The check of the pin is check-admission.py.
-        if path.startswith('examples/admission/'):
-            continue
         if path.endswith(('.alula.md', '/registry.md')):
             one(path, r'^(?:- )?alula_version:\s*(\S+)\s*$', version)
             if needs_235(text, path.endswith('/registry.md')):
