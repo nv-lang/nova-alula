@@ -119,9 +119,50 @@ class Migrate(unittest.TestCase):
             source.write_text(text.replace(plain, whole), encoding='utf-8')
             self.assertIn('если вход == вход'.encode(), source.read_bytes())
             before = state(folder)
-            with self.assertRaisesRegex(ValueError, 'whole record'):
+            with self.assertRaisesRegex(ValueError, 'does not pass the check of 0.36'):
                 migrate([str(folder)], CLI)
             self.assertEqual(state(folder), before)
+
+    def test_a_machine_needs_a_checked_cli_of_036(self):
+        """Without a compiler, with the CLI of 0.35.3 or with a program that is not the compiler, nothing is written:
+        a machine is proved admissible in its new form before any write."""
+        plain = '| count | число>=0 | вход.count | — |'
+        whole = '| count | число>=0 | если вход == вход { вход.count } иначе { 0 } | — |'
+        for kind in ('none', '0.35.3', 'true', 'whole'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                base_files(folder)
+                for name in ('caller.alula.json', 'callee.alula.json'):
+                    (folder / name).unlink()
+                if kind == 'whole':
+                    source = folder / 'callee.alula.md'
+                    text = source.read_text(encoding='utf-8')
+                    self.assertIn(plain, text)
+                    source.write_text(text.replace(plain, whole), encoding='utf-8')
+                before = state(folder)
+                cli = {'none': None, '0.35.3': '/tmp/alula-0.35.3', 'true': '/bin/true', 'whole': CLI}[kind]
+                self.assertEqual(migrate([str(folder)], cli, dry=True), len(MOVED) - 2)
+                self.assertEqual(state(folder), before)
+                with self.assertRaises(ValueError):
+                    migrate([str(folder)], cli)
+                self.assertEqual(state(folder), before)
+
+    def test_a_tree_whose_source_reads_the_whole_record_keeps_the_version_of_its_source(self):
+        """A checked compilation of a file of 0.35 that reads the whole record gives a tree of 0.35 that loads: a tree of 0.36
+        would be refused by the rule of 0.36."""
+        plain = '| count | число>=0 | вход.count | — |'
+        whole = '| count | число>=0 | если вход == вход { вход.count } иначе { 0 } | — |'
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            base_files(folder)
+            source = folder / 'callee.alula.md'
+            text = source.read_text(encoding='utf-8')
+            source.write_text(text.replace(plain, whole), encoding='utf-8')
+            tree = folder / 'out.alula.json'
+            done = subprocess.run([CLI, 'compile', str(source), '-o', str(tree)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(json.loads(tree.read_bytes())['alula_version'], '0.35')
+            self.assertEqual(subprocess.run([CLI, 'check', str(tree)], capture_output=True).returncode, 0)
 
     def test_pairs_need_the_compiler(self):
         with tempfile.TemporaryDirectory() as tmp:

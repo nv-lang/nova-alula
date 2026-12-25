@@ -25,6 +25,7 @@ import tempfile
 base233 = runpy.run_path(str(Path(__file__).with_name('migrate-alula-233.py')))
 base234 = runpy.run_path(str(Path(__file__).with_name('migrate-alula-234.py')))
 header = re.compile(r'^((?:- )?alula_version:[ \t]*)0\.35([ \t]*)$', re.M)
+machine_header = re.compile(r'^- machine: \S+', re.M)
 tree_version = re.compile(r'("alula_version"\s*:\s*)"0\.35"')
 file_line = re.compile(r'^- (?:File|Файл): (\S+)\s*$')
 hash_line = re.compile(r'^- (Хеш|Hash): ([0-9a-f]{12})\s*$')
@@ -102,10 +103,12 @@ def migrate(paths, cli=None, dry=False):
     for p in sources:
         resolve(p)
     pairs = {p: p.with_suffix('.md') for p in trees if p.with_suffix('.md').exists()}
-    if pairs and not cli:
-        raise ValueError('pass --alula to rebuild paired trees')
     if dry:
         return len(sources) + len(trees)
+    machines = [p for p in sources if p.name.endswith('.alula.md') and machine_header.search(sources[p][0])]
+    if (pairs or machines) and not cli:
+        raise ValueError('pass --alula (a checked CLI of 0.36): every machine is proved admissible in its new form before any write, '
+                         'and paired trees are rebuilt')
     # Stage inputs together, so a failed compilation cannot leave partially moved files.
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -133,18 +136,33 @@ def migrate(paths, cli=None, dry=False):
             target = stage(p)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(encode(new, crlf))
-        # A source of 0.35 may read the whole record where the input is read; the rule of 0.36 refuses it. The sources are
-        # compiled in their staged form with the compiler of 0.36 before anything is written, and such a read stops the migration.
+        # Every machine is proved admissible in its new form before anything is written: it is compiled in the staged folder with
+        # a checked CLI of 0.36, and the migration goes on only when the compiler exits with 0 and leaves a tree of 0.36 that loads.
+        # A source of 0.35 may read the whole record where the input is read; the rule of 0.36 refuses it, as it refuses anything else
+        # the file does not pass. A library has no tree of its own: its proof is the machine that includes it.
         if cli:
+            version = subprocess.run([cli, '--version'], capture_output=True, text=True, encoding='utf-8', errors='replace')
+            if version.returncode or not version.stdout.startswith('alula 0.36.'):
+                raise ValueError(f'the compiler {cli} is not a checked CLI of 0.36: {(version.stdout + version.stderr).strip()[:120]!r}')
             for p in sorted(sources):
-                if not p.name.endswith('.alula.md'):
+                if not p.name.endswith('.alula.md') or not machine_header.search(sources[p][0]):
                     continue
-                built = subprocess.run([cli, 'compile', str(stage(p)), '-o', str(stage(p).with_suffix('.built.json'))],
-                                       capture_output=True, text=True, encoding='utf-8', errors='replace')
-                # the compiler names the issues of a file and may exit with 0: the diagnosis is read from its output
-                if 'input is read as a whole' in built.stdout + built.stderr:
-                    raise ValueError(f'{p}: the file reads the whole record of the input, which a file of 0.36 refuses; '
-                                     f'name the field (input.<field>) before the migration')
+                built = stage(p).with_suffix('.built.json')
+                run = subprocess.run([cli, 'compile', str(stage(p)), '-o', str(built)],
+                                     capture_output=True, text=True, encoding='utf-8', errors='replace')
+                tree = None
+                if run.returncode == 0 and built.is_file():
+                    try:
+                        tree = json.loads(built.read_bytes())
+                    except ValueError:
+                        tree = None
+                if tree is None or not isinstance(tree, dict) or tree.get('kind') != 'machine' or tree.get('alula_version') != '0.36':
+                    raise ValueError(f'{p}: does not pass the check of 0.36 in its new form; the migration stops before any write. '
+                                     f'The compiler said:\n{(run.stdout + run.stderr).strip()[-1500:]}')
+                loaded = subprocess.run([cli, 'check', str(built)], capture_output=True, text=True, encoding='utf-8', errors='replace')
+                if loaded.returncode != 0:
+                    raise ValueError(f'{p}: the tree of 0.36 does not load; the migration stops before any write. '
+                                     f'The compiler said:\n{(loaded.stdout + loaded.stderr).strip()[-1500:]}')
         for p in pairs:
             new, expected, crlf = moved[p]
             target = stage(p)
