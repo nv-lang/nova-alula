@@ -25,9 +25,9 @@ import tempfile
 base233 = runpy.run_path(str(Path(__file__).with_name('migrate-alula-233.py')))
 base234 = runpy.run_path(str(Path(__file__).with_name('migrate-alula-234.py')))
 header = re.compile(r'^((?:- )?alula_version:[ \t]*)0\.35([ \t]*)$', re.M)
-machine_header = re.compile(r'^- machine: \S+', re.M)
-tree_version = re.compile(r'("alula_version"\s*:\s*)"0\.35"')
+header_of = re.compile(r'^-\s+(machine|library)\s*:[ \t]*(\S*)', re.M)
 file_line = re.compile(r'^- (?:File|Файл): (\S+)\s*$')
+tree_version = re.compile(r'("alula_version"\s*:\s*)"0\.35"')
 hash_line = re.compile(r'^- (Хеш|Hash): ([0-9a-f]{12})\s*$')
 lib_hash = base233['lib_hash']
 candidates = base233['candidates']
@@ -48,6 +48,26 @@ def tree_text(tree, text, hashes, p):
     if not count or json.loads(new) != expected:
         raise ValueError(f'cannot change alula_version and library hashes alone: {p}')
     return new, expected
+
+
+def header_kind(text, p):
+    """`machine`, `library`, or a refusal: a source names one machine or one library in its header, not both, not none."""
+    found = header_of.findall(text)
+    machines = [name for kind, name in found if kind == 'machine']
+    libraries = [name for kind, name in found if kind == 'library']
+    if machines and libraries:
+        raise ValueError(f'{p}: the header names both a machine and a library; the migration does not know what the file is')
+    if len(machines) > 1 or len(libraries) > 1:
+        raise ValueError(f'{p}: the header names {"a machine" if machines else "a library"} more than once')
+    if machines:
+        if not machines[0]:
+            raise ValueError(f'{p}: the header names no machine after `machine:`')
+        return 'machine'
+    if libraries:
+        if not libraries[0]:
+            raise ValueError(f'{p}: the header names no library after `library:`')
+        return 'library'
+    raise ValueError(f'{p}: the header names neither a machine nor a library; the migration does not know what the file is')
 
 
 def migrate(paths, cli=None, dry=False):
@@ -105,10 +125,24 @@ def migrate(paths, cli=None, dry=False):
     pairs = {p: p.with_suffix('.md') for p in trees if p.with_suffix('.md').exists()}
     if dry:
         return len(sources) + len(trees)
-    machines = [p for p in sources if p.name.endswith('.alula.md') and machine_header.search(sources[p][0])]
+    kinds = {p: header_kind(sources[p][0], p) for p in sources if p.name.endswith('.alula.md')}
+    machines = [p for p, kind in kinds.items() if kind == 'machine']
+    libraries = [p for p, kind in kinds.items() if kind == 'library']
     if (pairs or machines) and not cli:
         raise ValueError('pass --alula (a checked CLI of 0.36): every machine is proved admissible in its new form before any write, '
                          'and paired trees are rebuilt')
+    if libraries and not cli:
+        raise ValueError('pass --alula (a checked CLI of 0.36): a library is proved by the machine that includes it')
+    # A library is proved by a machine of the migration that includes it; a library no machine includes is not proved.
+    included = set()
+    for p in machines:
+        for line in sources[p][0].split('\n'):
+            m = file_line.match(line)
+            if m:
+                included.add((p.parent / m[1]).resolve())
+    for p in libraries:
+        if p not in included:
+            raise ValueError(f'{p}: a library that no machine of the migration includes is not proved: include a machine that uses it')
     # Stage inputs together, so a failed compilation cannot leave partially moved files.
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -145,7 +179,7 @@ def migrate(paths, cli=None, dry=False):
             if version.returncode or not version.stdout.startswith('alula 0.36.'):
                 raise ValueError(f'the compiler {cli} is not a checked CLI of 0.36: {(version.stdout + version.stderr).strip()[:120]!r}')
             for p in sorted(sources):
-                if not p.name.endswith('.alula.md') or not machine_header.search(sources[p][0]):
+                if p not in machines:
                     continue
                 built = stage(p).with_suffix('.built.json')
                 run = subprocess.run([cli, 'compile', str(stage(p)), '-o', str(built)],

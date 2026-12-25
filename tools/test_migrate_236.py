@@ -23,7 +23,7 @@ MOVED = [name for name in FILES if name.endswith(('.alula.md', '.alula.json', 'r
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--alula', default=str(ROOT / 'target' / 'alula'))
-args, _ = parser.parse_known_args()
+args, REST = parser.parse_known_args()
 migrate = runpy.run_path(str(ROOT / 'tools' / 'migrate-alula-236.py'))['migrate']
 CLI = str(Path(args.alula).resolve())
 
@@ -164,6 +164,35 @@ class Migrate(unittest.TestCase):
             self.assertEqual(json.loads(tree.read_bytes())['alula_version'], '0.35')
             self.assertEqual(subprocess.run([CLI, 'check', str(tree)], capture_output=True).returncode, 0)
 
+    def test_the_header_of_every_moved_source_is_judged(self):
+        """A machine whose header has two spaces after `machine:`, a file that names neither a machine nor a library, one that
+        names both and a library that no machine of the migration includes: the migration refuses before a write."""
+        plain = '| count | число>=0 | вход.count | — |'
+        whole = '| count | число>=0 | если вход == вход { вход.count } иначе { 0 } | — |'
+        for kind in ('spaced machine', 'neither', 'both', 'lone library'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                base_files(folder)
+                callee = folder / 'callee.alula.md'
+                text = callee.read_text(encoding='utf-8')
+                if kind == 'spaced machine':
+                    callee.write_text(text.replace('| count | число>=0 | вход.count | — |', whole)
+                                      .replace('- machine: callee', '- machine:  callee'), encoding='utf-8')
+                elif kind == 'neither':
+                    callee.write_text(text.replace('- machine: callee', '- note: callee'), encoding='utf-8')
+                elif kind == 'both':
+                    callee.write_text(text.replace('- machine: callee', '- machine: callee\n- library: also'), encoding='utf-8')
+                else:
+                    for name in FILES:
+                        if name.endswith(('.alula.md', '.alula.json')) and name != 'libs/pause.alula.md':
+                            (folder / name).unlink()
+                    (folder / 'registry.md').unlink()
+                    (folder / 'journal.md').unlink()
+                before = state(folder)
+                with self.assertRaises(ValueError):
+                    migrate([str(folder)], CLI)
+                self.assertEqual(state(folder), before)
+
     def test_pairs_need_the_compiler(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -175,4 +204,5 @@ class Migrate(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    # the arguments of the test are parsed above; unittest reads the rest (`-v` is its own, `--alula` is not)
+    unittest.main(argv=[sys.argv[0]] + REST)
