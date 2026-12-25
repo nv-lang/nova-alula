@@ -1,0 +1,164 @@
+// pre_input_test.nv - the input is read after the call brings it: a constant, the default of a parameter, the limit of
+// requests and the body of a definition are computed when the machine is loaded and do not read `input` in any version.
+// A tree made without a check keeps the version of its source, so the loader reads it by the rule of that version.
+module alula.machine_text
+
+import alula.machine.{NamedText}
+import alula.machine_table.{load_machine, MachineDef, Registry}
+import alula.machine_text.{translate_checked_with, translate_report_with}
+import alula.examples.{sample_registry}
+
+const PRE_MACHINE = `# Машина: Носитель
+
+- machine: Holder
+- revision: 1
+- alula_version: VERSION
+
+## Вход
+
+| имя | тип | примечание |
+|---|---|---|
+| лимит | число>=0 | предел вызова |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| метка | число | вход.лимит | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| человек | user | свободный_ввод | — | — | — | стоп | — |
+
+EXTRA
+## Состояния
+
+- Начальное состояние: Жду
+
+### Жду — обращение
+- Сторона: человек
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+ROW
+
+### Готово — конец
+
+## Выход
+
+- Результат: число
+
+| конец | когда | ответ |
+|---|---|---|
+| Готово | истина | Ответ(метка) |
+`
+
+const PRE_ROW = `| сигнал(стоп) |  |  | Готово |`
+const PRE_CONST = `## Константы
+
+| имя | тип | значение |
+|---|---|---|
+| ПОРОГ | число>=0 | вход.лимит |
+`
+const PRE_PARAM = `## Параметры
+
+| имя | тип | по умолчанию | переопределение проектом |
+|---|---|---|---|
+| ПРЕДЕЛ | число>=0 | вход.лимит | — |
+`
+const PRE_LIMIT = `- Предел запросов: вход.лимит
+`
+// A plain text: a raw text ends at its first backtick and the functions stand in a fence.
+const PRE_DEF_FREE = "## Функции\n\n```\nудвоить(x число>=0) -> число>=0 => x * 2 + вход.лимит\n```\n"
+const PRE_DEF_PURE = "## Функции\n\n```\nудвоить(x число>=0) -> число>=0 => x * 2\n```\n"
+
+// The machine with its extra section ("" for none) and its row, checked against the registry of the examples.
+fn pre_report(extra str, row str, version str) -> TranslateReport => translate_checked_with(PRE_MACHINE.replace("VERSION", version).replace("EXTRA", extra).replace("ROW", row), sample_registry(), []NamedText.new())
+
+fn pre_errors(report TranslateReport) -> str {
+    mut out = ""
+    for e in report.errors { out = "${out}|${e.message}" }
+    out
+}
+
+test "pre input: the initial value of a datum reads the input and a constant does not" {
+    assert(pre_errors(pre_report("", PRE_ROW, "0.36")) == "")
+    ro bad = pre_report(PRE_CONST, PRE_ROW, "0.36")
+    assert(pre_errors(bad).contains("input is read before the call brings it"))
+    assert(pre_errors(bad).contains("$.constants[0].value"))
+}
+
+test "pre input: the default of a parameter, the limit of requests and the body of a definition do not read the input" {
+    assert(pre_errors(pre_report(PRE_PARAM, PRE_ROW, "0.36")).contains("$.params[0].default"))
+    assert(pre_errors(pre_report(PRE_LIMIT, PRE_ROW, "0.36")).contains("$.request_limit"))
+    assert(pre_errors(pre_report(PRE_DEF_FREE, PRE_ROW, "0.36")).contains("$.definitions[0].body"))
+    for extra in [PRE_CONST, PRE_PARAM, PRE_LIMIT, PRE_DEF_FREE] {
+        for version in ["0.36", "0.35", "0.34"] {
+            assert(pre_errors(pre_report(extra, PRE_ROW, version)).contains("input is read before the call brings it"))
+        }
+    }
+}
+
+test "pre input: a definition takes the field of the input as its argument from the initial value of a datum" {
+    assert(pre_errors(pre_report(PRE_DEF_PURE, PRE_ROW, "0.36")) == "")
+    ro by_argument = translate_checked_with(PRE_MACHINE.replace("VERSION", "0.36").replace("EXTRA", PRE_DEF_PURE).replace("ROW", PRE_ROW)
+        .replace("| метка | число | вход.лимит | — |", "| метка | число | удвоить(вход.лимит) | — |"), sample_registry(), []NamedText.new())
+    assert(pre_errors(by_argument) == "")
+    // the same definition with a body that reads the input freely is refused even when the call passes the field
+    ro free = translate_checked_with(PRE_MACHINE.replace("VERSION", "0.36").replace("EXTRA", PRE_DEF_FREE).replace("ROW", PRE_ROW)
+        .replace("| метка | число | вход.лимит | — |", "| метка | число | удвоить(вход.лимит) | — |"), sample_registry(), []NamedText.new())
+    assert(pre_errors(free).contains("$.definitions[0].body"))
+}
+
+// A tree without a check keeps the version of its source; the loader reads it by the rule of that version.
+// `Err(text)` when the translation itself refuses; `Ok(text, def)` when it writes the tree, with the errors of the load.
+fn pre_unchecked(extra str, row str, version str) -> (str, Result[MachineDef, str]) {
+    ro report = translate_report_with(PRE_MACHINE.replace("VERSION", version).replace("EXTRA", extra).replace("ROW", row), []NamedText.new())
+    if report.errors.len() > 0 { return ("${report.errors[0].line}:${report.errors[0].col} ${report.errors[0].message}", Err("")) }
+    match load_machine(report.json, sample_registry()) {
+        Ok(def) => ("", Ok(def))
+        Err(issues) => ("", Err(issues[0].message))
+    }
+}
+
+test "pre input: without a check a read before the input is refused, by the translation or by the load of the tree" {
+    for extra in [PRE_CONST, PRE_PARAM, PRE_LIMIT, PRE_DEF_FREE] {
+        for version in ["0.36", "0.35"] {
+            ro (translated, loaded) = pre_unchecked(extra, PRE_ROW, version)
+            if translated == "" {
+                match loaded {
+                    Ok(_) => assert(false)
+                    Err(message) => assert(message.contains("input is read before the call brings it"))
+                }
+            }
+        }
+    }
+    ro (_, plain) = pre_unchecked("", PRE_ROW, "0.35")
+    match plain {
+        Ok(def) => assert(def.alula_version == "0.35")
+        Err(_) => assert(false)
+    }
+    ro (_, current) = pre_unchecked("", PRE_ROW, "0.36")
+    match current {
+        Ok(def) => assert(def.alula_version == "0.36")
+        Err(_) => assert(false)
+    }
+}
+
+test "pre input: a file of 0.35 that reads the input in a row is refused after a translation without a check" {
+    ro row = `| сигнал(стоп) |  | журнал("seen", text: вход.лимит) | Готово |`
+    ro (translated, loaded) = pre_unchecked("", row, "0.35")
+    assert(translated == "")
+    match loaded {
+        Ok(_) => assert(false)
+        Err(message) => assert(message.contains("input is read in the invariants of the input"))
+    }
+    ro (fine, current) = pre_unchecked("", row, "0.36")
+    assert(fine == "")
+    match current {
+        Ok(def) => assert(def.alula_version == "0.36")
+        Err(_) => assert(false)
+    }
+}
