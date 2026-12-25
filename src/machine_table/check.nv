@@ -22,7 +22,7 @@ import alula.machine.{Pure, Volatile, Acting, Value, Text, TypeSpec, TextSet, Id
 // in the table "Input" of an appeal (with `silence`, `set` and the profile of the party), or in the body of a state.
 // `pre`: the expression is computed when the machine is loaded, before a call brings its input (a constant, the default of a parameter,
 // the limit of requests, the body of a definition); such a place does not read `input` in any version.
-type Site { place str, expr Expr, pos Position, area int, state int, bound []str, locals []FieldDef, pre bool }
+type Site { place str, expr Expr, pos Position, area int, state int, bound []str, locals []FieldDef, pre bool, kind str }
 
 fn area_global() -> int => 0
 fn area_input() -> int => 1
@@ -209,16 +209,21 @@ fn expr_free(e Expr, bound []str) -> []str {
 }
 
 // The fields of the input an expression reads: the name of each `input.<field>`; "" for `input` read as a whole.
+// The tests of the names are written out: a nested pattern with a literal (item 10 of the notes on Oracle) is not trusted.
 fn input_uses(e Expr, mut out []str) -> () {
+    mut whole = false
     match e {
-        Name("input") => out.push("")
-        FieldOf { target: Name("input"), name } => out.push(name)
+        Name(n) => { if n == "input" { out.push(""); whole = true } }
+        FieldOf { target, name } => {
+            match target {
+                Name(n) => { if n == "input" { out.push(name); whole = true } }
+                _ => ()
+            }
+        }
         _ => ()
     }
-    match e {
-        FieldOf { target: Name("input"), name } => ()
-        _ => { for k in kids(e) { input_uses(k, out) } }
-    }
+    if whole { return }
+    for k in kids(e) { input_uses(k, out) }
 }
 
 // The names of the functions an expression calls (a definition or the catalog).
@@ -275,12 +280,14 @@ fn nested_if(e Expr, inside bool, path str) -> str {
 
 // ---- the sites ----------------------------------------------------------------------------------------------------------------
 
-fn add_site(mut cx Checker, path str, e Expr, pos Position, area int, state int, bound []str) -> () {
-    cx.sites.push(Site { place: path, expr: e, pos, area, state, bound, locals: cx.locals, pre: false })
+/// `kind`: the kind of the place, given where the site is made (a constant, an invariant, a row, the entry of a state, an end...): the
+/// report `input_reads` names its areas by it and never parses the diagnostic path.
+fn add_site(mut cx Checker, path str, e Expr, pos Position, area int, state int, bound []str, kind str) -> () {
+    cx.sites.push(Site { place: path, expr: e, pos, area, state, bound, locals: cx.locals, pre: false, kind })
 }
 
-fn add_pre_site(mut cx Checker, path str, e Expr, area int, state int, bound []str) -> () {
-    add_site(cx, path, e, ConditionPos, area, state, bound)
+fn add_pre_site(mut cx Checker, path str, e Expr, area int, state int, bound []str, kind str) -> () {
+    add_site(cx, path, e, ConditionPos, area, state, bound, kind)
     cx.sites[cx.sites.len() - 1].pre = true
 }
 
@@ -308,71 +315,71 @@ fn bind_names_of(ev EventPat) -> []str {
 }
 
 // The sites of a list of actions. `entry` is the position of the expressions of the actions of the block: a row (`ActionPos`), an "On entry" of its kind, "On accept" (AL-116: an acting call stands in no expression of "On accept" or of a fork).
-fn sites_of_actions(mut cx Checker, actions []Action, path str, entry Position, state int, bound []str) -> () {
+fn sites_of_actions(mut cx Checker, actions []Action, path str, entry Position, state int, bound []str, kind str) -> () {
     mut scope = names_with_all(bound, []str.new())
     mut i = 0
     for a in actions {
         ro p = "${path}[${i}]"
         match a {
             AssignAct { target, value } => {
-                add_site(cx, "${p}.value", value, entry, area_body(), state, scope)
-                sites_of_lvalue(cx, target, p, state, scope)
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                sites_of_lvalue(cx, target, p, state, scope, kind)
             }
             AddAct { target, value } => {
-                add_site(cx, "${p}.value", value, entry, area_body(), state, scope)
-                sites_of_lvalue(cx, target, p, state, scope)
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                sites_of_lvalue(cx, target, p, state, scope, kind)
             }
             JournalAct { code, params } => {
-                for q in params { add_site(cx, "${p}.params.${q.name}", q.value, entry, area_body(), state, scope) }
+                for q in params { add_site(cx, "${p}.params.${q.name}", q.value, entry, area_body(), state, scope, kind) }
             }
-            JournalValueAct(value) => add_site(cx, "${p}.value", value, entry, area_body(), state, scope)
+            JournalValueAct(value) => add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
             JournalAllAct => ()
             ForEachAct { var, list, body } => {
-                add_site(cx, "${p}.in", list, entry, area_body(), state, scope)
-                sites_of_actions(cx, body, "${p}.body", entry, state, names_with(scope, var))
+                add_site(cx, "${p}.in", list, entry, area_body(), state, scope, kind)
+                sites_of_actions(cx, body, "${p}.body", entry, state, names_with(scope, var), kind)
             }
             LetAct { name, value, body } => {
-                add_site(cx, "${p}.value", value, entry, area_body(), state, scope)
-                sites_of_actions(cx, body, "${p}.body", entry, state, names_with(scope, name))
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                sites_of_actions(cx, body, "${p}.body", entry, state, names_with(scope, name), kind)
             }
             BindAct { name, value } => {
-                add_site(cx, "${p}.value", value, entry, area_body(), state, scope)
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
                 scope = names_with(scope, name)
             }
             IfAct { cond, then_actions, else_actions } => {
-                add_site(cx, "${p}.cond", cond, ConditionPos, area_body(), state, scope)
-                sites_of_actions(cx, then_actions, "${p}.then", entry, state, scope)
-                sites_of_actions(cx, else_actions, "${p}.else", entry, state, scope)
+                add_site(cx, "${p}.cond", cond, ConditionPos, area_body(), state, scope, kind)
+                sites_of_actions(cx, then_actions, "${p}.then", entry, state, scope, kind)
+                sites_of_actions(cx, else_actions, "${p}.else", entry, state, scope, kind)
             }
             CallAct { name, args, named } => {
                 mut k = 0
                 for arg in args {
-                    add_site(cx, "${p}.args[${k}]", arg, entry, area_body(), state, scope)
+                    add_site(cx, "${p}.args[${k}]", arg, entry, area_body(), state, scope, kind)
                     k += 1
                 }
-                for f in named { add_site(cx, "${p}.named.${f.name}", f.value, entry, area_body(), state, scope) }
+                for f in named { add_site(cx, "${p}.named.${f.name}", f.value, entry, area_body(), state, scope, kind) }
             }
             MachineErrorAct { code, params } => {
-                for q in params { add_site(cx, "${p}.params.${q.name}", q.value, entry, area_body(), state, scope) }
+                for q in params { add_site(cx, "${p}.params.${q.name}", q.value, entry, area_body(), state, scope, kind) }
             }
             CancelOpenAct { party, except } => {
                 mut k = 0
                 for x in except {
-                    add_site(cx, "${p}.except[${k}]", x, entry, area_body(), state, scope)
+                    add_site(cx, "${p}.except[${k}]", x, entry, area_body(), state, scope, kind)
                     k += 1
                 }
             }
-            PassAct { nested, signal } => add_site(cx, "${p}.nested", nested, entry, area_body(), state, scope)
+            PassAct { nested, signal } => add_site(cx, "${p}.nested", nested, entry, area_body(), state, scope, kind)
         }
         i += 1
     }
 }
 
-fn sites_of_lvalue(mut cx Checker, target LValue, path str, state int, bound []str) -> () {
+fn sites_of_lvalue(mut cx Checker, target LValue, path str, state int, bound []str, kind str) -> () {
     mut k = 0
     for s in target.steps {
         match s {
-            KeyStep(e) => add_site(cx, "${path}.target.path[${k}].key", e, ActionPos, area_body(), state, bound)
+            KeyStep(e) => add_site(cx, "${path}.target.path[${k}].key", e, ActionPos, area_body(), state, bound, kind)
             FieldStep(f) => ()
         }
         k += 1
@@ -383,12 +390,12 @@ fn collect_sites(mut cx Checker) -> () {
     ro none = []str.new()
     mut i = 0
     for c in cx.def.constants {
-        add_pre_site(cx, "$.constants[${i}].value", c.value, area_global(), -1, none)
+        add_pre_site(cx, "$.constants[${i}].value", c.value, area_global(), -1, none, "constant")
         i += 1
     }
     i = 0
     for p in cx.def.params {
-        add_pre_site(cx, "$.params[${i}].default", p.default_value, area_global(), -1, none)
+        add_pre_site(cx, "$.params[${i}].default", p.default_value, area_global(), -1, none, "param")
         i += 1
     }
     i = 0
@@ -398,34 +405,34 @@ fn collect_sites(mut cx Checker) -> () {
             if ix < d.specs.len() { cx.locals.push(FieldDef { name, spec: d.specs[ix] }) }
             ix += 1
         }
-        add_pre_site(cx, "$.definitions[${i}].body", d.body, area_global(), -1, d.params)
+        add_pre_site(cx, "$.definitions[${i}].body", d.body, area_global(), -1, d.params, "definition")
         cx.locals = []FieldDef.new()
         i += 1
     }
     i = 0
     for inv in cx.def.input.invariants {
-        add_site(cx, "$.input.invariants[${i}]", inv, ConditionPos, area_global(), -1, field_names(cx.def.input.fields))
+        add_site(cx, "$.input.invariants[${i}]", inv, ConditionPos, area_global(), -1, field_names(cx.def.input.fields), "invariants")
         i += 1
     }
     i = 0
     for d in cx.def.data {
         match d.initial {
-            InitialExpr(e) => add_site(cx, "$.data[${i}].initial.expr", e, ConditionPos, area_global(), -1, none)
+            InitialExpr(e) => add_site(cx, "$.data[${i}].initial.expr", e, ConditionPos, area_global(), -1, none, "initial")
             _ => ()
         }
-        for b in d.monotonic.bound { add_site(cx, "$.data[${i}].monotonic.bound", b, ConditionPos, area_global(), -1, none) }
+        for b in d.monotonic.bound { add_site(cx, "$.data[${i}].monotonic.bound", b, ConditionPos, area_global(), -1, none, "bound") }
         i += 1
     }
-    for e in cx.def.request_limit { add_pre_site(cx, "$.request_limit", e, area_global(), -1, none) }
+    for e in cx.def.request_limit { add_pre_site(cx, "$.request_limit", e, area_global(), -1, none, "request_limit") }
     // the profile of a party stands in the table of the parties: it reads the data, the constants, the parameters, `input` and (a set) `party`; rule 11 does not apply to it (ША4)
     i = 0
     for pt in cx.def.parties {
-        for e in pt.profile { add_site(cx, "$.parties[${i}].profile", e, ProfilePos, area_party(), -1, none) }
+        for e in pt.profile { add_site(cx, "$.parties[${i}].profile", e, ProfilePos, area_party(), -1, none, "profile") }
         i += 1
     }
     i = 0
     for r in cx.def.common {
-        sites_of_row(cx, r, "$.common_events[${i}]", -1, none)
+        sites_of_row(cx, r, "$.common_events[${i}]", -1, none, "common_events")
         i += 1
     }
     i = 0
@@ -437,12 +444,12 @@ fn collect_sites(mut cx Checker) -> () {
     for er in cx.def.end_rows {
         ro p = "$.ends.rows[${i}]"
         ro at = find_state(cx.def, er.state)
-        add_site(cx, "${p}.when", er.when, ConditionPos, area_body(), at, none)
+        add_site(cx, "${p}.when", er.when, ConditionPos, area_body(), at, none, "ends")
         match er.answer {
-            AnswerValue(v) => add_site(cx, "${p}.answer.value", v, ActionPos, area_body(), at, none)
+            AnswerValue(v) => add_site(cx, "${p}.answer.value", v, ActionPos, area_body(), at, none, "ends")
             RefusalValue { code, text } => {
-                add_site(cx, "${p}.answer.code", code, ActionPos, area_body(), at, none)
-                add_site(cx, "${p}.answer.text", text, ActionPos, area_body(), at, none)
+                add_site(cx, "${p}.answer.code", code, ActionPos, area_body(), at, none, "ends")
+                add_site(cx, "${p}.answer.text", text, ActionPos, area_body(), at, none, "ends")
             }
         }
         i += 1
@@ -475,7 +482,7 @@ fn signal_fields(def MachineDef, state int, name str) -> []FieldDef {
     []FieldDef.new()
 }
 
-fn sites_of_row(mut cx Checker, r TableRow, path str, state int, bound []str) -> () {
+fn sites_of_row(mut cx Checker, r TableRow, path str, state int, bound []str, kind str) -> () {
     match r.event {
         SignalEv { name, binds } => {
             ro fields = signal_fields(cx.def, state, name)
@@ -488,8 +495,8 @@ fn sites_of_row(mut cx Checker, r TableRow, path str, state int, bound []str) ->
         _ => ()
     }
     ro scope = names_with_all(bound, bind_names_of(r.event))
-    for c in r.cond { add_site(cx, "${path}.cond", c, ConditionPos, area_body(), state, scope) }
-    sites_of_actions(cx, r.actions, "${path}.actions", ActionPos, state, scope)
+    for c in r.cond { add_site(cx, "${path}.cond", c, ConditionPos, area_body(), state, scope, kind) }
+    sites_of_actions(cx, r.actions, "${path}.actions", ActionPos, state, scope, kind)
     cx.locals = []FieldDef.new()
 }
 
@@ -506,23 +513,23 @@ fn sites_of_state(mut cx Checker, st StateDef, path str, ix int) -> () {
     ro none = []str.new()
     mut k = 0
     for f in st.inputs {
-        add_site(cx, "${path}.inputs[${k}].value", f.value, InputPos, area_input(), ix, none)
+        add_site(cx, "${path}.inputs[${k}].value", f.value, InputPos, area_input(), ix, none, "inputs")
         k += 1
     }
-    for e in st.silence { add_site(cx, "${path}.silence", e, ConditionPos, area_input(), ix, none) }
-    for e in st.set { add_site(cx, "${path}.set", e, ConditionPos, area_input(), ix, none) }
+    for e in st.silence { add_site(cx, "${path}.silence", e, ConditionPos, area_input(), ix, none, "silence") }
+    for e in st.set { add_site(cx, "${path}.set", e, ConditionPos, area_input(), ix, none, "set") }
     k = 0
     for a in st.accept {
         ro scope = bind_names_of(a.event)
-        sites_of_actions(cx, a.actions, "${path}.accept[${k}].actions", AcceptPos, ix, scope)
+        sites_of_actions(cx, a.actions, "${path}.accept[${k}].actions", AcceptPos, ix, scope, "accept")
         k += 1
     }
     ro entry_scope = none
-    sites_of_actions(cx, st.entry, "${path}.entry", entry_position(st.kind), ix, entry_scope)
+    sites_of_actions(cx, st.entry, "${path}.entry", entry_position(st.kind), ix, entry_scope, "entry")
     k = 0
     for r in st.rows {
         // the bindings of the "On entry" are visible to the rows: they are the names bound by the entry bindings
-        sites_of_row(cx, r, "${path}.rows[${k}]", ix, entry_binds(st))
+        sites_of_row(cx, r, "${path}.rows[${k}]", ix, entry_binds(st), "rows")
         k += 1
     }
 }
@@ -1194,9 +1201,12 @@ export type StateReads { state str, names []str, all bool }
 
 //// InputRead: the fields of the input that one area of the machine reads, the report `input_reads` of 0.36. The report is
 /// derived from the expressions at every check and is kept out of the tree (a strict reader refuses the key in a tree):
-/// `area` is the kind of the place (`invariants`, `initial`, `bound`, `request_limit`, `profile`, `common_events`,
-/// `inputs`, `set`, `silence`, `accept`, `rows` or `ends`), `state` the state of the area (-1 for a global place),
-/// `names` the JSON names of the fields without values, unique and ascending; `whole` marks a read of the whole record.
+/// `area` is the kind of the place as the check makes it (`initial`, `bound`, `invariants`, `request_limit`, `profile`;
+/// for a state `inputs`, `set`, `silence`, `entry`, `accept`, `rows`; then `common_events`, `ends`), `state` the state of
+/// the area (-1 outside a state), `names` the JSON names of the fields without values, unique and ascending. `whole`
+/// marks a read of the whole record: the rule of 0.36 refuses such a read (design, section 3b: `input` names a field),
+/// so a machine that passes the check never sets it; the mark keeps the shape of the report for a reader of a tree
+/// that was not checked.
 export type InputRead { area str, state int, names []str, whole bool }
 
 /// The report `input_reads` of a machine: every place that reads `input`, by the rule of the version (`rule_version` "" is
@@ -1209,7 +1219,9 @@ export fn input_reads_as(def MachineDef, rule_version str) -> []InputRead {
         mut uses = []str.new()
         input_uses(s.expr, uses)
         if uses.len() == 0 { continue }
-        ro (area, state) = input_area(s)
+        ro area = s.kind
+        // the rows of the ends name the end they answer; the report keeps the ends apart from the states
+        ro state = if s.kind == "ends" { -1 } else { s.state }
         mut at = -1
         mut i = 0
         for r in out {
@@ -1248,27 +1260,6 @@ export fn input_reads_as(def MachineDef, rule_version str) -> []InputRead {
     out
 }
 
-// The order of the report: the places before the rows (the initial values, the bounds, the invariants of the input, the limit
-// of requests, the profiles), then the places of a state by the state and by their rank in it, then the common events and the ends.
-fn area_rank(area str) -> int {
-    ro order = ["initial", "bound", "invariants", "request_limit", "profile", "inputs", "set", "silence", "accept", "rows", "common_events", "ends"]
-    mut at = -1
-    mut i = 0
-    for a in order {
-        if a == area { at = i }
-        i += 1
-    }
-    if at < 0 { order.len() } else { at }
-}
-
-fn read_before(a InputRead, b InputRead) -> bool {
-    ro ag = a.state < 0
-    ro bg = b.state < 0
-    if ag != bg { return ag }
-    if a.state != b.state { return a.state < b.state }
-    area_rank(a.area) < area_rank(b.area)
-}
-
 fn sort_reads(mut items []InputRead) -> () {
     mut i = 1
     while i < items.len() {
@@ -1284,36 +1275,34 @@ fn sort_reads(mut items []InputRead) -> () {
 /// The report by the version of the tree.
 export fn input_reads(def MachineDef) -> []InputRead => input_reads_as(def, "")
 
-// The area of a site: the kind of the place and its state.
-fn input_area(s Site) -> (str, int) {
-    if s.state >= 0 {
-        ro close = (s.place.find("].") ?? -1) + 2
-        if close >= 2 {
-            // the place of a state is `$.states[i].<kind>...`: the kind is the word before the first bracket or dot
-            ro rest = s.place[close..]
-            ro end = rest.find(".") ?? rest.find("[") ?? rest.byte_len()
-            mut word = rest[..end]
-            // a place of a row of a state names the row first (`rows[3].actions[0].value` after the state): the kind is the word before `[`
-            if word.ends_with("]") {
-                ro open = (word.find("[") ?? -1) + 1
-                if open >= 1 { word = word[..open - 1] }
-            }
-            return (word, s.state)
-        }
+// The order of the report inside a group: the places before the rows of a state, then its rows.
+fn area_rank(area str) -> int {
+    ro order = ["initial", "bound", "invariants", "request_limit", "profile", "inputs", "set", "silence", "entry", "accept", "rows"]
+    mut at = -1
+    mut i = 0
+    for a in order {
+        if a == area { at = i }
+        i += 1
     }
-    ro head = s.place.replace("$.", "")
-    ro end = head.find("[") ?? head.byte_len()
-    ro kind = head[..end]
-    if kind == "input" || kind == "data" || kind == "parties" || kind == "ends" {
-        // the finer place of a global expression: an invariant, the initial value or the bound of a datum, the profile of a party, a row of the ends
-        mut last = ""
-        for part in head.split(".") { last = part }
-        if kind == "input" { return ("invariants", -1) }
-        if kind == "parties" { return ("profile", -1) }
-        if kind == "ends" { return ("ends", -1) }
-        return (if last == "bound" { "bound" } else { "initial" }, -1)
-    }
-    (kind, -1)
+    if at < 0 { order.len() } else { at }
+}
+
+// The order of the report: the places computed before a state runs (the initial values, the bounds, the invariants of the
+// input, the limit of requests, the profiles of the parties), then the places of every state by the state and by their rank
+// in it, then the common events, then the ends.
+fn read_group(r InputRead) -> int {
+    if r.state >= 0 { return 1 }
+    if r.area == "common_events" { return 2 }
+    if r.area == "ends" { return 3 }
+    0
+}
+
+fn read_before(a InputRead, b InputRead) -> bool {
+    ro ga = read_group(a)
+    ro gb = read_group(b)
+    if ga != gb { return ga < gb }
+    if a.state != b.state { return a.state < b.state }
+    area_rank(a.area) < area_rank(b.area)
 }
 
 fn sort_strings(mut items []str) -> () {
