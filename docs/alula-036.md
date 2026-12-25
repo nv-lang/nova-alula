@@ -74,6 +74,15 @@ E1 must kill the process on both sides of commit and admission, lose a reply, ra
 
 Record SHA, inputs, expectations and observed calls per workflow. Progress from simulators to isolated authorized real operations. Mutate a rule. Map each application function to a machine and its operations. Count physical Alula, Nova, Bash and Python lines, operation count and fraction of migrated workflows before and after. Separate build and test code.
 
+## 5.1. Required 0.36 language and example changes
+
+The implementation branch owns both changes before joint acceptance. The lead reviews and verifies independently.
+
+1. Append one element with the action `ответившие.добавить(сторона)` or `answered.push(party)`. The compiler lowers both spellings and legacy `xs += [x]` to one append operation even without migration. Require a writable list and a matching element type. Evaluate address and value once in the original order. Appending a list as one item preserves nesting. Preserve concatenation `xs += ys`, empty and multiple items, numeric and string operations, and write permissions.
+2. The 0.36 renderer, migrator and official examples use the new spelling. Test both languages, direct JSON, round trips and repeated migration. Leave comments and string contents alone. Verify order, old aliases, recovery, failure without partial writes and size boundaries. Compare time and copying across growing series within one step. Avoid copying the entire accumulator on every append. Measure inter-step snapshot persistence separately.
+3. Rewrite all official examples and libraries in their source language including types, fields, parameters, data, states and locals. Demonstrate both spellings across `fan` and `batch`. Preserve external keys via Names and explicit bindings. Map Russian journal arguments to existing keys. Retain event IDs, service IDs and protocol strings. Compare JSON names, request arguments, outputs, journal events and library consumers. Refresh inclusion hashes.
+4. Apply the language guard only to official fixtures. Mutations must catch mixed application names while allowing external IDs. Do not prohibit mixed names in user files.
+
 ## 6. Decisions driven by probes
 
 queue requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
