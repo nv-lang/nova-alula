@@ -203,10 +203,14 @@ On Linux, after building the CLI and running `alula test examples`, use the same
 
 ```sh
 python3 tools/test_ordered_comparison.py ./target/alula
+python3 scripts/check-admission-release.py --alula ./target/alula
 python3 scripts/check-admission-release.py --alula ./target/alula --alula-js ../alula-js
+python3 scripts/check-admission-release.py --alula ./target/alula --corpus-035 --alula-035 ./alula-0.35.3 --alula-js ../alula-js
 ```
 
-Keep the JSON report and both commit IDs with the release evidence. A missing check or a mismatch blocks release. The ordinary `-Test` build and the source guards remain available without JavaScript. Neither command publishes artifacts.
+Alula 0.36.0 does not load in Alula.js, so the release evidence holds three named runs. The first is the native check alone: the version of the CLI and 6 of 6 tests on the exact eight inputs; it prints that the cross-environment run was not made. The second adds the refusal of Alula.js, which counts only when its runner stops at `choose.alula.md` with the header 0.36 against 0.35 and its API (`loadDecision`) refuses the natively compiled tree of 0.36 while accepting the same tree with the single version 0.35. The third is the cross-environment run on the corpus of 0.35: its sources are read out of git at the commit of the pin, so it needs a repository with that history (a plain source archive fails) and the CLI of 0.35.3. A native pass is never reported as a cross-environment pass.
+
+Keep the outputs and the commit IDs with the release evidence. A missing check or a mismatch blocks release. The ordinary `-Test` build and the source guards remain available without JavaScript. None of the commands publishes artifacts.
 
 ## The contract of the host
 

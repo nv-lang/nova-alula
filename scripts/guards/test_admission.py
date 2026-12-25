@@ -93,6 +93,21 @@ class Admission(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate['js_refuses_036'](Path('.'), Path('.'), Path(tmp))
 
+    def test_api_refusal_of_036(self):
+        """The API is judged on the tree and its control: only a loader that takes 0.35 and refuses 0.36 by its
+        version passes. A loader that takes both, one that takes neither, a refusal of another reason and a missing
+        answer all fail."""
+        judge = gate['classify_api']
+        good = ('refused Unsupported: Unsupported Alula tree or value: kind and version', 2)
+        control = ('accepted 0.35', 0)
+        cases = [(good, control, True), (('accepted 0.36', 0), control, False), (good, good, False),
+                 (('refused TypeError: backlog is not a datum', 2), control, False),
+                 (('accepted 0.36', 0), ('accepted 0.36', 0), False), (good, ('accepted 0.35', 2), False),
+                 (('', 1), control, False), (('refused Error: no such file', 2), control, False)]
+        for actual, control, accepted in cases:
+            with self.subTest(actual=actual, control=control):
+                self.assertEqual(judge(actual, control) == '', accepted)
+
     def test_extra_sources(self):
         for path in ['choose.alula.json', 'old/flags.alula.txt', 'copy.alula.test.json']:
             self.assertTrue(corpus.is_input(path))
