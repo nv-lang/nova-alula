@@ -2,6 +2,7 @@
 module alula.service_bindings
 
 import std.encoding.json.{Json}
+import std.runtime.string_builder.{StringBuilder}
 import alula.machine.{Value, Null, Int, Float, Text, List, Dict, DictEntry, value_from_json}
 import alula.machine_typed.{canonical_json_text, typed_json_encode, typed_sha256_hex}
 
@@ -111,13 +112,13 @@ fn token(s str) -> bool {
 }
 
 fn lower_ascii(s str) -> str {
-    mut out = ""
+    consume out = StringBuilder.new(s.byte_len())
     for c in s.chars() {
         ro n = c as int
-        if n >= 65 && n <= 90 { out = "${out}${"abcdefghijklmnopqrstuvwxyz"[n - 65..n - 64]}" }
-        else { out = "${out}${c}" }
+        if n >= 65 && n <= 90 { out.append("abcdefghijklmnopqrstuvwxyz"[n - 65..n - 64]) }
+        else { out.append("${c}") }
     }
-    out
+    out.into_str()
 }
 
 fn transport_header(s str) -> bool => s == "host" || s == "content-length" || s == "transfer-encoding"
@@ -156,10 +157,21 @@ fn source_json(v Value, depth int) -> Result[str, str] {
     match v {
         Float(_) => typed_json_encode(v, Text("f64"), Dict([]DictEntry.new()))
         List(xs) => {
-            mut out = "["
+            consume out = StringBuilder.new()
+            out.append("[")
             mut first = true
-            for x in xs { if !first { out = "${out}," }; out = "${out}${source_json(x, depth + 1)?}"; first = false }
-            Ok("${out}]")
+            mut failed = ""
+            for x in xs {
+                if !first { out.append(",") }
+                match source_json(x, depth + 1) {
+                    Ok(t) => { out.append(t) }
+                    Err(m) => { failed = m; break }
+                }
+                first = false
+            }
+            ro text = out.into_str()
+            if failed != "" { return Err(failed) }
+            Ok("${text}]")
         }
         Dict(es) => {
             mut sorted = []DictEntry.new()
@@ -180,14 +192,28 @@ fn source_json(v Value, depth int) -> Result[str, str] {
                 }
                 i += 1
             }
-            mut out = "{"
+            consume out = StringBuilder.new()
+            out.append("{")
             mut first = true
+            mut failed = ""
             for e in sorted {
-                if !first { out = "${out}," }
-                out = "${out}${canonical_json_text(e.key)?}:${source_json(e.value, depth + 1)?}"
+                if !first { out.append(",") }
+                ro pair = match canonical_json_text(e.key) {
+                    Err(m) => Err(m)
+                    Ok(k) => match source_json(e.value, depth + 1) {
+                        Err(m) => Err(m)
+                        Ok(v) => Ok("${k}:${v}")
+                    }
+                }
+                match pair {
+                    Ok(t) => { out.append(t) }
+                    Err(m) => { failed = m; break }
+                }
                 first = false
             }
-            Ok("${out}}")
+            ro text = out.into_str()
+            if failed != "" { return Err(failed) }
+            Ok("${text}}")
         }
         _ => canonical_json_text(v)
     }
