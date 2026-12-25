@@ -1,0 +1,130 @@
+// disk.nv - the durability of a file of the executor: every step of a write is checked.
+//
+// Why: the standard `fs::write_atomic` of Oracle 0.1.19 syncs the folder of the renamed file "best effort" — the result of
+// `Fs.fsync_dir` is dropped (`std/src/fs/fs.nv:766`), so a renamed snapshot that is not yet in the folder entry of the disk is
+// reported as written. The executor of 0.36 (design, section 4: the step is saved atomically or not at all) cannot stand on
+// that: after a kill the snapshot must be either the old one or the new one, and a save that failed to reach the disk is a
+// failed save.
+//
+// What is here: a whole file (a temporary file of the same folder, written and synced, renamed over the target, the folder
+// entry synced with the result checked) and a synced append (the journal). Nothing is returned as written before the disk
+// said so; a failure leaves no temporary file and the target as it was.
+module alula.durable
+
+import std.fs.{File, OpenOptions, Path, read, rename, remove_file, try_exists}
+import std.io.{IoError, ErrorKind}
+
+// Linux: open a directory by name, read only (`O_DIRECTORY` is 0o200000 there; the executor of 0.36 runs on Linux)
+const O_DIRECTORY = 0o200000
+
+/// The result of a step on the disk: `Ok` or the place and the error. A failure is final for the step: the caller stops.
+export type DiskError { op str, path str, detail str }
+
+fn err(op str, path str, detail str) -> DiskError => { op, path, detail }
+
+fn io_detail(e IoError) -> str => "${e.to_str()} (${e.raw_os}) in ${e.op}"
+
+/// The folder entry of the path is on the disk. The raw `Fs.fsync_dir` of Oracle 0.1.19 answers 0 for a folder that is not
+/// there (shown by `probes/lock_probe/proof.sh`, case 6), so it proves nothing by itself: here the folder is opened as a
+/// directory (a missing folder is an error), its descriptor is synced, and every code is checked (0 is success, a negative
+/// number is errno).
+export fn sync_folder(path str) Fs -> Result[(), DiskError] {
+    ro folder = parent_of(path)
+    ro fd = Fs.open(folder.bytes(), O_DIRECTORY, 0)
+    if fd < 0 { return Err(err("open_dir", folder, "errno ${0 - fd}")) }
+    ro synced = Fs.sync_all(fd)
+    ro closed = Fs.close(fd)
+    if synced != 0 || closed != 0 { return Err(err("fsync_dir", folder, "fsync ${synced}, close ${closed}")) }
+    Ok(())
+}
+
+/// A file written whole. The bytes go to a new temporary file of the same folder (`create_new`: the name is taken, never
+/// overwritten), are written, synced and closed; the temporary file is renamed over the target (atomic in one folder); the
+/// folder entry is synced. A failure after the temporary file exists removes it and leaves the target as it was.
+export fn write_whole(path str, data []u8, nonce str) -> Result[(), DiskError] {
+    ro tmp = "${path}.${nonce}.tmp"
+    consume f = match File.create_new(Path.posix(tmp)) {
+        Ok(consume file) => file
+        Err(e) => return Err(err("create_new", tmp, io_detail(e)))
+    }
+    mut failure = ""
+    match f.write(data) {
+        Ok(n) => { if n != data.len() { failure = "wrote ${n} of ${data.len()} bytes" } }
+        Err(e) => { failure = io_detail(e) }
+    }
+    if failure == "" {
+        match f.sync_all() {
+            Ok(()) => { () }
+            Err(e) => { if failure == "" { failure = io_detail(e) } }
+        }
+    }
+    consume closed = f
+    match closed.close() {
+        Ok(()) => { () }
+        Err(e) => { if failure == "" { failure = io_detail(e) } }
+    }
+    if failure != "" {
+        ro _ = remove_file(Path.posix(tmp))
+        return Err(err("write", tmp, failure))
+    }
+    match rename(Path.posix(tmp), Path.posix(path)) {
+        Ok(()) => { () }
+        Err(e) => {
+            ro _ = remove_file(Path.posix(tmp))
+            return Err(err("rename", path, io_detail(e)))
+        }
+    }
+    sync_folder(path)
+}
+
+/// A file appended and synced (a line of the journal): the bytes are on the disk when `Ok` returns.
+export fn append_synced(path str, data []u8) Fs -> Result[(), DiskError] {
+    ro existed = match try_exists(Path.posix(path)) {
+        Ok(yes) => yes
+        Err(e) => return Err(err("try_exists", path, io_detail(e)))
+    }
+    if !existed {
+        return write_whole(path, data, "new")
+    }
+    consume f = match OpenOptions.new().write(true).append(true).open(Path.posix(path)) {
+        Ok(consume file) => file
+        Err(e) => return Err(err("open", path, io_detail(e)))
+    }
+    ro n = match f.write(data) {
+        Ok(n) => n
+        Err(e) => { ro _ = f.close(); return Err(err("append", path, io_detail(e))) }
+    }
+    ro synced = f.sync_all()
+    consume closed = f
+    ro shut = closed.close()
+    if n != data.len() || synced.is_err() || shut.is_err() {
+        return Err(err("append", path, "wrote ${n} of ${data.len()} bytes, fsync ${synced.is_ok()}, close ${shut.is_ok()}"))
+    }
+    Ok(())
+}
+
+/// The bytes of a file, or None when there is none.
+export fn read_opt(path str) Fs -> Result[Option[[]u8], DiskError] {
+    match read(Path.posix(path)) {
+        Ok(data) => Ok(Some(data))
+        Err(e) => { if e.kind == ErrorKind.NotFound { Ok(None) } else { Err(err("read", path, io_detail(e))) } }
+    }
+}
+
+/// The file is gone when `Ok` returns (a missing file is not an error); the folder entry is synced.
+export fn remove_synced(path str) Fs -> Result[(), DiskError] {
+    match remove_file(Path.posix(path)) {
+        Ok(()) => { () }
+        Err(e) => { if e.kind != ErrorKind.NotFound { return Err(err("remove", path, io_detail(e))) } }
+    }
+    sync_folder(path)
+}
+
+/// The folder of a path (`a/b/c` -> `a/b`, `c` -> `.`).
+fn parent_of(path str) -> str {
+    mut parts = path.split("/").collect()
+    if parts.len() < 2 { return "." }
+    mut out = parts[0]
+    for i in 1..parts.len() - 1 { out = "${out}/${parts[i]}" }
+    out
+}

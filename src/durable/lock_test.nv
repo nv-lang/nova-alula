@@ -1,0 +1,67 @@
+// lock_test.nv - the lock of an instance in one process: the record, a dead owner, a foreign token, a failed take, the disk.
+// The proof between processes is `probes/lock_probe/proof.sh`.
+module alula.durable
+
+import std.fs.{create_dir_all, Path, write_text, remove_dir_all}
+
+fn scratch(name str) -> str {
+    ro dir = "/tmp/alula-lock-test-${own_pid()}-${name}"
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+fn gone(dir str) -> () { ro _ = remove_dir_all(Path.posix(dir)) }
+
+test "durable lock: take, the second of another token is held, release, take again" {
+    ro dir = scratch("a")
+    ro a = take(dir, "inst", "A").unwrap()
+    assert(match a { Taken(_, _) => true, _ => false })
+    ro b = take(dir, "inst", "B").unwrap()
+    assert(match b { Held(pid) => pid == own_pid(), _ => false })
+    // the same token in the same process is the same owner
+    assert(match take(dir, "inst", "A").unwrap() { Taken(_, -1) => true, _ => false })
+    release(match a { Taken(l, _) => l, _ => panic("taken") }).unwrap()
+    assert(match take(dir, "inst", "B").unwrap() { Taken(_, -1) => true, _ => false })
+    assert(release(Lock { path: "${dir}/inst.lock", token: "A" }).is_err())
+    gone(dir)
+}
+
+test "durable lock: the record of a dead owner is replaced in one take" {
+    ro dir = scratch("b")
+    // a pid that no process has, in this boot, with a start time of its own
+    mut dead = "99999999 12345 ".bytes().clone()
+    for b in "/proc/sys/kernel/random/boot_id".bytes() { dead.push(b) }
+    for b in " dead-token\n".bytes() { dead.push(b) }
+    ro _ = write_text(Path.posix("${dir}/inst.lock"), "${dead.to_str_lossy().trim_ascii()}\n")
+    ro r = take(dir, "inst", "B").unwrap()
+    assert(match r { Taken(_, 99999999) => true, _ => false })
+    // a record of another boot is dead too, whatever pid it names
+    ro _ = release(match r { Taken(l, _) => l, _ => panic("taken") })
+    ro _ = write_text(Path.posix("${dir}/inst.lock"), "${own_pid()} 1 other-boot x\n")
+    assert(match take(dir, "inst", "C").unwrap() { Taken(l, _) => match release(l) { Ok(()) => true, _ => false }, _ => false })
+    gone(dir)
+}
+
+test "durable lock: a record that cannot be read is held, and taken after the grace" {
+    ro dir = scratch("c")
+    ro _ = write_text(Path.posix("${dir}/inst.lock"), "")
+    assert(match take(dir, "inst", "B").unwrap() { Held(0) => true, _ => false })
+    // nothing is replaced by a plain take: the file is as it was
+    assert(match read_opt("${dir}/inst.lock").unwrap() { Some(d) => d.len() == 0, None => false })
+    assert(match take_torn(dir, "inst", "B").unwrap() { Taken(_, -1) => true, _ => false })
+    gone(dir)
+}
+
+test "durable disk: a whole file replaces the old one and leaves no temporary file; a missing folder is refused" {
+    ro dir = scratch("d")
+    write_whole("${dir}/s", "one".bytes(), "n1").unwrap()
+    write_whole("${dir}/s", "three".bytes(), "n2").unwrap()
+    assert(match read_opt("${dir}/s").unwrap() { Some(d) => d.to_str_lossy() == "three", None => false })
+    assert(write_whole("${dir}/s", "x".bytes(), "n1").is_ok())
+    assert(sync_folder("${dir}/nope/x").is_err())
+    assert(sync_folder("${dir}/x").is_ok())
+    append_synced("${dir}/j", "a\n".bytes()).unwrap()
+    append_synced("${dir}/j", "b\n".bytes()).unwrap()
+    assert(match read_opt("${dir}/j").unwrap() { Some(d) => d.to_str_lossy() == "a\nb\n", None => false })
+    gone(dir)
+}
