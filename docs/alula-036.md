@@ -83,6 +83,8 @@ The implementation branch owns both changes before joint acceptance. The lead re
 3. Rewrite all official examples and libraries in their source language including types, fields, parameters, data, states and locals. Demonstrate both spellings across `fan` and `batch`. Preserve external keys via Names and explicit bindings. Map Russian journal arguments to existing keys. Retain event IDs, service IDs and protocol strings. Compare JSON names, request arguments, outputs, journal events and library consumers. Refresh inclusion hashes.
 4. Apply the language guard only to official fixtures. Mutations must catch mixed application names while allowing external IDs. Do not prohibit mixed names in user files.
 
+Use `a += b` to extend a list and `c = a + b` to create a new list. `a.push(b)` always adds one element, including a nested list. No separate extension method is introduced. Use Nova `concat` for new lists and `push` or `append` for accumulation while preserving older values. Check `MAX_ITEMS` before allocating the result. Test empty operands, self-extension and nesting. Include manual copy loops in the standard library audit.
+
 ## 5.2. Ordered dictionaries and lookup audit in 0.36
 
 The implementation branch moves `Value.Dict`, construction, lookup, updates and duplicate detection to `IndexMap`. Check recursive types and cloning in Nova. For every supported key, equality must match `value_compare(a, b) == 0` and equal keys must have equal hashes. A collision alone does not establish equality. Cover strings, numbers, enums, tuples and composite records. Preserve order-independent dictionary comparison and insertion-order iteration.
