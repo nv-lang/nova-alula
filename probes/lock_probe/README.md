@@ -4,7 +4,7 @@
 
 From the repository root with the SDK of Oracle 0.1.19 on `PATH`:
 
-    nova build probes/lock_probe/main.nv -o target/lock_probe
+    (cd probes/lock_probe && nova build main.nv -o ../../target/lock_probe)
     sh probes/lock_probe/proof.sh target/lock_probe
 
 The proof runs real processes on a temporary folder of the disk and prints one `PASS`/`FAIL` line per observation:
