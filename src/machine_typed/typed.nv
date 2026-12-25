@@ -29,6 +29,7 @@ module alula.machine_typed
 
 import std.encoding.json.{Json, JsonValue, JsonObject}
 import std.crypto.sha256.{Sha256}
+import std.runtime.string_builder.{StringBuilder}
 import alula.machine.{Value, Null, Bool, Int, Float, Text, List, Dict, DictEntry, RecordField, SomeV, make_record, make_dict, make_tuple, make_variant, enum_value, value_equal, value_json, is_uuid}
 
 // The private comparisons of value.nv are one-liners; the contract module keeps its own copies
@@ -103,9 +104,12 @@ fn cmp_bytes(a []u8, b []u8) -> int {
 }
 
 fn bytes_hex(data []u8) -> str {
-    mut out = ""
-    for b in data { out = "${out}${hex_char((b >> 4) as int)}${hex_char((b & 15) as int)}" }
-    out
+    consume out = StringBuilder.new(data.len() * 2)
+    for b in data {
+        out.append(hex_char((b >> 4) as int))
+        out.append(hex_char((b & 15) as int))
+    }
+    out.into_str()
 }
 
 // The 16 raw bytes of a canonical id (8-4-4-4-12 lower case hex, `is_uuid` of types.nv checked it already).
@@ -144,25 +148,29 @@ fn has_surrogate(s str) -> bool {
 // The JSON string literal of the contract: UTF-8 as it is (no ASCII escaping, `/` not escaped), the short
 // escapes for the six named controls, the lower case `\u00xx` for the other U+0000..U+001F.
 fn json_str_literal(s str) -> str {
-    mut out = "\""
+    consume out = StringBuilder.new(s.byte_len() + 2)
+    out.append("\"")
     for c in s.chars() {
         ro one = "${c}"
         ro bs = one.bytes()
         ro b0 = bs[0]
-        if b0 == 0x22 as u8 { out = "${out}\\\"" }
-        else if b0 == 0x5c as u8 { out = "${out}\\\\" }
-        else if b0 == 0x08 as u8 { out = "${out}\\b" }
-        else if b0 == 0x0c as u8 { out = "${out}\\f" }
-        else if b0 == 0x0a as u8 { out = "${out}\\n" }
-        else if b0 == 0x0d as u8 { out = "${out}\\r" }
-        else if b0 == 0x09 as u8 { out = "${out}\\t" }
+        if b0 == 0x22 as u8 { out.append("\\\"") }
+        else if b0 == 0x5c as u8 { out.append("\\\\") }
+        else if b0 == 0x08 as u8 { out.append("\\b") }
+        else if b0 == 0x0c as u8 { out.append("\\f") }
+        else if b0 == 0x0a as u8 { out.append("\\n") }
+        else if b0 == 0x0d as u8 { out.append("\\r") }
+        else if b0 == 0x09 as u8 { out.append("\\t") }
         else if b0 < 0x20 as u8 {
-            out = "${out}\\u00${hex_char((b0 >> 4) as int)}${hex_char((b0 & 15) as int)}"
+            out.append("\\u00")
+            out.append(hex_char((b0 >> 4) as int))
+            out.append(hex_char((b0 & 15) as int))
         } else {
-            out = "${out}${one}"
+            out.append(one)
         }
     }
-    "${out}\""
+    out.append("\"")
+    out.into_str()
 }
 
 // ---- canonical f64 ------------------------------------------------------------------------------------
@@ -214,28 +222,27 @@ fn canonical_f64_text(x f64) -> str {
     while all.byte_len() > 1 && all.ends_with("0") { all = all[..all.byte_len() - 1] }
     if all == "" { all = "0" }
     ro e = point - 1
-    mut out = ""
+    consume out = StringBuilder.new()
     if e >= -6 && e < 21 {
         if point <= 0 {
-            out = "0."
-            mut z = 0
-            while z < 0 - point { out = "${out}0"; z += 1 }
-            out = "${out}${all}"
+            out.append("0.")
+            out.append_repeat("0", 0 - point)
+            out.append(all)
         } else if point >= all.byte_len() {
-            out = all
-            mut z = point - all.byte_len()
-            while z > 0 { out = "${out}0"; z -= 1 }
-            out = "${out}.0"
+            out.append(all)
+            out.append_repeat("0", point - all.byte_len())
+            out.append(".0")
         } else {
-            out = "${all[..point]}.${all[point..]}"
+            out.append("${all[..point]}.${all[point..]}")
         }
     } else {
-        if all.byte_len() > 1 { out = "${all[0..1]}.${all[1..]}" } else { out = "${all}.0" }
+        if all.byte_len() > 1 { out.append("${all[0..1]}.${all[1..]}") } else { out.append("${all}.0") }
         ro mag = if e < 0 { 0 - e } else { e }
-        out = "${out}e${if e < 0 { "-" } else { "+" }}${mag}"
+        out.append("e${if e < 0 { "-" } else { "+" }}${mag}")
     }
-    if negative { return "-${out}" }
-    out
+    ro token = out.into_str()
+    if negative { return "-${token}" }
+    token
 }
 
 fn cf64_digit(c char) -> int {
@@ -264,17 +271,21 @@ fn canonical_json(v Value, depth int) -> Result[str, str] {
             Ok(json_str_literal(s))
         }
         List(items) => {
-            mut out = "["
+            consume out = StringBuilder.new()
+            out.append("[")
             mut first = true
+            mut failed = ""
             for item in items {
-                if !first { out = "${out}," }
+                if !first { out.append(",") }
                 match canonical_json(item, depth + 1) {
-                    Ok(t) => { out = "${out}${t}" }
-                    Err(e) => return Err(e)
+                    Ok(t) => { out.append(t) }
+                    Err(e) => { failed = e; break }
                 }
                 first = false
             }
-            Ok("${out}]")
+            ro text = out.into_str()
+            if failed != "" { return Err(failed) }
+            Ok("${text}]")
         }
         Dict(entries) => {
             // the keys must be texts; they are sorted by the code point (the byte order of UTF-8)
@@ -286,22 +297,26 @@ fn canonical_json(v Value, depth int) -> Result[str, str] {
                 }
             }
             sort_strs(keys)
-            mut out = "{"
+            consume out = StringBuilder.new()
+            out.append("{")
             mut first = true
+            mut failed = ""
             for k in keys {
-                if !first { out = "${out}," }
+                if !first { out.append(",") }
                 match entry_of(entries, k) {
                     Some(value) => {
                         match canonical_json(value, depth + 1) {
-                            Ok(t) => { out = "${out}${json_str_literal(k)}:${t}" }
-                            Err(e) => return Err(e)
+                            Ok(t) => { out.append(json_str_literal(k)); out.append(":"); out.append(t) }
+                            Err(e) => { failed = e; break }
                         }
                     }
-                    None => return Err("the key of the canonical JSON is lost")
+                    None => { failed = "the key of the canonical JSON is lost"; break }
                 }
                 first = false
             }
-            Ok("${out}}")
+            ro text = out.into_str()
+            if failed != "" { return Err(failed) }
+            Ok("${text}}")
         }
         _ => Err("the form is not a JSON form of the contract")
     }
@@ -1467,17 +1482,21 @@ fn encode_constructed_json(v Value, schema Value, declarations Value) -> Result[
                 match v_list(v) {
                     None => return Err("expected list")
                     Some(items) => {
-                        mut out = "["
+                        consume out = StringBuilder.new()
+                        out.append("[")
                         mut first = true
+                        mut failed = ""
                         for item in items {
-                            if !first { out = "${out}," }
+                            if !first { out.append(",") }
                             match encode_typed_json(item, e.value, declarations) {
-                                Ok(t) => { out = "${out}${t}" }
-                                Err(m) => return Err(m)
+                                Ok(t) => { out.append(t) }
+                                Err(m) => { failed = m; break }
                             }
                             first = false
                         }
-                        Ok("${out}]")
+                        ro text = out.into_str()
+                        if failed != "" { return Err(failed) }
+                        Ok("${text}]")
                     }
                 }
             } else if kind == "tuple" {
@@ -1486,17 +1505,21 @@ fn encode_constructed_json(v Value, schema Value, declarations Value) -> Result[
                         Err(m) => Err(m)
                         Ok(items) => {
                             if items.len() != schemas.len() { return Err("expected fixed tuple") }
-                            mut out = "["
+                            consume out = StringBuilder.new()
+                            out.append("[")
                             mut i = 0
-                            while i < items.len() {
-                                if i > 0 { out = "${out}," }
+                            mut failed = ""
+                            while failed == "" && i < items.len() {
+                                if i > 0 { out.append(",") }
                                 match encode_typed_json(items[i], schemas[i], declarations) {
-                                    Ok(t) => { out = "${out}${t}" }
-                                    Err(m) => return Err(m)
+                                    Ok(t) => { out.append(t) }
+                                    Err(m) => { failed = m }
                                 }
                                 i += 1
                             }
-                            Ok("${out}]")
+                            ro text = out.into_str()
+                            if failed != "" { return Err(failed) }
+                            Ok("${text}]")
                         }
                     }
                     _ => Err("malformed schema descriptor")
@@ -1518,20 +1541,28 @@ fn encode_constructed_json(v Value, schema Value, declarations Value) -> Result[
                         None => return Err("map is a list of pairs")
                         Some(dentries) => {
                             if schemas.len() != 2 { return Err("malformed schema descriptor") }
-                            mut out = "["
+                            consume out = StringBuilder.new()
+                            out.append("[")
                             mut first = true
+                            mut failed = ""
                             for entry in dentries {
-                                if !first { out = "${out}," }
-                                match encode_typed_json(entry.key, schemas[0], declarations) {
-                                    Err(m) => return Err(m)
+                                if !first { out.append(",") }
+                                ro pair = match encode_typed_json(entry.key, schemas[0], declarations) {
+                                    Err(m) => Err(m)
                                     Ok(k) => match encode_typed_json(entry.value, schemas[1], declarations) {
-                                        Err(m) => return Err(m)
-                                        Ok(x) => { out = "${out}[${k},${x}]" }
+                                        Err(m) => Err(m)
+                                        Ok(x) => Ok("[${k},${x}]")
                                     }
+                                }
+                                match pair {
+                                    Ok(t) => { out.append(t) }
+                                    Err(m) => { failed = m; break }
                                 }
                                 first = false
                             }
-                            Ok("${out}]")
+                            ro text = out.into_str()
+                            if failed != "" { return Err(failed) }
+                            Ok("${text}]")
                         }
                     }
                     _ => Err("malformed schema descriptor")
@@ -1579,38 +1610,16 @@ fn encode_constructed_json(v Value, schema Value, declarations Value) -> Result[
                                 None => return Err("malformed schema descriptor")
                                 Some(n) => n
                             }
-                            mut out = "["
-                            mut first = true
-                            for entry in dentries {
-                                if !first { out = "${out}," }
-                                match variant_type_name(entry.key) {
-                                    None => return Err("full_map key must be a fieldless enum case")
-                                    Some(tn) => {
-                                        if tn != enum_name { return Err("full_map key must be a fieldless enum case") }
-                                        match variant_case(entry.key) {
-                                            None => return Err("full_map key must be a fieldless enum case")
-                                            Some(cn) => match v_variant(entry.key) {
-                                                None => return Err("full_map key must be a fieldless enum case")
-                                                Some(kf) => {
-                                                    if kf.len() != 0 { return Err("full_map key must be a fieldless enum case") }
-                                                    match encode_typed_json(entry.value, args[1], declarations) {
-                                                        Err(m) => return Err(m)
-                                                        Ok(x) => { out = "${out}[{\"case\":\"${cn}\",\"fields\":{}},${x}]" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                first = false
-                            }
+                            // the piece of one entry: a key of the declared fieldless enumeration and its value, or the reason the key is not one
+                            ro (text, failed) = full_map_text(dentries, enum_name, args[1], declarations)
+                            if failed != "" { return Err(failed) }
                             match declared_case_count(declarations, enum_name) {
                                 Err(m) => return Err(m)
                                 Ok(count) => {
                                     if dentries.len() != count { return Err("full_map must contain all enum cases") }
                                 }
                             }
-                            Ok("${out}]")
+                            Ok("${text}]")
                         }
                     }
                     _ => Err("malformed schema descriptor")
@@ -1660,22 +1669,70 @@ fn encode_record_json(v Value, name str, declarations Value) -> Result[str, str]
                                         _ => return Err("record fields do not match schema")
                                     }
                                 }
-                                mut out = "{"
+                                consume out = StringBuilder.new()
+                                out.append("{")
                                 mut first = true
+                                mut failed = ""
                                 for vf in vfields {
-                                    if !first { out = "${out}," }
+                                    if !first { out.append(",") }
                                     match entry_of_dict(f, vf.name) {
-                                        None => return Err("record fields do not match schema")
+                                        None => { failed = "record fields do not match schema"; break }
                                         Some(fschema) => match encode_typed_json(vf.value, fschema, declarations) {
-                                            Err(m) => return Err(m)
-                                            Ok(t) => { out = "${out}${json_str_literal(vf.name)}:${t}" }
+                                            Err(m) => { failed = m; break }
+                                            Ok(t) => { out.append(json_str_literal(vf.name)); out.append(":"); out.append(t) }
                                         }
                                     }
                                     first = false
                                 }
-                                Ok("${out}}")
+                                ro text = out.into_str()
+                                if failed != "" { return Err(failed) }
+                                Ok("${text}}")
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The `[` and the pairs of a full map by the schema: the builder is closed before the reason of a failure is returned (a `StringBuilder` is consumed on every way out).
+fn full_map_text(dentries []DictEntry, enum_name str, value_schema Value, declarations Value) -> (str, str) {
+    consume out = StringBuilder.new()
+    out.append("[")
+    mut first = true
+    mut failed = ""
+    for entry in dentries {
+        if !first { out.append(",") }
+        ro piece = match full_map_key(entry.key, enum_name) {
+            Err(m) => Err(m)
+            Ok(cn) => match encode_typed_json(entry.value, value_schema, declarations) {
+                Err(m) => Err(m)
+                Ok(x) => Ok("[{\"case\":\"${cn}\",\"fields\":{}},${x}]")
+            }
+        }
+        match piece {
+            Ok(t) => { out.append(t) }
+            Err(m) => { failed = m; break }
+        }
+        first = false
+    }
+    (out.into_str(), failed)
+}
+
+// The case name of a key of a full map: a fieldless case of the declared enumeration, or the reason it is not one.
+fn full_map_key(key Value, enum_name str) -> Result[str, str] {
+    match variant_type_name(key) {
+        None => Err("full_map key must be a fieldless enum case")
+        Some(tn) => {
+            if tn != enum_name { return Err("full_map key must be a fieldless enum case") }
+            match variant_case(key) {
+                None => Err("full_map key must be a fieldless enum case")
+                Some(cn) => match v_variant(key) {
+                    None => Err("full_map key must be a fieldless enum case")
+                    Some(kf) => {
+                        if kf.len() != 0 { return Err("full_map key must be a fieldless enum case") }
+                        Ok(cn)
                     }
                 }
             }
@@ -1715,20 +1772,24 @@ fn encode_variant_json(v Value, name str, declarations Value) -> Result[str, str
                                                 _ => return Err("variant case/fields do not match schema")
                                             }
                                         }
-                                        mut out = "{\"case\":\"${vcase}\",\"fields\":{"
+                                        consume out = StringBuilder.new()
+                                        out.append("{\"case\":\"${vcase}\",\"fields\":{")
                                         mut first = true
+                                        mut failed = ""
                                         for vf in vfields {
-                                            if !first { out = "${out}," }
+                                            if !first { out.append(",") }
                                             match entry_of_dict(cf, vf.name) {
-                                                None => return Err("variant case/fields do not match schema")
+                                                None => { failed = "variant case/fields do not match schema"; break }
                                                 Some(fschema) => match encode_typed_json(vf.value, fschema, declarations) {
-                                                    Err(m) => return Err(m)
-                                                    Ok(t) => { out = "${out}${json_str_literal(vf.name)}:${t}" }
+                                                    Err(m) => { failed = m; break }
+                                                    Ok(t) => { out.append(json_str_literal(vf.name)); out.append(":"); out.append(t) }
                                                 }
                                             }
                                             first = false
                                         }
-                                        Ok("${out}}}")
+                                        ro text = out.into_str()
+                                        if failed != "" { return Err(failed) }
+                                        Ok("${text}}}")
                                     }
                                 }
                             }
