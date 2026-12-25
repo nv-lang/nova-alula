@@ -91,6 +91,8 @@ The implementation branch moves `Value.Dict`, construction, lookup, updates and 
 - Compare JSON, snapshots, journals, recovery, rollback and old value independence against the baseline. Measure construction, lookup and updates with growing counts of identical fixed-width workloads. Check for full traversal or copying on each insert.
 - Inventory manual searches and candidates for `Map`, `IndexMap` and `Set` separately. Record duplicate rules, ordering requirements and cost. Preserve name shadowing and row priority. Justify replacements beyond dictionaries individually.
 
+Before implementation compare `IndexMap[DictKey, Value]` with `IndexMap[Value, Value]`. Prefer a dedicated key type if it preserves pre-validation `$dict` decoding, tuples, snapshots and diagnostics. Measure conversion cost. Use `IndexMap[str, Value]` for internal string-only tables requiring insertion order. Do not stringify arbitrary keys. Verify that integer `1` and string `"1"` remain distinct.
+
 ## 6. Decisions driven by probes
 
 queue requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
