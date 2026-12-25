@@ -1,0 +1,60 @@
+// input_row_test.nv - a file of 0.36 reads the input of the call in the rows of its machine: the condition and the actions of a row,
+// the answer of an end; the value is the one the call brought, before and after a pause, a checkpoint and a restore, and it is
+// the value of its own instance (design of 0.36, section 6).
+module alula.machine_run
+
+import std.text
+import alula.machine.{NamedText, text_of_file}
+import alula.machine_text.{translate_checked_with}
+import alula.engine.{Journal, Store, Time, MemoryWorld, memory_journal, memory_store, memory_time, start_engine, resume_engine, EventKind}
+import alula.examples.{sample_registry, table_files, library_files}
+
+const PLAIN_ROW = `журнал("child_answered", answer: итог.answer, score: строка(итог.score))`
+const ROW_OF_INPUT = `журнал("child_answered", answer: итог.answer, score: строка(итог.score), text: вход.task)`
+
+// The machine `caller` of the examples whose row of an answer carries the field of the input to the journal.
+fn row_caller() -> AlulaMachine {
+    ro source = text_of_file(table_files(), "caller.alula.md")
+    assert(source.contains(PLAIN_ROW))
+    // the tables of the examples beside their libraries: the callee and the library of the pause are read from them
+    mut files = []NamedText.new()
+    for f in table_files() { files.push(f) }
+    for f in library_files() { files.push(f) }
+    ro report = translate_checked_with(source.replace(PLAIN_ROW, ROW_OF_INPUT), sample_registry(), files)
+    assert(report.errors.len() == 0)
+    build_from(report.json)
+}
+
+fn input_of(task str) -> Incoming => stamped(EventKind.Input, "start", Some("up-1"), "{\"task\":\"${task}\"}")
+
+test "ir a row reads the input of its call: the answer of the child carries the field to the journal" {
+    ro m = row_caller()
+    ro r = run1(m, m.initial(), input_of("task-738"))
+    assert(r.state.name == "Call")
+    ro answered_row = run1(m, r.state, answered("up-1", child_answer("ok", 5)))
+    assert(summary(answered_row.orders).contains("task-738"))
+    // the same machine with another input of the call reads that other value
+    ro other = run1(m, m.initial(), input_of("task-999"))
+    ro other_row = run1(m, other.state, answered("up-1", child_answer("ok", 5)))
+    assert(summary(other_row.orders).contains("task-999"))
+    assert(!summary(other_row.orders).contains("task-738"))
+}
+
+test "ir the row reads the input after a pause, a checkpoint restore and a continuation" {
+    ro m = row_caller()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, "input-row")
+        e.on_arrival(input_of("task-restore"))
+        assert(e.state().name == "Call")
+        e.on_arrival(human_stop_by("ann"))
+        assert(e.state().name == "Pause")
+        mut restored = resume_engine[AlulaState, AlulaMachine](m, "input-row").unwrap()
+        assert(restored.state().name == "Pause")
+        restored.on_arrival(continued_by("ann"))
+        assert(restored.state().name == "Call")
+        ro after = run1(m, restored.state(), answered("up-1", child_answer("ok", 5)))
+        assert(summary(after.orders).contains("task-restore"))
+    }
+}
+
