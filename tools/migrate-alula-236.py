@@ -1,9 +1,13 @@
 """Migrate Alula 0.35 to 0.36 on a clean copy including libraries.
 
-The language changes in one point: a file of 0.36 reads `input.<field>` in the rows of its
-machine (specification, section 1). A source needs no other edit, so the migration raises
-the version in the headers and in the trees and recomputes the hashes of the includes (the
-hash covers the header of the library). A datum copied from the input stays: the journal
+The language changes in two points: a file of 0.36 reads `input.<field>` in the rows of its
+machine (specification, section 1), and it reads a field only, never the whole record of the
+input. A file of 0.35 that reads the whole record where the input may be read (for example an
+initial value `if input == input { input.count } else { 0 }`) does not pass the check of 0.36:
+with --alula the migration compiles every source in its new form before writing anything and
+stops on such a read. Otherwise a source needs no other edit, so the migration raises the
+version in the headers and in the trees and recomputes the hashes of the includes (the hash
+covers the header of the library). A datum copied from the input stays: the journal
 and the libraries may depend on it. Use --alula with the compiler of 0.36 to check paired
 trees before writing.
 """
@@ -129,6 +133,18 @@ def migrate(paths, cli=None, dry=False):
             target = stage(p)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(encode(new, crlf))
+        # A source of 0.35 may read the whole record where the input is read; the rule of 0.36 refuses it. The sources are
+        # compiled in their staged form with the compiler of 0.36 before anything is written, and such a read stops the migration.
+        if cli:
+            for p in sorted(sources):
+                if not p.name.endswith('.alula.md'):
+                    continue
+                built = subprocess.run([cli, 'compile', str(stage(p)), '-o', str(stage(p).with_suffix('.built.json'))],
+                                       capture_output=True, text=True, encoding='utf-8', errors='replace')
+                # the compiler names the issues of a file and may exit with 0: the diagnosis is read from its output
+                if 'input is read as a whole' in built.stdout + built.stderr:
+                    raise ValueError(f'{p}: the file reads the whole record of the input, which a file of 0.36 refuses; '
+                                     f'name the field (input.<field>) before the migration')
         for p in pairs:
             new, expected, crlf = moved[p]
             target = stage(p)

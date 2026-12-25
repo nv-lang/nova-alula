@@ -106,6 +106,23 @@ class Migrate(unittest.TestCase):
                     migrate([str(folder)], CLI)
                 self.assertEqual(state(folder.parent), before)
 
+    def test_a_read_of_the_whole_record_stops_the_migration_before_any_write(self):
+        """A file of 0.35 reads the whole record in the initial value of a datum: 0.36 refuses it, so the file is named before a write."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            base_files(folder)
+            source = folder / 'callee.alula.md'
+            plain = '| count | число>=0 | вход.count | — |'
+            whole = '| count | число>=0 | если вход == вход { вход.count } иначе { 0 } | — |'
+            text = source.read_text(encoding='utf-8')
+            self.assertIn(plain, text)
+            source.write_text(text.replace(plain, whole), encoding='utf-8')
+            self.assertIn('если вход == вход'.encode(), source.read_bytes())
+            before = state(folder)
+            with self.assertRaisesRegex(ValueError, 'whole record'):
+                migrate([str(folder)], CLI)
+            self.assertEqual(state(folder), before)
+
     def test_pairs_need_the_compiler(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
