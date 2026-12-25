@@ -88,8 +88,8 @@ Job { name str, attempt int>=0 }
 
 | Event | Condition | Actions | To |
 |---|---|---|---|
-| response(result) |  | answered += [party]<br>journal("job_answered", party: party, answer: result.answer) | Join |
-| failure(reason) |  | lost += [party]<br>journal("job_lost", party: party, code: text(reason)) | Join |
+| response(result) |  | answered.push(party)<br>journal("job_answered", party: party, answer: result.answer) | Join |
+| failure(reason) |  | lost.push(party)<br>journal("job_lost", party: party, code: text(reason)) | Join |
 
 ### Join — fork
 

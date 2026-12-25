@@ -1,13 +1,17 @@
 // bench_dict.nv - the measurements of the design of 0.36, section 5.2 (the README beside it holds the numbers): the dict on
 // `[]DictEntry` (a linear search) and the fields of a record on the sorted array against `IndexMap[str, Value]` and a binary search.
 // The dict on `IndexMap` is not measured: on Nova Oracle 0.1.19 a hash map keyed by a type of the product does not compile, neither
-// does a key of a tuple (tools/bench/imap_probe.nv); only primitive keys work. Keys are texts of a fixed length.
+// does a key of a tuple (tools/bench/map_probe.sh); only primitive keys work. Keys are texts of a fixed length.
 // A program run by hand: copy it to `src/bench_dict.nv`, `nova build src/bench_dict.nv -o /tmp/bench-dict --mode release`,
 // then `bench-dict <op> <n> <repeats>` timed from the shell, and remove the copy (a second entry with `main` beside `alula.nv`
 // is not built by the suites).
-module alula.alula
+module alula.bench_dict
 
 import std.os.{args}
+import std.fs.{Path, read_text}
+import alula.engine.{Incoming, EventKind, StepEnvironment, Transition}
+import alula.examples.{sample_registry}
+import alula.machine_run.{load_alula_machine, AlulaState, AlulaMachine}
 import std.collections.index_map.{IndexMap}
 import alula.machine.{Value, DictEntry, RecordField, make_dict, dict_get, value_compare, make_record, record_get}
 
@@ -162,6 +166,18 @@ fn rec_update_one(r Value, half str) -> u64 {
 }
 
 // `bench-dict <build-list|get-list|update-list|rec-*|map-*|bin-*> <n> <repeats>`: one operation `repeats` times; the time is taken outside.
+fn incoming(kind EventKind, name str) -> Incoming => { id: "e", trace: "t", step: 1, kind, name, request: None, input: "", at: 1000 }
+
+// A step of the machine `/tmp/series-<tag>-<n>.json`: its row runs a loop of `n` turns in one step. `push` fills a list by `n`
+// pushes (`для и из 1..=n { список.добавить(и) }`), `assign` writes a datum of one number `n` times. The sink is the length of the list.
+fn series(m AlulaMachine, begun AlulaState, tag str, n int) -> u64 {
+    mut environment = StepEnvironment.new()
+    match m.step(begun, incoming(EventKind.Input, "stop"), environment) {
+        Go(st) => st.datum_json_probe("spisok").split(",").collect().len() as u64
+        _ => 0
+    }
+}
+
 fn main() Os Fs Io -> () {
     ro a = args()
     ro op = a[1]
@@ -187,6 +203,22 @@ fn main() Os Fs Io -> () {
         if op == "rec-get-binary" { sink = sink ^ rec_get_binary(rec, names) }
         if op == "map-get" { sink = sink ^ rec_get_map(fm, names) }
         if op == "rec-update-one" { sink = sink ^ rec_update_one(rec, half) }
+    }
+    if op.starts_with("series-") {
+        ro tag = op[7..]
+        ro text = (read_text(Path.posix("/tmp/${op}-${n}.json")) ?? "")
+        ro m = match load_alula_machine(text, sample_registry()) {
+            Ok(x) => x
+            Err(e) => { println("${e}"); return }
+        }
+        mut environment = StepEnvironment.new()
+        ro begun = match m.step(m.initial(), incoming(EventKind.Input, "start"), environment) {
+            Go(st) => st
+            _ => m.initial()
+        }
+        for r in 0..repeats { sink = sink ^ series(m, begun, tag, n) }
+        println("${sink}")
+        return
     }
     println("${sink}")
 }

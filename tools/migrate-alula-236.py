@@ -36,8 +36,22 @@ encode = base234['encode']
 difference = base234['difference']
 
 
+def lower_appends(node):
+    """The tree of 0.35 with every joining of one element (`add` of a list of one item) as the action `push` of 0.36."""
+    if isinstance(node, dict):
+        value = node.get('value')
+        if (node.get('do') == 'add' and isinstance(value, dict) and set(value) == {'op', 'items'}
+                and value.get('op') == 'list' and isinstance(value.get('items'), list) and len(value['items']) == 1):
+            return {'do': 'push', 'target': lower_appends(node.get('target')), 'value': lower_appends(value['items'][0])}
+        return {k: lower_appends(x) for k, x in node.items()}
+    if isinstance(node, list):
+        return [lower_appends(x) for x in node]
+    return node
+
+
 def tree_text(tree, text, hashes, p):
-    """The tree with `alula_version` 0.36 and the hashes of its includes, keeping every other byte."""
+    """The tree with `alula_version` 0.36 and the hashes of its includes, keeping every other byte; a tree with a joining of one
+    element is written whole in the form of 0.36 (the action `push`), in the compact form of the compiler."""
     new, count = tree_version.subn(r'\g<1>"0.36"', text)
     for old, fresh in hashes.items():
         new, n = re.subn(r'("hash"\s*:\s*")' + old + '(")', r'\g<1>' + fresh + r'\2', new)
@@ -45,9 +59,40 @@ def tree_text(tree, text, hashes, p):
     expected = dict(tree, alula_version='0.36')
     if 'includes' in tree:
         expected['includes'] = [dict(inc, hash=hashes.get(inc['hash'], inc['hash'])) for inc in tree['includes']]
+    lowered = lower_appends(expected)
+    if lowered != expected:
+        expected = lowered
+        new = json.dumps(lowered, separators=(',', ':'), ensure_ascii=False)
+        count += 1
     if not count or json.loads(new) != expected:
         raise ValueError(f'cannot change alula_version and library hashes alone: {p}')
     return new, expected
+
+
+# A target (a name with fields and indexes), `+=`, and a list of one element without a bracket or a comma of its own.
+append_form = re.compile(r'(?<![\w\]>])'
+                         r'((?:[A-Za-zА-Яа-яЁё_]\w*|\$\{[^}]*\})'
+                         r'(?:\[[^\[\]]*\]|\.[A-Za-zА-Яа-яЁё_]\w*)*)'
+                         r'[ \t]*\+=[ \t]*\[([^\[\],]+)\]')
+
+
+def appends_form(text, english):
+    """The rows of a source with `xs += [x]` as the action of one element: `xs.push(x)` in an English file, `xs.добавить(x)` in a
+    Russian one. A row outside a fence; a match inside a text of the row (an odd number of quotes before it) is left."""
+    out = []
+    fence = False
+    for line in text.split('\n'):
+        if line.lstrip().startswith('```'):
+            fence = not fence
+        stripped = line.lstrip()
+        if not fence and stripped.startswith('|'):
+            def one(m):
+                if line.count('"', 0, m.start()) % 2 or line.count('`', 0, m.start()) % 2:
+                    return m.group(0)
+                return m.group(1) + ('.push(' if english else '.добавить(') + m.group(2) + ')'
+            line = append_form.sub(one, line)
+        out.append(line)
+    return '\n'.join(out)
 
 
 def header_kind(text, p):
@@ -78,7 +123,11 @@ def migrate(paths, cli=None, dry=False):
         if p.name.endswith('.alula.md') or p.name == 'registry.md':
             text, crlf = decode(p.read_bytes())
             if header.search(text):
-                sources[p] = [header.sub(r'\g<1>0.36\2', text), crlf]
+                moved_text = header.sub(r'\g<1>0.36\2', text)
+                if p.name.endswith('.alula.md'):
+                    moved_text = appends_form(moved_text, bool(re.search(r'^- language:[ \t]*en[ \t]*$', moved_text, re.M))
+                                              or '.en.alula.md' in p.name)
+                sources[p] = [moved_text, crlf]
         elif p.name.endswith('.alula.json'):
             tree = json.loads(p.read_bytes())
             if tree.get('alula_version') == '0.35' and tree.get('kind') == 'machine':
@@ -206,6 +255,8 @@ def migrate(paths, cli=None, dry=False):
             if rebuilt != expected:
                 raise ValueError(f'rebuilt tree differs from the original beyond alula_version and library '
                                  f'hashes: {p}: {difference(rebuilt, expected)}')
+            # the pair is written as the compiler writes it (the same tree; its form is the form of 0.36)
+            moved[p] = (rebuilt_path.read_bytes().decode('utf-8'), expected, moved[p][2])
         for p in moved:
             p.write_bytes(encode(moved[p][0], moved[p][2]))
         for p in sources:

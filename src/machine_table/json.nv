@@ -883,6 +883,28 @@ fn dec_lvalue(o JsonObject, key str, path str) -> Result[LValue, LoadError] {
     Ok(LValue { root, steps })
 }
 
+/// Whether the actions, or the body of a `for`, a `let` or an `if` among them, hold the action `push`.
+fn actions_have_push(actions []Action) -> bool {
+    mut found = false
+    for a in actions {
+        match a {
+            PushAct { target, value } => { found = true }
+            ForEachAct { var, list, body } => {
+                if actions_have_push(body) { found = true }
+            }
+            LetAct { name, value, body } => {
+                if actions_have_push(body) { found = true }
+            }
+            IfAct { cond, then_actions, else_actions } => {
+                if actions_have_push(then_actions) || actions_have_push(else_actions) { found = true }
+            }
+            _ => ()
+        }
+        if found { break }
+    }
+    found
+}
+
 fn dec_actions(v JsonValue, path str) -> Result[[]Action, LoadError] {
     ro items = j_arr(v, path)?
     mut out = []Action.new()
@@ -1213,6 +1235,23 @@ fn dec_machine(root JsonObject) -> Result[MachineDef, LoadError] {
     ro states = dec_states(root)?
     ro ends = dec_ends(root, types, type_version)?
     ro tools = dec_primitives(root)?
+    // the action `push` is of 0.36 (design of 0.36, section 5.1): a tree of an earlier version does not carry it, an append there is `add`
+    if language_version != ALULA_VERSION {
+        mut where = ""
+        for r in common {
+            if actions_have_push(r.actions) { where = "$.common_events[${r.n}]" }
+        }
+        for st in states {
+            for r in st.rows {
+                if actions_have_push(r.actions) { where = "$.states[${st.name}].rows[${r.n}]" }
+            }
+            for i in 0..st.accept.len() {
+                if actions_have_push(st.accept[i].actions) { where = "$.states[${st.name}].accept[${i}]" }
+            }
+            if actions_have_push(st.entry) { where = "$.states[${st.name}].entry" }
+        }
+        if where != "" { return Err(le(where, "the action push (do: push) is of ${ALULA_VERSION}: a tree of ${language_version} joins a list (do: add)")) }
+    }
     Ok(MachineDef {
         name, version, alula_version: language_version, types, constants, params, input, data, parties, request_limit, signals,
         definitions, includes, initial, error_end, common, states,

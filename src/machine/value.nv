@@ -34,6 +34,7 @@ module alula.machine
 import std.encoding.json.{Json, JsonValue, JsonObject}
 import std.runtime.fmt_buf.{f64_shortest_decimal}
 import std.runtime.string_builder.{StringBuilder}
+import std.sort
 
 /// RecordField: a named field of a record or of a variant.
 #impl(Clone)
@@ -107,29 +108,30 @@ fn field_name_cmp(a str, b str) -> int {
     cmp_text(a, b)
 }
 
-fn put_field(mut out []RecordField, f RecordField) -> () {
-    mut i = 0
-    while i < out.len() {
-        if out[i].name == f.name {
-            out[i] = f
-            return
-        }
-        i += 1
-    }
-    out.push(f)
-    mut j = out.len() - 1
-    while j > 0 && field_name_cmp(out[j - 1].name, out[j].name) > 0 {
-        ro tmp = out[j - 1]
-        out[j - 1] = out[j]
-        out[j] = tmp
-        j -= 1
-    }
-}
-
+// The fields in the canonical order (by `field_name_cmp`); a repeated name keeps the place of its first record and takes the last value.
+// The fields that come already in the order (every constructor of a record, a case or a tuple of the language) are taken as they are:
+// one look, no new sorting. The others are sorted by the stable sort of the standard library: before 0.36 every field was looked for
+// in what was built and bubbled to its place, which is quadratic in the number of the fields (18 ms for a thousand of them).
 fn sorted_fields(fields []RecordField) -> []RecordField {
-    mut out = []RecordField.new()
-    for f in fields { put_field(out, f) }
-    out
+    mut ordered = true
+    for i in 1..fields.len() {
+        if field_name_cmp(fields[i - 1].name, fields[i].name) >= 0 {
+            ordered = false
+            break
+        }
+    }
+    if ordered { return fields.clone() }
+    mut out = fields.clone()
+    out.sort_by(fn(a RecordField, b RecordField) -> int => field_name_cmp(a.name, b.name))
+    mut unique = []RecordField.new()
+    for f in out {
+        if unique.len() > 0 && unique[unique.len() - 1].name == f.name {
+            unique[unique.len() - 1] = RecordField { name: f.name, value: f.value }
+        } else {
+            unique.push(f)
+        }
+    }
+    unique
 }
 
 /// A record with the fields put in the canonical order (a repeated name: the last one wins).
@@ -159,14 +161,16 @@ export fn make_dict(entries []DictEntry) -> Value {
 }
 
 /// A tuple: an anonymous record with the positional fields `0`, `1`, ... (from zero, as in Nova; format 2.3).
-export fn make_tuple(items []Value) -> Value {
+export fn make_tuple(items []Value) -> Value => Record { name: "", fields: sorted_fields(tuple_fields(items)) }
+
+fn tuple_fields(items []Value) -> []RecordField {
     mut fields = []RecordField.new()
     mut n = 0
     for item in items {
-        put_field(fields, RecordField { name: "${n}", value: item })
+        fields.push(RecordField { name: "${n}", value: item })
         n += 1
     }
-    Record { name: "", fields }
+    fields
 }
 
 /// A case of a sum type with fields in the canonical order.
@@ -217,17 +221,9 @@ fn rank(v Value) -> int {
 
 // The entries by the order of the keys: the view that makes the order of two dicts independent of the order of insertion.
 fn sorted_entries(entries []DictEntry) -> []DictEntry {
-    mut out = []DictEntry.new()
-    for e in entries {
-        out.push(e)
-        mut j = out.len() - 1
-        while j > 0 && value_compare(out[j - 1].key, out[j].key) > 0 {
-            ro tmp = out[j - 1]
-            out[j - 1] = out[j]
-            out[j] = tmp
-            j -= 1
-        }
-    }
+    // the stable merge sort of the standard library: before 0.36 every entry was bubbled to its place, quadratic in the number of keys
+    mut out = entries.clone()
+    out.sort_by(fn(a DictEntry, b DictEntry) -> int => value_compare(a.key, b.key))
     out
 }
 

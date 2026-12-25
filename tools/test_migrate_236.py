@@ -203,6 +203,97 @@ class Migrate(unittest.TestCase):
             self.assertEqual(state(folder), before)
 
 
+
+
+FORMS = runpy.run_path(str(ROOT / 'tools' / 'migrate-alula-236.py'))
+
+
+class Forms(unittest.TestCase):
+    """The action of one element in the migrator: a source row `xs += [x]` becomes the action, a tree `add` of one item becomes `push`."""
+
+    def test_rows_of_a_source(self):
+        form = FORMS['appends_form']
+        russian = ('# Машина: Пример\n\n| Событие | Условие | Действия | Куда |\n|---|---|---|---|\n'
+                   '| сигнал(стоп) |  | answered += [side]<br>журнал("x", a: "y += [1]") | Жду |\n'
+                   '```\nfoo += [1]\n```\n'
+                   '| сбой |  | lines[session].probes += [1] | Жду |\n| сбой |  | xs += [1, 2] | Жду |\n'
+                   '| сбой |  | xs += [] | Жду |\n')
+        moved = form(russian, False)
+        self.assertIn('| answered.добавить(side)<br>журнал("x", a: "y += [1]") |', moved)
+        self.assertIn('| lines[session].probes.добавить(1) |', moved)
+        self.assertIn('```\nfoo += [1]\n```', moved)
+        self.assertIn('| xs += [1, 2] |', moved)
+        self.assertIn('| xs += [] |', moved)
+        english = form('| response(result) |  | answered += [party] | Join |', True)
+        self.assertEqual(english, '| response(result) |  | answered.push(party) | Join |')
+        # the same row in a Russian file is not an English action
+        self.assertIn('answered.добавить(party)', form('| a |  | answered += [party] | Go |', False))
+
+    def test_tree(self):
+        lower = FORMS['lower_appends']
+        one = {'do': 'add', 'target': {'name': 'x'}, 'value': {'op': 'list', 'items': [{'op': 'lit', 'value': 1}]}}
+        tree = {'actions': [one, {'do': 'add', 'target': {'name': 'x'}, 'value': {'op': 'list', 'items': [1, 2]}},
+                            {'do': 'add', 'target': {'name': 'x'}, 'value': {'op': 'name', 'name': 'ys'}},
+                            {'do': 'for_each', 'var': 'i', 'in': {'op': 'name', 'name': 'xs'}, 'body': [dict(one)]}]}
+        moved = lower(tree)
+        self.assertEqual(moved['actions'][0], {'do': 'push', 'target': {'name': 'x'}, 'value': {'op': 'lit', 'value': 1}})
+        self.assertEqual(moved['actions'][1]['do'], 'add')
+        self.assertEqual(moved['actions'][2]['do'], 'add')
+        self.assertEqual(moved['actions'][3]['body'][0]['do'], 'push')
+        # the tree of the call is not changed
+        self.assertEqual(tree['actions'][0]['do'], 'add')
+
+    def test_a_tree_of_035_never_carries_push(self):
+        """A file of 0.35 with the action is refused by the compiler, and its `+= [x]` gives a tree of 0.35 with `add`, with and
+        without the check; a tree of 0.35 that carries `push` does not load."""
+        if not Path(CLI).is_file():
+            self.skipTest('pass --alula')
+        source = subprocess.check_output(['git', 'show', f'{BASE}:examples/fan.alula.md'], cwd=ROOT).decode('utf-8')
+        with __import__('contextlib').ExitStack() as stack:
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            for name in ('registry.md', 'journal.md', 'callee.alula.md', 'callee.alula.json', 'libs/pause.alula.md'):
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(subprocess.check_output(['git', 'show', f'{BASE}:examples/{name}'], cwd=ROOT))
+
+            def run(text, *more):
+                path = folder / 'fan.alula.md'
+                path.write_text(text, encoding='utf-8')
+                return subprocess.run([CLI, 'compile', str(path), '-o', str(folder / 'fan.alula.json'), '--force', *more],
+                                      capture_output=True, text=True, encoding='utf-8', errors='replace')
+
+            kept = run(source, '--no-check')
+            self.assertEqual(kept.returncode, 0, kept.stderr)
+            tree = json.loads((folder / 'fan.alula.json').read_bytes())
+            self.assertEqual(tree['alula_version'], '0.35')
+            self.assertNotIn(b'"do":"push"', (folder / 'fan.alula.json').read_bytes())
+            self.assertIn(b'"do":"add"', (folder / 'fan.alula.json').read_bytes())
+            with_action = run(source.replace('answered += [сторона]', 'answered.добавить(сторона)'), '--no-check')
+            self.assertEqual(with_action.returncode, 1)
+            self.assertIn('0.36', with_action.stderr)
+            tree = json.loads((folder / 'fan.alula.json').read_bytes())
+            tree['alula_version'] = '0.36'
+
+            def push_of(node):
+                if isinstance(node, dict):
+                    value = node.get('value')
+                    if node.get('do') == 'add' and isinstance(value, dict) and value.get('op') == 'list' and len(value['items']) == 1:
+                        return {'do': 'push', 'target': node['target'], 'value': value['items'][0]}
+                    return {k: push_of(x) for k, x in node.items()}
+                if isinstance(node, list):
+                    return [push_of(x) for x in node]
+                return node
+            tree = push_of(tree)
+            (folder / 'fan36.alula.json').write_text(json.dumps(tree, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+            current = subprocess.run([CLI, 'check', str(folder / 'fan36.alula.json')], capture_output=True, text=True)
+            self.assertEqual(current.returncode, 0, current.stdout + current.stderr)
+            tree['alula_version'] = '0.35'
+            (folder / 'fan35.alula.json').write_text(json.dumps(tree, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+            loaded = subprocess.run([CLI, 'check', str(folder / 'fan35.alula.json')], capture_output=True, text=True)
+            self.assertNotEqual(loaded.returncode, 0)
+            self.assertIn('push', loaded.stdout + loaded.stderr)
+
+
 if __name__ == '__main__':
     # the arguments of the test are parsed above; unittest reads the rest (`-v` is its own, `--alula` is not)
     unittest.main(argv=[sys.argv[0]] + REST)

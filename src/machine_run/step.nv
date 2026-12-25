@@ -24,7 +24,7 @@ import std.text
 import std.encoding.json.{Json}
 import std.encoding.json.{JsonValue, JsonObject}
 import alula.engine.{Incoming, SendOrder, CancelOrder, SignalOrder, Conclusion, FailCode, JournalParam, JournalEvent, journal_event, param}
-import alula.machine.{Value, Null, Int, Text, List, Dict, DictEntry, RecordField, Binding, Scope, DefTable, Expr, TypeSpec, ToolHost, EvalError, Binary, Add, MAX_ITEMS}
+import alula.machine.{Value, Null, Int, Text, List, Dict, DictEntry, RecordField, Binding, Scope, DefTable, Expr, TypeSpec, ToolHost, EvalError, Binary, Add, MAX_ITEMS, ListType, DictType, FullDictType, TupleType, RecordType, OptionalType}
 import alula.machine.{eval_defs, kind_word, make_record, make_tuple, enum_value, value_text, value_json, value_to_json, value_compare, parse_value, value_from_json, record_get, dict_get, check_value, normalize_at, decode_typed, FieldDef, TypeDefs, check_call_args, check_call_result, has_tail, Lit}
 import alula.machine_table.{MachineDef, TableRow, EventPat, Action, LValue, PathStep, NamedExpr, Bind, SignalDef, PartyDef, MachineParty, AgentParty, ServiceParty, party_kind_spec, TextAnswer}
 import alula.machine_table.{find_state, find_party, find_data}
@@ -57,7 +57,10 @@ type Ctx {
     fired bool, finished bool, defect bool, chain int, taken []str, limit int, trace str, step_no int, again bool,
     // the stamp of the event of the step (AL-134): milliseconds of the epoch, put by the engine once at the arrival; one value for the whole step (a replayed held answer reads the stamp of the step that replays it);
     // `has_stamp` is false in the question `accepts_signal`, which has no event: `event.at` is then not computable and the row counts as taking the signal
-    stamp int, has_stamp bool
+    stamp int, has_stamp bool,
+    // the writes of the data of the step and the lists a `push` fills in this step: the first push copies the list (the snapshot of
+    // the step and the earlier states keep what was), the next ones of the same step go to its end without a copy
+    writes int, acc [][]Value, acc_meta []Value
 }
 
 type Fault { defect bool, code str, params []JournalParam, kind str, message str }
@@ -464,11 +467,11 @@ fn missing_key() -> Fault => reason_fault("missing_key")
 
 // A value with the place at `steps[at..]` replaced: `x[key] = v` inserts or replaces in a dict, replaces an existing position of a list; with
 // more steps the element must be there (the short form `x[key].field = v`, format 5).
-fn update_at(cur Value, steps []PathStep, at int, v Value, ctx Ctx, mut host ToolHost) -> Result[Value, Fault] {
+fn update_at(cur Value, steps []PathStep, keys []Value, at int, v Value, ctx Ctx, mut host ToolHost) -> Result[Value, Fault] {
     if at >= steps.len() { return Ok(v) }
     match steps[at] {
         KeyStep(ke) => {
-            ro key = run_expr(ctx, ke, host)?
+            ro key = keys[at]
             match cur {
                 Dict(entries) => {
                     ro last = at == steps.len() - 1
@@ -477,7 +480,7 @@ fn update_at(cur Value, steps []PathStep, at int, v Value, ctx Ctx, mut host Too
                     for en in entries {
                         if value_compare(en.key, key) == 0 {
                             found = true
-                            ro inner = update_at(en.value, steps, at + 1, v, ctx, host)?
+                            ro inner = update_at(en.value, steps, keys, at + 1, v, ctx, host)?
                             out.push(DictEntry { key: en.key, value: inner })
                         } else {
                             out.push(en)
@@ -497,7 +500,7 @@ fn update_at(cur Value, steps []PathStep, at int, v Value, ctx Ctx, mut host Too
                             mut i = 0
                             for x in items {
                                 if i == n {
-                                    ro inner = update_at(x, steps, at + 1, v, ctx, host)?
+                                    ro inner = update_at(x, steps, keys, at + 1, v, ctx, host)?
                                     out.push(inner)
                                 } else {
                                     out.push(x)
@@ -520,7 +523,7 @@ fn update_at(cur Value, steps []PathStep, at int, v Value, ctx Ctx, mut host Too
                     for x in fields {
                         if x.name == f {
                             found = true
-                            ro inner = update_at(x.value, steps, at + 1, v, ctx, host)?
+                            ro inner = update_at(x.value, steps, keys, at + 1, v, ctx, host)?
                             out.push(RecordField { name: f, value: inner })
                         } else {
                             out.push(x)
@@ -537,26 +540,45 @@ fn update_at(cur Value, steps []PathStep, at int, v Value, ctx Ctx, mut host Too
 
 fn data_def(ctx Ctx, name str) -> int => find_data(ctx.def, name)
 
-// Write a value into a datum (by the path) and check the datum against its type.
-fn write_target(mut ctx Ctx, target LValue, v Value, mut host ToolHost) -> Result[(), Fault] {
+// Write a value into a datum (by the resolved path) and check the datum against its type.
+fn write_resolved(mut ctx Ctx, target LValue, keys []Value, v Value, mut host ToolHost) -> Result[(), Fault] {
     ro at = data_def(ctx, target.root)
     if at < 0 { return Err(defect_fault("unknown_name", "no datum ${target.root}")) }
     ro cur = data_get(ctx.data, target.root)
-    ro next = update_at(cur, target.steps, 0, v, ctx, host)?
+    ro next = update_at(cur, target.steps, keys, 0, v, ctx, host)?
     match check_value(ctx.def.data[at].spec, next, ctx.def.types) {
         Ok(u) => ()
         Err(x) => return Err(reason_fault("bound_violation"))
     }
     ctx.data = data_put(ctx.data, target.root, normalize_at(ctx.def.data[at].spec, next, ctx.def.types))
+    ctx.writes += 1
     Ok(())
 }
 
-fn read_target(ctx Ctx, target LValue, mut host ToolHost) -> Result[Value, Fault] {
-    mut cur = data_get(ctx.data, target.root)
+fn write_target(mut ctx Ctx, target LValue, v Value, mut host ToolHost) -> Result[(), Fault] {
+    ro keys = resolve_keys(ctx, target, host)?
+    write_resolved(ctx, target, keys, v, host)
+}
+
+/// The address of a target resolved once: the key of every step (Null for a field step).
+fn resolve_keys(ctx Ctx, target LValue, mut host ToolHost) -> Result[[]Value, Fault] {
+    mut out = []Value.new()
     for s in target.steps {
         match s {
+            KeyStep(ke) => out.push(run_expr(ctx, ke, host)?)
+            FieldStep(f) => out.push(Null)
+        }
+    }
+    Ok(out)
+}
+
+/// The value at the resolved address of a datum.
+fn read_by(ctx Ctx, root str, steps []PathStep, keys []Value) -> Result[Value, Fault] {
+    mut cur = data_get(ctx.data, root)
+    for i in 0..steps.len() {
+        match steps[i] {
             KeyStep(ke) => {
-                ro key = run_expr(ctx, ke, host)?
+                ro key = keys[i]
                 match cur {
                     Dict(entries) => {
                         match dict_get(entries, key) {
@@ -590,6 +612,91 @@ fn read_target(ctx Ctx, target LValue, mut host ToolHost) -> Result[Value, Fault
         }
     }
     Ok(cur)
+}
+
+fn read_target(ctx Ctx, target LValue, mut host ToolHost) -> Result[Value, Fault] {
+    ro keys = resolve_keys(ctx, target, host)?
+    read_by(ctx, target.root, target.steps, keys)
+}
+
+fn all_digits(t str) -> bool {
+    if t.byte_len() == 0 { return false }
+    for c in t.chars() {
+        if !c.is_ascii_digit() { return false }
+    }
+    true
+}
+
+/// The type of an element of the list at the steps of a datum (the steps walk lists, dicts, records and tuples); None when the path
+/// does not end in a list of a known type.
+fn elem_spec_at(ctx Ctx, mut spec TypeSpec, steps []PathStep) -> Option[TypeSpec] {
+    for s in steps {
+        ro inner = match spec {
+            OptionalType(x) => x
+            _ => spec
+        }
+        match spec_step(ctx, inner, s) {
+            Some(x) => { spec = x }
+            None => return None
+        }
+    }
+    match spec {
+        ListType(inner) => Some(inner)
+        _ => None
+    }
+}
+
+/// The type a step of a path leads to: a list by an index, a dict by a key, a record or a tuple by a field.
+fn spec_step(ctx Ctx, spec TypeSpec, s PathStep) -> Option[TypeSpec] {
+    match s {
+        KeyStep(ke) => {
+            match spec {
+                ListType(inner) => Some(inner)
+                DictType { key, value } => Some(value)
+                FullDictType { key, value } => Some(value)
+                _ => None
+            }
+        }
+        FieldStep(f) => {
+            match spec {
+                RecordType(n) => {
+                    for r in ctx.def.types.records {
+                        if r.name == n {
+                            for fd in r.fields {
+                                if fd.name == f { return Some(fd.spec) }
+                            }
+                        }
+                    }
+                    None
+                }
+                TupleType(items) => {
+                    if !all_digits(f) { return None }
+                    ro n = (f.to_int() ?? -1)
+                    if n < 0 || n >= items.len() { return None }
+                    Some(items[n])
+                }
+                _ => None
+            }
+        }
+    }
+}
+
+/// The list the step fills by `push` (`acc[0]`) is at this address, and nothing was written since its last push. The two lists are
+/// storage shared by every copy of the context of the step (a nested `для` works on a copy): they change in place only.
+fn acc_here(ctx Ctx, root str, keys []Value) -> bool {
+    if ctx.acc_meta.len() != 2 + keys.len() { return false }
+    match ctx.acc_meta[0] {
+        Text(r) => if r != root { return false }
+        _ => return false
+    }
+    match ctx.acc_meta[1] {
+        Int(w) => if w != ctx.writes { return false }
+        _ => return false
+    }
+    for j in 0..keys.len() {
+        if value_compare(ctx.acc_meta[2 + j], keys[j]) != 0 { return false }
+    }
+    true
 }
 
 // ---- the journal -------------------------------------------------------------------------------------------------------------
@@ -667,26 +774,58 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
     for a in actions {
         match a {
             AssignAct { target, value } => {
+                ro keys = resolve_keys(ctx, target, host)?
                 ro v = run_expr(ctx, value, host)?
-                write_target(ctx, target, v, host)?
+                write_resolved(ctx, target, keys, v, host)?
             }
             AddAct { target, value } => {
-                ro cur = read_target(ctx, target, host)?
+                ro keys = resolve_keys(ctx, target, host)?
+                ro cur = read_by(ctx, target.root, target.steps, keys)?
                 ro delta = run_expr(ctx, value, host)?
                 ro sum = run_expr(ctx_with(ctx, "$left", cur, "$right", delta), Binary { op: Add, left: Name("$left"), right: Name("$right") }, host)?
-                write_target(ctx, target, sum, host)?
+                write_resolved(ctx, target, keys, sum, host)?
             }
             PushAct { target, value } => {
-                // the address and the element are evaluated once; the list is replaced whole, nothing is written on a failure
+                // the element and the address are evaluated once; the first push of the step into a list copies it once (the snapshot of the
+                // step keeps what was), every next push of the same step goes to the end of the list the datum holds, without a copy
                 ro one = run_expr(ctx, value, host)?
-                ro cur = read_target(ctx, target, host)?
-                match cur {
-                    List(xs) => {
-                        if xs.len() >= MAX_ITEMS { return Err(defect_fault("out_of_budget", "a list longer than ${MAX_ITEMS}")) }
-                        ro next = xs.concat([one])
-                        write_target(ctx, target, List(next), host)?
+                ro keys = resolve_keys(ctx, target, host)?
+                if acc_here(ctx, target.root, keys) {
+                    // the element is checked and normalized as the datum declares it, as a write does, but for one element
+                    if ctx.acc[0].len() >= MAX_ITEMS { return Err(defect_fault("out_of_budget", "a list longer than ${MAX_ITEMS}")) }
+                    ro one = match elem_spec_at(ctx, ctx.def.data[data_def(ctx, target.root)].spec, target.steps) {
+                        Some(elem) => {
+                            ro checked = normalize_at(elem, one, ctx.def.types)
+                            match check_value(elem, checked, ctx.def.types) {
+                                Ok(u) => checked
+                                Err(x) => return Err(reason_fault("bound_violation"))
+                            }
+                        }
+                        None => one
                     }
-                    _ => return Err(defect_fault("type_mismatch", "push needs a list"))
+                    ctx.acc[0].push(one)
+                } else {
+                    ro cur = read_by(ctx, target.root, target.steps, keys)?
+                    match cur {
+                        List(xs) => {
+                            if xs.len() >= MAX_ITEMS { return Err(defect_fault("out_of_budget", "a list longer than ${MAX_ITEMS}")) }
+                            mut items = xs.clone()
+                            items.push(one)
+                            write_resolved(ctx, target, keys, List(items), host)?
+                            // the list as the datum holds it now (the write checks and normalizes the datum) is what the next pushes fill
+                            match read_by(ctx, target.root, target.steps, keys)? {
+                                List(held) => {
+                                    ctx.acc[0] = held
+                                    ctx.acc_meta.clear()
+                                    ctx.acc_meta.push(Text(target.root))
+                                    ctx.acc_meta.push(Int(ctx.writes))
+                                    for k in keys { ctx.acc_meta.push(k) }
+                                }
+                                _ => ()
+                            }
+                        }
+                        _ => return Err(defect_fault("type_mismatch", "push needs a list"))
+                    }
                 }
             }
             JournalAct { code, params } => {
@@ -839,7 +978,7 @@ fn ctx_with(ctx Ctx, left_name str, left_value Value, right_name str, right_valu
     Ctx {
         entered_wait: ctx.entered_wait, def: ctx.def, table: ctx.table, name: ctx.name, started: ctx.started, input: ctx.input, data: ctx.data, event: ctx.event, locals,
         record: ctx.record, planned: ctx.planned, fired: ctx.fired, finished: ctx.finished, defect: ctx.defect, chain: ctx.chain,
-        taken: ctx.taken, limit: ctx.limit, trace: ctx.trace, step_no: ctx.step_no, again: ctx.again, stamp: ctx.stamp, has_stamp: ctx.has_stamp
+        taken: ctx.taken, limit: ctx.limit, trace: ctx.trace, step_no: ctx.step_no, again: ctx.again, stamp: ctx.stamp, has_stamp: ctx.has_stamp, writes: 0, acc: ctx.acc, acc_meta: ctx.acc_meta
     }
 }
 

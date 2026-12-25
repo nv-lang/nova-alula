@@ -11,7 +11,7 @@ paths = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().sp
 
 
 def lines(text):
-    return [number for number, _ in judge(text)]
+    return [number for number, _, _ in judge(text)]
 
 
 class ManualCopies(unittest.TestCase):
@@ -56,6 +56,25 @@ class ManualCopies(unittest.TestCase):
         # a blank line between the mark and the pair does not lose the mark
         self.assertEqual(lines(marked.replace('\n    mut', '\n\n    mut')), [])
 
+    def test_a_ready_buffer_and_a_copy_by_index(self):
+        """The two forms of the review of 46dc12e: a loop that fills a `mut` parameter, and a `while` by index."""
+        ready = 'fn extend(mut dst []int, src []int) -> () {\n    for x in src { dst.push(x) }\n}\n'
+        self.assertEqual(lines(ready), [2])
+        by_index = ('fn copy(src []int) -> []int {\n    mut out = []int.new()\n    mut i = 0\n'
+                    '    while i < src.len() {\n        out.push(src[i])\n        i += 1\n    }\n    out\n}\n')
+        self.assertEqual(lines(by_index), [4])
+        one_line = 'fn copy(src []int) -> []int {\n    mut out = []int.new()\n    mut i = 0\n    while i < src.len() { out.push(src[i]); i += 1 }\n    out\n}\n'
+        # the two statements of the body on one line are not the shape of four lines; the push is seen by the rule of one line
+        self.assertEqual(len(lines(one_line)), 1)
+        # a transformation, another index, or a list that is not a parameter pass
+        self.assertEqual(lines('fn f(mut dst []int, src []int) -> () {\n    for x in src { dst.push(x + 1) }\n}\n'), [])
+        self.assertEqual(lines('fn f(dst []int, src []int) -> () {\n    for x in src { dst.push(x) }\n}\n'), [])
+        # a `while` that pushes something else is not a copy
+        self.assertEqual(lines('    while i < src.len() {\n        out.push(src[i] * 2)\n        i += 1\n    }\n'), [])
+        # the mark with a reason above the form
+        marked = 'fn extend(mut dst []int, src []int) -> () {\n    // copy-by-hand: a sample of the test\n    for x in src { dst.push(x) }\n}\n'
+        self.assertEqual(lines(marked), [])
+
     def test_the_tree(self):
         for path in paths:
             if not path.endswith('.nv') or not path.startswith(guard['ROOTS']):
@@ -73,7 +92,7 @@ class ManualCopies(unittest.TestCase):
                     continue
                 marked += 1
                 without = '\n'.join(text_lines[:i] + text_lines[i + 1:])
-                self.assertIn(i + 1, [number for number, _ in judge(without)], path)
+                self.assertIn(i + 1, [number for number, _, _ in judge(without)], path)
         self.assertGreater(marked, 0)
 
 
