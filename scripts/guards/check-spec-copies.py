@@ -83,7 +83,9 @@ def migrated(text, origin):
     import runpy
     migrate = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-234.py"))
     current = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-235.py"))
-    return current["migrate_md"](migrate["migrate_md"](text))
+    # then 0.35 -> 0.36: the header `alula_version: 0.36` (tools/migrate-alula-236.py changes a file by files; here only the header of the text)
+    of236 = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-236.py"))
+    return of236["header"].sub(r"\g<1>0.36\2", current["migrate_md"](migrate["migrate_md"](text)))
 
 LINK = re.compile(r'\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)\s]*(?:\s+"[^"]*")?\)')
 

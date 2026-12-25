@@ -208,3 +208,7 @@ callee by name over every declaration of the merged unit, ignoring arity, module
 wrong; see [oracle-report-0.1.6.md](oracle-report-0.1.6.md) §129 (b). The `std.os.proc` manifestation is the PATH-form
 import (`std.os.proc` is not a module; proc.nv declares `std.os`); the module form `import std.os` builds and
 `real_proc()` runs — see §129 (c).
+130. **`string_builder_in_spawn`** (seen on 0.1.19, Alula 0.36, no reproduction program): a function that closes a `StringBuilder` (`into_str`) is tagged `Unsafe`
+    for a `spawn` body (E_FIBER_UNSAFE_CALL, D446: "Chain: `svc_server` → `StringBuilder.into_str` → `[]u8.into_str_unchecked`"), and the spawn is refused, although
+    the builder is a local of the function. The same function written with a text and addition compiles. The server of the test of the service link keeps a text
+    (`src/service_link/service_link_test.nv`); the functions outside a spawn use the builder.

@@ -10,12 +10,20 @@ sys.path.insert(0, str(Path(__file__).parent / 'lib'))
 import guardlib
 
 # The older versions every reader of this release keeps; a reader may keep more.
-OLDER = ('0.32', '0.33', '0.34')
+OLDER = ('0.32', '0.33', '0.34', '0.35')
 # The version of the trees whose compiled artifacts are still accepted.
-LEGACY = ('0.33', '0.34')
+LEGACY = ('0.33', '0.34', '0.35')
 
 
 migrate_md = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'tools/migrate-alula-235.py'))['migrate_md']
+
+
+def needs_235(text, registry=False):
+    """Would the 0.34 -> 0.35 migration change the text? The script reads a file of 0.34 only, so the header of the
+    current version is put down for the question; the migration raises it to 0.35 and the header is put back (0.36 changes no other byte)."""
+    down = re.sub(r'^((?:- )?alula_version:[ \t]*)0\.36', r'\g<1>0.34', text, flags=re.M)
+    up = re.sub(r'^((?:- )?alula_version:[ \t]*)0\.35', r'\g<1>0.36', migrate_md(down, registry), flags=re.M)
+    return up != text
 
 
 def check(files, report):
@@ -105,16 +113,20 @@ def check(files, report):
     except (ValueError, KeyError, TypeError, IndexError):
         report(schema, 'missing version enum')
     for path in ('src/thin_host/registry.md', 'src/machine/registry72_v2.fixture'):
-        if path in files and migrate_md(files[path], True) != files[path]:
+        if path in files and needs_235(files[path], True):
             report(path, 'registry still needs tools/migrate-alula-235.py')
         one(path, r'^alula_version:\s*(\S+)\s*$', version)
     # The shipped kit names its version explicitly; a tree of a user may omit `alula_version` (the spec allows it).
     for path, text in files.items():
         if not path.startswith(('libs/', 'examples/', 'spec/samples/')):
             continue
+        # The Admission corpus is pinned by its digests (lib/admission.py) and stays in the version of its owner until
+        # the owner moves it; the reader accepts that version. The check of the pin is check-admission.py.
+        if path.startswith('examples/admission/'):
+            continue
         if path.endswith(('.alula.md', '/registry.md')):
             one(path, r'^(?:- )?alula_version:\s*(\S+)\s*$', version)
-            if migrate_md(text, path.endswith('/registry.md')) != text:
+            if needs_235(text, path.endswith('/registry.md')):
                 report(path, 'source still needs tools/migrate-alula-235.py')
         elif path.endswith('.alula.json'):
             try:
