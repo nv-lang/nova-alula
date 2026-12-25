@@ -10,11 +10,12 @@ This plan combines input visibility revision 2 and executor proposal 34a1389. Se
 
 | Stage | Owner | Evidence |
 |---|---|---|
-| A–B | Language branch `alula-0.36-design` | Source version routing, 0.36 package fixtures, migrator, sole package version and Admission pin update |
-| C–D | Language branch | Scope checks, library isolation, report, tests, bilingual specification and changelog |
-| E1 | Lead, standard executor | Installation, start, durable step, recovery, real timer and HTTP polling |
-| E2 | Lead | Scoped files, processes, locking, reconciliation and end-to-end Pilot |
-| E3 | Lead with consumer validation | Oracle and queue, compatibility of other consumers and joint acceptance |
+| A–B | Implementation branch `alula-0.36-design` | Source version routing, 0.36 package fixtures, migrator, sole package version and Admission pin update |
+| C–D | Implementation branch | Scope checks, library isolation, report, tests, bilingual specification and changelog |
+| E1 | Implementation branch | Installation, start, durable step, recovery, real timer and HTTP polling |
+| E2 | Implementation branch | Scoped files, processes, locking, reconciliation and end-to-end Pilot |
+| E3 | Implementation branch | Oracle and queue, compatibility of other consumers and end-to-end results |
+| Review and acceptance | Lead | Independent code review at each stage, consumer retests and final verdict on the integrated SHA |
 
 A–B have local implementation work. Version guards, C–D and E1–E3 need separate evidence. E1 can exercise calls available in 0.35. Integrate and verify on one SHA. New application machines target 0.36. Keep the [probe](../probes/standard-executor/README.md) at 0.35 for compatibility. Test constructors, IndexMap and StringBuilder separately, including external imports and byte equality of canonical JSON, hashes and tool signatures.
 
