@@ -1,44 +1,54 @@
-// lock.nv - the ownership of an instance of the executor between processes: one owner, a dead owner is replaced.
+// lock.nv - the ownership of an instance of the executor between processes: one owner, by the kernel.
 //
 // Why: `Store.save` of the engine is a blind overwrite, and two executors that resume one instance both dispatch their sends
 // (design 0.36, section 4: the right to send is given to one winner of a conditional admission). `std.fs` of Oracle 0.1.19 has
-// no `flock`, and `HostTree.acquire_lock` of the package is `try_exists` then write — not atomic. What is atomic on a local
-// file system is `create_new` (O_CREAT | O_EXCL): exactly one of N processes gets the file.
+// no `flock`, and `HostTree.acquire_lock` of the package is `try_exists` then write — not atomic.
 //
-// The protocol:
-// - to take: `create_new(<dir>/<name>.lock)`, then the owner record is written, synced, and the folder entry is synced. A
-//   process that finds the file reads the record.
-// - the record is one line `pid start_ticks boot_id token`: `start_ticks` is the start time of the process from
-//   `/proc/<pid>/stat` (field 22) and `boot_id` the boot of the kernel — so a pid that was reused by another process, or a
-//   record from before a reboot, is recognised as dead.
-// - a dead owner is replaced atomically: the finder renames the lock file to a name of its own (one rename succeeds, a
-//   second one finds no file), removes it, and takes the lock by `create_new` again.
-// - a record that cannot be read is `Held(0)`: a take in progress (microseconds) or an owner killed between the
-//   `create_new` and the write. The caller waits the grace period (`GRACE_MS`) and takes it by `take_torn`. Limitation,
-//   written down: an owner stopped with SIGSTOP inside that window is taken for dead.
-// - to release: the record is read and its token compared (the lock of another owner is never removed), the file is removed,
-//   the folder entry is synced. A killed owner releases nothing: the next finder replaces it by the rule above.
-// - a failure of any step of the take (write, sync, folder) removes the file just created and returns an error: a lock whose
-//   record is not on the disk is not held.
+// The first version of this file took the lock by `create_new` and replaced a dead owner by a rename. The review of 7994a82
+// showed its fault, reproduced deterministically (two takes in one process with two tokens: both `Taken`): two finders read
+// one dead record, the first renames it and takes the lock, the second goes on to rename the same path — and removes the
+// lock of the live first; a live owner stopped for longer than the grace period was taken for dead; a matching token alone
+// made a second take `Taken`. A lock that is taken from its owner by time, or by an operation on a path, is no lock.
+//
+// The protocol now:
+// - the lock file `<dir>/<name>.lock` is stable: it is created once and is never renamed or removed by the protocol;
+// - the owner is the process that holds `flock(LOCK_EX)` on the open descriptor of that file. The kernel gives it to one
+//   process at a time, keeps it while the process lives (stopped or not), and releases it when the process ends — by a
+//   return, a panic, `kill -9` or a crash. Nothing is taken from an owner by time or by an operation on a path; two takes
+//   in one process are two descriptors, and the second is refused like the take of another process;
+// - `<dir>/<name>.owner` is a note of who took the lock last (`pid start_ticks boot_id token`), written after the take for
+//   people and for the answer `NotTaken(pid)`. It decides nothing: a note that cannot be read gives pid 0 — unknown —, and
+//   the caller refuses on it as on a live owner;
+// - to release: the note is removed, the descriptor is unlocked and closed. A killed owner releases nothing itself: the
+//   kernel does, and the next finder takes the lock; the stale note of the dead owner stays until then;
+// - a failure of the take after the kernel gave the lock (the note is not written) unlocks at once: a lock whose note is
+//   not on the disk is not held;
+// - `flock` answers -1 both for a lock held by another and for an error of the system call: both are `NotTaken` — the safe
+//   side for a caller that sends nothing without the lock. The detail says what the note named.
 module alula.durable
 
-import std.fs.{File, Path, rename, remove_file}
-import std.io.{ErrorKind}
 import std.os.{Os}
+import alula.durable.{DiskError, write_whole, read_opt, remove_synced}
 
-/// The lock held by this process: the path and its token.
-export type Lock { path str, token str }
+/// The lock held by this process: the path, its token and the descriptor the kernel holds the lock on.
+export type Lock { path str, note str, token str, fd int }
 
-/// What a take gave: the lock (and the pid of the dead owner it replaced, -1 when there was none), or the owner that holds
-/// it (its pid; 0: the record is not readable).
+/// What a take gave: the lock, or a refusal with the pid the note names (0: unknown).
 export type Take enum
-    | Taken(Lock, int)
-    | Held(int)
+    | Taken(Lock)
+    | NotTaken(int, str)
 
-/// The record of the owner of a lock file.
+// Linux: `flock(2)` on the descriptor of the lock file. The flags of `Fs.open` are the portable bits of the std
+// (`OPEN_READ` 1, `OPEN_CREATE` 16), not the bits of the operating system.
+extern "C" fn flock(fd int, operation int) -> int
+const LOCK_EX = 2
+const LOCK_NB = 4
+const LOCK_UN = 8
+const OPEN_READ = 1
+const OPEN_CREATE = 16
+
+/// The note of the owner of a lock.
 export type Owner { pid int, start_ticks str, boot_id str, token str }
-
-export const GRACE_MS = 2000
 
 fn parse_owner(text str) -> Option[Owner] {
     mut parts = text.trim_ascii().split(" ").collect()
@@ -48,22 +58,7 @@ fn parse_owner(text str) -> Option[Owner] {
     Some(Owner { pid: pid.unwrap(), start_ticks: parts[1], boot_id: parts[2], token: parts[3] })
 }
 
-/// The identity of this process for a record: its start time and the boot of the kernel (Linux, `/proc`).
-export fn own_identity() Fs -> Result[(str, str), str] {
-    ro stat = match read_opt("/proc/${own_pid()}/stat") {
-        Ok(Some(data)) => data.to_str_lossy()
-        Ok(None) => return Err("/proc is not readable")
-        Err(e) => return Err(e.detail)
-    }
-    ro fields = stat_fields(stat)
-    if fields.len() < 20 { return Err("/proc/<pid>/stat is short") }
-    ro boot = match read_opt("/proc/sys/kernel/random/boot_id") {
-        Ok(Some(data)) => data.to_str_lossy().trim_ascii()
-        Ok(None) => return Err("no boot_id")
-        Err(e) => return Err(e.detail)
-    }
-    Ok((fields[19], boot))
-}
+fn own_pid() -> int => Os.pid()
 
 /// The fields of `/proc/<pid>/stat` after the comm (the comm may hold spaces and brackets): the start time is field 22, here 20.
 fn stat_fields(stat str) -> []str {
@@ -73,148 +68,90 @@ fn stat_fields(stat str) -> []str {
     fields
 }
 
-fn own_pid() -> int => Os.pid()
-
-/// Whether the owner is a live process: its pid exists, started at the recorded time, in the recorded boot.
-export fn owner_alive(o Owner) Fs -> bool {
-    if o.pid <= 0 { return false }
-    ro stat = match read_opt("/proc/${o.pid}/stat") {
+/// The identity of this process for its note: its start time and the boot of the kernel (Linux, `/proc`). The note decides
+/// nothing, so a `/proc` that cannot be read is written as `?` — the refusal that matters is the one of the reader.
+export fn own_identity() Fs -> (str, str) {
+    ro stat = match read_opt("/proc/${own_pid()}/stat") {
         Ok(Some(data)) => data.to_str_lossy()
-        _ => return false
+        _ => return ("?", "?")
     }
     ro fields = stat_fields(stat)
-    if fields.len() < 20 || fields[19] != o.start_ticks { return false }
+    if fields.len() < 20 { return ("?", "?") }
     match read_opt("/proc/sys/kernel/random/boot_id") {
-        Ok(Some(data)) => data.to_str_lossy().trim_ascii() == o.boot_id
-        _ => false
+        Ok(Some(data)) => (fields[19], data.to_str_lossy().trim_ascii())
+        _ => (fields[19], "?")
     }
 }
+
+/// What the note of the lock names: `(pid, text)`; pid 0 when there is no note or it cannot be read.
+fn note_of(dir str, name str) Fs -> (int, str) {
+    match read_opt("${dir}/${name}.owner") {
+        Ok(Some(data)) => match parse_owner(data.to_str_lossy()) {
+            Some(o) => (o.pid, "${o.pid}")
+            None => (0, "an unreadable note")
+        }
+        Ok(None) => (0, "no note")
+        Err(e) => (0, "an unreadable note (${e.op}: ${e.detail})")
+    }
+}
+
+/// The pid the note names, if it is readable: `Some(pid)`, or `None` when there is no note or it is not a note of the protocol.
+export fn noted_pid(dir str, name str) Fs -> Option[int] {
+    match note_of(dir, name) {
+        (0, _) => None
+        (pid, _) => Some(pid)
+    }
+}
+
 fn disk_err(op str, path str, detail str) -> DiskError => { op, path, detail }
 
-/// Take the lock, or learn who holds it (`Held(0)`: the record is not readable — a take in progress or a torn record, see
-/// `take_torn`). A dead owner is replaced in the same call; waiting is the caller's.
-fn take_impl(dir str, name str, token str, break_record bool) Fs Os -> Result[Take, DiskError] {
-    ro path = "${dir}/${name}.lock"
-    ro identity = match own_identity() {
-        Ok(pair) => pair
-        Err(e) => return Err(disk_err("identity", path, e))
+/// The note of the owner, written after the kernel gave the lock; a failure of the write is an error of the take.
+fn write_note(dir str, name str, token str) Fs -> Result[(), DiskError] {
+    ro identity = own_identity()
+    match write_whole("${dir}/${name}.owner", "${own_pid()} ${identity.0} ${identity.1} ${token}\n".bytes(), "owner") {
+        Ok(Durable) => Ok(())
+        Ok(VisibleNotSynced(detail)) => Err(disk_err("write_whole", "${dir}/${name}.owner", detail))
+        Err(e) => Err(e)
     }
-    mut attempts = 0
-    // the pid of the dead owner replaced before the take: -1 when the lock was free
-    mut replaced = -1
-    while attempts < 8 {
-        attempts += 1
-        // one attempt: create the file, or read who holds it
-        match File.create_new(Path.posix(path)) {
-            Ok(consume file) => {
-                ro record = "${own_pid()} ${identity.0} ${identity.1} ${token}\n".bytes()
-                // the hook of the proof (`break_record`): the owner dies between the file and its record — the take fails
-                // as a failed write does: the file just created is removed and nothing is held
-                if break_record {
-                    ro _ = file.close()
-                    ro _ = remove_file(Path.posix(path))
-                    ro _ = sync_folder(path)
-                    return Err(disk_err("take", path, "injected: the record is not on the disk"))
-                }
-                mut failure = ""
-                match file.write(record) {
-                    Ok(n) => { if n != record.len() { failure = "wrote ${n} of ${record.len()} bytes" } }
-                    Err(e) => { failure = "${e.to_str()} in ${e.op}" }
-                }
-                if failure == "" {
-                    match file.sync_all() {
-                        Ok(()) => { () }
-                        Err(e) => { failure = "${e.to_str()} in ${e.op}" }
-                    }
-                }
-                consume closed = file
-                match closed.close() {
-                    Ok(()) => { () }
-                    Err(e) => { if failure == "" { failure = "${e.to_str()} in ${e.op}" } }
-                }
-                if failure != "" {
-                    ro _ = remove_file(Path.posix(path))
-                    return Err(disk_err("take", path, "the record is not on the disk: ${failure}"))
-                }
-                match sync_folder(path) {
-                    Ok(()) => return Ok(Taken(Lock { path, token }, replaced))
-                    Err(e) => {
-                        ro _ = remove_file(Path.posix(path))
-                        return Err(e)
-                    }
-                }
-            }
-            Err(e) => { if e.kind != ErrorKind.AlreadyExists { return Err(disk_err("create_new", path, "${e.to_str()} in ${e.op}")) } }
-        }
-        // the file exists: who holds it
-        ro text = match read_opt(path) {
-            Ok(Some(data)) => data.to_str_lossy()
-            Ok(None) => continue
-            Err(e) => return Err(e)
-        }
-        match parse_owner(text) {
-            Some(o) => {
-                if owner_alive(o) && o.token != token { return Ok(Held(o.pid)) }
-                // the token of this process is already on the disk: the take of an earlier attempt of the same process
-                if o.token == token { return Ok(Taken(Lock { path, token }, -1)) }
-                // a dead owner: the rename of one finder succeeds, a second finds no file and tries again
-                replaced = o.pid
-                ro stale = "${path}.stale.${token}"
-                match rename(Path.posix(path), Path.posix(stale)) {
-                    Ok(()) => {
-                        ro _ = remove_file(Path.posix(stale))
-                        ro _ = sync_folder(path)
-                        continue
-                    }
-                    Err(_) => { continue }
-                }
-            }
-            None => return Ok(Held(0))
-        }
-    }
-    Err(disk_err("take", path, "the dead owner was replaced eight times: the lock is contested"))
 }
 
+fn take_impl(dir str, name str, token str, break_note bool) Fs Os -> Result[Take, DiskError] {
+    ro path = "${dir}/${name}.lock"
+    // the stable file of the lock: created once, by whoever comes first; an existing one is opened as it is
+    ro fd = Fs.open(path.bytes(), OPEN_READ | OPEN_CREATE, 0o644)
+    if fd < 0 { return Err(disk_err("open", path, "errno ${0 - fd}")) }
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        ro noted = Fs.close(fd)
+        if noted != 0 { return Err(disk_err("close", path, "errno ${0 - noted}")) }
+        ro who = note_of(dir, name)
+        return Ok(NotTaken(who.0, "flock refused; the note: ${who.1}"))
+    }
+    // the kernel gave the lock: the note goes to the disk; a note that does not reach it gives the lock back at once
+    ro broken = break_note || write_note(dir, name, token).is_err()
+    if broken {
+        ro unlocked = flock(fd, LOCK_UN)
+        ro closed = Fs.close(fd)
+        ro detail = if break_note { "injected" } else { "the note is not on the disk" }
+        if unlocked != 0 || closed != 0 { return Err(disk_err("take", path, "${detail}; flock ${unlocked}, close ${closed}")) }
+        return Err(disk_err("take", path, detail))
+    }
+    Ok(Taken(Lock { path, note: "${dir}/${name}.owner", token, fd }))
+}
+
+/// Take the lock, or learn that it is not given. One attempt: the kernel answers at once; waiting is the caller's.
 export fn take(dir str, name str, token str) Fs Os -> Result[Take, DiskError] => take_impl(dir, name, token, false)
 
-/// The proof of the refusal: the same take with the record broken on the way to the disk. Not for the executor.
-export fn take_with_broken_record(dir str, name str, token str) Fs Os -> Result[Take, DiskError] => take_impl(dir, name, token, true)
+/// The proof of the refusal: the same take with the note broken on the way to the disk. Not for the executor.
+export fn take_with_broken_note(dir str, name str, token str) Fs Os -> Result[Take, DiskError] => take_impl(dir, name, token, true)
 
-/// Take the lock after the grace period: a record that cannot be read belongs to an owner killed between `create_new` and its
-/// write (the caller has waited `GRACE_MS` and read it again). The file is renamed away (one process succeeds) and taken.
-export fn take_torn(dir str, name str, token str) Fs Os -> Result[Take, DiskError] {
-    ro path = "${dir}/${name}.lock"
-    ro text = match read_opt(path) {
-        Ok(None) => { return take(dir, name, token) }
-        Ok(Some(data)) => data.to_str_lossy()
-        Err(e) => return Err(e)
-    }
-    if parse_owner(text) is Some { return take(dir, name, token) }
-    match rename(Path.posix(path), Path.posix("${path}.torn.${token}")) {
-        Ok(()) => {
-            ro _ = remove_file(Path.posix("${path}.torn.${token}"))
-            ro _ = sync_folder(path)
-        }
-        Err(_) => { () }
-    }
-    take(dir, name, token)
-}
-
-/// Release the lock of this token. The lock of another owner is not removed (`Err`).
+/// Release the lock: the note is removed, the descriptor is unlocked and closed. A `Lock` exists only in the process the
+/// kernel gave it to: the lock of another process cannot be released from here.
 export fn release(l Lock) Fs -> Result[(), DiskError] {
-    match read_opt(l.path) {
-        Ok(None) => return Err(disk_err("release", l.path, "the lock is gone"))
-        Ok(Some(data)) => {
-            match parse_owner(data.to_str_lossy()) {
-                Some(o) => { if o.token != l.token { return Err(disk_err("release", l.path, "held by pid ${o.pid}")) } }
-                None => { return Err(disk_err("release", l.path, "the record is not readable")) }
-            }
-        }
-        Err(e) => return Err(e)
+    ro noted = remove_synced(l.note)
+    ro unlocked = flock(l.fd, LOCK_UN)
+    ro closed = Fs.close(l.fd)
+    if unlocked != 0 || closed != 0 {
+        return Err(disk_err("release", l.path, "flock ${unlocked}, close ${closed}"))
     }
-    match remove_file(Path.posix(l.path)) {
-        Ok(()) => { () }
-        Err(e) => return Err(disk_err("remove", l.path, "${e.to_str()} in ${e.op}"))
-    }
-    sync_folder(l.path)
+    noted
 }

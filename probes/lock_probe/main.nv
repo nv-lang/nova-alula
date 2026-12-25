@@ -1,20 +1,24 @@
 // main.nv - the proof of the lock of an instance between real processes (src/durable/lock.nv).
 //
 // One mode per run; every observation is a line of the standard output:
-//   hold <dir> <name> <token> <ms>   take once; if taken: enter, hold `ms`, exit, release
-//   wait <dir> <name> <token> <ms>   take until the deadline `ms`; an unreadable record is taken after the grace period
-//   failrecord <dir> <name> <token>  the take whose record does not reach the disk: nothing is held and no file stays
-//   fsync <dir>                      the checked sync of the folder entry (a folder that is not there is an error)
+//   hold <dir> <name> <token> <ms>    take once; if taken: enter, hold `ms`, exit, release; a refusal: `refused pid=<pid> ...`
+//   stop <dir> <name> <token>         take, enter, then stop the process itself (SIGSTOP): the lock is kept by the kernel
+//   wait <dir> <name> <token> <ms>    take until the deadline `ms`; if taken: enter, hold 300 ms, exit, release
+//   failnote <dir> <name> <token>     the take whose note does not reach the disk: an error, no note, the next take is free
+//   fsync <dir>                       the checked sync of the folder entry (a folder that is not there is an error)
 // `enter`/`exit` lines go to `<dir>/log` too (append_synced): the proof reads who was inside, in order.
+// The first version of this program printed `n == 0` for a write that answers a `Result`: the generated C dereferenced a
+// null "result" (a segfault). The proof caught it; the comparison is gone.
 module lock_probe
 
 import std.os.{args}
 import std.io.{stdout}
-import alula.durable.{take, take_torn, take_with_broken_record, release, sync_folder, append_synced, read_opt, Take, Lock, GRACE_MS}
+import alula.durable.{take, take_with_broken_note, release, sync_folder, append_synced, read_opt, noted_pid, Take, Lock}
 
-// A line of the standard output, as the bridge probe writes it: one write, no flush (the handle is written through).
-// The write answers a `Result`: it is not compared with a number here (a `Result` against an int is not a comparison of
-// values in the generated C — the first run of this proof crashed exactly there).
+// `raise(2)`: the process stops itself (`SIGSTOP` is 19 on Linux)
+extern "C" fn raise(sig int) -> int
+const SIGSTOP = 19
+
 fn say(text str) Io -> () {
     mut o = stdout()
     ro n = o.write("${text}\n".bytes())
@@ -23,7 +27,8 @@ fn say(text str) Io -> () {
 
 fn mark(dir str, what str, token str) Fs -> () {
     match append_synced("${dir}/log", "${what} ${token}\n".bytes()) {
-        Ok(()) => ()
+        Ok(Durable) => ()
+        Ok(VisibleNotSynced(detail)) => panic("the log is visible but not synced: ${detail}")
         Err(e) => panic("the log is not written: ${e.op} ${e.detail}")
     }
 }
@@ -41,21 +46,11 @@ fn held(l Lock, dir str, token str, ms int) Time Fs Io -> () {
 
 fn main() Fs Os Io Time -> () {
     ro a = args().collect()
-    if a.len() < 5 { panic("lock_probe hold|wait|failrecord|fsync <dir> <name> <token> [ms]") }
+    if a.len() < 5 { panic("lock_probe hold|stop|wait|failnote|fsync <dir> <name> <token> [ms]") }
     ro dir = a[2]
     ro name = a[3]
     ro token = a[4]
     ro ms = if a.len() > 5 { a[5].to_int().unwrap() } else { 0 }
-    if a[1] == "now" {
-        say("now ${Time.now().unix_millis()}")
-        return
-    }
-    if a[1] == "sleep" {
-        say("before")
-        Time.sleep(50.to_millis())
-        say("after")
-        return
-    }
     if a[1] == "fsync" {
         match sync_folder("${dir}/nothing-here") {
             Ok(()) => say("fsync ok")
@@ -63,62 +58,57 @@ fn main() Fs Os Io Time -> () {
         }
         return
     }
-    if a[1] == "failrecord" {
-        match take_with_broken_record(dir, name, token) {
+    if a[1] == "failnote" {
+        match take_with_broken_note(dir, name, token) {
             Err(e) => say("failed ${e.op}: ${e.detail}")
-            Ok(_) => panic("the broken record was taken")
+            Ok(_) => panic("the broken note was taken")
         }
-        match read_opt("${dir}/${name}.lock") {
-            Ok(None) => say("clean")
-            Ok(Some(_)) => panic("the lock file stayed")
-            Err(e) => panic("the read failed: ${e.detail}")
+        match noted_pid(dir, name) {
+            None => say("no note")
+            Some(pid) => panic("a note stayed: ${pid}")
         }
-        // the next take of another process is free at once
+        // the lock was given back: the next take is free at once
         match take(dir, name, "${token}-next") {
-            Ok(Taken(l, _)) => { say("next taken"); ro _ = release(l) }
-            Ok(Held(pid)) => panic("held by ${pid} after the failure")
+            Ok(Taken(l)) => { say("next taken"); ro _ = release(l) }
+            Ok(NotTaken(pid, d)) => panic("refused after the failure: ${pid} ${d}")
             Err(e) => panic("the next take failed: ${e.detail}")
         }
         return
     }
-    if a[1] == "hold" {
+    if a[1] == "hold" || a[1] == "stop" {
         match take(dir, name, token) {
-            Ok(Taken(l, _)) => held(l, dir, token, ms)
-            Ok(Held(0)) => say("unreadable ${token}")
-            Ok(Held(pid)) => say("held ${pid}")
+            Ok(Taken(l)) => {
+                if a[1] == "stop" {
+                    mark(dir, "enter", token)
+                    say("inside ${token} stopped")
+                    ro _ = raise(SIGSTOP)
+                    // the proof continues the process (SIGCONT): it goes out and releases
+                    mark(dir, "exit", token)
+                    ro _ = release(l)
+                    say("released ${token}")
+                } else {
+                    held(l, dir, token, ms)
+                }
+            }
+            Ok(NotTaken(pid, d)) => say("refused ${token} pid=${pid} ${d}")
             Err(e) => say("failed ${e.op}: ${e.detail}")
         }
         return
     }
     if a[1] == "wait" {
         ro begun = Time.now().unix_millis() as int
-        mut last = -1
-        mut unreadable_since = -1
+        mut last = ""
         while Time.now().unix_millis() as int - begun <= ms {
             match take(dir, name, token) {
-                Ok(Taken(l, replaced)) => {
-                    say("taken ${token} replaced=${replaced} seen_held_by=${last} in ${Time.now().unix_millis() as int - begun} ms")
+                Ok(Taken(l)) => {
+                    say("taken ${token} after ${Time.now().unix_millis() as int - begun} ms; refused before with: ${last}")
                     held(l, dir, token, if ms > 0 { 300 } else { 0 })
                     return
                 }
-                Ok(Held(0)) => {
-                    ro now = Time.now().unix_millis() as int
-                    if unreadable_since < 0 {
-                        unreadable_since = now
-                        say("unreadable ${token}")
-                    } else if now - unreadable_since >= GRACE_MS {
-                        match take_torn(dir, name, token) {
-                            Ok(Taken(l, _)) => {
-                                say("taken torn ${token} in ${now - begun} ms")
-                                held(l, dir, token, 300)
-                                return
-                            }
-                            Ok(Held(pid)) => { last = pid }
-                            Err(e) => { say("failed ${e.op}: ${e.detail}"); return }
-                        }
-                    }
+                Ok(NotTaken(pid, d)) => {
+                    ro line = "pid=${pid}"
+                    if line != last { last = line; say("refused ${token} ${line} ${d}") }
                 }
-                Ok(Held(pid)) => { if pid != last { last = pid; say("held ${pid}") } }
                 Err(e) => { say("failed ${e.op}: ${e.detail}"); return }
             }
             Time.sleep(20.to_millis())

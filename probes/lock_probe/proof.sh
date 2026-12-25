@@ -1,19 +1,20 @@
 #!/bin/bash
 # proof.sh - the proof of the ownership of an instance between real processes (design 0.36, section 4; E1).
 #
-# Why: `std.fs` of Oracle 0.1.19 has no flock; the lock of src/durable/lock.nv stands on `create_new` (O_EXCL), the record
-# of the owner (pid, its start time, the boot of the kernel, a token) and the rename of the file of a dead owner. The design
-# lets dispatch lean on it only after these are shown on real processes:
+# Why: `std.fs` of Oracle 0.1.19 has no flock; the lock of src/durable/lock.nv is `flock(2)` of Linux on the descriptor of a
+# stable file, taken through an `extern "C"` call. The design lets dispatch lean on it only after these are shown on real
+# processes — nothing is taken from an owner by time or by an operation on a path:
 #   1. two processes: the second is refused while the first is inside, and takes the lock after the release;
-#   2. the owner is killed with SIGKILL inside: the next process replaces it in one take (the pid of the replaced
-#      owner is in its answer), at once, and the log shows who was inside;
-#   3. six processes race: every one gets the lock, one at a time (the log alternates enter/exit);
-#   4. the owner died between the file and its record (an empty record): the grace period, then the record is replaced;
-#   5. the record does not reach the disk: the take fails, no file stays, the next take is free at once; an unwritable
-#      folder: the take fails and nothing is written;
-#   6. the sync of a folder entry is checked: a folder that is there syncs; a folder that is not there is refused
-#      (the raw `Fs.fsync_dir` of the std answers 0 there — the proof showed it — so the folder is opened as a directory).
-# Run: sh proof.sh ./lock_probe        (the program is built from probes/lock_probe/main.nv)
+#   2. the owner is stopped (SIGSTOP) for 3 s — longer than any grace period of the protocol that was refused: the other
+#      process is refused all along; continued, the owner goes out and releases; the next takes the lock;
+#   3. the owner is killed with SIGKILL inside: the kernel releases the lock, the next process takes it at once (no grace),
+#      and the log shows who was inside;
+#   4. six processes race over the lock of a killed owner: every one gets it, one at a time (the log alternates enter/exit)
+#      — the case of the review of 7994a82 (two finders and one dead note), between processes;
+#   5. the note does not reach the disk: the take fails, no note stays, the lock is given back; an unwritable folder: the
+#      take fails and nothing is written; a note that cannot be read while the owner holds: a refusal with an unknown pid;
+#   6. the sync of a folder entry is checked: a folder that is there syncs; a folder that is not there is refused.
+# Run: sh proof.sh <the built lock_probe>        (built from probes/lock_probe/main.nv)
 set -u
 P=${1:?pass the built lock_probe}
 P=$(cd "$(dirname "$P")" && pwd)/$(basename "$P")
@@ -26,11 +27,18 @@ check() { # check <name> <condition...>
     local name=$1; shift
     if "$@"; then say "PASS $name"; else say "FAIL $name"; fails=$((fails + 1)); fi
 }
-has() { grep -q "$2" "$1"; }
+has() { test -e "$1" && grep -q "$2" "$1"; }
 lacks() { test -e "$1" && ! grep -q "$2" "$1"; }
-# the log of one folder alternates enter and exit (a killed owner leaves an enter without an exit, which is allowed)
+# the log of one folder alternates enter and exit
 alternates() {
     awk '
+        $1 == "enter" { if (inside == 1) { bad = 1 }; inside = 1 }
+        $1 == "exit"  { if (inside != 1) { bad = 1 }; inside = 0 }
+        END { exit bad ? 1 : 0 }' "$1"
+}
+# ... after a first line `enter A` of an owner that was killed inside (it never exited)
+alternates_after_killed() {
+    awk 'NR == 1 { if (!($1 == "enter" && $2 == "A")) { exit 1 }; next }
         $1 == "enter" { if (inside == 1) { bad = 1 }; inside = 1 }
         $1 == "exit"  { if (inside != 1) { bad = 1 }; inside = 0 }
         END { exit bad ? 1 : 0 }' "$1"
@@ -47,61 +55,79 @@ d=$root/one; mkdir -p "$d"
 pa=$!
 check "1 the first takes the lock" wait_for "$d/A.out" "inside A" 50
 "$P" wait "$d" inst B 600 > "$d/B.out" 2>&1
-check "1 the second is refused while the first is inside" has "$d/B.out" "held $pa"
+check "1 the second is refused while the first is inside" has "$d/B.out" "refused B pid=$pa"
 check "1 the second never got inside" has "$d/B.out" "not taken B"
-lacks "$d/log" "enter B" && check "1 the log has no enter of the second" true || check "1 the log has no enter of the second" false
+check "1 the log has no enter of the second" lacks "$d/log" "enter B"
 wait "$pa"
 check "1 the first released" has "$d/A.out" "released A"
 "$P" wait "$d" inst C 800 > "$d/C.out" 2>&1
 check "1 the third takes the lock after the release" has "$d/C.out" "taken C"
 check "1 the log alternates enter and exit" alternates "$d/log"
 
-# ---- 2. the owner is killed inside -----------------------------------------------------------------------------
+# ---- 2. the owner is stopped: the lock is kept, nothing is taken by time ----------------------------------------
+d=$root/stop; mkdir -p "$d"
+"$P" stop "$d" inst A > "$d/A.out" 2>&1 &
+pa=$!
+check "2 the owner is inside and stopped" wait_for "$d/A.out" "stopped" 50
+"$P" wait "$d" inst B 3000 > "$d/B.out" 2>&1
+check "2 three seconds of waiting: refused all along" has "$d/B.out" "not taken B"
+check "2 the refusal names the stopped owner" has "$d/B.out" "refused B pid=$pa"
+check "2 the lock file stayed where it was (no rename, no removal by a finder)" test -e "$d/inst.lock"
+kill -CONT "$pa"; wait "$pa"
+check "2 continued, the owner released" has "$d/A.out" "released A"
+"$P" wait "$d" inst C 800 > "$d/C.out" 2>&1
+check "2 the next takes the lock after the release" has "$d/C.out" "taken C"
+check "2 the log alternates enter and exit" alternates "$d/log"
+
+# ---- 3. the owner is killed inside -----------------------------------------------------------------------------
 d=$root/kill; mkdir -p "$d"
 "$P" hold "$d" inst A 60000 > "$d/A.out" 2>&1 &
 pa=$!
-check "2 the owner is inside" wait_for "$d/A.out" "inside A" 50
+check "3 the owner is inside" wait_for "$d/A.out" "inside A" 50
 kill -9 "$pa"; wait "$pa" 2>/dev/null
-check "2 the lock file stayed after SIGKILL" test -e "$d/inst.lock"
+check "3 the lock file stayed after SIGKILL" test -e "$d/inst.lock"
 t0=$(date +%s%N)
 "$P" wait "$d" inst B 5000 > "$d/B.out" 2>&1
 t1=$(date +%s%N)
-check "2 the next process replaced the dead owner" has "$d/B.out" "taken B replaced=$pa "
-[ $(( (t1 - t0) / 1000000 )) -lt 2500 ] && check "2 at once, without the grace period" true || check "2 at once, without the grace period" false
-check "2 the log: the killed owner entered, the next entered after it" bash -c "awk 'NR==1&&\$0!=\"enter A\"{bad=1} NR==2&&\$0!=\"enter B\"{bad=1} NR==3&&\$0!=\"exit B\"{bad=1} END{exit bad||NR!=3}' '$d/log'"
-check "2 the record names the live owner at the end: nobody" bash -c "test ! -e '$d/inst.lock'"
+check "3 the kernel released the lock: the next took it" has "$d/B.out" "taken B"
+[ $(( (t1 - t0) / 1000000 )) -lt 1000 ] && check "3 at once, without any grace period" true || check "3 at once, without any grace period" false
+check "3 the log: the killed owner entered, the next entered after it" bash -c "awk 'NR==1&&\$0!=\"enter A\"{bad=1} NR==2&&\$0!=\"enter B\"{bad=1} NR==3&&\$0!=\"exit B\"{bad=1} END{exit bad||NR!=3}' '$d/log'"
+check "3 no note is left at the end" bash -c "test ! -e '$d/inst.owner'"
 
-# ---- 3. six processes race -------------------------------------------------------------------------------------
+# ---- 4. six processes race over the lock of a killed owner -----------------------------------------------------
 d=$root/race; mkdir -p "$d"
+"$P" hold "$d" inst A 60000 > "$d/A.out" 2>&1 &
+pa=$!
+check "4 the owner is inside" wait_for "$d/A.out" "inside A" 50
+kill -9 "$pa"; wait "$pa" 2>/dev/null
 for i in 1 2 3 4 5 6; do "$P" wait "$d" inst "T$i" 15000 > "$d/T$i.out" 2>&1 & done
 wait
 ok=0
 for i in 1 2 3 4 5 6; do has "$d/T$i.out" "taken T$i" && ok=$((ok + 1)); done
-check "3 every one of the six got the lock" test "$ok" -eq 6
-check "3 one at a time: the log alternates" alternates "$d/log"
-check "3 six enters and six exits" bash -c "test \$(grep -c '^enter' '$d/log') -eq 6 -a \$(grep -c '^exit' '$d/log') -eq 6"
+check "4 every one of the six got the lock" test "$ok" -eq 6
+check "4 one at a time: the log alternates after the killed owner" alternates_after_killed "$d/log"
+check "4 seven enters, six exits (the killed owner never exited)" bash -c "test \$(grep -c '^enter' '$d/log') -eq 7 -a \$(grep -c '^exit' '$d/log') -eq 6"
 
-# ---- 4. the owner died between the file and its record ---------------------------------------------------------
-d=$root/torn; mkdir -p "$d"
-: > "$d/inst.lock"
-t0=$(date +%s%N)
-"$P" wait "$d" inst B 9000 > "$d/B.out" 2>&1
-t1=$(date +%s%N)
-check "4 the empty record is held for the grace period" has "$d/B.out" "unreadable B"
-check "4 then it is replaced" has "$d/B.out" "taken torn B"
-[ $(( (t1 - t0) / 1000000 )) -ge 1900 ] && check "4 not before the grace period (2 s)" true || check "4 not before the grace period (2 s)" false
-
-# ---- 5. a failure of the take -----------------------------------------------------------------------------------
+# ---- 5. failures of the take -----------------------------------------------------------------------------------
 d=$root/fail; mkdir -p "$d"
-"$P" failrecord "$d" inst F > "$d/F.out" 2>&1
-check "5 the take fails when the record is not on the disk" has "$d/F.out" "failed take: injected"
-check "5 no file stays" has "$d/F.out" "clean"
-check "5 the next take is free at once" has "$d/F.out" "next taken"
+"$P" failnote "$d" inst F > "$d/F.out" 2>&1
+check "5 the take fails when the note is not on the disk" has "$d/F.out" "failed take: injected"
+check "5 no note stays" has "$d/F.out" "no note"
+check "5 the lock was given back: the next take is free at once" has "$d/F.out" "next taken"
 d=$root/readonly; mkdir -p "$d"; chmod 555 "$d"
 "$P" hold "$d" inst X 0 > "$d.out" 2>&1
-check "5 an unwritable folder: the take fails" has "$d.out" "failed create_new"
+check "5 an unwritable folder: the take fails" has "$d.out" "failed open"
 check "5 an unwritable folder: nothing is written" bash -c "test -z \"\$(ls -A '$d')\""
 chmod 755 "$d"
+d=$root/note; mkdir -p "$d"
+"$P" hold "$d" inst A 2500 > "$d/A.out" 2>&1 &
+pa=$!
+check "5 the owner is inside" wait_for "$d/A.out" "inside A" 50
+chmod 000 "$d/inst.owner"
+"$P" wait "$d" inst B 300 > "$d/B.out" 2>&1
+check "5 a note that cannot be read: a refusal with an unknown pid" has "$d/B.out" "refused B pid=0"
+check "5 ... and nothing is taken" has "$d/B.out" "not taken B"
+chmod 644 "$d/inst.owner"; wait "$pa"
 
 # ---- 6. the sync of a folder entry is checked ------------------------------------------------------------------
 "$P" fsync "$root" n t > "$root/fsync-ok.out" 2>&1

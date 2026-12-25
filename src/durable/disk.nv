@@ -14,9 +14,6 @@ module alula.durable
 import std.fs.{File, OpenOptions, Path, read, rename, remove_file, try_exists}
 import std.io.{IoError, ErrorKind}
 
-// Linux: open a directory by name, read only (`O_DIRECTORY` is 0o200000 there; the executor of 0.36 runs on Linux)
-const O_DIRECTORY = 0o200000
-
 /// The result of a step on the disk: `Ok` or the place and the error. A failure is final for the step: the caller stops.
 export type DiskError { op str, path str, detail str }
 
@@ -30,7 +27,8 @@ fn io_detail(e IoError) -> str => "${e.to_str()} (${e.raw_os}) in ${e.op}"
 /// number is errno).
 export fn sync_folder(path str) Fs -> Result[(), DiskError] {
     ro folder = parent_of(path)
-    ro fd = Fs.open(folder.bytes(), O_DIRECTORY, 0)
+    // the portable flag `OPEN_READ` (1) of the std; a folder opens for reading on Linux
+    ro fd = Fs.open(folder.bytes(), 1, 0)
     if fd < 0 { return Err(err("open_dir", folder, "errno ${0 - fd}")) }
     ro synced = Fs.sync_all(fd)
     ro closed = Fs.close(fd)
@@ -38,10 +36,34 @@ export fn sync_folder(path str) Fs -> Result[(), DiskError] {
     Ok(())
 }
 
+/// How a whole file was written. `Durable`: the target and its folder entry are on the disk. `VisibleNotSynced`: the rename
+/// succeeded, so the target already shows the new bytes to every reader, but the sync of the folder entry failed — whether
+/// the rename survives a crash of the machine is unknown. The two outcomes read the same and are not the same.
+export type Written enum
+    | Durable
+    | VisibleNotSynced(str)
+
+/// Whether a write lets the caller go on as if the bytes were on the disk. Only `Durable` does: after `VisibleNotSynced`
+/// the caller sends nothing and does not repeat the write blind (a repeat writes the same bytes over a target that may be
+/// the old one after a crash, or the new one): it stops and the state is reconciled — the target is read back and compared
+/// with the snapshot the step is about, by a person or by the recovery of the executor.
+export fn on_disk(w Result[Written, DiskError]) -> bool {
+    match w {
+        Ok(Durable) => true
+        _ => false
+    }
+}
+
 /// A file written whole. The bytes go to a new temporary file of the same folder (`create_new`: the name is taken, never
 /// overwritten), are written, synced and closed; the temporary file is renamed over the target (atomic in one folder); the
-/// folder entry is synced. A failure after the temporary file exists removes it and leaves the target as it was.
-export fn write_whole(path str, data []u8, nonce str) Fs -> Result[(), DiskError] {
+/// folder entry is synced. A failure before the rename removes the temporary file and leaves the target as it was (an
+/// error); a failure of the folder sync after the rename is `VisibleNotSynced`: nothing is cleaned up, the caller decides.
+export fn write_whole(path str, data []u8, nonce str) Fs -> Result[Written, DiskError] => write_whole_impl(path, data, nonce, false)
+
+/// The proof of the outcome: the same write with the sync of the folder broken after the rename. Not for the executor.
+export fn write_whole_with_broken_folder_sync(path str, data []u8, nonce str) Fs -> Result[Written, DiskError] => write_whole_impl(path, data, nonce, true)
+
+fn write_whole_impl(path str, data []u8, nonce str, break_folder bool) Fs -> Result[Written, DiskError] {
     ro tmp = "${path}.${nonce}.tmp"
     consume f = match File.create_new(Path.posix(tmp)) {
         Ok(consume file) => file
@@ -55,7 +77,7 @@ export fn write_whole(path str, data []u8, nonce str) Fs -> Result[(), DiskError
     if failure == "" {
         match f.sync_all() {
             Ok(()) => { () }
-            Err(e) => { if failure == "" { failure = io_detail(e) } }
+            Err(e) => { failure = io_detail(e) }
         }
     }
     consume closed = f
@@ -74,11 +96,18 @@ export fn write_whole(path str, data []u8, nonce str) Fs -> Result[(), DiskError
             return Err(err("rename", path, io_detail(e)))
         }
     }
-    sync_folder(path)
+    // the rename is done: from here the target is the new file for every reader, whatever the folder entry says
+    if break_folder { return Ok(VisibleNotSynced("injected: the folder entry was not synced after the rename")) }
+    match sync_folder(path) {
+        Ok(()) => Ok(Durable)
+        Err(e) => Ok(VisibleNotSynced("${e.op} ${e.path}: ${e.detail}"))
+    }
 }
 
-/// A file appended and synced (a line of the journal): the bytes are on the disk when `Ok` returns.
-export fn append_synced(path str, data []u8) Fs -> Result[(), DiskError] {
+/// A file appended and synced (a line of the journal): the bytes are on the disk when `Durable` returns. A new file is a
+/// whole file (`VisibleNotSynced` is possible as it is there); an append to an existing file syncs the file itself — its
+/// folder entry does not change — so it is `Durable` or an error.
+export fn append_synced(path str, data []u8) Fs -> Result[Written, DiskError] {
     ro existed = match try_exists(Path.posix(path)) {
         Ok(yes) => yes
         Err(e) => return Err(err("try_exists", path, io_detail(e)))
@@ -100,7 +129,7 @@ export fn append_synced(path str, data []u8) Fs -> Result[(), DiskError] {
     if n != data.len() || synced.is_err() || shut.is_err() {
         return Err(err("append", path, "wrote ${n} of ${data.len()} bytes, fsync ${synced.is_ok()}, close ${shut.is_ok()}"))
     }
-    Ok(())
+    Ok(Durable)
 }
 
 /// The bytes of a file, or None when there is none.
