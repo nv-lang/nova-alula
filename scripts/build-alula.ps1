@@ -28,6 +28,14 @@ if (-not (Get-Command nova -ErrorAction SilentlyContinue)) {
     exit 2
 }
 
+# The Oracle of this package is pinned once, in oracle.pin; the build runs on that compiler and no other.
+$pin = (Get-Content -LiteralPath (Join-Path $root 'oracle.pin') -Raw).Trim()
+$compiler = ((& nova --version) | Select-Object -First 1).Trim()
+if ($compiler -ne $pin) {
+    Write-Error "nova $compiler is not the pinned Oracle $pin (oracle.pin): load the environment of the pinned release, see Build and check in README.md"
+    exit 2
+}
+
 $exe = Join-Path $root 'target/alula.exe'
 & nova build src/alula.nv -o $exe
 if ($LASTEXITCODE -ne 0) { Write-Error "nova build failed"; exit $LASTEXITCODE }

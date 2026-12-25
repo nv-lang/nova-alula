@@ -7,7 +7,7 @@ Task 108 (`doc/tasks/108-table-translator/`), task 109 (format 2.6), task 110 (f
 ## Run
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.0-windows-x86_64/setup-env.ps1          # the leading dot matters
+# Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)
 cd C:/work/alula
 powershell -File scripts/build-alula.ps1                               # builds target/alula.exe: the program of the translator (task 116, src/alula_cli/README.md)
 target/alula.exe compile src/machine/machines/chat.alula.md           # the JSON on the standard output, exit code 0

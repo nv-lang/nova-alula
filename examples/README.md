@@ -3,7 +3,7 @@
 These small machines and their tests illustrate the language. The Nova test module `alula.examples` embeds the core examples. The CLI also runs the scenarios in `chat/` and `admission/`.
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1
+# Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)
 nova build src/alula.nv -o target/alula.exe
 target/alula.exe test examples        # 113 tests (68 in tests/, 39 in chat/, 6 in admission/)
 ```

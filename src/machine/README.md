@@ -68,10 +68,10 @@ The rules AL-38 ... AL-49 of the format 2.13 touch the core as follows (the tran
 | a call (AL-47, AL-48) | `check_nested`: `int` and `int>=n` fit each other in the fields of the input and of the result at any depth, two bounds fit only when equal; a field of the input of the type `?T` that the request does not give is `none`, the refusal `missing` is for a required field only. |
 | a test (AL-38) | the step `word` is gone; the step `signal` has the optional `party` (the party that owns the signal; a party that did not declare the signal is a test error); the event kind `word` in a test is refused. The engine event is still `Input` and `Incoming.signal(...)` is its constructor (code, not format). |
 
-## Run the tests (Windows, Nova Oracle 0.1.0)
+## Run the tests (Windows)
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.0-windows-x86_64/setup-env.ps1     # the leading dot matters
+# Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)
 cd C:/work/alula
 nova test src/machine                # the core: 170 tests
 nova test src/machine_table          # the decoder and the checks: 85 tests

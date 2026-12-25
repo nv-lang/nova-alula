@@ -45,21 +45,46 @@ def check(files, report):
     one('src/alula_cli/help.nv', r'^export const PROGRAM_VERSION = "([^"]+)"', package)
     one('README.md', r'^alula\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', package)
     build = files.get('README.md', '').partition('## Build and check\n')[2].split('\n## ', 1)[0]
-    # The Oracle version is compared between the current instructions and the path, not tied to their wording.
+    # The Oracle of the release is pinned once, in oracle.pin: the build script compares the compiler with it, and every
+    # current instruction names that version. The three forms of one release: the version, the tag of the release, the path of its SDK.
+    pin = files.get('oracle.pin', '').strip()
+    if not re.fullmatch(r'\d+\.\d+\.\d+', pin):
+        report('oracle.pin', f'expected one version major.minor.patch, found {pin!r}')
+        pin = ''
+    if 'oracle.pin' not in files.get('scripts/build-alula.ps1', ''):
+        report('scripts/build-alula.ps1', 'the build script does not compare the compiler with oracle.pin')
     pairs = re.findall(r'^Alula (\d+(?:\.\d+)+)[^\n]*?Nova Oracle (\d+(?:\.\d+)+)', files.get('README.md', '').split('## What is here', 1)[0], re.M)
     if len(pairs) != 1 or pairs[0][0] != package:
         report('README.md', f'expected one line "Alula {package} ... Nova Oracle <version>", found {pairs}')
-    oracle = pairs[0][1] if len(pairs) == 1 else ''
-    loads = set(re.findall(r'Nova Oracle (\d+(?:\.\d+)+)', build))
-    paths = set(re.findall(r'nova-oracle-(\d+(?:\.\d+)+)-[\w-]+/setup-env\.ps1', build))
-    if not loads:
-        report('README.md', 'no Nova Oracle version in the current instructions')
-    elif loads != {oracle}:
-        report('README.md', f'Nova Oracle in the instructions: expected {oracle}, found {sorted(loads)}')
-    if not paths:
-        report('README.md', 'no nova-oracle-<version>/setup-env.ps1 path')
-    elif paths != {oracle}:
-        report('README.md', f'Nova Oracle in the setup-env path: expected {oracle}, found {sorted(paths)}')
+    elif pin and pairs[0][1] != pin:
+        report('README.md', f'Alula {package} targets Nova Oracle {pairs[0][1]}, the pin is {pin}')
+    forms = (
+        ('the version', r'[Nn]ova Oracle \[?(\d+(?:\.\d+)+)'),
+        ('the tag of the release', r'releases/tag/oracle-v(\d+(?:\.\d+)+)'),
+        ('the path of the SDK', r'nova-oracle-(\d+(?:\.\d+)+)-[\w-]+/setup-env\.ps1'),
+    )
+    for form, pattern in forms:
+        hits = re.findall(pattern, build)
+        if not hits:
+            report('README.md', f'Build and check names no {form} of the Oracle')
+        for hit in hits:
+            if pin and hit != pin:
+                report('README.md', f'Build and check names {form} {hit} of the Oracle, the pin is {pin}')
+    # A current instruction of any README of the package (a command that loads an Oracle, a download of its release, a
+    # heading of a run section) names the pinned Oracle; prose that tells the history is free.
+    commands = (
+        ('the path of the SDK', r'nova-oracle-(\d+(?:\.\d+)+)(?:-[\w.]+)?-[\w-]+/setup-env\.ps1'),
+        ('the tag of the release', r'(?:releases/tag/|gh release download )oracle-v(\d+(?:\.\d+)+)'),
+        ('the version', r'^#{1,6} .*[Nn]ova Oracle (\d+(?:\.\d+)+)\s*\)?\s*$'),
+    )
+    for path, text in files.items():
+        if not path.endswith('README.md') or path == 'README.md':
+            continue
+        for number, line in enumerate(text.split('\n'), 1):
+            for form, pattern in commands:
+                for hit in re.findall(pattern, line):
+                    if pin and hit != pin:
+                        report(path, f'line {number} names {form} {hit} of the Oracle, the pin is {pin}')
     for suffix in ('', '.en'):
         path = 'spec/alula-spec' + suffix + '.md'
         one(path, r'^# .* (?:версия|version) ([\d.]+)\s*$', version)
@@ -139,6 +164,11 @@ def check(files, report):
 
 
 def relevant(path):
+    if path.endswith('README.md'):
+        # every README of the package; the notes of the survey (spikes/) and the documents of tasks (docs/) tell the history
+        return not path.startswith(('spikes/', 'docs/'))
+    if path in ('oracle.pin', 'scripts/build-alula.ps1'):
+        return True
     if path.startswith(('libs/', 'examples/', 'spec/samples/')):
         return path.endswith(('.alula.md', '/registry.md', '.alula.json'))
     return path in {

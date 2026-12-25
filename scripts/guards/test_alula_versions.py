@@ -68,7 +68,8 @@ class ReleaseGuard(unittest.TestCase):
             (lang, '"0.34", "0.35",', '"0.35",'),
             # the former set
             ('README.md', 'nova-oracle-0.1.19-windows', 'nova-oracle-0.1.13-windows'),
-            ('README.md', 'Load the Nova Oracle 0.1.19', 'Load the Nova Oracle 0.1.13'),
+            ('README.md', 'Nova Oracle [0.1.19]', 'Nova Oracle [0.1.13]'),
+            ('README.md', 'releases/tag/oracle-v0.1.19', 'releases/tag/oracle-v0.1.13'),
             ('nova.toml', '0.36.0', '0.36.1'),
             ('src/alula_cli/help.nv', '0.36.0', '0.36.1'),
             ('README.md', 'version = "0.36.0"', 'version = "0.36.1"'),
@@ -131,7 +132,7 @@ class ReleaseGuard(unittest.TestCase):
             ('src/alula_cli/commands.nv', ' && def.alula_version != "0.33"', ' && def.alula_version != "0.33" && def.alula_version != "0.31"'),
             ('src/machine_text/jname.nv', 'format == "0.33" || ', 'format == "0.33" || format == "0.26" || '),
             ('src/machine/schema/machine-2.schema.json', '"0.32"]', '"0.32", "0.31"]'),
-            ('README.md', 'Load the Nova Oracle 0.1.19 environment', 'Load Nova Oracle 0.1.19 first'),
+            ('README.md', 'Load the Nova Oracle [0.1.19]', 'Load Nova Oracle 0.1.19 first'),
             ('README.md', 'Alula 0.36.0 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.36.0 is built with Clang of Nova Oracle 0.1.19.'),
             ('README.md', 'Alula 0.36.0 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.36.0 works against Nova Oracle 0.1.19 and Clang.'),
             ('README.md', 'C:/work/nova/nova-oracle-0.1.19-windows-x86_64/setup-env.ps1', 'D:/sdk/nova-oracle-0.1.19-linux-x86_64/setup-env.ps1'),
@@ -151,7 +152,34 @@ class ReleaseGuard(unittest.TestCase):
         doc = files['README.md']
         history = '\n## History\nAlula 0.32.0 used Nova Oracle 0.1.13.\n'
         self.assertEqual(errors({**files, 'README.md': doc + history}), [])
-        refused('README.md', doc.replace('Load the Nova Oracle 0.1.19 environment', 'Load the environment'))
+        refused('README.md', doc.replace('Nova Oracle [0.1.19]', 'the environment'))
+
+    def test_oracle_pin(self):
+        """The Oracle of the release is pinned once in oracle.pin: a current instruction that names another release,
+        a link to another tag and the pin alone are refused; prose that tells the history is free."""
+        doc = files['README.md']
+        link = 'Load the Nova Oracle [0.1.19](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.19)'
+        self.assertIn(link, doc)
+        refused('README.md', doc.replace(link, 'Load the [Nova Oracle 0.1.19](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.13)'))
+        refused('README.md', doc.replace('0.1.19', '0.1.13'))
+        self.assertEqual({p for p, _ in errors({**files, 'oracle.pin': '0.1.13\n'})}, {'README.md'})
+        self.assertEqual({p for p, _ in errors({**files, 'oracle.pin': 'latest\n'})}, {'oracle.pin'})
+        for bad in ('', '0.1', 'v0.1.19\n', '0.1.19 rc11\n'):
+            self.assertEqual({p for p, _ in errors({**files, 'oracle.pin': bad})}, {'oracle.pin'})
+        refused('scripts/build-alula.ps1', files['scripts/build-alula.ps1'].replace('oracle.pin', 'oracle.txt'))
+        command = '# Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)'
+        for path in ('examples/README.md', 'src/alula_cli/README.md', 'src/machine/README.md', 'src/machine_text/README.md'):
+            with self.subTest(path=path):
+                self.assertIn(command, files[path])
+                self.assertNotIn('setup-env.ps1\n', files[path].replace(command, ''))
+                refused(path, files[path].replace(command, '. C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1'))
+                refused(path, files[path] + '\n## Run the tests (Windows, Nova Oracle 0.1.0)\n')
+                refused(path, files[path] + '\ngh release download oracle-v0.1.18 -R nv-lang/nova\n')
+                self.assertEqual(errors({**files, path: files[path] + '\nThe engine was built by Nova Oracle 0.1.0 in task 091; 0.1.19 RC11 was tried too.\n'}), [])
+        # the notes of the survey and the documents of tasks are history
+        self.assertEqual(guard['relevant']('spikes/env/README.md'), False)
+        self.assertEqual(guard['relevant']('docs/history.md'), False)
+        self.assertEqual(guard['relevant']('src/host/README.md'), True)
 
     def test_broken_bytes(self):
         """A file that is not UTF-8 is reported by its path, not by a traceback."""

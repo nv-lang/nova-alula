@@ -159,7 +159,7 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
-Load the Nova Oracle 0.1.19 environment and matching std before building with Clang. On Selectel, run heavy checks through `nova-heavy-slot`.
+Load the Nova Oracle [0.1.19](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.19) environment and matching std before building with Clang. The version is pinned in [oracle.pin](oracle.pin): the build script and the guards compare the compiler and every instruction with it. On Selectel, run heavy checks through `nova-heavy-slot`.
 
 ```powershell
 . C:/work/nova/nova-oracle-0.1.19-windows-x86_64/setup-env.ps1     # the leading dot matters

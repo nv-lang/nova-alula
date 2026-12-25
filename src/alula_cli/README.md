@@ -12,7 +12,7 @@ because the file `src/alula.nv` and a folder `src/alula/` make one module name t
 ## Build
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.0-windows-x86_64/setup-env.ps1      # the leading dot matters; Nova Oracle 0.1.0 and Clang, spikes/env/README.md
+# Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)
 cd C:/work/alula
 powershell -File scripts/build-alula.ps1                          # builds target/alula.exe and prints its path
 powershell -File scripts/build-alula.ps1 -Test                    # builds, then `alula test examples`
