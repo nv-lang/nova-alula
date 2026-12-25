@@ -1,7 +1,7 @@
 # Библиотека: арифметика_цикла
 
 - library: cycle_arithmetic
-- alula_version: 0.35
+- alula_version: 0.36
 
 ## Функции
 

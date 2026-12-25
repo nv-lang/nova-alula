@@ -1,7 +1,7 @@
 # Host registry
 
 registry_version: 2
-alula_version: 0.35
+alula_version: 0.36
 language: en
 
 ## Tools
