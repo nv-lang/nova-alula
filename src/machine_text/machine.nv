@@ -9,7 +9,7 @@ module alula.machine_text
 // ORACLE-WORKAROUND(32): `import std.text` is needed in `nova build` for `[]str.join` (a `nova test` build has it already); drop the import when item 32 is fixed
 import std.text
 import alula.machine.{NamedText, ServiceEntry}
-import alula.machine_table.{ALULA_VERSION, StateReads}
+import alula.machine_table.{ALULA_VERSION, StateReads, alula_versions_read}
 
 /// TranslateReport: what a translation gave. `json` is the machine (complete when `errors` is empty, else what could be translated); `errors` are all the
 /// notes of the translator, by place; `rows_total` is the number of the rows of the tables (and definitions) that were read, `rows_noted` the number of those
@@ -214,11 +214,38 @@ fn party_json_in(row TxPartyRow, parts []TxPartItem, records []TxJ) -> TxJ {
 /// The translation of a file of a machine with every note. The files of definitions that a machine may include are those that come with the translator.
 export fn translate_report(file_text str) -> TranslateReport => translate_report_with(file_text, defs_files())
 
-/// The same with the registry of the files of definitions of the caller (the name, the text).
-export fn translate_report_with(file_text str, registry []NamedText) -> TranslateReport => translate_full(file_text, registry, []ServiceEntry.new()).report
+/// The same with the registry of the files of definitions of the caller (the name, the text). Without a check a tree
+/// keeps the version of its source when that is an earlier supported version: the loader then reads the tree by the
+/// rule of that version, and a reading that the version refuses in a row is not made lawful by the translation
+/// (a file of 0.35 that reads the input in a row). A checked translation writes the current version (translate_checked_with).
+export fn translate_report_with(file_text str, registry []NamedText) -> TranslateReport {
+    ro full = translate_full(file_text, registry, []ServiceEntry.new())
+    if older_rule(full.source_version) { report_with_json(full.report, tx_text(tree_in_version(full.tree, full.source_version))) } else { full.report }
+}
+
+/// Whether the version of a source is an earlier supported version with a rule of its own for the tree.
+fn older_rule(v str) -> bool => v != "" && v != "2.25" && v != ALULA_VERSION && alula_versions_read().contains(v)
+
+// The tree with another value of the root key `alula_version`; every other byte is kept.
+fn tree_in_version(tree TxJ, v str) -> TxJ {
+    match tree {
+        TxObj(pairs) => {
+            mut out = []TxKV.new()
+            for p in pairs {
+                if p.key == "alula_version" { out.push(kv("alula_version", js(v))) } else { out.push(p) }
+            }
+            TxObj(out)
+        }
+        _ => tree
+    }
+}
+
+fn report_with_json(report TranslateReport, json str) -> TranslateReport {
+    TranslateReport { json, errors: report.errors, warnings: report.warnings, rows_total: report.rows_total, rows_noted: report.rows_noted, places: report.places, names: report.names, reads: report.reads }
+}
 
 /// TxFull: the report of a translation and its JSON tree (the checked translation writes the derived reads into the tree, AL-138).
-/// `source_version`: the version in the header of the source ("" or "2.25" by the seam); the tree itself is written in the current version.
+/// `source_version`: the version in the header of the source ("" or "2.25" by the seam); a checked tree is written in the current version, a tree without a check keeps the version of its source.
 type TxFull { report TranslateReport, tree TxJ, source_version str }
 
 fn translate_full(file_text str, registry []NamedText, services []ServiceEntry) -> TxFull {
