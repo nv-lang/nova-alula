@@ -31,7 +31,7 @@ import std.os.{Os}
 import alula.durable.{DiskError, write_whole, read_opt, remove_synced}
 
 /// The lock held by this process: the path, its token and the descriptor the kernel holds the lock on.
-export type Lock { path str, note str, token str, fd int }
+export type Lock consume { path str, note str, token str, fd int }
 
 /// What a take gave: the lock, or a refusal with the pid the note names (0: unknown).
 export type Take enum
@@ -103,7 +103,7 @@ export fn noted_pid(dir str, name str) Fs -> Option[int] {
     }
 }
 
-fn disk_err(op str, path str, detail str) -> DiskError => { op, path, detail }
+fn disk_err(op str, path str, detail str) -> DiskError => { op, path, detail, tail_unknown: false }
 
 /// The note of the owner, written after the kernel gave the lock; a failure of the write is an error of the take.
 fn write_note(dir str, name str, token str) Fs -> Result[(), DiskError] {
@@ -144,14 +144,25 @@ export fn take(dir str, name str, token str) Fs Os -> Result[Take, DiskError] =>
 /// The proof of the refusal: the same take with the note broken on the way to the disk. Not for the executor.
 export fn take_with_broken_note(dir str, name str, token str) Fs Os -> Result[Take, DiskError] => take_impl(dir, name, token, true)
 
-/// Release the lock: the note is removed, the descriptor is unlocked and closed. A `Lock` exists only in the process the
-/// kernel gave it to: the lock of another process cannot be released from here.
-export fn release(l Lock) Fs -> Result[(), DiskError] {
+/// Give the lock back without touching the note (an owner that must stop at once): the descriptor is unlocked and closed.
+/// This is the consume method of `Lock`: a lock is consumed by `release` or by `abandon`, once — a copy of a `Lock` cannot
+/// exist to be released a second time when the number of its descriptor has been given to another lock.
+export fn Lock consume @abandon() Fs -> Result[(), DiskError] {
+    ro unlocked = flock(@fd, LOCK_UN)
+    ro closed = Fs.close(@fd)
+    ro path = @path
+    consume @
+    if unlocked != 0 || closed != 0 { return Err(disk_err("abandon", path, "flock ${unlocked}, close ${closed}")) }
+    Ok(())
+}
+
+/// Release the lock: the note is removed, the descriptor is unlocked and closed. The lock is consumed: it cannot be
+/// released twice (the review of 12060c7 showed a copied `Lock` releasing, by a reused number of a descriptor, the lock
+/// taken after it).
+export fn release(consume l Lock) Fs -> Result[(), DiskError] {
     ro noted = remove_synced(l.note)
-    ro unlocked = flock(l.fd, LOCK_UN)
-    ro closed = Fs.close(l.fd)
-    if unlocked != 0 || closed != 0 {
-        return Err(disk_err("release", l.path, "flock ${unlocked}, close ${closed}"))
+    match l.abandon() {
+        Err(e) => Err(e)
+        Ok(()) => noted
     }
-    noted
 }

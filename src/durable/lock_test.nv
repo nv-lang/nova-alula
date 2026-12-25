@@ -1,9 +1,10 @@
-// lock_test.nv - the lock of an instance in one process and the outcomes of a write; the interleavings the review of
-// 7994a82 named, made deterministic. The proof between processes is `probes/lock_probe/proof.sh`.
+// lock_test.nv - the lock of an instance in one process and the outcomes of a write; the interleavings and the faults the
+// reviews of 7994a82 and 12060c7 named, made deterministic. The proof between processes is `probes/lock_probe/proof.sh`;
+// the refusal of a second release by the compiler is proved there too (`probes/lock_probe/bad/`).
 module alula.durable
 
-import std.fs.{create_dir_all, Path, write_text, remove_dir_all, remove_dir, remove_file, try_exists}
-import alula.durable.{write_whole_with_broken_folder_sync, take_with_broken_note, noted_pid}
+import std.fs.{create_dir_all, Path, write_text, remove_dir_all, remove_file, try_exists}
+import alula.durable.{write_whole_with_broken_folder_sync, take_with_broken_note, noted_pid, append_synced_broken, repair_tail}
 
 fn scratch(name str) Fs -> str {
     ro dir = "/tmp/alula-lock-test-${own_pid()}-${name}"
@@ -15,83 +16,100 @@ fn gone(dir str) Fs -> () {
     ro _ = remove_dir_all(Path.posix(dir))
 }
 
-fn held_of(t Take) -> bool {
+fn refused(t Take, pid int) -> () {
     match t {
-        Taken(_) => true
-        NotTaken(_, _) => false
+        Taken(consume l) => { ro _ = l.abandon(); panic("taken") }
+        NotTaken(p, d) => if p != pid { panic("refused with pid ${p}, wanted ${pid}: ${d}") }
     }
 }
 
-fn lock_of(t Take) -> Lock {
-    match t {
-        Taken(l) => l
-        NotTaken(_, d) => panic("not taken: ${d}")
+fn text_of(path str) Fs -> str {
+    match read_opt(path).unwrap() {
+        Some(d) => d.to_str_lossy()
+        None => "<none>"
     }
 }
 
-// The reproduction of the review: two takes with two tokens while the first holds — in one process. The second is a
-// second descriptor: the kernel refuses it as the take of another process. A token alone is no ownership.
+// The reproduction of the review of 7994a82: two takes with two tokens while the first holds — in one process. The second
+// is a second descriptor: the kernel refuses it as the take of another process. A token alone is no ownership.
 fn proof_1() Fs Os -> () {
     ro dir = scratch("a")
-    ro a = take(dir, "inst", "A").unwrap()
-    assert(held_of(a))
-    ro b = take(dir, "inst", "B").unwrap()
-    assert(match b { NotTaken(pid, _) => pid == own_pid(), _ => false })
-    assert(match take(dir, "inst", "A").unwrap() { NotTaken(_, _) => true, _ => false })
-    // the lock of another "token" of this process cannot be released by a made-up value: there is no path to it
-    release(lock_of(a)).unwrap()
-    ro c = take(dir, "inst", "C").unwrap()
-    assert(held_of(c))
-    release(lock_of(c)).unwrap()
+    match take(dir, "inst", "A").unwrap() {
+        Taken(consume l) => {
+            refused(take(dir, "inst", "B").unwrap(), own_pid())
+            refused(take(dir, "inst", "A").unwrap(), own_pid())
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    match take(dir, "inst", "C").unwrap() {
+        Taken(consume l) => release(l).unwrap()
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
     gone(dir)
 }
 
-// Two finders and one dead record: the first takes, the second reads the same dead note and takes too — the fault of the
-// rename protocol. With the kernel lock the second take is refused while the first holds, whatever the note says.
+// Two finders and one dead record: the first takes, the second reads the same dead note — the fault of the rename protocol.
+// With the kernel lock the second take is refused while the first holds, whatever the note says.
 fn proof_2() Fs Os -> () {
     ro dir = scratch("b")
     ro boot = own_identity().1
     ro _ = write_text(Path.posix("${dir}/inst.owner"), "99999999 12345 ${boot} dead\n")
-    ro first = take(dir, "inst", "first").unwrap()
-    assert(held_of(first))
-    // the second finder, between the take of the first and its release: the same dead note is still on the disk
-    ro second = take(dir, "inst", "second").unwrap()
-    assert(match second { NotTaken(pid, _) => pid == own_pid(), _ => false })
-    // ... and the lock of the first is intact: a third is refused too, and the first releases its own
-    assert(match take(dir, "inst", "third").unwrap() { NotTaken(_, _) => true, _ => false })
-    release(lock_of(first)).unwrap()
+    match take(dir, "inst", "first").unwrap() {
+        Taken(consume l) => {
+            refused(take(dir, "inst", "second").unwrap(), own_pid())
+            refused(take(dir, "inst", "third").unwrap(), own_pid())
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
     assert(noted_pid(dir, "inst") is None)
-    assert(held_of(take(dir, "inst", "next").unwrap()))
+    match take(dir, "inst", "next").unwrap() {
+        Taken(consume l) => release(l).unwrap()
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
     gone(dir)
 }
 
 // A note that cannot be read, or a note that is not a file: the refusal says "unknown" (pid 0) and nothing is taken.
 fn proof_3() Fs Os -> () {
     ro dir = scratch("c")
-    ro a = take(dir, "inst", "A").unwrap()
-    ro _ = write_text(Path.posix("${dir}/inst.owner"), "garbage")
-    ro refused = take(dir, "inst", "B").unwrap()
-    assert(match refused { NotTaken(0, d) => d.contains("unreadable"), NotTaken(pid, d) => panic("pid ${pid}: ${d}"), Taken(_) => panic("taken") })
-    release(lock_of(a)).unwrap()
-    ro b = take(dir, "inst", "B").unwrap()
-    ro _ = remove_file(Path.posix("${dir}/inst.owner"))
-    ro _ = create_dir_all(Path.posix("${dir}/inst.owner"))
-    ro c = take(dir, "inst", "C").unwrap()
-    assert(match c { NotTaken(0, _) => true, NotTaken(pid, d) => panic("pid ${pid}: ${d}"), Taken(_) => panic("taken") })
-    // the note is a file again before the release of B: the release removes it
-    ro _ = remove_dir(Path.posix("${dir}/inst.owner"))
-    ro _ = write_text(Path.posix("${dir}/inst.owner"), "x")
-    release(lock_of(b)).unwrap()
+    match take(dir, "inst", "A").unwrap() {
+        Taken(consume l) => {
+            ro _ = write_text(Path.posix("${dir}/inst.owner"), "garbage")
+            refused(take(dir, "inst", "B").unwrap(), 0)
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    match take(dir, "inst", "B").unwrap() {
+        Taken(consume l) => {
+            ro _ = remove_file(Path.posix("${dir}/inst.owner"))
+            ro _ = create_dir_all(Path.posix("${dir}/inst.owner"))
+            refused(take(dir, "inst", "C").unwrap(), 0)
+            // the note is a file again before the release: the release removes it
+            ro _ = remove_dir_all(Path.posix("${dir}/inst.owner"))
+            ro _ = write_text(Path.posix("${dir}/inst.owner"), "x")
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
     gone(dir)
 }
 
 // A take whose note does not reach the disk: an error, the lock given back at once, no note left.
 fn proof_4() Fs Os -> () {
     ro dir = scratch("d")
-    ro r = take_with_broken_note(dir, "inst", "F")
-    assert(r.is_err())
+    match take_with_broken_note(dir, "inst", "F") {
+        Err(e) => { assert(e.detail.contains("injected")) }
+        Ok(Taken(consume l)) => { ro _ = l.abandon(); panic("the broken note was taken") }
+        Ok(NotTaken(p, d)) => panic("refused: ${p} ${d}")
+    }
     assert(noted_pid(dir, "inst") is None)
-    assert(held_of(take(dir, "inst", "next").unwrap()))
+    match take(dir, "inst", "next").unwrap() {
+        Taken(consume l) => release(l).unwrap()
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
     gone(dir)
 }
 
@@ -101,19 +119,87 @@ fn proof_5() Fs -> () {
     ro dir = scratch("e")
     write_whole("${dir}/s", "one".bytes(), "n1").unwrap()
     assert(on_disk(Ok(write_whole("${dir}/s", "two".bytes(), "n2").unwrap())))
-    ro seen = write_whole_with_broken_folder_sync("${dir}/s", "three".bytes(), "n3").unwrap()
+    consume seen = write_whole_with_broken_folder_sync("${dir}/s", "three".bytes(), "n3").unwrap()
     assert(match seen { VisibleNotSynced(_) => true, _ => false })
     assert(!on_disk(Ok(seen)))
     // the target is the new file for every reader
-    assert(match read_opt("${dir}/s").unwrap() { Some(d) => d.to_str_lossy() == "three", None => false })
+    assert(text_of("${dir}/s") == "three")
     // no temporary file stays
     assert(try_exists(Path.posix("${dir}/s.n2.tmp")).unwrap() == false)
     assert(try_exists(Path.posix("${dir}/s.n3.tmp")).unwrap() == false)
     // a failure before the rename: the target keeps what it had
     ro _ = create_dir_all(Path.posix("${dir}/s.n4.tmp"))
     assert(write_whole("${dir}/s", "four".bytes(), "n4").is_err())
-    assert(match read_opt("${dir}/s").unwrap() { Some(d) => d.to_str_lossy() == "three", None => false })
+    assert(text_of("${dir}/s") == "three")
     assert(sync_folder("${dir}/nope/x").is_err())
+    gone(dir)
+}
+
+// The reproduction of the review of 12060c7: a stop between the `create_new` of the note and its rename leaves a partial
+// temporary file behind; with a fixed name the next takes failed for ever. The owner is the one writer of the file: the
+// leftover is removed by the next write.
+fn proof_6() Fs Os -> () {
+    ro dir = scratch("f")
+    ro _ = write_text(Path.posix("${dir}/inst.owner.owner.tmp"), "par")
+    match take(dir, "inst", "A").unwrap() {
+        Taken(consume l) => {
+            refused(take(dir, "inst", "B").unwrap(), own_pid())
+            assert(try_exists(Path.posix("${dir}/inst.owner.owner.tmp")).unwrap() == false)
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    match take(dir, "inst", "B").unwrap() {
+        Taken(consume l) => release(l).unwrap()
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    // the same for a snapshot and for the first line of a journal
+    ro _ = write_text(Path.posix("${dir}/snap.n.tmp"), "par")
+    write_whole("${dir}/snap", "whole".bytes(), "n").unwrap()
+    assert(try_exists(Path.posix("${dir}/snap.n.tmp")).unwrap() == false)
+    ro _ = write_text(Path.posix("${dir}/journal.new.tmp"), "par")
+    append_synced("${dir}/journal", "a\n".bytes()).unwrap()
+    assert(try_exists(Path.posix("${dir}/journal.new.tmp")).unwrap() == false)
+    assert(text_of("${dir}/journal") == "a\n")
+    gone(dir)
+}
+
+// An append that stopped after the file was opened for writing: the end of the file is unknown (`tail_unknown`); the owner
+// repairs the tail before it repeats — the bytes after the last end of line are dropped — and the repeat is whole.
+fn proof_7() Fs -> () {
+    ro dir = scratch("g")
+    append_synced("${dir}/j", "first\n".bytes()).unwrap()
+    ro r = append_synced_broken("${dir}/j", "second\n".bytes())
+    assert(match r { Err(e) => e.tail_unknown, Ok(_) => false })
+    assert(!on_disk(r))
+    // a half of the line may be in the file: it is no line
+    ro now = text_of("${dir}/j")
+    assert(now.starts_with("first\n") && now != "first\nsecond\n")
+    assert(repair_tail("${dir}/j").unwrap() > 0)
+    assert(text_of("${dir}/j") == "first\n")
+    assert(repair_tail("${dir}/j").unwrap() == 0)
+    append_synced("${dir}/j", "second\n".bytes()).unwrap()
+    assert(text_of("${dir}/j") == "first\nsecond\n")
+    gone(dir)
+}
+
+// An owner that must stop at once gives the lock back without touching its note.
+fn proof_8() Fs Os -> () {
+    ro dir = scratch("h")
+    match take(dir, "inst", "A").unwrap() {
+        Taken(consume l) => l.abandon().unwrap()
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    // the note stayed where it was and names this process
+    assert(try_exists(Path.posix("${dir}/inst.owner")).unwrap())
+    match noted_pid(dir, "inst") {
+        Some(pid) => assert(pid == own_pid())
+        None => panic("no note after the abandon")
+    }
+    match take(dir, "inst", "B").unwrap() {
+        Taken(consume l) => release(l).unwrap()
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
     gone(dir)
 }
 
@@ -122,4 +208,6 @@ test "durable lock: two finders and one dead note — the second is refused, the
 test "durable lock: an unreadable note is a refusal with an unknown pid" { proof_3() }
 test "durable lock: a note that does not reach the disk gives the lock back" { proof_4() }
 test "durable disk: durable, visible but not synced, and a failure before the rename" { proof_5() }
-
+test "durable: a temporary file left by a stop does not block the next take, snapshot or journal line" { proof_6() }
+test "durable: an append that stopped leaves an unknown tail, repaired by the owner before the repeat" { proof_7() }
+test "durable lock: abandon gives the lock back and keeps the note" { proof_8() }

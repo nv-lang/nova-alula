@@ -13,8 +13,10 @@
 #      — the case of the review of 7994a82 (two finders and one dead note), between processes;
 #   5. the note does not reach the disk: the take fails, no note stays, the lock is given back; an unwritable folder: the
 #      take fails and nothing is written; a note that cannot be read while the owner holds: a refusal with an unknown pid;
-#   6. the sync of a folder entry is checked: a folder that is there syncs; a folder that is not there is refused.
-# Run: sh proof.sh <the built lock_probe>        (built from probes/lock_probe/main.nv)
+#   6. the sync of a folder entry is checked: a folder that is there syncs; a folder that is not there is refused;
+#   7. a second release of one lock does not compile (the `Lock` is a consume type, D131); one release and the probe do;
+#   8. a temporary file left by a stop before the rename no longer blocks the next take, snapshot or journal line.
+# Run: sh proof.sh <the built lock_probe>        (built from probes/lock_probe/main.nv; needs `nova` in PATH)
 set -u
 P=${1:?pass the built lock_probe}
 P=$(cd "$(dirname "$P")" && pwd)/$(basename "$P")
@@ -134,6 +136,30 @@ chmod 644 "$d/inst.owner"; wait "$pa"
 check "6 a folder that is there syncs" has "$root/fsync-ok.out" "fsync ok"
 "$P" fsync "$root/no/such" n t > "$root/fsync-no.out" 2>&1
 check "6 a folder that is not there is refused" has "$root/fsync-no.out" "fsync refused open_dir"
+
+# ---- 7. a second release is refused by the compiler (the review of 12060c7) -------------------------------------
+# The review reproduced, on a copyable `Lock` with `fd int`: take A -> release(A) -> take B -> release(A) again -> take C
+# is Taken. `Lock` is a consume type: there is no copy to release twice. The source `bad/double_release.nv.txt` is kept with
+# that suffix so the build of the probe never meets it; here it is checked as a module of the package.
+here=$(cd "$(dirname "$0")" && pwd)
+check "7 the double release is refused by the compiler, D131" bash -c "cd '$here' && cp bad/double_release.nv.txt bad/double_release.nv && nova check bad/double_release.nv > '$root/bad.out' 2>&1; rc=\$?; rm -f bad/double_release.nv; test \$rc -eq 1"
+check "7 ... and the error names the consumed value" has "$root/bad.out" "D131"
+check "7 the same take with one release passes the compiler" bash -c "cd '$here' && awk '!/release\\(a\\)/ || !n++' bad/double_release.nv.txt > bad/double_release.nv && nova check bad/double_release.nv > '$root/once.out' 2>&1; rc=\$?; rm -f bad/double_release.nv; test \$rc -eq 0"
+check "7 ... with no error in the output" lacks "$root/once.out" "error"
+check "7 the probe itself passes the compiler" bash -c "cd '$here' && nova check main.nv > '$root/main.out' 2>&1 && ! grep -q 'error' '$root/main.out'"
+
+# ---- 8. a temporary file left by a stop between the `create_new` and the rename (the review of 12060c7) --------------
+# The note, the snapshot and the first line of the journal are written through a temporary file of a fixed name. A stop
+# before the rename left it behind, and the next takes failed for ever ("the note is not on the disk"). The owner is the one
+# writer: the next write removes the leftover first.
+d=$root/stale; mkdir -p "$d"
+printf 'par' > "$d/inst.owner.owner.tmp"
+"$P" wait "$d" inst A 800 > "$d/A.out" 2>&1
+check "8 the take goes through a stale temporary file of the note" has "$d/A.out" "taken A"
+check "8 ... and the leftover is gone" test ! -e "$d/inst.owner.owner.tmp"
+check "8 the log alternates enter and exit" alternates "$d/log"
+"$P" stale "$d" > "$d/stale.out" 2>&1
+check "8 a stale snapshot and journal temporary files are removed by the next write" has "$d/stale.out" "stale ok"
 
 rm -rf "$root"
 if [ "$fails" -eq 0 ]; then say "lock proof: all passed"; else say "lock proof: $fails failed"; exit 1; fi

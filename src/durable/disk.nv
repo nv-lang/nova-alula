@@ -8,16 +8,23 @@
 //
 // What is here: a whole file (a temporary file of the same folder, written and synced, renamed over the target, the folder
 // entry synced with the result checked) and a synced append (the journal). Nothing is returned as written before the disk
-// said so; a failure leaves no temporary file and the target as it was.
+// said so; a failure leaves no temporary file and the target as it was. A temporary file of an earlier write that was
+// stopped before its rename is removed by the next write: the file has one writer, the owner of the instance (lock.nv).
+// An append that stops after the file was open for writing leaves its end unknown: `tail_unknown`, repaired by the owner
+// (`repair_tail`) before it repeats.
 module alula.durable
 
 import std.fs.{File, OpenOptions, Path, read, rename, remove_file, try_exists}
 import std.io.{IoError, ErrorKind}
 
-/// The result of a step on the disk: `Ok` or the place and the error. A failure is final for the step: the caller stops.
-export type DiskError { op str, path str, detail str }
+/// The failure of a step on the disk: the place and the error. A failure is final for the step: the caller stops.
+/// `tail_unknown`: an append stopped after the file was opened for writing — a part of the bytes may be in the file, and
+/// what is there may not be on the disk: the end of the file is unknown until `repair_tail` is called by the owner.
+export type DiskError { op str, path str, detail str, tail_unknown bool }
 
-fn err(op str, path str, detail str) -> DiskError => { op, path, detail }
+fn err(op str, path str, detail str) -> DiskError => { op, path, detail, tail_unknown: false }
+
+fn err_tail(op str, path str, detail str) -> DiskError => { op, path, detail, tail_unknown: true }
 
 fn io_detail(e IoError) -> str => "${e.to_str()} (${e.raw_os}) in ${e.op}"
 
@@ -65,6 +72,13 @@ export fn write_whole_with_broken_folder_sync(path str, data []u8, nonce str) Fs
 
 fn write_whole_impl(path str, data []u8, nonce str, break_folder bool) Fs -> Result[Written, DiskError] {
     ro tmp = "${path}.${nonce}.tmp"
+    // A stop between the `create_new` and the rename of an earlier write leaves the temporary file behind; the next write
+    // must not fail on it for ever. The file has one writer — the owner of the instance (the kernel lock of lock.nv gives
+    // the note, the executor gives the snapshot and the journal) —, so the leftover of that writer is removed here first.
+    match remove_file(Path.posix(tmp)) {
+        Ok(()) => { () }
+        Err(e) => { if e.kind != ErrorKind.NotFound { return Err(err("remove_stale", tmp, io_detail(e))) } }
+    }
     consume f = match File.create_new(Path.posix(tmp)) {
         Ok(consume file) => file
         Err(e) => return Err(err("create_new", tmp, io_detail(e)))
@@ -119,17 +133,61 @@ export fn append_synced(path str, data []u8) Fs -> Result[Written, DiskError] {
         Ok(consume file) => file
         Err(e) => return Err(err("open", path, io_detail(e)))
     }
+    // from here the file is open for writing: a failure leaves its end unknown (`tail_unknown`)
     ro n = match f.write(data) {
         Ok(n) => n
-        Err(e) => { ro _ = f.close(); return Err(err("append", path, io_detail(e))) }
+        Err(e) => { ro _ = f.close(); return Err(err_tail("append", path, io_detail(e))) }
     }
     ro synced = f.sync_all()
     consume closed = f
     ro shut = closed.close()
     if n != data.len() || synced.is_err() || shut.is_err() {
-        return Err(err("append", path, "wrote ${n} of ${data.len()} bytes, fsync ${synced.is_ok()}, close ${shut.is_ok()}"))
+        return Err(err_tail("append", path, "wrote ${n} of ${data.len()} bytes, fsync ${synced.is_ok()}, close ${shut.is_ok()}"))
     }
     Ok(Durable)
+}
+
+/// The proof of the torn tail: the same append that stops after the first half of the bytes reached the file. Not for the
+/// executor.
+export fn append_synced_broken(path str, data []u8) Fs -> Result[Written, DiskError] {
+    ro existed = match try_exists(Path.posix(path)) {
+        Ok(yes) => yes
+        Err(e) => return Err(err("try_exists", path, io_detail(e)))
+    }
+    if !existed { return write_whole(path, bt_head(data, data.len() / 2), "torn") }
+    ro fd = Fs.open(path.bytes(), 2 | 4, 0o644)
+    if fd < 0 { return Err(err("open", path, "errno ${0 - fd}")) }
+    ro n = Fs.write(fd, bt_head(data, data.len() / 2))
+    ro closed = Fs.close(fd)
+    Err(err_tail("append", path, "injected: wrote ${n} of ${data.len()} bytes, close ${closed}"))
+}
+
+/// The first `n` bytes of the data (a copy).
+fn bt_head(data []u8, n int) -> []u8 {
+    mut out = []u8.new()
+    for i in 0..n { out.push(data[i]) }
+    out
+}
+
+/// The end of a file after an append that failed with `tail_unknown`: the bytes after the last end of line are dropped and
+/// the file is synced. The journal is lines: a reader takes whole lines and a torn last line is no line. Called by the owner
+/// before it repeats the append — a repeat over an unknown tail would write the line twice or over a half of it. Returns the
+/// number of bytes dropped.
+export fn repair_tail(path str) Fs -> Result[int, DiskError] {
+    ro data = match read_opt(path) {
+        Ok(None) => return Ok(0)
+        Ok(Some(d)) => d
+        Err(e) => return Err(e)
+    }
+    mut last = -1
+    for i in 0..data.len() { if data[i] == 10 { last = i as int } }
+    if last + 1 == data.len() { return Ok(0) }
+    // the whole file without the torn tail, written whole (the owner is the one writer)
+    match write_whole(path, bt_head(data, last + 1), "repair") {
+        Ok(Durable) => Ok(data.len() - last - 1)
+        Ok(VisibleNotSynced(detail)) => Err(err("repair_tail", path, detail))
+        Err(e) => Err(e)
+    }
 }
 
 /// The bytes of a file, or None when there is none.

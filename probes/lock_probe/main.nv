@@ -5,15 +5,19 @@
 //   stop <dir> <name> <token>         take, enter, then stop the process itself (SIGSTOP): the lock is kept by the kernel
 //   wait <dir> <name> <token> <ms>    take until the deadline `ms`; if taken: enter, hold 300 ms, exit, release
 //   failnote <dir> <name> <token>     the take whose note does not reach the disk: an error, no note, the next take is free
+//   stale <dir>                      a stale temporary file of a snapshot and of a journal line does not block the next write
 //   fsync <dir>                       the checked sync of the folder entry (a folder that is not there is an error)
+// A `Lock` is a consume type: every take is matched by `Taken(consume l)`, and `l` goes whole to `release` or `held`.
 // `enter`/`exit` lines go to `<dir>/log` too (append_synced): the proof reads who was inside, in order.
 // The first version of this program printed `n == 0` for a write that answers a `Result`: the generated C dereferenced a
-// null "result" (a segfault). The proof caught it; the comparison is gone.
+// null "result" (a segfault), and `if try_exists(p)` tests a `Result`, not a `bool` (it is always true). The proof caught
+// both; every `Result` is matched or unwrapped.
 module lock_probe
 
 import std.os.{args}
 import std.io.{stdout}
-import alula.durable.{take, take_with_broken_note, release, sync_folder, append_synced, read_opt, noted_pid, Take, Lock}
+import std.fs.{try_exists, Path, write_text}
+import alula.durable.{take, take_with_broken_note, release, sync_folder, append_synced, read_opt, write_whole, noted_pid}
 
 // `raise(2)`: the process stops itself (`SIGSTOP` is 19 on Linux)
 extern "C" fn raise(sig int) -> int
@@ -33,7 +37,7 @@ fn mark(dir str, what str, token str) Fs -> () {
     }
 }
 
-fn held(l Lock, dir str, token str, ms int) Time Fs Io -> () {
+fn held(consume l Lock, dir str, token str, ms int) Time Fs Io -> () {
     mark(dir, "enter", token)
     say("inside ${token}")
     Time.sleep(ms.to_millis())
@@ -46,8 +50,33 @@ fn held(l Lock, dir str, token str, ms int) Time Fs Io -> () {
 
 fn main() Fs Os Io Time -> () {
     ro a = args().collect()
-    if a.len() < 5 { panic("lock_probe hold|stop|wait|failnote|fsync <dir> <name> <token> [ms]") }
+    if a.len() < 3 { panic("lock_probe hold|stop|wait|failnote|stale|fsync <dir> <name> <token> [ms]") }
     ro dir = a[2]
+    if a[1] == "stale" {
+        // temporary files of a fixed name, left by a stop before the rename: the next write removes them
+        ro _ = write_text(Path.posix("${dir}/snap.n.tmp"), "par")
+        match write_whole("${dir}/snap", "whole".bytes(), "n") {
+            Ok(Durable) => ()
+            Ok(_) => panic("the snapshot is visible but not synced")
+            Err(e) => panic("the snapshot is not written: ${e.detail}")
+        }
+        if try_exists(Path.posix("${dir}/snap.n.tmp")).unwrap() { panic("the stale snapshot temporary file stayed") }
+        ro _ = write_text(Path.posix("${dir}/journal.new.tmp"), "par")
+        match append_synced("${dir}/journal", "a\n".bytes()) {
+            Ok(Durable) => ()
+            Ok(_) => panic("the journal line is visible but not synced")
+            Err(e) => panic("the journal line is not written: ${e.detail}")
+        }
+        if try_exists(Path.posix("${dir}/journal.new.tmp")).unwrap() { panic("the stale journal temporary file stayed") }
+        ro data = match read_opt("${dir}/journal") {
+            Ok(Some(d)) => d.to_str_lossy()
+            _ => panic("the journal is not read back")
+        }
+        if data != "a\n" { panic("the journal is not the one line: ${data}") }
+        say("stale ok")
+        return
+    }
+    if a.len() < 5 { panic("lock_probe hold|stop|wait|failnote|stale|fsync <dir> <name> <token> [ms]") }
     ro name = a[3]
     ro token = a[4]
     ro ms = if a.len() > 5 { a[5].to_int().unwrap() } else { 0 }
@@ -69,7 +98,7 @@ fn main() Fs Os Io Time -> () {
         }
         // the lock was given back: the next take is free at once
         match take(dir, name, "${token}-next") {
-            Ok(Taken(l)) => { say("next taken"); ro _ = release(l) }
+            Ok(Taken(consume l)) => { say("next taken"); ro _ = release(l) }
             Ok(NotTaken(pid, d)) => panic("refused after the failure: ${pid} ${d}")
             Err(e) => panic("the next take failed: ${e.detail}")
         }
@@ -77,7 +106,7 @@ fn main() Fs Os Io Time -> () {
     }
     if a[1] == "hold" || a[1] == "stop" {
         match take(dir, name, token) {
-            Ok(Taken(l)) => {
+            Ok(Taken(consume l)) => {
                 if a[1] == "stop" {
                     mark(dir, "enter", token)
                     say("inside ${token} stopped")
@@ -100,7 +129,7 @@ fn main() Fs Os Io Time -> () {
         mut last = ""
         while Time.now().unix_millis() as int - begun <= ms {
             match take(dir, name, token) {
-                Ok(Taken(l)) => {
+                Ok(Taken(consume l)) => {
                     say("taken ${token} after ${Time.now().unix_millis() as int - begun} ms; refused before with: ${last}")
                     held(l, dir, token, if ms > 0 { 300 } else { 0 })
                     return
