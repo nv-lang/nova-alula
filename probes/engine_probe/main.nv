@@ -1,0 +1,90 @@
+// main.nv - the proof of the engine over the files of an instance (src/durable/engine_disk.nv), on a real process.
+//
+// One mode per run; every observation is a line of the standard output:
+//   start <dir> sound|broken|brokenstore
+//                              the engine starts over the files of the instance; `broken`: the journal whose line stops
+//                              half-way to the file — the first write stops the process; `brokenstore`: the snapshot is
+//                              renamed but the sync of its folder entry fails — the save stops the process
+//   resume <dir>               a new engine resumes from the files
+// The machine ignores every event (as in the tests of the engine); the `Link` counts its sends in `<dir>/sent`, one line
+// per send, and hands out nothing.
+// What the proof reads: a journal line that does not reach the disk stops the process BEFORE the snapshot is saved and
+// BEFORE anything is sent (the step is not committed: nothing on the disk says it was).
+module engine_probe
+
+import std.os.{args}
+import std.io.{stdout}
+import alula.engine.{Journal, Store, Link, Snapshot, JournalEntry, Transition, Stay, Incoming, Environment, start_engine, resume_engine}
+import alula.durable.{file_journal, file_store, file_journal_with_broken_append, file_store_with_broken_folder_sync, append_synced}
+
+type Echo { tag str }
+
+fn Echo @name() -> str => "Echo"
+fn Echo @initial() -> str => "idle"
+fn Echo @state_name(state str) -> str => state
+fn Echo @step(current str, event Incoming, mut environment Environment) -> Transition[str] => Stay
+fn Echo @encode_state(state str) -> str => state
+fn Echo @decode_state(text str) -> Option[str] => Some(text)
+
+fn echo() -> Echo => { tag: "echo" }
+
+fn say(text str) Io -> () {
+    mut o = stdout()
+    ro n = o.write("${text}\n".bytes())
+    if n.is_err() { panic("the standard output is closed") }
+}
+
+// The link: a send is a line of `<dir>/sent`; nothing arrives.
+fn counting_link(path str) -> Effect[Link] {
+    effect Link {
+        send(request) -> () {
+            match append_synced(path, "x\n".bytes()) {
+                Ok(Durable) => ()
+                _ => panic("the link could not record its send")
+            }
+        }
+        receive() -> Option[Incoming] => None
+        cancel(request_id) -> () {}
+        ack(source) -> () {}
+    }
+}
+
+fn main() Fs Io Time -> () {
+    ro a = args().collect()
+    if a.len() < 3 { panic("engine_probe start <dir> sound|broken|brokenstore | resume <dir>") }
+    ro dir = a[2]
+    if a[1] == "start" {
+        ro broken = a.len() > 3 && a[3] == "broken"
+        if broken {
+            say("journal broken")
+            with Journal = file_journal_with_broken_append(dir, "inst"), Store = file_store(dir, "inst"), Link = counting_link("${dir}/sent") {
+                ro _ = start_engine[str, Echo](echo(), "s-1")
+                say("started")
+            }
+            return
+        }
+        if a.len() > 3 && a[3] == "brokenstore" {
+            say("store broken")
+            with Journal = file_journal(dir, "inst"), Store = file_store_with_broken_folder_sync(dir, "inst"), Link = counting_link("${dir}/sent") {
+                ro _ = start_engine[str, Echo](echo(), "s-1")
+                say("started")
+            }
+            return
+        }
+        with Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = counting_link("${dir}/sent") {
+            ro _ = start_engine[str, Echo](echo(), "s-1")
+            say("started")
+        }
+        return
+    }
+    if a[1] == "resume" {
+        with Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = counting_link("${dir}/sent") {
+            match resume_engine[str, Echo](echo(), "s-1") {
+                Some(e) => say("resumed")
+                None => say("no snapshot")
+            }
+        }
+        return
+    }
+    panic("unknown mode ${a[1]}")
+}

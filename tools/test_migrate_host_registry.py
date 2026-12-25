@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,7 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('migrate_registry', ROOT / 'tools/migrate-host-registry.py')
 MIGRATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MIGRATE)
-ENCODER = ROOT / 'target/alula.exe'
+# the encoder is the CLI built from the sources under test: its name is the one of the platform (`alula.exe` on Windows).
+# A CLI of another build answers another `alula_version`, and the output of the migration is compared with the kit.
+ENCODER = ROOT / ('target/alula.exe' if os.name == 'nt' else 'target/alula')
 
 
 class RegistryMigrationTest(unittest.TestCase):
@@ -55,7 +58,10 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertIn('DecodeOutcome([]Answer)', output)
 
     def test_universal_13_native_declarations_and_metadata_are_generated(self):
-        result = subprocess.run(['git', 'show', 'HEAD:src/thin_host/registry.md'],
+        # the source is the registry of the form the migrator reads (the table of the tools, six cells a row): the last
+        # revision before the grammar of 033.1 made it v2. `HEAD` is already v2 with a section of metadata, which is not
+        # rows of tools: a migrator is given the form it migrates from.
+        result = subprocess.run(['git', 'show', '62d3329^:src/thin_host/registry.md'],
                                 cwd=ROOT, capture_output=True, check=True)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'registry.md'

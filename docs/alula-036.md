@@ -53,7 +53,7 @@ The [poll machine](../probes/standard-executor/poll.alula.md) passes its input i
 | Files | Independent rights scoped to a root, bounded offset reads, hashes, exclusive create and atomic replacement. Refuse on path substitution or loss of confinement. |
 | Storage | Conditional revision writes, ownership and locks, receipt lookup and outstanding action recovery. |
 
-Map [13 declarations](../src/thin_host/registry.md) to providers, rights and tests. Verify `parse_agent` and [run_command](../src/battle_host/battle.nv), including its cmd /c dependency and missing output. Declarations alone do not establish readiness.
+Map [13 declarations](../src/thin_host/registry.md) to providers, rights and tests — a draft: [The providers of the executor](executor-providers.md) (the rights are described, the real checks are not done). Verify `parse_agent` and [run_command](../src/battle_host/battle.nv), including its cmd /c dependency and missing output. Declarations alone do not establish readiness.
 
 ## 4. Failure and replay
 

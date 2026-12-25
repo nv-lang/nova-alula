@@ -1,0 +1,388 @@
+// admit_test.nv - the conditional admission of a send in one process: every state a stop can leave in the journal is
+// written by hand and decided. The transport is the test itself: between `admit` and `settle` it appends a line `x` to
+// the file `sent` — that file is the observation "the send took place", line by line. Every decision is taken apart
+// on the spot (`match admit(...)`): a permission is a consume value and cannot be handed around.
+// The proof on real processes (a kill between the admission and the send, two executors) is the next probe.
+module alula.durable
+
+import std.fs.{create_dir_all, Path, write_text, remove_dir_all}
+import alula.durable.{admit, take, release, append_synced, admit_as_owner}
+
+fn admit_scratch(name str) Fs -> str {
+    ro dir = "/tmp/alula-admit-test-${own_pid()}-${name}"
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+// The transport: what a caller does between `admit` and `settle` — one line per send.
+fn transport(dir str) Fs -> () {
+    match append_synced("${dir}/sent", "x\n".bytes()) {
+        Ok(Durable) => ()
+        _ => panic("the transport could not record its send")
+    }
+}
+
+fn sends(dir str) Fs -> str => text_of("${dir}/sent")
+
+fn journal(dir str) Fs -> str => text_of("${dir}/inst.journal")
+
+fn setup(dir str, journal_text str, body str) Fs -> () {
+    ro _ = write_text(Path.posix("${dir}/inst.journal"), journal_text)
+    if body != "" { ro _ = write_text(Path.posix("${dir}/inst.i1.body"), body) }
+}
+
+// A decision that must not be a permission, as one word: "unknown", "conflict", "not taken", "applied <word>",
+// "refused <word>", "lost <word>"; "permitted" is a failure of the expectation (the permission is given back).
+fn answer(dir str, id str, body str, token str) Fs Os -> str {
+    match admit(dir, "inst", id, body.bytes(), token).unwrap() {
+        Permitted(consume p) => { ro _ = p.abandon(); "permitted" }
+        AlreadyDone(Applied(w)) => "applied ${w}"
+        AlreadyDone(Refused(w)) => "refused ${w}"
+        AlreadyDone(Lost(w)) => "lost ${w}"
+        Unknown => "unknown"
+        Conflict => "conflict"
+        NotTaken(pid, d) => "not taken ${pid} ${d}"
+    }
+}
+
+// A fresh instance: the intention, the admission and the result are on the disk, in that order; the same id again sends
+// nothing and answers the recorded result.
+fn admit_proof_1() Fs Os -> () {
+    ro dir = admit_scratch("a")
+    match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Applied("ok")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\n")
+    assert(answer(dir, "i1", "the send", "A") == "applied ok")
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\n")
+    gone(dir)
+}
+
+// Stopped after the intention, before the admission: nothing was sent, and the send goes on the resume — once.
+fn admit_proof_2() Fs Os -> () {
+    ro dir = admit_scratch("b")
+    setup(dir, "intend i1\n", "the send")
+    assert(sends(dir) == "<none>")
+    match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Applied("ok")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\n")
+    gone(dir)
+}
+
+// Stopped between the admission and the recording of the result: the outcome is unknown. Nothing is sent again and the
+// journal is not touched. The last line is whole here: the id is looked up all the same.
+fn admit_proof_3() Fs Os -> () {
+    ro dir = admit_scratch("c")
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    assert(answer(dir, "i1", "the send", "A") == "unknown")
+    assert(sends(dir) == "<none>")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    gone(dir)
+}
+
+// The same id with another body is a conflict in every phase the id is known in — before the admission, after it (not
+// `unknown`) and after the result (not `applied`): nothing is sent, the journal is not touched.
+fn admit_proof_4() Fs Os -> () {
+    ro dir = admit_scratch("d")
+    setup(dir, "intend i1\n", "the send")
+    assert(answer(dir, "i1", "another send", "A") == "conflict")
+    assert(journal(dir) == "intend i1\n")
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    assert(answer(dir, "i1", "another send", "A") == "conflict")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    setup(dir, "intend i1\nadmit i1\ndone i1 applied ok\n", "the send")
+    assert(answer(dir, "i1", "another send", "A") == "conflict")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\n")
+    // ... and a body file that is not there is a conflict in every phase too
+    setup(dir, "intend i2\n", "")
+    assert(answer(dir, "i2", "the send", "A") == "conflict")
+    setup(dir, "intend i2\nadmit i2\n", "")
+    assert(answer(dir, "i2", "the send", "A") == "conflict")
+    setup(dir, "intend i2\nadmit i2\ndone i2 lost no\n", "")
+    assert(answer(dir, "i2", "the send", "A") == "conflict")
+    assert(sends(dir) == "<none>")
+    gone(dir)
+}
+
+// A torn last line is no line: the tail is repaired, and what it would have said is not taken as recorded.
+fn admit_proof_5() Fs Os -> () {
+    ro dir = admit_scratch("e")
+    // a half of an admission: the send was not admitted by a whole line, so it goes on
+    setup(dir, "intend i1\nadm", "the send")
+    match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Applied("ok")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\n")
+    // a whole admission, a torn result: the send ran, its result is not recorded — unknown, nothing again
+    setup(dir, "intend i1\nadmit i1\ndone i1 applied o", "the send")
+    assert(answer(dir, "i1", "the send", "A") == "unknown")
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    gone(dir)
+}
+
+// Another id is another intention: the sends of one instance go one after another, each once — the count of the lines
+// of the transport tells two sends from one.
+fn admit_proof_6() Fs Os -> () {
+    ro dir = admit_scratch("f")
+    match admit(dir, "inst", "i1", "one".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Applied("ok")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "x\n")
+    match admit(dir, "inst", "i2", "two".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Refused("no")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "x\nx\n")
+    assert(answer(dir, "i1", "one", "A") == "applied ok")
+    assert(answer(dir, "i2", "two", "A") == "refused no")
+    assert(sends(dir) == "x\nx\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\nintend i2\nadmit i2\ndone i2 refused no\n")
+    gone(dir)
+}
+
+// A lost reply is its own result, recorded like any other: the next resume does not send again, and it learns that the
+// outcome was lost — not a refusal and not a success — which is what tells it to reconcile the old action by the key.
+fn admit_proof_7() Fs Os -> () {
+    ro dir = admit_scratch("g")
+    match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Lost("timeout")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(answer(dir, "i1", "the send", "A") == "lost timeout")
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 lost timeout\n")
+    // a refusal and a success are recorded as their own kinds: none of the three is read as another
+    match admit(dir, "inst", "i2", "y".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Refused("no")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(answer(dir, "i2", "y", "A") == "refused no")
+    assert(answer(dir, "i2", "y", "A") != "lost no")
+    // a result of two words is recorded as `invalid`, and still stops a repeat
+    match admit(dir, "inst", "i3", "z".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Lost("no reply")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(answer(dir, "i3", "z", "A") == "lost invalid")
+    assert(sends(dir) == "x\nx\nx\n")
+    gone(dir)
+}
+
+// The lock decides who sends: while another holds it, nothing is sent and the journal is not touched.
+fn admit_proof_8() Fs Os -> () {
+    ro dir = admit_scratch("h")
+    match take(dir, "inst", "holder").unwrap() {
+        Taken(consume l) => {
+            match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+                NotTaken(pid, d) => if pid != own_pid() { panic("not taken by ${pid}: ${d}") }
+                _ => panic("taken while another holds the lock")
+            }
+            assert(sends(dir) == "<none>")
+            assert(journal(dir) == "<none>")
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    // the holder released: the send goes on
+    match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Applied("ok")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "x\n")
+    gone(dir)
+}
+
+// A name or an id that is not a safe word cannot be a file of the protocol: an error before the lock, nothing is written.
+fn admit_proof_9() Fs Os -> () {
+    ro dir = admit_scratch("i")
+    assert(admit(dir, "inst", "i 1", "x".bytes(), "A").is_err())
+    assert(admit(dir, "inst", "", "x".bytes(), "A").is_err())
+    assert(admit(dir, "inst", "a.b", "x".bytes(), "A").is_err())
+    assert(admit(dir, "inst", "../a", "x".bytes(), "A").is_err())
+    assert(admit(dir, "inst", "a/b", "x".bytes(), "A").is_err())
+    assert(admit(dir, "inst", "и", "x".bytes(), "A").is_err())
+    assert(admit(dir, "in.st", "i1", "x".bytes(), "A").is_err())
+    assert(admit(dir, "in st", "i1", "x".bytes(), "A").is_err())
+    assert(journal(dir) == "<none>")
+    assert(sends(dir) == "<none>")
+    // a safe word is taken
+    match admit(dir, "inst", "i_1-x", "x".bytes(), "A").unwrap() {
+        Permitted(consume p) => { transport(dir); assert(p.settle(Applied("ok")).unwrap()) }
+        _ => panic("not permitted")
+    }
+    assert(journal(dir) == "intend i_1-x\nadmit i_1-x\ndone i_1-x applied ok\n")
+    gone(dir)
+}
+
+// A permitted send that did not take place: the lock is given back, the next resume reads `unknown`.
+fn admit_proof_10() Fs Os -> () {
+    ro dir = admit_scratch("j")
+    match admit(dir, "inst", "i1", "the send".bytes(), "A").unwrap() {
+        Permitted(consume p) => p.abandon().unwrap()
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "<none>")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    assert(answer(dir, "i1", "the send", "A") == "unknown")
+    assert(sends(dir) == "<none>")
+    gone(dir)
+}
+
+// A journal that is not the protocol is refused before any send: an unknown line, a damaged one, a step out of order.
+fn admit_proof_11() Fs Os -> () {
+    ro dir = admit_scratch("k")
+    ro bad = ["forged i1\n", "intend\n", "intend i1 extra\n", "admit i1\n", "intend i1\nintend i1\n",
+        "intend i1\nadmit i1\nadmit i1\n", "intend i1\ndone i1 applied ok\n", "intend i1\nadmit i1\ndone i1 applied ok\nadmit i1\n",
+        "intend i1\nadmit i1\ndone i1 applied\n", "intend i1\nadmit i1\ndone i1 maybe ok\n", "intend i1\nadmit i1\ndone i1 applied two words\n",
+        "intend a.b\n", "intend i2\nadmit i1\n"]
+    ro body = "the send"
+    mut n = 0
+    for text in bad {
+        setup(dir, text, body)
+        match admit(dir, "inst", "i1", body.bytes(), "A") {
+            Err(e) => if e.op != "journal" { panic("refused for another reason: ${e.op} ${e.detail}") }
+            Ok(_) => panic("the journal \"${text}\" was accepted")
+        }
+        assert(journal(dir) == text)
+        n += 1
+    }
+    assert(n == 13)
+    assert(sends(dir) == "<none>")
+    // the same lines in order are the protocol
+    setup(dir, "intend i1\nadmit i1\ndone i1 applied ok\nintend i2\nadmit i2\ndone i2 lost no\n", body)
+    assert(answer(dir, "i1", body, "A") == "applied ok")
+    gone(dir)
+}
+
+test "durable admit: a fresh intention is intended, admitted and recorded; the same id sends nothing again" { admit_proof_1() }
+test "durable admit: stopped after the intention — the send goes on, once" { admit_proof_2() }
+test "durable admit: admitted without a recorded result is unknown, with a whole last line too; nothing is sent again" { admit_proof_3() }
+test "durable admit: the same id with another body is a conflict in every phase" { admit_proof_4() }
+test "durable admit: a torn last line is repaired and is not taken as recorded" { admit_proof_5() }
+test "durable admit: ids are intentions of their own; two sends are two lines of the transport" { admit_proof_6() }
+test "durable admit: a lost reply is its own recorded result: not repeated, to be reconciled" { admit_proof_7() }
+test "durable admit: no lock, no send" { admit_proof_8() }
+test "durable admit: a name or an id that is not a safe word is refused before the lock" { admit_proof_9() }
+test "durable admit: a permission that was not used gives the lock back; the next resume reads unknown" { admit_proof_10() }
+test "durable admit: a journal that is not the protocol is refused before any send" { admit_proof_11() }
+
+// ---- the owner of the instance ------------------------------------------------------------------------------------
+
+// What the owner's decision says, as one word (a permission is given back unsent: "permitted").
+fn owner_answer(dir str, id str, body str) Fs -> str {
+    match admit_as_owner(dir, "inst", id, body.bytes()).unwrap() {
+        OwnerPermitted(consume p) => { p.abandon().unwrap(); "permitted" }
+        AlreadyDone(Applied(w)) => "applied ${w}"
+        AlreadyDone(Refused(w)) => "refused ${w}"
+        AlreadyDone(Lost(w)) => "lost ${w}"
+        Unknown => "unknown"
+        Conflict => "conflict"
+    }
+}
+
+// The executor in one process: it holds the lock for the whole run, asks as the owner, sends, records, and only then
+// releases. The owner is not refused by its own lock, and a stranger is refused all along.
+fn admit_proof_12() Fs Os -> () {
+    ro dir = admit_scratch("l")
+    match take(dir, "inst", "owner").unwrap() {
+        Taken(consume l) => {
+            // a stranger is refused while the owner holds the lock, and nothing is written for it
+            match admit(dir, "inst", "i1", "the send".bytes(), "stranger").unwrap() {
+                NotTaken(pid, d) => if pid != own_pid() { panic("not taken by ${pid}: ${d}") }
+                _ => panic("the stranger was not refused")
+            }
+            assert(sends(dir) == "<none>")
+            assert(journal(dir) == "<none>")
+            // the owner asks: the intention and the admission are on the disk, and the owner sends
+            match admit_as_owner(dir, "inst", "i1", "the send".bytes()).unwrap() {
+                OwnerPermitted(consume p) => {
+                    transport(dir)
+                    assert(p.settle(Applied("ok")).unwrap())
+                }
+                _ => panic("the owner is not permitted")
+            }
+            assert(owner_answer(dir, "i1", "the send") == "applied ok")
+            assert(owner_answer(dir, "i1", "another send") == "conflict")
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    assert(sends(dir) == "x\n")
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied ok\n")
+    // the owner released: the next take is free
+    match admit(dir, "inst", "i2", "next".bytes(), "next").unwrap() {
+        Permitted(consume p) => {
+            transport(dir)
+            assert(p.settle(Applied("ok")).unwrap())
+        }
+        _ => panic("not permitted after the owner released")
+    }
+    gone(dir)
+}
+
+// A permission of the owner that was not used: the disk is not touched, the next read is `unknown`.
+fn admit_proof_13() Fs Os -> () {
+    ro dir = admit_scratch("m")
+    match admit_as_owner(dir, "inst", "i1", "the send".bytes()).unwrap() {
+        OwnerPermitted(consume p) => p.abandon().unwrap()
+        _ => panic("not permitted")
+    }
+    assert(sends(dir) == "<none>")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    assert(owner_answer(dir, "i1", "the send") == "unknown")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    // the same states written by hand are read the same way by the owner
+    setup(dir, "intend i2\n", "the send")
+    assert(owner_answer(dir, "i2", "another send") == "conflict")
+    setup(dir, "intend i3\nadmit i3\ndone i3 lost no\n", "")
+    ro _ = write_text(Path.posix("${dir}/inst.i3.body"), "the send")
+    assert(owner_answer(dir, "i3", "the send") == "lost no")
+    // ... and without the body file even a recorded result is a conflict
+    setup(dir, "intend i4\nadmit i4\ndone i4 lost no\n", "")
+    assert(owner_answer(dir, "i4", "the send") == "conflict")
+    // a journal that is not the protocol is refused
+    setup(dir, "forged i5\n", "")
+    assert(admit_as_owner(dir, "inst", "i5", "the send".bytes()).is_err())
+    assert(admit_as_owner(dir, "inst", "a.b", "the send".bytes()).is_err())
+    gone(dir)
+}
+
+test "durable admit: the owner of the lock asks without taking it again, sends once, and a stranger is refused meanwhile" { admit_proof_12() }
+test "durable admit: an unused permission of the owner leaves the disk as it was; the states written by hand read the same" { admit_proof_13() }

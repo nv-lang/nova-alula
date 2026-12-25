@@ -1,5 +1,6 @@
 """Run with python tools/test_ordered_comparison.py /path/to/alula."""
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = Path(sys.argv[1]).resolve()
 ECHO = (ROOT / 'examples/echo.alula.md').read_text(encoding='utf8')
 JOURNAL = ROOT / 'examples/journal.md'
+# the version the compiled tree must carry is the one the example declares in its own header: the example moves with the kit
+VERSION = re.search(r'^- alula_version: (\S+)$', ECHO, re.M).group(1)
 ERROR = 'ordered comparison requires two int or two f64 operands'
 count = 0
 
@@ -22,7 +25,7 @@ def check(path, source, valid):
         if valid:
             assert run.returncode == 0, (command, run.stderr)
             if command == 'compile':
-                assert json.loads(run.stdout)['alula_version'] == '0.35'
+                assert json.loads(run.stdout)['alula_version'] == VERSION
         else:
             assert run.returncode != 0 and ERROR in run.stderr, (command, run.returncode, run.stderr)
         count += 1

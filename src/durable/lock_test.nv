@@ -4,7 +4,7 @@
 module alula.durable
 
 import std.fs.{create_dir_all, Path, write_text, remove_dir_all, remove_file, try_exists}
-import alula.durable.{write_whole_with_broken_folder_sync, take_with_broken_note, noted_pid, append_synced_broken, repair_tail}
+import alula.durable.{write_whole_with_broken_folder_sync, take_with_broken_note, noted_pid, append_synced_broken, repair_tail, repair_tail_with_broken_file_sync}
 
 fn scratch(name str) Fs -> str {
     ro dir = "/tmp/alula-lock-test-${own_pid()}-${name}"
@@ -210,4 +210,24 @@ test "durable lock: a note that does not reach the disk gives the lock back" { p
 test "durable disk: durable, visible but not synced, and a failure before the rename" { proof_5() }
 test "durable: a temporary file left by a stop does not block the next take, snapshot or journal line" { proof_6() }
 test "durable: an append that stopped leaves an unknown tail, repaired by the owner before the repeat" { proof_7() }
+// The review of 0447cd0: an append whose lines are all whole but whose sync failed is `tail_unknown` as well. A repair that
+// finds a whole tail proves nothing until the file is on the disk: a failed sync is an error, and the caller repeats no
+// append and sends nothing before a successful repair.
+fn proof_9() Fs -> () {
+    ro dir = scratch("i")
+    write_whole("${dir}/j", "first\nsecond\n".bytes(), "n").unwrap()
+    // the whole tail, the sync of the file broken: not a confirmation
+    ro r = repair_tail_with_broken_file_sync("${dir}/j")
+    assert(match r { Err(e) => e.op == "fsync" && e.tail_unknown, Ok(_) => false })
+    // nothing is repeated and nothing is sent on it: the file is as it was
+    assert(text_of("${dir}/j") == "first\nsecond\n")
+    // the repair that succeeds confirms the file: nothing was dropped
+    assert(repair_tail("${dir}/j").unwrap() == 0)
+    assert(text_of("${dir}/j") == "first\nsecond\n")
+    // a file that is not there is nothing to confirm
+    assert(repair_tail("${dir}/none").unwrap() == 0)
+    gone(dir)
+}
+
 test "durable lock: abandon gives the lock back and keeps the note" { proof_8() }
+test "durable: a whole tail is confirmed only by a sync of the file and its folder; a failed one is an error" { proof_9() }

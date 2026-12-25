@@ -1,0 +1,76 @@
+// main.nv - the proof of the conditional admission of a send between real processes (src/durable/admit.nv).
+//
+// One `ask` per run; every observation is a line of the standard output. The transport is the program itself: one send
+// is one line `x` appended to `<dir>/sent` between `admit` and `settle`.
+//   ask <dir> <id> <body> <token> <what> [word]
+//     what: send         the permitted send is made and settled as `applied <word>`
+//           refuse       ... as `refused <word>`
+//           lose         the send is made, the reply is lost: settled as `lost <word>`
+//           abandon      the permission is given back unsent (`abandon`)
+//           die-before   the process is killed (SIGKILL) with the permission in hand, before the send
+//           die-after    the process is killed after the send, before `settle`
+//           hold         the process stops itself (SIGSTOP) with the permission in hand; continued, it sends and settles
+// The lock file is `<dir>/inst.lock`, the journal `<dir>/inst.journal` (the name of the instance is `inst`). A process that
+// dies is killed by `SIGKILL` with the permission in hand: the kernel gives the lock back, the permission is never used.
+module admit_probe
+
+import std.os.{args}
+import std.io.{stdout}
+import alula.durable.{admit, append_synced, SendResult}
+
+// `raise(2)`: 9 stops the process for good, 19 (`SIGSTOP`) stops it until `SIGCONT`
+extern "C" fn raise(sig int) -> int
+const SIGKILL = 9
+const SIGSTOP = 19
+
+fn say(text str) Io -> () {
+    mut o = stdout()
+    ro n = o.write("${text}\n".bytes())
+    if n.is_err() { panic("the standard output is closed") }
+}
+
+fn transport(dir str) Fs -> () {
+    match append_synced("${dir}/sent", "x\n".bytes()) {
+        Ok(Durable) => ()
+        _ => panic("the transport could not record its send")
+    }
+}
+
+fn main() Fs Os Io -> () {
+    ro a = args().collect()
+    if a.len() < 7 { panic("admit_probe ask <dir> <id> <body> <token> send|refuse|lose|abandon|die-before|die-after|hold [word]") }
+    ro dir = a[2]
+    ro id = a[3]
+    ro body = a[4]
+    ro token = a[5]
+    ro what = a[6]
+    ro word = if a.len() > 7 { a[7] } else { "ok" }
+    match admit(dir, "inst", id, body.bytes(), token) {
+        Err(e) => say("error ${e.op}: ${e.detail}")
+        Ok(NotTaken(pid, d)) => say("not taken ${pid} ${d}")
+        Ok(Conflict) => say("conflict")
+        Ok(Unknown) => say("unknown")
+        Ok(AlreadyDone(Applied(w))) => say("already applied ${w}")
+        Ok(AlreadyDone(Refused(w))) => say("already refused ${w}")
+        Ok(AlreadyDone(Lost(w))) => say("already lost ${w}")
+        Ok(Permitted(consume p)) => {
+            say("permitted")
+            if what == "die-before" { ro _ = raise(SIGKILL); say("not killed") }
+            if what == "abandon" {
+                match p.abandon() {
+                    Ok(()) => say("abandoned")
+                    Err(e) => say("abandon failed ${e.detail}")
+                }
+                return
+            }
+            if what == "hold" { say("holding"); ro _ = raise(SIGSTOP) }
+            transport(dir)
+            if what == "die-after" { ro _ = raise(SIGKILL); say("not killed") }
+            ro result = if what == "lose" { Lost(word) } else if what == "refuse" { Refused(word) } else { Applied(word) }
+            match p.settle(result) {
+                Ok(recorded) => say("sent ${what} ${word} recorded=${recorded}")
+                Err(e) => say("settle failed ${e.op} ${e.detail}")
+            }
+        }
+    }
+}

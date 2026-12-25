@@ -1,0 +1,346 @@
+// admit.nv - the conditional admission of one send (design 0.36, section 4): the right to send is given to one process,
+// and only after the intention and the admission are on the disk.
+//
+// Why: two executors that resume one instance both dispatch their sends (`Store.save` of the engine is a blind overwrite),
+// and a process that is stopped between its send and the saving of its result repeats the send on the resume. The lock of
+// lock.nv gives one owner; this file gives the order of the steps around the send. The transport is NOT called from here:
+// a real provider has effects of its own and answers a status or a lost reply, so `admit` ends with a permission (`SendPermit`)
+// and the caller makes the send itself, between `admit` and `settle`:
+//   1. the id and the name are one safe word each (`safe_word`), or nothing happens: the files of one intention are
+//      `<dir>/<name>.<id>.body` beside `<dir>/<name>.journal`, and two pairs of a name and an id never share a file;
+//   2. the lock is taken (`take`): no lock, nothing is sent;
+//   3. the journal is recovered: a torn or an unsynced end is no journal to decide on (`repair_tail`; an error of the repair
+//      stops here);
+//   4. every complete line of the journal is a line of the protocol and the steps are in order — of every id:
+//      `intend <id>` once; `admit <id>` once, after it; `done <id> <kind> <word>` once, after that; nothing after a done.
+//      An unknown, a damaged or an out-of-order line is an error of the journal: nothing is sent until a person looks;
+//   5. the id is looked up in the journal — with a whole last line as well: a whole end says that the file is on the disk,
+//      not that this intention is or is not in it. In every phase the id is known in, the body is compared FIRST: the body
+//      file is not there or differs — `Conflict`, whatever the phase (a repeat with another body is a conflict, and it is
+//      neither `AlreadyDone` nor `Unknown`);
+//   6. by the last step of the id:
+//        `done`     the send ran and its result is recorded: `AlreadyDone(result)`, nothing is sent again;
+//        `admit`    the send was admitted, no result is recorded: `Unknown` — nothing is sent; the caller reconciles the
+//                   old action by the key, an empty search and a timeout do not allow a repeat;
+//        `intend`   the send was not admitted: it goes on from step 8;
+//        nothing    the body of the send is written whole (step 7), then `intend <id>` is appended;
+//   7. a failure of the body or of the `intend` line is an error: nothing was given out;
+//   8. `admit <id>` is appended, and only then `Permitted` returns, with the lock held. A failure of that line is an error:
+//      nothing is sent;
+//   9. the caller sends, and answers the result by `settle`: `Applied(word)` — the provider confirmed the work,
+//      `Refused(word)` — the provider refused, `Lost(word)` — no reply or an unknown transport outcome. The result is
+//      appended as `done <id> <kind> <word>` and the lock is released. `settle` answers whether the line is on the disk:
+//      when it is not, the caller holds the result, and the next resume reads `Unknown` for this id, as it must be;
+//   10. a caller that could not send (`abandon`) releases the lock with the id admitted and no result: the next resume
+//       reads `Unknown`. The file cannot tell it from a send without a recorded result; the side taken is the safe one.
+//   The lock is released on every path of the standalone `admit`; the owner (`admit_as_owner`) holds it for the whole
+//   run and goes through the same steps without taking it again (see THE CORE, WITHOUT A LOCK).
+module alula.durable
+
+import alula.durable.{DiskError, Durable, VisibleNotSynced, write_whole, append_synced, read_opt, repair_tail, take, release, Lock}
+
+/// The result of a send as the caller learned it. The three are not one: a lost reply is not a refusal and not a success.
+export type SendResult enum
+    | Applied(str)
+    | Refused(str)
+    | Lost(str)
+
+/// What `admit` decided:
+/// - `Permitted(permit)`: the intention and the admission are on the disk, the lock is held; the caller sends and answers
+///   by `permit.settle(...)`, or gives the lock back by `permit.abandon()` when it could not send;
+/// - `AlreadyDone(result)`: the send ran before and its result is recorded; nothing is sent now;
+/// - `Unknown`: admitted before, no result recorded; nothing is sent now, the caller reconciles by the key;
+/// - `Conflict`: the id is known with another body; nothing is sent now;
+/// - `NotTaken(pid, detail)`: the lock is held by another; nothing was sent now.
+export type Admission enum
+    | Permitted(SendPermit)
+    | AlreadyDone(SendResult)
+    | Unknown
+    | Conflict
+    | NotTaken(int, str)
+
+/// The permission to send one intention: the lock stays held until `settle` or `abandon`. A consume type: a permission is
+/// used once. The type is `SendPermit`: Oracle 0.1.19 names its generated struct by the type, and `Permit` meets a struct
+/// of its own there (the fields `dir` and `name` are "not a member" — shown by the review).
+export type SendPermit consume { dir str, name str, id str, consume lock Lock }
+
+type SendJournal { ids []str, open []str, closed []str, done_ids []str, kinds []str, words []str }
+
+fn fail(op str, path str, detail str) -> DiskError => { op, path, detail, tail_unknown: false }
+
+/// A word of a line of the journal: not empty, no space, no end of line.
+fn plain(word str) -> bool => word != "" && !word.contains(" ") && !word.contains("\n") && !word.contains("\r")
+
+/// A safe word for a name of a file: 1–64 characters of `A-Z a-z 0-9 _ -`, and nothing else — no dot, no slash. Two pairs
+/// `(a.b, c)` and `(a, b.c)` of a name and an id give two different body files, and no file leaves the folder.
+fn safe_word(word str) -> bool {
+    if word == "" || word.byte_len() > 64 { return false }
+    for b in word.bytes() {
+        ro digit = b >= 48 && b <= 57
+        ro small = b >= 97 && b <= 122
+        ro capital = b >= 65 && b <= 90
+        ro bar = b == 95 || b == 45
+        if !(digit || small || capital || bar) { return false }
+    }
+    true
+}
+
+fn known_kind(kind str) -> bool => kind == "applied" || kind == "refused" || kind == "lost"
+
+fn same_bytes(a []u8, b []u8) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn has_word(xs []str, x str) -> bool {
+    for w in xs {
+        if w == x { return true }
+    }
+    false
+}
+
+fn without(xs []str, x str) -> []str {
+    mut out = []str.new()
+    for w in xs {
+        if w != x { out.push(w) }
+    }
+    out
+}
+
+fn result_word(r SendResult) -> (str, str) {
+    match r {
+        Applied(w) => ("applied", w)
+        Refused(w) => ("refused", w)
+        Lost(w) => ("lost", w)
+    }
+}
+
+fn result_of(kind str, word str) -> SendResult {
+    if kind == "applied" { Applied(word) } else if kind == "refused" { Refused(word) } else { Lost(word) }
+}
+
+// Every complete line is a line of the protocol and the steps are in order; anything else is an error of the journal.
+fn read_journal(text str, path str) -> Result[SendJournal, DiskError] {
+    mut j = SendJournal { ids: []str.new(), open: []str.new(), closed: []str.new(), done_ids: []str.new(), kinds: []str.new(), words: []str.new() }
+    mut lines = text.split("\n").collect()
+    for line in lines {
+        if line == "" { continue }
+        mut parts = line.split(" ").collect()
+        ro n = parts.len()
+        if n == 2 && parts[0] == "intend" && safe_word(parts[1]) {
+            if has_word(j.ids, parts[1]) { return Err(fail("journal", path, "line \"${line}\": a second intention of one id")) }
+            j.ids.push(parts[1])
+        } else if n == 2 && parts[0] == "admit" && safe_word(parts[1]) && has_word(j.ids, parts[1]) && !has_word(j.open, parts[1]) && !has_word(j.closed, parts[1]) {
+            j.open.push(parts[1])
+        } else if n == 4 && parts[0] == "done" && safe_word(parts[1]) && known_kind(parts[2]) && plain(parts[3]) && has_word(j.open, parts[1]) {
+            j.open = without(j.open, parts[1])
+            j.closed.push(parts[1])
+            j.done_ids.push(parts[1])
+            j.kinds.push(parts[2])
+            j.words.push(parts[3])
+        } else {
+            return Err(fail("journal", path, "line \"${line}\": not a line of the protocol, or a step out of order"))
+        }
+    }
+    Ok(j)
+}
+
+fn held_result(j SendJournal, id str) -> Option[SendResult] {
+    for i in 0..j.done_ids.len() {
+        if j.done_ids[i] == id { return Some(result_of(j.kinds[i], j.words[i])) }
+    }
+    None
+}
+
+// THE CORE, WITHOUT A LOCK. An instance has one lock (lock.nv): it is held either by the standalone `admit` from its
+// `take` to the `release` of its permission, or by the executor for the whole run, which asks as the owner
+// (`admit_as_owner`: it does not take the lock again — a second `flock` from another descriptor of the same process is
+// refused by the lock of the owner itself). Both ways go through the same three steps, so the paths cannot part:
+//   prepare    repair the journal, compare the body, answer for an id that is already known, record `intend`;
+//   mark_admit the `admit` line — the last thing before a send;
+//   record     the `done` line.
+// The permission is built by the entry point alone: with the lock for `admit`, without it for the owner.
+
+/// The journal is recovered and read; the body is compared first; then the last step of the id decides. `None`: the send
+/// goes on (the intention is recorded here when it was not).
+fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission], DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    ro body_path = "${dir}/${name}.${id}.body"
+    // recovered first: a torn or an unsynced end is no journal to decide on
+    ro _ = match repair_tail(journal) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+    }
+    ro text = match read_opt(journal) {
+        Ok(None) => ""
+        Ok(Some(data)) => data.to_str_lossy()
+        Err(e) => return Err(e)
+    }
+    ro j = match read_journal(text, journal) {
+        Ok(j) => j
+        Err(e) => return Err(e)
+    }
+    ro known = has_word(j.ids, id)
+    // the body is compared before any answer of a known id, whatever its phase
+    if known {
+        match read_opt(body_path) {
+            Ok(Some(held)) => { if !same_bytes(held, body) { return Ok(Some(Conflict)) } }
+            Ok(None) => return Ok(Some(Conflict))
+            Err(e) => return Err(e)
+        }
+    }
+    match held_result(j, id) {
+        Some(r) => return Ok(Some(AlreadyDone(r)))
+        None => ()
+    }
+    if has_word(j.open, id) { return Ok(Some(Unknown)) }
+    if !known {
+        // the body and the intention are on the disk before anything is given out
+        match write_whole(body_path, body, "body") {
+            Ok(Durable) => { () }
+            Ok(VisibleNotSynced(detail)) => return Err(fail("write_whole", body_path, detail))
+            Err(e) => return Err(e)
+        }
+        match append_synced(journal, "intend ${id}\n".bytes()) {
+            Ok(Durable) => { () }
+            Ok(VisibleNotSynced(detail)) => return Err(fail("append", journal, detail))
+            Err(e) => return Err(e)
+        }
+    }
+    Ok(None)
+}
+
+// The lock is given back on every path that ends without a permission; a failure of the release is reported over the answer.
+fn give_back(consume l Lock, r Result[Admission, DiskError]) Fs -> Result[Admission, DiskError] {
+    match release(l) {
+        Err(e) => Err(e)
+        Ok(()) => r
+    }
+}
+
+/// The `admit` line: on the disk before any send. A failure of it is an error, and nothing is sent.
+fn mark_admit(dir str, name str, id str) Fs -> Result[(), DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    match append_synced(journal, "admit ${id}\n".bytes()) {
+        Ok(Durable) => Ok(())
+        Ok(VisibleNotSynced(detail)) => Err(fail("append", journal, detail))
+        Err(e) => Err(e)
+    }
+}
+
+/// The `done` line: the result of the send. Answers whether the line is on the disk — `false`: the caller holds the result,
+/// and the next resume reads `Unknown` for this id, as it must be. A result that is not one word is recorded as `invalid`:
+/// it still stops a repeat.
+fn record(dir str, name str, id str, result SendResult) Fs -> Result[bool, DiskError] {
+    ro (kind, given) = result_word(result)
+    mut word = given
+    if !plain(word) { word = "invalid" }
+    ro journal = "${dir}/${name}.journal"
+    Ok(match append_synced(journal, "done ${id} ${kind} ${word}\n".bytes()) {
+        Ok(Durable) => true
+        _ => false
+    })
+}
+
+/// Ask for the right to send one intention, as the one that does not hold the instance: the lock is taken here and stays
+/// with the permission until `settle` or `abandon`. `dir` and `name` are those of the lock (`<name>.lock`); `name` and `id`
+/// are safe words (`safe_word`). `id` is the key of the intention (the instance, the call, the generation); `body` is the
+/// exact content the send is about. Nothing is sent here: `Permitted` is the right to send, `settle` is the end of it.
+export fn admit(dir str, name str, id str, body []u8, token str) Fs Os -> Result[Admission, DiskError] {
+    if !safe_word(id) { return Err(fail("admit", "${dir}/${name}.journal", "the id is not a safe word: \"${id}\"")) }
+    if !safe_word(name) { return Err(fail("admit", "${dir}/${name}.journal", "the name is not a safe word: \"${name}\"")) }
+    match take(dir, name, token) {
+        Err(e) => Err(e)
+        Ok(NotTaken(pid, detail)) => Ok(NotTaken(pid, detail))
+        Ok(Taken(consume l)) => {
+            ro before = match prepare(dir, name, id, body) {
+                Ok(x) => x
+                Err(e) => return give_back(l, Err(e))
+            }
+            match before {
+                Some(answer) => return give_back(l, Ok(answer))
+                None => ()
+            }
+            match mark_admit(dir, name, id) {
+                Err(e) => return give_back(l, Err(e))
+                Ok(()) => ()
+            }
+            Ok(Permitted(SendPermit { lock: l, dir, name, id }))
+        }
+    }
+}
+
+/// The end of a permitted send: the result is recorded and the lock is released.
+export fn SendPermit consume @settle(result SendResult) Fs -> Result[bool, DiskError] {
+    ro recorded = match record(@dir, @name, @id, result) {
+        Ok(r) => r
+        Err(e) => { ro _ = release(@lock); consume @; return Err(e) }
+    }
+    ro back = release(@lock)
+    consume @
+    match back {
+        Err(e) => Err(e)
+        Ok(()) => Ok(recorded)
+    }
+}
+
+/// A permitted send that did not take place: the lock is released with the id admitted and no result. The next resume
+/// reads `Unknown` for it.
+export fn SendPermit consume @abandon() Fs -> Result[(), DiskError] { ro r = release(@lock); consume @; r }
+
+/// THE OWNER. The executor holds the lock of the instance for the whole run (two runs would overwrite the snapshot of
+/// one another blindly), so it does not take it again for a send: it asks as the owner.
+export type OwnerPermit consume { dir str, name str, id str }
+
+/// What `admit_as_owner` decided. There is no `NotTaken`: the owner is not refused by its own lock.
+export type OwnerAdmission enum
+    | OwnerPermitted(OwnerPermit)
+    | AlreadyDone(SendResult)
+    | Unknown
+    | Conflict
+
+/// Ask for the right to send one intention as the owner of the instance. The same checks and the same lines as `admit`,
+/// without `take` and `release`: the caller holds the lock. `Err` says the id or the name is not a safe word, or the
+/// disk failed — nothing was sent.
+export fn admit_as_owner(dir str, name str, id str, body []u8) Fs -> Result[OwnerAdmission, DiskError] {
+    if !safe_word(id) { return Err(fail("admit", "${dir}/${name}.journal", "the id is not a safe word: \"${id}\"")) }
+    if !safe_word(name) { return Err(fail("admit", "${dir}/${name}.journal", "the name is not a safe word: \"${name}\"")) }
+    ro before = match prepare(dir, name, id, body) {
+        Ok(x) => x
+        Err(e) => return Err(e)
+    }
+    match before {
+        Some(AlreadyDone(r)) => return Ok(AlreadyDone(r))
+        Some(Unknown) => return Ok(Unknown)
+        Some(Conflict) => return Ok(Conflict)
+        _ => ()
+    }
+    match mark_admit(dir, name, id) {
+        Err(e) => return Err(e)
+        Ok(()) => ()
+    }
+    Ok(OwnerPermitted(OwnerPermit { dir, name, id }))
+}
+
+/// The end of the send of the owner: the result is recorded. The lock stays with the owner.
+export fn OwnerPermit consume @settle(result SendResult) Fs -> Result[bool, DiskError] {
+    ro recorded = record(@dir, @name, @id, result)
+    consume @
+    recorded
+}
+
+/// The owner could not send: nothing changes on the disk — the journal keeps `admit` without `done`, and the next resume
+/// reads `Unknown`. The lock stays with the owner.
+export fn OwnerPermit consume @abandon() -> Result[(), DiskError] { consume @; Ok(()) }
+
+/// The journal of an instance as it is on the disk (for the proofs between processes).
+export fn journal_text(dir str, name str) Fs -> Result[str, DiskError] {
+    match read_opt("${dir}/${name}.journal") {
+        Ok(None) => Ok("")
+        Ok(Some(data)) => Ok(data.to_str_lossy())
+        Err(e) => Err(e)
+    }
+}

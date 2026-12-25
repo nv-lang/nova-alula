@@ -147,15 +147,12 @@ export fn append_synced(path str, data []u8) Fs -> Result[Written, DiskError] {
     Ok(Durable)
 }
 
-/// The proof of the torn tail: the same append that stops after the first half of the bytes reached the file. Not for the
-/// executor.
+/// The proof of the torn tail: the same append that stops after the first half of the bytes reached the file. The file is
+/// opened for writing as the std opens it for an append — a file that is not there is created by the same call, as it
+/// would be by the append — and the half is written without a sync. Not for the executor.
 export fn append_synced_broken(path str, data []u8) Fs -> Result[Written, DiskError] {
-    ro existed = match try_exists(Path.posix(path)) {
-        Ok(yes) => yes
-        Err(e) => return Err(err("try_exists", path, io_detail(e)))
-    }
-    if !existed { return write_whole(path, bt_head(data, data.len() / 2), "torn") }
-    ro fd = Fs.open(path.bytes(), 2 | 4, 0o644)
+    // the portable flags of the std: `OPEN_WRITE` (2), `OPEN_APPEND` (4), `OPEN_CREATE` (16)
+    ro fd = Fs.open(path.bytes(), 2 | 4 | 16, 0o644)
     if fd < 0 { return Err(err("open", path, "errno ${0 - fd}")) }
     ro n = Fs.write(fd, bt_head(data, data.len() / 2))
     ro closed = Fs.close(fd)
@@ -173,7 +170,17 @@ fn bt_head(data []u8, n int) -> []u8 {
 /// the file is synced. The journal is lines: a reader takes whole lines and a torn last line is no line. Called by the owner
 /// before it repeats the append — a repeat over an unknown tail would write the line twice or over a half of it. Returns the
 /// number of bytes dropped.
-export fn repair_tail(path str) Fs -> Result[int, DiskError] {
+///
+/// `Ok` means the file is on the disk, not only that its end is whole: an append whose lines are all whole but whose sync
+/// failed is `tail_unknown` too, so a whole tail is synced again here — the file and the folder entry of the journal — and
+/// a failed sync is an error (`tail_unknown`: the caller repeats nothing and sends nothing before a successful repair).
+/// Returns the number of bytes dropped (0 for a whole tail).
+export fn repair_tail(path str) Fs -> Result[int, DiskError] => repair_tail_impl(path, false)
+
+/// The proof of the refusal: the same repair with the sync of the file broken. Not for the executor.
+export fn repair_tail_with_broken_file_sync(path str) Fs -> Result[int, DiskError] => repair_tail_impl(path, true)
+
+fn repair_tail_impl(path str, break_file bool) Fs -> Result[int, DiskError] {
     ro data = match read_opt(path) {
         Ok(None) => return Ok(0)
         Ok(Some(d)) => d
@@ -181,13 +188,34 @@ export fn repair_tail(path str) Fs -> Result[int, DiskError] {
     }
     mut last = -1
     for i in 0..data.len() { if data[i] == 10 { last = i as int } }
-    if last + 1 == data.len() { return Ok(0) }
+    if last + 1 == data.len() {
+        // the end is whole; whether the bytes are on the disk is not known: the file is synced again
+        // the match is the answer of the function: without the return the error is dropped and the torn-tail write follows
+        return match resync_file(path, break_file) {
+            Ok(()) => Ok(0)
+            Err(e) => Err(err_tail(e.op, e.path, e.detail))
+        }
+    }
     // the whole file without the torn tail, written whole (the owner is the one writer)
     match write_whole(path, bt_head(data, last + 1), "repair") {
         Ok(Durable) => Ok(data.len() - last - 1)
-        Ok(VisibleNotSynced(detail)) => Err(err("repair_tail", path, detail))
-        Err(e) => Err(e)
+        Ok(VisibleNotSynced(detail)) => Err(err_tail("repair_tail", path, detail))
+        Err(e) => Err(err_tail(e.op, e.path, e.detail))
     }
+}
+
+/// The file and its folder entry are on the disk: the file is opened, its descriptor is synced, and every code is checked.
+/// The folder entry is synced too: after a first line of a journal the file itself may be there while its name is not.
+/// Of the two syncs only the one of the file is broken by injection in the tests (`repair_tail_with_broken_file_sync`); a
+/// failure of `sync_folder` here is refused by its own code and has no test of its own.
+fn resync_file(path str, break_file bool) Fs -> Result[(), DiskError] {
+    // the portable flag `OPEN_READ` (1) of the std
+    ro fd = Fs.open(path.bytes(), 1, 0)
+    if fd < 0 { return Err(err("open", path, "errno ${0 - fd}")) }
+    ro synced = if break_file { -1 } else { Fs.sync_all(fd) }
+    ro closed = Fs.close(fd)
+    if synced != 0 || closed != 0 { return Err(err("fsync", path, "fsync ${synced}, close ${closed}")) }
+    sync_folder(path)
 }
 
 /// The bytes of a file, or None when there is none.

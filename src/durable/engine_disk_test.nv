@@ -1,0 +1,132 @@
+// engine_disk_test.nv - the effects `Journal` and `Store` of the engine on the disk: a run, a restart from the files,
+// a torn end repaired on reading, an empty instance. The paths that stop the process (a write that is not durable, a
+// damaged snapshot, a whole line that is not an entry) are shown by a separate program: the tests of the package do not
+// catch a panic.
+module alula.durable
+
+import std.fs.{create_dir_all, Path, write_text, remove_dir_all, try_exists}
+import alula.engine.{Engine, Journal, Store, Snapshot, Transition, Stay, Incoming, Environment, start_engine, resume_engine}
+import alula.durable.{file_journal, file_store, append_synced}
+
+// A machine that ignores everything: the engine does the stamping, the journal and the snapshot (as in the engine tests).
+type DiskEcho { tag str }
+
+fn DiskEcho @name() -> str => "DiskEcho"
+fn DiskEcho @initial() -> str => "idle"
+fn DiskEcho @state_name(state str) -> str => state
+fn DiskEcho @step(current str, event Incoming, mut environment Environment) -> Transition[str] => Stay
+fn DiskEcho @encode_state(state str) -> str => state
+fn DiskEcho @decode_state(text str) -> Option[str] => Some(text)
+
+fn echo() -> DiskEcho => { tag: "echo" }
+
+fn disk_scratch(name str) Fs -> str {
+    ro dir = "/tmp/alula-engine-disk-test-${own_pid()}-${name}"
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+// A run from the beginning over the files of the instance.
+fn started(dir str) Time -> Engine[DiskEcho, str] {
+    with Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst") {
+        start_engine[str, DiskEcho](echo(), "s-1")
+    }
+}
+
+fn resumed(dir str) Time -> bool {
+    with Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst") {
+        match resume_engine[str, DiskEcho](echo(), "s-1") {
+            Some(e) => true
+            None => false
+        }
+    }
+}
+
+fn lines(dir str) -> int {
+    with Journal = file_journal(dir, "inst") {
+        Journal.read_all().len()
+    }
+}
+
+fn saved_step(dir str) -> int {
+    with Store = file_store(dir, "inst") {
+        match Store.load("s-1") {
+            Some(s) => s.step
+            None => -1
+        }
+    }
+}
+
+fn events_file(dir str) Fs -> str => text_of("${dir}/inst.events")
+
+// An empty instance: no journal, no snapshot, nothing to resume.
+fn disk_proof_1() Fs Time -> () {
+    ro dir = disk_scratch("a")
+    assert(lines(dir) == 0)
+    assert(saved_step(dir) == -1)
+    assert(resumed(dir) == false)
+    assert(events_file(dir) == "<none>")
+    gone(dir)
+}
+
+// A run writes the journal and the snapshot; a second handler over the same folder reads the same entries, and the
+// engine resumes from the files.
+fn disk_proof_2() Fs Time -> () {
+    ro dir = disk_scratch("b")
+    started(dir)
+    ro n = lines(dir)
+    assert(n > 0)
+    assert(saved_step(dir) >= 0)
+    assert(try_exists(Path.posix("${dir}/inst.snapshot")).unwrap())
+    assert(resumed(dir) == true)
+    // every line of the file is an entry
+    ro text = events_file(dir)
+    mut count = 0
+    for line in text.split("\n").collect() {
+        if line != "" { count += 1 }
+    }
+    assert(count > n)
+    assert(count == lines(dir))
+    assert(resumed(dir) == true)
+    gone(dir)
+}
+
+// A torn end of the journal is no entry: it is dropped on reading, and what stands before it is read whole.
+fn disk_proof_3() Fs Time -> () {
+    ro dir = disk_scratch("c")
+    started(dir)
+    ro before = lines(dir)
+    append_synced("${dir}/inst.events", "{\"trace\":".bytes()).unwrap()
+    ro after = lines(dir)
+    assert(after == before)
+    ro text = events_file(dir)
+    // the torn tail is gone: the file is exactly the whole lines, each ended
+    assert(text.split("\n").collect().len() == before + 1)
+    assert(resumed(dir) == true)
+    gone(dir)
+}
+
+// The snapshot is written whole and read back as it was; a second save replaces the first.
+fn disk_proof_4() Fs -> () {
+    ro dir = disk_scratch("d")
+    with Store = file_store(dir, "inst") {
+        Store.save("s-1", Snapshot { step: 3, data: "{\"trace\":\"t1\"}" })
+    }
+    assert(saved_step(dir) == 3)
+    with Store = file_store(dir, "inst") {
+        Store.save("s-1", Snapshot { step: 9, data: "{\"trace\":\"t2\"}" })
+        match Store.load("s-1") {
+            Some(s) => assert(s.step == 9 && s.data == "{\"trace\":\"t2\"}")
+            None => panic("the snapshot is not loaded")
+        }
+    }
+    // no temporary file stays
+    assert(try_exists(Path.posix("${dir}/inst.snapshot.snapshot.tmp")).unwrap() == false)
+    assert(text_of("${dir}/inst.snapshot").contains("\"step\":9"))
+    gone(dir)
+}
+
+test "durable engine disk: an empty instance has no journal, no snapshot and nothing to resume" { disk_proof_1() }
+test "durable engine disk: a run writes the journal and the snapshot, and the engine resumes from the files" { disk_proof_2() }
+test "durable engine disk: a torn end of the journal is dropped on reading" { disk_proof_3() }
+test "durable engine disk: a snapshot is written whole and read back as it was" { disk_proof_4() }

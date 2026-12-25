@@ -1,0 +1,158 @@
+// engine_disk.nv - the effects `Journal` and `Store` of the engine on the disk of one instance, through disk.nv.
+//
+// Why: the engine commits a step as "journal lines, THEN the snapshot (the commit point), then the sends" (rule 13), and
+// on a restart it sends again only what has no `request_sent` mark in the journal. Both stand on two promises of the
+// handlers: a line the handler wrote is on the disk, and the snapshot the handler saved is the one on the disk. A line
+// that is not on the disk while the snapshot is gives a second send after a restart; a snapshot that is only visible
+// gives a step counted as committed that a crash of the machine takes back. So:
+//   - the contract of the effects is not changed (`write(entry) -> ()`, `save(id, snapshot) -> ()`): a handler that cannot
+//     write stops the process, as the head of effects.nv says; the step is then not committed, nothing is sent;
+//   - a write counts only as `Durable` (disk.nv): the bytes and the folder entry are on the disk. `VisibleNotSynced` —
+//     the rename is done, the target already reads new, the sync of the folder entry failed — and any error stop the
+//     process here, before the engine goes on. The handler is where the outcome is told apart;
+//   - the journal is read through `repair_tail` first: a torn or an unsynced end is no journal to decide on, and a
+//     whole line that is not an entry stops the process too — a file that is not the protocol is not skipped.
+// The files: `<dir>/<name>.events` (the lines of the journal) and `<dir>/<name>.snapshot` (`{"step":…,"data":…}` — the
+// form `process_engine_store` of `src/service_calls/engine_store.nv` reads and writes, so both handlers share a file).
+// The instance has one owner (lock.nv): these handlers do not lock, the owner holds the lock for the whole run.
+module alula.durable
+
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import alula.engine.{Journal, JournalEntry, Store, Snapshot, journal_line, parse_journal_line}
+import alula.durable.{DiskError, Durable, VisibleNotSynced, append_synced, append_synced_broken, write_whole, write_whole_with_broken_folder_sync, read_opt, repair_tail}
+
+// The text of the journal after its end is repaired.
+fn events_text(path str) Fs -> Result[str, DiskError] {
+    ro _ = match repair_tail(path) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+    }
+    match read_opt(path) {
+        Ok(None) => Ok("")
+        Ok(Some(data)) => Ok(data.to_str_lossy())
+        Err(e) => Err(e)
+    }
+}
+
+fn entries_of(text str) -> []JournalEntry {
+    mut out = []JournalEntry.new()
+    mut lines = text.split("\n").collect()
+    for line in lines {
+        if line == "" { continue }
+        match parse_journal_line(line) {
+            Some(entry) => out.push(entry)
+            None => panic("the journal holds a whole line that is not an entry: \"${line}\"")
+        }
+    }
+    out
+}
+
+// One handler over a way to write a line: the journal, or the proof of its refusal.
+fn journal_over(path str, broken bool) -> Effect[Journal] {
+    effect Journal {
+        write(entry) -> () {
+            if broken {
+                // the proof: the line stops half-way to the file and is not synced; the handler stops the process
+                match append_synced_broken(path, "${journal_line(entry)}\n".bytes()) {
+                    Err(e) => panic("the journal line is not on the disk: ${e.op} ${e.path}: ${e.detail}")
+                    Ok(_) => panic("the broken journal write answered Ok")
+                }
+            }
+            match append_synced(path, "${journal_line(entry)}\n".bytes()) {
+                Ok(Durable) => ()
+                Ok(VisibleNotSynced(detail)) => panic("the journal line is visible but not on the disk: ${path}: ${detail}")
+                Err(e) => panic("the journal line is not on the disk: ${e.op} ${e.path}: ${e.detail}")
+            }
+        }
+        read_all() -> []JournalEntry {
+            match events_text(path) {
+                Ok(text) => entries_of(text)
+                Err(e) => panic("the journal cannot be read: ${e.op} ${e.path}: ${e.detail}")
+            }
+        }
+    }
+}
+
+/// The `Journal` of the engine on the disk: a line is appended and synced (`append_synced`); only `Durable` lets the
+/// engine go on. `read_all` repairs the end first and stops on a whole line that is not an entry.
+export fn file_journal(dir str, name str) -> Effect[Journal] => journal_over("${dir}/${name}.events", false)
+
+/// The proof of the refusal: the journal whose line stops half-way to the file (`append_synced_broken`). The first write
+/// of the engine stops the process: before the snapshot, before any send. Not for the executor.
+export fn file_journal_with_broken_append(dir str, name str) -> Effect[Journal] => journal_over("${dir}/${name}.events", true)
+
+/// The snapshot as the file keeps it: `{"step":…,"data":…}` (the form of `process_engine_store`).
+fn snapshot_text(snapshot Snapshot) -> str {
+    mut o = JsonObject.new()
+    ro _ = o.insert("step", JsonValue.int(snapshot.step))
+    ro _ = o.insert("data", JsonValue.str(snapshot.data))
+    JsonValue.object(o).to_str()
+}
+
+// Only `Durable` is written: the rename is done and the target reads new after `VisibleNotSynced`, but whether it
+// survives a crash is unknown — the step is not committed, the process stops before any send.
+fn save_whole(path str, snapshot Snapshot, broken bool) Fs -> () {
+    ro data = snapshot_text(snapshot).bytes()
+    if broken {
+        match write_whole_with_broken_folder_sync(path, data, "snapshot") {
+            Ok(Durable) => ()
+            Ok(VisibleNotSynced(detail)) => panic("the snapshot is visible but not on the disk: ${path}: ${detail}")
+            Err(e) => panic("the snapshot is not on the disk: ${e.op} ${e.path}: ${e.detail}")
+        }
+        return
+    }
+    match write_whole(path, data, "snapshot") {
+        Ok(Durable) => ()
+        Ok(VisibleNotSynced(detail)) => panic("the snapshot is visible but not on the disk: ${path}: ${detail}")
+        Err(e) => panic("the snapshot is not on the disk: ${e.op} ${e.path}: ${e.detail}")
+    }
+}
+
+fn snapshot_of(text str, path str) -> Snapshot {
+    ro v = match Json.parse(text) {
+        Ok(v) => v
+        Err(e) => panic("the snapshot is damaged: ${path}: not JSON")
+    }
+    ro o = match v.object() {
+        Some(o) => o
+        None => panic("the snapshot is damaged: ${path}: not an object")
+    }
+    ro step = match o.get("step") {
+        Some(x) => match x.int() {
+            Some(n) => n
+            None => panic("the snapshot is damaged: ${path}: step is not a number")
+        }
+        None => panic("the snapshot is damaged: ${path}: no step")
+    }
+    ro data = match o.get("data") {
+        Some(x) => match x.str() {
+            Some(t) => t
+            None => panic("the snapshot is damaged: ${path}: data is not a text")
+        }
+        None => panic("the snapshot is damaged: ${path}: no data")
+    }
+    Snapshot { step, data }
+}
+
+// The `Store` of the engine on the disk. `id` is not a part of the path: one instance, one owner, one file (lock.nv).
+fn store_over(path str, broken bool) -> Effect[Store] {
+    effect Store {
+        save(id, snapshot) -> () { save_whole(path, snapshot, broken) }
+        load(id) -> Option[Snapshot] {
+            match read_opt(path) {
+                Ok(None) => None
+                Ok(Some(data)) => Some(snapshot_of(data.to_str_lossy(), path))
+                Err(e) => panic("the snapshot cannot be read: ${e.op} ${e.path}: ${e.detail}")
+            }
+        }
+    }
+}
+
+/// The `Store` of the engine on the disk: the snapshot is written whole (`write_whole`: a temporary file, synced,
+/// renamed over the target, the folder entry synced); only `Durable` lets the engine go on. No file — `None`; a damaged
+/// file stops the process.
+export fn file_store(dir str, name str) -> Effect[Store] => store_over("${dir}/${name}.snapshot", false)
+
+/// The proof of the refusal: the same store with the sync of the folder broken after the rename. The next save stops the
+/// process. Not for the executor.
+export fn file_store_with_broken_folder_sync(dir str, name str) -> Effect[Store] => store_over("${dir}/${name}.snapshot", true)
