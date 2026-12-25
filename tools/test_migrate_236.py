@@ -208,6 +208,11 @@ class Migrate(unittest.TestCase):
 FORMS = runpy.run_path(str(ROOT / 'tools' / 'migrate-alula-236.py'))
 
 
+HEADER = '| Событие | Условие | Действия | Куда |\n|---|---|---|---|\n'
+HEADER_R = HEADER
+HEADER_EN = '| Event | Where | Actions | Go |\n|---|---|---|---|\n'
+
+
 class Forms(unittest.TestCase):
     """The action of one element in the migrator: a source row `xs += [x]` becomes the action, a tree `add` of one item becomes `push`."""
 
@@ -224,10 +229,48 @@ class Forms(unittest.TestCase):
         self.assertIn('```\nfoo += [1]\n```', moved)
         self.assertIn('| xs += [1, 2] |', moved)
         self.assertIn('| xs += [] |', moved)
-        english = form('| response(result) |  | answered += [party] | Join |', True)
-        self.assertEqual(english, '| response(result) |  | answered.push(party) | Join |')
+        english = form(HEADER + '| response(result) |  | answered += [party] | Join |', True)
+        self.assertEqual(english, HEADER + '| response(result) |  | answered.push(party) | Join |')
         # the same row in a Russian file is not an English action
-        self.assertIn('answered.добавить(party)', form('| a |  | answered += [party] | Go |', False))
+        self.assertIn('| answered.добавить(party) |', form(HEADER_R + '| a |  | answered += [party] | Go |', False))
+
+    def test_the_whole_action(self):
+        """The review of b9eff93: the action is read whole, with its brackets, keys, calls and nested literals."""
+        form = FORMS['appends_form']
+
+        def moved(actions):
+            head = HEADER + '| a |  | '
+            return form(head + actions + ' | Go |', False)[len(head):-len(' | Go |')]
+
+        # the whole action with a key, a call, a nested literal and quotes: one element
+        self.assertEqual(moved('xs += [a[0]]<br>xs += [f(1, 2)]<br>xs += [[1]]'),
+                         'xs.добавить(a[0])<br>xs.добавить(f(1, 2))<br>xs.добавить([1])')
+        self.assertEqual(moved('m[k]["a,b]"].t += [g(x, [1, 2])]'), 'm[k]["a,b]"].t.добавить(g(x, [1, 2]))')
+        self.assertEqual(moved('xs += ["a]b"]'), 'xs.добавить("a]b")')
+        self.assertEqual(moved('xs += [{ a: 1 }]'), 'xs.добавить({ a: 1 })')
+        # what is not the action of one element is left as it was
+        for same in ('x += [a] + [b]', 'x += [a] + y', 'x += [a, b]', 'x += []', 'x += ys', 'x = y += [a]',                      'f(x += [a])', 'x += [a', 'x. += [a]', 'x += [a][0]', 'x += [a]:'):
+            with self.subTest(actions=same):
+                self.assertEqual(moved(same), same)
+        # two actions of one cell, the second after the first
+        self.assertEqual(moved('x += [a] + [b]<br>y += [c]'), 'x += [a] + [b]<br>y.добавить(c)')
+        self.assertEqual(moved('x += [a]; y += [b]'), 'x.добавить(a); y.добавить(b)')
+        # the first action is whole even when the second is not
+        self.assertEqual(moved('x += [a] ; y += [b'), 'x.добавить(a) ; y += [b')
+
+    def test_only_the_column_of_actions(self):
+        form = FORMS['appends_form']
+        # the column of the condition, a column of data, a row without a header, a list, a comment, a text and a fence are left
+        text = (HEADER + '| x += [a] | x += [a] | answered += [party] | Go |\n'
+                '| сбой | x += [a] |  | x += [a] |\n'
+                '\n| имя | тип | x += [a] |\n|---|---|---|\n| a | число | x += [a] |\n'
+                '\n- x += [a]\n\n<!-- x += [a] -->\n'
+                '\n"вызов x += [a]"\n\n```\n| a |  | x += [a] |\n```\n')
+        self.assertEqual(form(text, False), text.replace('| answered += [party] |', '| answered.добавить(party) |'))
+        # a table goes on after a blank line: its rows are still rows of the column
+        self.assertIn('| x.добавить(a) | Go |', form(HEADER + '| a |  | x += [a] | Go |\n\n| b |  | x += [a] | Go |', False))
+        # the header in English names the column too
+        self.assertIn('| answered.push(a) |', form(HEADER_EN + '| a |  | answered += [a] | Go |', True))
 
     def test_tree(self):
         lower = FORMS['lower_appends']

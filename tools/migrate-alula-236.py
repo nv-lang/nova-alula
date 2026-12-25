@@ -69,30 +69,200 @@ def tree_text(tree, text, hashes, p):
     return new, expected
 
 
-# A target (a name with fields and indexes), `+=`, and a list of one element without a bracket or a comma of its own.
-append_form = re.compile(r'(?<![\w\]>])'
-                         r'((?:[A-Za-zА-Яа-яЁё_]\w*|\$\{[^}]*\})'
-                         r'(?:\[[^\[\]]*\]|\.[A-Za-zА-Яа-яЁё_]\w*)*)'
-                         r'[ \t]*\+=[ \t]*\[([^\[\],]+)\]')
+IDENT = r'[A-Za-zА-Яа-яЁё_$][\w]*|\$\{[^}]*\}'
+
+
+def _ident_end(text, i):
+    """The end of a name (`x`, `${x}`, `$x`) at `i`, or -1."""
+    m = re.compile(IDENT).match(text, i)
+    return m.end() if m else -1
+
+
+def _closed(text, i, open_ch, close_ch):
+    """The index after the balanced group that opens at `i` (quotes of its own are skipped), or -1."""
+    depth = 0
+    while i < len(text):
+        c = text[i]
+        if c in '"\'':
+            q = c
+            i += 1
+            while i < len(text) and text[i] != q:
+                i += 2 if text[i] == '\\' else 1
+            if i >= len(text):
+                return -1
+        elif c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _plain(text):
+    """Whether a bracket group holds one expression: no comma of its own (keys, calls and nested literals have their commas inside)."""
+    depth = 0
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c in '"\'':
+            q = c
+            i += 1
+            while i < len(text) and text[i] != q:
+                i += 2 if text[i] == '\\' else 1
+        elif c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+        elif c == ',' and depth == 0:
+            return False
+        i += 1
+    return depth == 0 and i == len(text)
+
+
+def _target_end(text, i):
+    """The end of a target at `i`: a name, then fields and keys (`a.b[k].c`, the keys are balanced), or -1."""
+    j = _ident_end(text, i)
+    if j < 0:
+        return -1
+    while j < len(text):
+        if text[j] == '.':
+            k = _ident_end(text, j + 1)
+            if k < 0:
+                break
+            j = k
+        elif text[j] == '[':
+            k = _closed(text, j, '[', ']')
+            if k < 0:
+                break
+            j = k
+        else:
+            break
+    return j
+
+
+def action_form(cell, english):
+    """One cell of actions with every whole action `target += [element]` as the action of one element: `target.push(element)` in
+    English, `target.добавить(element)` in Russian. The action is read whole: the target with its fields and keys, `+=`, a bracket
+    group balanced in itself (quotes, keys, calls, nested literals are one element: `[a[0]]`, `[f(1,2)]`, `[[1]]`); the element
+    is one expression (no comma of its own). What is not the whole action — `x += [a] + [b]`, `[a, b]`, a text or a comment — is left."""
+    out = []
+    i = 0
+    at = 0
+    word = '.push(' if english else '.добавить('
+
+    def left(upto):
+        out.append(cell[i:upto])
+
+    while True:
+        k = cell.find('+=', at)
+        if k < 0:
+            break
+        # the `+=` of a whole action: after it a bracket group, then the end of the cell or the end of the action
+        m = re.compile(r'\+=[ \t]*\[').match(cell, k)
+        end = _closed(cell, m.end() - 1, '[', ']') if m else -1
+        # ... and after the group the cell or the action ends: `x += [a] + [b]` is a joining of two lists, not the action
+        tail = re.compile(r'[ \t]*(?=<br>|;|$)').match(cell, end)
+        if not m or end < 0 or tail is None or not cell[m.end():end - 1].strip() or not _plain(cell[m.end():end - 1]):
+            at = k + 2
+            continue
+        # the target ends right before `+=` and begins at the start of the cell or of the action
+        a = k
+        while a > 0 and cell[a - 1] in ' \t':
+            a -= 1
+        cut = max(cell.rfind('<br>', 0, a), cell.rfind(';', 0, a))
+        b = cut + 4 if cell.startswith('<br>', cut) and cut >= 0 else cut + 1
+        while b < a and cell[b] in ' \t':
+            b += 1
+        if b >= a or _target_end(cell, b) != a:
+            at = k + 2
+            continue
+        left(b)
+        out.append(cell[b:a] + word + cell[m.end():end - 1] + ')')
+        i = end
+        at = end
+    left(len(cell))
+    return ''.join(out)
+
+
+def cells(line):
+    """The cells of a row: the indexes of their texts between the bars (a bar in quotes or brackets is not a separator)."""
+    spans = []
+    depth = 0
+    i = 0
+    start = None
+    while i < len(line):
+        c = line[i]
+        if c in '"\'`':
+            q = c
+            i += 1
+            while i < len(line) and line[i] != q:
+                i += 2 if line[i] == '\\' else 1
+        elif c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+        elif c == '\\':
+            i += 1
+        elif c == '|' and depth <= 0:
+            if start is not None:
+                spans.append((start, i))
+            start = i + 1
+        i += 1
+    if start is not None:
+        spans.append((start, len(line)))
+    return spans
+
+
+def action_columns(lines):
+    """For every line: the cell that is the column of actions of its table (the header names it `Действия`/`Actions`), or none.
+    The rows of a table go on until the header of the next one (a blank line between rows is still the table)."""
+    rows = [line.strip().startswith('|') for line in lines]
+
+    def separator(i):
+        return i < len(lines) and re.fullmatch(r'\|(?:[ \t:\-|]+)\|?', lines[i].strip()) is not None
+
+    def column(header):
+        names = [lines[header][a:b].strip().lower() for a, b in cells(lines[header])]
+        col = [n for n, name in enumerate(names) if name.strip(':') in ('действия', 'actions', 'действие', 'action')]
+        return (col[0],) if len(col) == 1 else ()
+
+    columns = [()] * len(lines)
+    current = ()
+    header_below = ()
+    for i, line in enumerate(lines):
+        if not rows[i]:
+            continue
+        if separator(i):
+            current = header_below
+        elif separator(i + 1):
+            current = column(i)
+            header_below = current
+        else:
+            columns[i] = current
+    return columns
 
 
 def appends_form(text, english):
     """The rows of a source with `xs += [x]` as the action of one element: `xs.push(x)` in an English file, `xs.добавить(x)` in a
-    Russian one. A row outside a fence; a match inside a text of the row (an odd number of quotes before it) is left."""
-    out = []
+    Russian one. Only the column of actions of a table, outside a fence; comments, data and texts of a row are left."""
+    lines = text.split('\n')
+    columns = action_columns(lines)
     fence = False
-    for line in text.split('\n'):
+    for i, line in enumerate(lines):
         if line.lstrip().startswith('```'):
             fence = not fence
-        stripped = line.lstrip()
-        if not fence and stripped.startswith('|'):
-            def one(m):
-                if line.count('"', 0, m.start()) % 2 or line.count('`', 0, m.start()) % 2:
-                    return m.group(0)
-                return m.group(1) + ('.push(' if english else '.добавить(') + m.group(2) + ')'
-            line = append_form.sub(one, line)
-        out.append(line)
-    return '\n'.join(out)
+            continue
+        if fence or not columns[i]:
+            continue
+        spans = cells(line)
+        for n in columns[i]:
+            if n < len(spans):
+                a, b = spans[n]
+                lines[i] = line[:a] + action_form(line[a:b], english) + line[b:]
+                line = lines[i]
+    return '\n'.join(lines)
 
 
 def header_kind(text, p):

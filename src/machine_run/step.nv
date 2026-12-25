@@ -681,10 +681,86 @@ fn spec_step(ctx Ctx, spec TypeSpec, s PathStep) -> Option[TypeSpec] {
     }
 }
 
-/// The list the step fills by `push` (`acc[0]`) is at this address, and nothing was written since its last push. The two lists are
-/// storage shared by every copy of the context of the step (a nested `для` works on a copy): they change in place only.
-fn acc_here(ctx Ctx, root str, keys []Value) -> bool {
-    if ctx.acc_meta.len() != 2 + keys.len() { return false }
+/// The address of a target as one text: every step with its kind (`f:` a field by its name, `k:` a key by its value), so that
+/// `pair.left` and `pair.right` are two addresses and `[1]` is not `.1`.
+fn path_id(ctx Ctx, target LValue, keys []Value) -> str {
+    mut out = ""
+    for i in 0..target.steps.len() {
+        match target.steps[i] {
+            FieldStep(f) => { out = "${out}f:${f};" }
+            KeyStep(ke) => { out = "${out}k:${value_json(keys[i])};" }
+        }
+    }
+    out
+}
+
+/// A value that can hold a list: a list, a dict, a record, a case, a present optional of one of them.
+fn compound(v Value) -> bool {
+    match v {
+        List(items) => true
+        Dict(entries) => true
+        Record { name, fields } => true
+        Variant { type_name, name, fields } => true
+        SomeV(x) => compound(x)
+        _ => false
+    }
+}
+
+/// Whether an expression takes a value that a datum or a binding holds (a name, a field, a key, a call, a choice): such a
+/// value may be the list the step fills, or hold it. A literal of literals (`[1]`, `{ a: 1 }`) makes a new value.
+fn reads_storage(e Expr) -> bool {
+    match e {
+        Lit(_) => false
+        Lambda { params, body } => reads_storage(body)
+        Not(x) | Negate(x) | SomeExpr(x) => reads_storage(x)
+        Binary { op, left, right } => reads_storage(left) || reads_storage(right)
+        ListLit(items) => any_storage(items)
+        TupleLit(items) => any_storage(items)
+        RecordLit { type_name, fields } => any_storage_fields(fields)
+        VariantLit { type_name, name, fields } => any_storage_fields(fields)
+        WithFields { base, fields } => reads_storage(base) || any_storage_fields(fields)
+        DictLit(entries) => {
+            mut any = false
+            for en in entries {
+                if reads_storage(en.key) || reads_storage(en.value) { any = true }
+            }
+            any
+        }
+        _ => true
+    }
+}
+
+fn any_storage(items []Expr) -> bool {
+    mut any = false
+    for x in items {
+        if reads_storage(x) { any = true }
+    }
+    any
+}
+
+fn any_storage_fields(fields []FieldExpr) -> bool {
+    mut any = false
+    for f in fields {
+        if reads_storage(f.value) { any = true }
+    }
+    any
+}
+
+/// The list the step fills by `push` is left alone: the next push copies the list again. Called when a value that may be the
+/// list (or hold it) becomes observable — a binding, a journal event, an argument of a tool, the element of a push: what was
+/// seen before stays as it was.
+fn separate_acc(mut ctx Ctx) -> () {
+    ctx.writes += 1
+}
+
+fn keep(mut ctx Ctx, value Expr, v Value) -> () {
+    if compound(v) && reads_storage(value) { separate_acc(ctx) }
+}
+
+/// The list the step fills by `push` (`acc[0]`) is at this address, and nothing was written or made observable since its last push.
+/// The two lists are storage shared by every copy of the context of the step (a nested `для` works on a copy): they change in place only.
+fn acc_here(ctx Ctx, root str, pid str) -> bool {
+    if ctx.acc_meta.len() != 3 { return false }
     match ctx.acc_meta[0] {
         Text(r) => if r != root { return false }
         _ => return false
@@ -693,10 +769,10 @@ fn acc_here(ctx Ctx, root str, keys []Value) -> bool {
         Int(w) => if w != ctx.writes { return false }
         _ => return false
     }
-    for j in 0..keys.len() {
-        if value_compare(ctx.acc_meta[2 + j], keys[j]) != 0 { return false }
+    match ctx.acc_meta[2] {
+        Text(id) => id == pid
+        _ => false
     }
-    true
 }
 
 // ---- the journal -------------------------------------------------------------------------------------------------------------
@@ -790,7 +866,8 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                 // step keeps what was), every next push of the same step goes to the end of the list the datum holds, without a copy
                 ro one = run_expr(ctx, value, host)?
                 ro keys = resolve_keys(ctx, target, host)?
-                if acc_here(ctx, target.root, keys) {
+                ro pid = path_id(ctx, target, keys)
+                if acc_here(ctx, target.root, pid) {
                     // the element is checked and normalized as the datum declares it, as a write does, but for one element
                     if ctx.acc[0].len() >= MAX_ITEMS { return Err(defect_fault("out_of_budget", "a list longer than ${MAX_ITEMS}")) }
                     ro one = match elem_spec_at(ctx, ctx.def.data[data_def(ctx, target.root)].spec, target.steps) {
@@ -819,7 +896,7 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                                     ctx.acc_meta.clear()
                                     ctx.acc_meta.push(Text(target.root))
                                     ctx.acc_meta.push(Int(ctx.writes))
-                                    for k in keys { ctx.acc_meta.push(k) }
+                                    ctx.acc_meta.push(Text(pid))
                                 }
                                 _ => ()
                             }
@@ -827,6 +904,8 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                         _ => return Err(defect_fault("type_mismatch", "push needs a list"))
                     }
                 }
+                // the element is stored and may be (or hold) the list of another target: a next push into that one copies
+                if compound(one) { keep(ctx, value, one) }
             }
             JournalAct { code, params } => {
                 ro ps = params_of(ctx, params, host)?
@@ -834,6 +913,7 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
             }
             JournalValueAct(value) => {
                 ro v = run_expr(ctx, value, host)?
+                keep(ctx, value, v)
                 ro e = event_of_record(v)?
                 plan(ctx, PNote(e))
             }
@@ -844,6 +924,8 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                     List(xs) => {
                         for x in xs {
                             ro mark = ctx.locals.len()
+                            // the item is bound where the body can keep it: a compound item may hold the list the step fills
+                            keep(ctx, list, x)
                             ctx.locals.push(Binding { name: var, value: x })
                             ro r = run_actions(ctx, body, host)
                             pop_to(ctx, mark)
@@ -855,6 +937,8 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
             }
             LetAct { name, value, body } => {
                 ro v = run_expr(ctx, value, host)?
+                // the binding keeps its value as it is now: the list the step fills is copied at the next push
+                keep(ctx, value, v)
                 ro mark = ctx.locals.len()
                 ctx.locals.push(Binding { name, value: v })
                 ro r = run_actions(ctx, body, host)
@@ -863,6 +947,7 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
             }
             BindAct { name, value } => {
                 ro v = run_expr(ctx, value, host)?
+                keep(ctx, value, v)
                 ctx.locals.push(Binding { name, value: v })
             }
             IfAct { cond, then_actions, else_actions } => {
@@ -871,7 +956,12 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
             }
             CallAct { name, args, named } => {
                 mut values = []Value.new()
-                for e in args { values.push(run_expr(ctx, e, host)?) }
+                for e in args {
+                    ro v = run_expr(ctx, e, host)?
+                    // the tool may keep its argument
+                    keep(ctx, e, v)
+                    values.push(v)
+                }
                 // the named tail (AL-129) goes to the host as the last argument: the list of the pairs `(name, value)` in the order of the writing
                 if named.len() > 0 || has_tail(ctx.table.registry, name) {
                     mut pairs = []Value.new()
