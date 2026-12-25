@@ -8,6 +8,8 @@ Before 0.27 the numbers were written with a leading two: 2.26 is the previous re
 
 Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я-NN, the number is the same (the owner's word, 2026-10-22: «AL- — ОК»).
 
+**The input of a call, section 1.** The specification names where `input.<field>` is read: the invariants of the input, the initial values of the data and their upper bounds, the “Request”, `Set`, `profile` and the idle term of a party. In rows, entries, accepts, common events and ends the checker refuses it, as before; the diagnostic names every permitted place. A library does not read the input of the head machine: the translator now refuses the initial value of a library datum written as `input.<field>`. The section says why the input is copied into data and when the copy is not needed. Reading the input in rows is a separate decision for a later version.
+
 **Package 0.35.2.** The engine gives the host its open requests (`Engine.open_request`, `Engine.open_requests`, `EngineState.open_of`). A request cancelled before its first send is not sent. `cancel_open(party: name)` cancels the requests of one declared party in machines and libraries. `Value` and its field types derive `Clone`. The package builds with the official Nova Oracle 0.1.19. The tree format remains 0.35.
 
 **Package 0.35.1.** Static checking detects invalid numeric ordering before execution. Build compatibility with Nova Oracle 0.1.19 was updated. The tree format remains 0.35.
