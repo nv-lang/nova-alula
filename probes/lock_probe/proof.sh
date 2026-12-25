@@ -21,12 +21,13 @@ root=$(mktemp -d /tmp/lock-proof.XXXXXX)
 fails=0
 
 say() { printf '%s\n' "$*"; }
+test -x "$P" || { say "the program is not there: $P"; exit 2; }
 check() { # check <name> <condition...>
     local name=$1; shift
     if "$@"; then say "PASS $name"; else say "FAIL $name"; fails=$((fails + 1)); fi
 }
 has() { grep -q "$2" "$1"; }
-lacks() { ! grep -q "$2" "$1"; }
+lacks() { test -e "$1" && ! grep -q "$2" "$1"; }
 # the log of one folder alternates enter and exit (a killed owner leaves an enter without an exit, which is allowed)
 alternates() {
     awk '
