@@ -7,8 +7,7 @@
     копию. Ручная копия длиннее, тише расходует память на рост и прячет, что это копия; класс таких мест
     (74 в 0.36) убран за один проход, и страж не даёт ему вернуться.
 Проверяет: в отслеживаемых файлах `.nv` (`src/`, `probes/`, `tools/`) нет ручной копии или дополнения списка в трёх формах:
-    (а) `mut X = []T.new()` и сразу `for v in SRC { X.push(v) }`; (б) такой же цикл, что заполняет готовый список — параметр функции с `mut` (`dst.push(x)`);
-    цикл, что заполняет список, сделанный выше в теле, страж пока не судит (их в пакете 102, это отдельный проход); (в) `while i < SRC.len() { X.push(SRC[i]) }` (с `i += 1` в теле) — копия по индексу. Тело цикла из одного
+    (а) `mut X = []T.new()` и сразу `for v in SRC { X.push(v) }`; (б) такой же цикл сам по себе — он заполняет готовый список (`dst.push(x)` для списка, сделанного выше или параметра); (в) `while i < SRC.len() { X.push(SRC[i]) }` (с `i += 1` в теле) — копия по индексу. Тело цикла из одного
     `push` переменной цикла (или `SRC[i]`) на той же строке или на следующих строках до своей `}`. Форма не нарушение, когда
     последняя строка выше неё — комментарий с пометкой `copy-by-hand:` и причиной (так помечены копии из итератора `split`: у
     `SplitIter` нет `clone`). Режим `--files <файл>...` — указанные файлы с диска (так страж проверяют на образцах
@@ -49,20 +48,6 @@ def marked_above(lines, i):
     return j >= 0 and lines[j].strip().startswith("//") and MARK.search(lines[j]) is not None
 
 
-def mut_params(lines, i):
-    """The names declared `mut` in the parameters of the function the line `i` is in (its header is the nearest `fn` above)."""
-    j = i
-    while j >= 0 and not re.match(r"^(?:export )?fn \w", lines[j]):
-        j -= 1
-    if j < 0:
-        return set()
-    header = lines[j]
-    while header.count("(") > header.count(")") and j + 1 < len(lines):
-        j += 1
-        header += " " + lines[j].strip()
-    return set(re.findall(r"\bmut (\w+)", header))
-
-
 def push_line(indent, x, v):
     return re.compile("^" + indent + r"\s+" + re.escape(x) + r"\.push\(" + re.escape(v) + r"\)\s*$")
 
@@ -73,7 +58,9 @@ def judge_text(text):
     (`dst.push(x)` для параметра `dst`); (в) цикл `while` по индексу, что кладёт `src[i]` как он есть."""
     lines = text.split("\n")
     found = []
-    why = "ручная копия или дополнение списка: пишут `%s.clone()`, `%s.append(другой список)` или `%s.extend(итератор)`, либо ставят `// copy-by-hand: <причина>` строкой выше"
+    why = ("ручная копия или дополнение списка: пишут `%s.clone()`, `%s.append(другой список)` или `%s.extend(итератор)` "
+           "(`extend` не берёт список и не выводит элемент `bytes()` в список байтов — там `append(x.collect())`), "
+           "либо ставят `// copy-by-hand: <причина>` строкой выше")
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -100,16 +87,16 @@ def judge_text(text):
                     continue
         # (б) цикл `for v in SRC { X.push(v) }` одной строкой или в три строки
         m = re.match(r"^(\s*)for (\w+) in ([^\n{}]+?) \{ (\w+)\.push\(\2\) \}\s*$", line)
-        if m and m.group(4) in mut_params(lines, i):
+        if m:
             if not marked_above(lines, i):
                 found.append((i + 1, "manual-copy", why % (m.group(4), m.group(4), m.group(4))))
             i += 1
             continue
         m = re.match(r"^(\s*)for (\w+) in ([^\n{}]+?) \{\s*$", line)
-        if m and i + 2 < len(lines) and push_line(m.group(1), r"\w+", m.group(2)).match(lines[i + 1]) is not None \
+        if m and i + 2 < len(lines) and re.match("^" + m.group(1) + r"\s+(\w+)\.push\(" + re.escape(m.group(2)) + r"\)\s*$", lines[i + 1]) is not None \
                 and re.match("^" + m.group(1) + r"\}\s*$", lines[i + 2]) is not None:
             x = re.match(r"^\s*(\w+)\.push\(", lines[i + 1]).group(1)
-            if x in mut_params(lines, i) and not marked_above(lines, i):
+            if not marked_above(lines, i):
                 found.append((i + 1, "manual-copy", why % (x, x, x)))
             i += 3
             continue

@@ -31,8 +31,6 @@ class ManualCopies(unittest.TestCase):
             # a transformation, not a copy
             '    mut out = []int.new()\n    for x in xs { out.push(x + 1) }\n',
             '    mut out = []int.new()\n    for x in xs { out.push(x); out.push(x) }\n',
-            # the loop fills another list
-            '    mut out = []int.new()\n    for x in xs { ys.push(x) }\n',
             # a new list without a loop
             '    mut out = []int.new()\n    out.push(1)\n',
             # the loop body is more than the push
@@ -68,7 +66,12 @@ class ManualCopies(unittest.TestCase):
         self.assertEqual(len(lines(one_line)), 1)
         # a transformation, another index, or a list that is not a parameter pass
         self.assertEqual(lines('fn f(mut dst []int, src []int) -> () {\n    for x in src { dst.push(x + 1) }\n}\n'), [])
-        self.assertEqual(lines('fn f(dst []int, src []int) -> () {\n    for x in src { dst.push(x) }\n}\n'), [])
+        # a list made above in the body or a parameter without `mut` is a ready buffer too (the compiler says if it cannot be changed)
+        self.assertEqual(lines('fn f(dst []int, src []int) -> () {\n    for x in src { dst.push(x) }\n}\n'), [2])
+        made = 'fn f(src []int) -> () {\n    mut out = []int.new()\n    out.push(1)\n    for x in src { out.push(x) }\n}\n'
+        self.assertEqual(lines(made), [4])
+        three = 'fn f(mut dst []int, src []int) -> () {\n    for x in src {\n        dst.push(x)\n    }\n}\n'
+        self.assertEqual(lines(three), [2])
         # a `while` that pushes something else is not a copy
         self.assertEqual(lines('    while i < src.len() {\n        out.push(src[i] * 2)\n        i += 1\n    }\n'), [])
         # the mark with a reason above the form
