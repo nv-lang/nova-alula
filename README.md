@@ -21,6 +21,8 @@ chooses how to proceed. Keep that choice in one place so a policy change require
 
 ## Designing an application
 
+[0.36 integration plan](docs/alula-036.md) · [Единый проект 0.36](docs/alula-036.ru.md)
+
 **Acceptance criterion.** Once the required operations are registered and available, adding a scenario should require no host code changes. Try a second application with the same host. Configure permissions and resources separately for each application.
 
 1. Start with the goal, terminal outcomes and evidence for each outcome. Work backwards to the facts, events and actions needed. Agree on a list of processes and map every application function as in the table below.

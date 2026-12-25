@@ -1,0 +1,87 @@
+# Alula 0.36. Language and standard executor integration plan
+
+[Русский](alula-036.ru.md) · Baseline v0.35.3, 4a8960f. Working design. Commands and new APIs are provisional.
+
+**Acceptance** requires one clean installation of `alula` running the Carina Pilot, Oracle and queue workflows below. Users supply machines, libraries, a registry, input and access configuration. External programs such as bb, git and the Oracle compiler are installed prerequisites. No application-specific Nova, Bash or Python orchestration remains, including startup, monitoring, recovery and cleanup. Changing a table rule must change the outcome without rebuilding the executor. Moving the workflow into a command line or a `release_all` handler fails acceptance.
+
+## 1. Integration
+
+This plan combines input visibility revision 2 and executor proposal 34a1389. Section 2 resolves the source version question. Release follows joint acceptance and owner approval.
+
+| Stage | Owner | Evidence |
+|---|---|---|
+| A–B | Language branch `alula-0.36-design` | Source version routing, 0.36 package fixtures, migrator, sole package version and Admission pin update |
+| C–D | Language branch | Scope checks, library isolation, report, tests, bilingual specification and changelog |
+| E1 | Lead, standard executor | Installation, start, durable step, recovery, real timer and HTTP polling |
+| E2 | Lead | Scoped files, processes, locking, reconciliation and end-to-end Pilot |
+| E3 | Lead with consumer validation | Oracle and queue, compatibility of other consumers and joint acceptance |
+
+A–B have local implementation work. Version guards, C–D and E1–E3 need separate evidence. E1 can exercise calls available in 0.35. Integrate and verify on one SHA. New application machines target 0.36. Keep the [probe](../probes/standard-executor/README.md) at 0.35 for compatibility. Test constructors, IndexMap and StringBuilder separately, including external imports and byte equality of canonical JSON, hashes and tool signatures.
+
+## 2. Language and versions
+
+- Route by parsed source version through `TxFull.source_version`, `check_machine_as` and `load_machine_as` before promoting the tree. Use `alula_version` alone for new rules. Preserve legacy headers, `format` and unversioned tree handling. Validate direct JSON under its own version. Skipping validation must not enable execution of a forbidden row through header promotion.
+- Valid legacy Markdown may emit a current tree with unchanged `revision`. Reject illegal 0.35 row reads before promotion. Exercise 2.25, 0.32–0.35 and 0.36 with one CLI, rendering, `Decode`, `service`, library and artifact versions. Validate each included module under its own rules or reject unsupported combinations explicitly.
+- In 0.35 allow input in input invariants, initial values, `non_decreasing` upper bounds, Request, Set, profile and silence deadline. Once validated input is bound to the instance, 0.36 also allows row conditions and actions, entry, acceptance, common events, end conditions and replies. Restoration preserves the same input.
+- `input.limit` denotes the original, while `limit` may track the remaining amount. Require the prefix. Allow copies without warnings. Preserve them in migration for engine, library, journal and `all_data` dependencies. Optional lint is separate.
+- Reject pre-call reads in constants, parameters and request limits for both 0.35 and 0.36 by evaluation site. One host had zero such reads in 2357 machines and 979 trees. Recheck consumer packages.
+- Pure functions take input only as arguments such as `f(input.x)`. Check nested calls. Libraries use `Requires data`. Validate initial values, states and common events after `brings` expansion and preserve these rules across tree loading.
+- Derive `input_reads` outside the tree without values or changes to `reads` and `all_data`. Proposed order is unique ascending JSON names per scope with a whole-record marker. Cover function arguments, states, calls, entry, acceptance, global profiles and events, ends including error ends. Reject injected tree keys.
+- Test both languages, Markdown → JSON → load and direct JSON, each legal and illegal site, unknown fields, missing input, two distinct instances, a nested call, pause and recovery. The 0.35 → 0.36 migrator updates headers and include hashes, rebuilds matching pairs and stops before writing on conflict. Test dry run, a clean second pass and preserved copies.
+
+## 3. One call mechanism
+
+Proposed installed executor smoke test
+
+```text
+alula start poll.alula.md --registry registry.md --config executor.toml --input input.json
+alula resume <instance-id>
+```
+
+`start` verifies the package, bindings and grants before effects, persists identity and returns an instance ID. `resume` opens the pinned package. `alula run` remains the tester. Recheck grants before dispatch. Missing bindings or grants fail closed. Never fall back from a local service to the network implicitly.
+
+The machine decides transitions, retries, concurrency and failure handling. The registry declares types and tool class, Nova binds implementations, environment configuration grants rights. Pure tools use only arguments. Replay uses recorded volatile reads. Long operations use ordinary service parties, requests, replies and failures.
+
+The [poll machine](../probes/standard-executor/poll.alula.md) passes its input interval to `timer`. The fixture uses `interval_ms: 30000`. No dedicated deadline syntax is needed. A wake allows another CI read for the same SHA. Only CI can confirm success. Test a different interval without changing the machine.
+
+| Capability | Minimum guarantee |
+|---|---|
+| Timer | Positive milliseconds. Persist absolute UTC deadline, wait address and generation upon admission. Retain the deadline across restart. Reject stale replies after cancellation and reopening. |
+| HTTP | Named routes, allowed destinations and methods, checked redirects, timeout and body limits. Keep secrets in the executor. Separate HTTP status from lost replies. |
+| Process | Approved program and validated argv without a shell, cwd, stdin, timeout, separate stdout and stderr caps, exit code and truncation flags. Truncated output cannot prove marker absence. |
+| Files | Independent rights scoped to a root, bounded offset reads, hashes, exclusive create and atomic replacement. Refuse on path substitution or loss of confinement. |
+| Storage | Conditional revision writes, ownership and locks, receipt lookup and outstanding action recovery. |
+
+Map [13 declarations](../src/thin_host/registry.md) to providers, rights and tests. Verify `parse_agent` and [run_command](../src/battle_host/battle.nv), including its cmd /c dependency and missing output. Declarations alone do not establish readiness.
+
+## 4. Failure and replay
+
+1. Complete all transitions and derive final `send/cancel/signal` changes. Drop intents withdrawn before admission and retain independent signals. Errors and lost conditional writes produce no external dispatch.
+2. Commit snapshot, revision, journal, outbox and receipts atomically. Bind the key to instance, request, generation and exact payload. Changed payload under the same key is a conflict.
+3. Only the admission winner may send. Stopping an already dispatched operation needs a separate action. A transport receipt cannot establish completion.
+4. After interruption between admission and result recording preserve an unknown outcome. Reconcile by key. Empty lookup and timeout never authorize retry. Await evidence. Replay reads no clock and repeats no effect.
+
+E1 must kill the process on both sides of commit and admission, lose a reply, race two executors, revoke rights and exercise overdue, duplicate and late wakes. Compare direct execution and recovery by snapshot, journal and external call counts. Six scripted cases cover only table behavior.
+
+## 5. Application acceptance
+
+| Application | Workflow and negative control |
+|---|---|
+| Carina Pilot | Series lock, RunID, bb status, Git and approval checks, exclusive successor reservation by predecessor, fixed-target spawn, review and cleanup. Lose the spawn reply and verify one launch. Consume JSONL through LF, commit cursor with hourly and daily totals. Test rotation, duplicates and partial lines. |
+| Oracle | Exact source and std, real builds and tests, archive hashes, candidate notes without placeholders before tagging, draft with assets and mirror checks. Preserve unrelated tags and reconcile a lost draft response. Publication requires a separate owner decision bound to checked hashes. |
+| queue | Compare QueueKey → BatchPlan against the previous host on identical input, including equal (rank, sub, stamp), rotation, slots and quotas. Exercise up to 1024 items, disconnection, a busy queue, unrelated branch and test GitLab. Reconcile by SHA without a second slot, branch or MR. |
+
+Record SHA, inputs, expectations and observed calls per workflow. Progress from simulators to isolated authorized real operations. Mutate a rule. Map each application function to a machine and its operations. Count physical Alula, Nova, Bash and Python lines, operation count and fraction of migrated workflows before and after. Separate build and test code.
+
+## 6. Decisions driven by probes
+
+queue requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
+
+Evaluate whole typed record forwarding, direct pure decision calls and a signal codec with `Applied`, `Ignored`, `Invalid(code,path,expected)` without values. Check nested records, failing element index, zero writes on error, response guards and row ordering on false. Each proposal needs a reproducer and API decision. Section 5 establishes the required outcomes while syntax remains open.
+
+## 7. Before tagging
+
+- Compare regular and `--strict-effects` tests with 29/2/1 passed/failed/skipped. Known issues include Windows commands and Os effects in battle_host and Linux symlinks in thin_host. Require no new failures. Failures on claimed executor paths block acceptance.
+- Repeat guards, examples, CLI, migration, service bridge and storage tests. Rebuild consumer packages and check Cluster SDK, Methodology and Canopus. Preserve pin validation across `artifact_id` changes. Keep the old executor for active instances or validate explicit migration.
+- Pin native Admission 0.36 to its own SHA. Retain cross-runtime checks on supported 0.35 fixtures. Record expected Alula.js rejection of 0.36 in acceptance and changelog. The owner permits release with this limitation.
+- Record joint SHA, platforms, evidence per stage and outstanding issues. Tag publication requires separate owner approval.
