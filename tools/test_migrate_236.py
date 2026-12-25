@@ -60,6 +60,38 @@ class Migrate(unittest.TestCase):
             # a dry run writes nothing
             self.assertEqual(migrate([str(folder)], CLI, dry=True), 0)
 
+    def test_every_tree_of_the_examples_is_canonical(self):
+        """The review of 896eac2: a tree of the kit holds no joining of one element (it is the action `push`), is written in the
+        compact form of the compiler, and is the tree of its source of 0.35 after the migration — by structure, with no
+        difference but the hash of an include or the names of the official table."""
+        lower = FORMS['lower_appends']
+        names_only = FORMS['names_only']
+        dumps = lambda tree: json.dumps(tree, ensure_ascii=False, separators=(',', ':'))  # noqa: E731
+        every_word = {}
+        for table in FORMS['OFFICIAL_NAMES'].values():
+            every_word.update(table['words'])
+            every_word.update(table.get('inner', {}))
+        tracked = subprocess.check_output(['git', 'ls-files', '-z', 'examples'], cwd=ROOT).decode().split('\0')
+        trees = [name for name in tracked if name.endswith('.alula.json')]
+        self.assertGreaterEqual(len(trees), 14)
+        for name in trees:
+            raw = (ROOT / name).read_bytes()
+            tree = json.loads(raw)
+            self.assertIn(raw.decode('utf-8'), (dumps(tree), dumps(tree) + '\n'), name)
+            self.assertEqual(lower(tree), tree, f'{name}: a joining of one element is not the action push')
+            base = json.loads(subprocess.check_output(['git', 'show', f'{BASE}:{name}'], cwd=ROOT).decode('utf-8'))
+            expected = lower(dict(base, alula_version='0.36'))
+            if expected == tree:
+                continue
+            # the hash of an include is that of the library after the migration: not compared
+            for inc in expected.get('includes', []):
+                inc['hash'] = 'hash'
+            kept = json.loads(raw.decode('utf-8'))
+            for inc in kept.get('includes', []):
+                inc['hash'] = 'hash'
+            self.assertTrue(kept == expected or names_only(kept, expected, every_word),
+                             f'{name}: differs from the migrated tree of 0.35 by more than the names of the kit')
+
     def test_dry_run_and_the_files_out_of_the_migration(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
