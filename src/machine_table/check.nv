@@ -12,7 +12,7 @@ module alula.machine_table
 import std.text
 import std.runtime.string_builder.{StringBuilder}
 import std.unicode.{GeneralCategory}
-import alula.machine.{Expr, TypeDefs, FieldDef, Bind, DefFn, Registry, Position, check_expr_positions, check_call_position, find_tool, primitive_names, has_tail, class_word, journal_find, service_type_place, service_contract_types}
+import alula.machine.{language_registry, Expr, TypeDefs, FieldDef, Bind, DefFn, Registry, Position, check_expr_positions, check_call_position, find_tool, primitive_names, has_tail, class_word, journal_find, service_type_place, service_contract_types}
 import alula.machine.{ConditionPos, InputPos, ProfilePos, ForkEntryPos, OperationEntryPos, EndEntryPos, AcceptPos, ActionPos}
 import alula.machine.{Pure, Volatile, Acting, Value, Text, TypeSpec, TextSet, IdType, OptionalType, VariantType, RecordType, IntType, FloatType, TextType, BoolType, DecodeOutcomeType, spec_text, is_uuid, parse_spec_version}
 
@@ -1192,7 +1192,143 @@ fn request_names(cx Checker, st StateDef) -> []str {
 /// `all` is the end ERROR, which reads all the data.
 export type StateReads { state str, names []str, all bool }
 
-/// Does the check derive the reads of the states of the tree (the version 2.26: there is no line `Читает:`, AL-138)? Before 2.26 the reads are written and checked by rule 11.
+//// InputRead: the fields of the input that one area of the machine reads, the report `input_reads` of 0.36. The report is
+/// derived from the expressions at every check and is kept out of the tree (a strict reader refuses the key in a tree):
+/// `area` is the kind of the place (`invariants`, `initial`, `bound`, `request_limit`, `profile`, `common_events`,
+/// `inputs`, `set`, `silence`, `accept`, `rows` or `ends`), `state` the state of the area (-1 for a global place),
+/// `names` the JSON names of the fields without values, unique and ascending; `whole` marks a read of the whole record.
+export type InputRead { area str, state int, names []str, whole bool }
+
+/// The report `input_reads` of a machine: every place that reads `input`, by the rule of the version (`rule_version` "" is
+/// the version of the tree). An argument of a function that carries a field of the input is a read of the place of the call.
+export fn input_reads_as(def MachineDef, rule_version str) -> []InputRead {
+    mut cx = Checker { def, registry: language_registry(), issues: []LoadError.new(), sites: []Site.new(), locals: []FieldDef.new(), rule_version }
+    collect_sites(cx)
+    mut out = []InputRead.new()
+    for s in cx.sites {
+        mut uses = []str.new()
+        input_uses(s.expr, uses)
+        if uses.len() == 0 { continue }
+        ro (area, state) = input_area(s)
+        mut at = -1
+        mut i = 0
+        for r in out {
+            if r.area == area && r.state == state { at = i }
+            i += 1
+        }
+        if at < 0 {
+            out.push(InputRead { area, state, names: []str.new(), whole: false })
+            at = out.len() - 1
+        }
+        for used in uses {
+            if used == "" { out[at].whole = true } else { push_unique(out[at].names, used) }
+        }
+    }
+    // the initial value of a datum that is a field of the input (`from_input`) is not an expression: it is read at the start
+    for d in cx.def.data {
+        match d.initial {
+            InitialFromInput(name) => {
+                mut at = -1
+                mut i = 0
+                for r in out {
+                    if r.area == "initial" && r.state == -1 { at = i }
+                    i += 1
+                }
+                if at < 0 {
+                    out.push(InputRead { area: "initial", state: -1, names: []str.new(), whole: false })
+                    at = out.len() - 1
+                }
+                push_unique(out[at].names, name)
+            }
+            _ => ()
+        }
+    }
+    for r in out { sort_strings(r.names) }
+    sort_reads(out)
+    out
+}
+
+// The order of the report: the places before the rows (the initial values, the bounds, the invariants of the input, the limit
+// of requests, the profiles), then the places of a state by the state and by their rank in it, then the common events and the ends.
+fn area_rank(area str) -> int {
+    ro order = ["initial", "bound", "invariants", "request_limit", "profile", "inputs", "set", "silence", "accept", "rows", "common_events", "ends"]
+    mut at = -1
+    mut i = 0
+    for a in order {
+        if a == area { at = i }
+        i += 1
+    }
+    if at < 0 { order.len() } else { at }
+}
+
+fn read_before(a InputRead, b InputRead) -> bool {
+    ro ag = a.state < 0
+    ro bg = b.state < 0
+    if ag != bg { return ag }
+    if a.state != b.state { return a.state < b.state }
+    area_rank(a.area) < area_rank(b.area)
+}
+
+fn sort_reads(mut items []InputRead) -> () {
+    mut i = 1
+    while i < items.len() {
+        mut j = i
+        while j > 0 && read_before(items[j], items[j - 1]) {
+            ro t = items[j]; items[j] = items[j - 1]; items[j - 1] = t
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+/// The report by the version of the tree.
+export fn input_reads(def MachineDef) -> []InputRead => input_reads_as(def, "")
+
+// The area of a site: the kind of the place and its state.
+fn input_area(s Site) -> (str, int) {
+    if s.state >= 0 {
+        ro close = (s.place.find("].") ?? -1) + 2
+        if close >= 2 {
+            // the place of a state is `$.states[i].<kind>...`: the kind is the word before the first bracket or dot
+            ro rest = s.place[close..]
+            ro end = rest.find(".") ?? rest.find("[") ?? rest.byte_len()
+            mut word = rest[..end]
+            // a place of a row of a state names the row first (`rows[3].actions[0].value` after the state): the kind is the word before `[`
+            if word.ends_with("]") {
+                ro open = (word.find("[") ?? -1) + 1
+                if open >= 1 { word = word[..open - 1] }
+            }
+            return (word, s.state)
+        }
+    }
+    ro head = s.place.replace("$.", "")
+    ro end = head.find("[") ?? head.byte_len()
+    ro kind = head[..end]
+    if kind == "input" || kind == "data" || kind == "parties" || kind == "ends" {
+        // the finer place of a global expression: an invariant, the initial value or the bound of a datum, the profile of a party, a row of the ends
+        mut last = ""
+        for part in head.split(".") { last = part }
+        if kind == "input" { return ("invariants", -1) }
+        if kind == "parties" { return ("profile", -1) }
+        if kind == "ends" { return ("ends", -1) }
+        return (if last == "bound" { "bound" } else { "initial" }, -1)
+    }
+    (kind, -1)
+}
+
+fn sort_strings(mut items []str) -> () {
+    mut i = 1
+    while i < items.len() {
+        mut j = i
+        while j > 0 && items[j] < items[j - 1] {
+            ro t = items[j]; items[j] = items[j - 1]; items[j - 1] = t
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+// Does the check derive the reads of the states of the tree (the version 2.26: there is no line `Читает:`, AL-138)? Before 2.26 the reads are written and checked by rule 11.
 export fn reads_derived(def MachineDef) -> bool => def.alula_version != "2.25"
 
 /// The reads of every state of the machine in the order of the states, derived from its expressions and from the registry of the host (format 2.26, AL-138). A path of a dict

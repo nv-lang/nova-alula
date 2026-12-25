@@ -4,6 +4,7 @@ module alula.machine_text
 
 import alula.machine.{NamedText}
 import alula.machine_text.{translate_checked_with}
+import alula.machine_table.{load_machine}
 import alula.examples.{sample_registry}
 
 const SCOPE_LIB = `# Библиотека: Зонд
@@ -165,4 +166,55 @@ test "input scope: a row reads a field the input declares, not the whole record"
     assert(none != newer)
     ro absent = scope_errors(scope_report(lib, none.replace(`| сигнал(стоп) |  |  | Готово |`, SCOPE_ROW_READS)))
     assert(absent.contains("the machine declares no input"))
+}
+
+const SCOPE_TWO_FIELDS = `## Вход
+
+| имя | тип | примечание |
+|---|---|---|
+| метка | строка | метка вызова |
+| альфа | строка | второе поле |
+`
+
+fn reads_text(report TranslateReport) -> str {
+    mut out = ""
+    for r in report.input_reads { out = "${out}${r.area}:${r.state}:[${r.names.join(",")}]:${r.whole} " }
+    out
+}
+
+// `input_reads` (0.36): the fields of the input the machine reads, derived at every check and kept out of the tree.
+test "input reads: the fields of the input by the area of the place, unique and ascending, out of the tree and of the reads of a state" {
+    ro lib = SCOPE_LIB.replace("LIB_INITIAL", "\"\"")
+    ro machine = SCOPE_MACHINE.replace("## Вход\n\n| имя | тип | примечание |\n|---|---|---|\n| метка | строка | метка вызова |\n", SCOPE_TWO_FIELDS)
+        .replace("- alula_version: 0.35", "- alula_version: 0.36")
+        // the brace of an interpolation is written through a binding: a text of Nova interpolates `${` itself
+        .replace(`| сигнал(стоп) |  |  | Готово |`, `| сигнал(стоп) |  | журнал("seen", text: "$D{вход.метка}$D{вход.альфа}$D{вход.метка}") | Готово |`.replace("$D", "$"))
+    ro r = scope_report(lib, machine)
+    assert(scope_errors(r) == "")
+    assert(reads_text(r) == "initial:-1:[label]:false rows:0:[alfa,label]:false ")
+    assert(!r.json.contains("input_reads"))
+    for sr in r.reads {
+        for n in sr.names { assert(n != "input") }
+    }
+    // a forged report in the tree is refused by the strict reader
+    ro forged = r.json.replace(`{"kind":"machine",`, `{"kind":"machine","input_reads":[],`)
+    assert(forged != r.json)
+    match load_machine(forged, sample_registry()) {
+        Ok(_) => assert(false)
+        Err(issues) => assert(issues[0].message.contains("input_reads"))
+    }
+}
+
+test "input reads: a field carried to a definition as its argument is a read of the place of the call; a file of 0.35 reads only before its rows" {
+    ro lib = SCOPE_LIB.replace("LIB_INITIAL", "\"\"")
+    ro machine = SCOPE_MACHINE.replace("- alula_version: 0.35", "- alula_version: 0.36")
+        .replace("## Данные\n", "## Функции\n\n```\nэхо(x строка) -> строка => x\n```\n\n## Данные\n")
+        .replace(`| сигнал(стоп) |  |  | Готово |`, `| сигнал(стоп) |  | журнал("seen", text: эхо(вход.метка)) | Готово |`)
+    ro r = scope_report(lib, machine)
+    assert(scope_errors(r) == "")
+    assert(reads_text(r) == "initial:-1:[label]:false rows:0:[label]:false ")
+    ro older = scope_report(lib, SCOPE_MACHINE.replace("- alula_version: 0.35", "- alula_version: 0.36"))
+    assert(reads_text(older) == "initial:-1:[label]:false ")
+    assert(scope_report(lib, SCOPE_MACHINE).json.contains(`"from_input":"label"`))
+    assert(reads_text(scope_report(lib, SCOPE_MACHINE)) == "initial:-1:[label]:false ")
 }
