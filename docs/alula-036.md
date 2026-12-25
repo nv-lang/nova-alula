@@ -93,6 +93,8 @@ The implementation branch moves `Value.Dict`, construction, lookup, updates and 
 
 Before implementation compare `IndexMap[DictKey, Value]` with `IndexMap[Value, Value]`. Prefer a dedicated key type if it preserves pre-validation `$dict` decoding, tuples, snapshots and diagnostics. Measure conversion cost. Use `IndexMap[str, Value]` for internal string-only tables requiring insertion order. Do not stringify arbitrary keys. Verify that integer `1` and string `"1"` remain distinct.
 
+For record fields compare the `[]RecordField` baseline, `IndexMap[str, Value]` and a canonically sorted array with binary search. At 3, 10, 30 and 100 fields measure construction, reads, single and multiple updates including copying and normalization, memory and serialization. Justify the choice with measurements. Eliminate repeated quadratic reconstruction on update. Check all construction paths, tuple positions 0 through 10, variants, duplicate names, `UnknownField` paths, comparison, JSON, snapshots and original value preservation. For Oracle workaround 45, test direct assignment and explicit cloning on 0.1.19, including copy independence. Remove only when verified.
+
 ## 6. Decisions driven by probes
 
 queue requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
