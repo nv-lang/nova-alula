@@ -1,0 +1,192 @@
+// bench_dict.nv - the measurements of the design of 0.36, section 5.2 (the README beside it holds the numbers): the dict on
+// `[]DictEntry` (a linear search) and the fields of a record on the sorted array against `IndexMap[str, Value]` and a binary search.
+// The dict on `IndexMap` is not measured: on Nova Oracle 0.1.19 a hash map keyed by a type of the product does not compile, neither
+// does a key of a tuple (tools/bench/imap_probe.nv); only primitive keys work. Keys are texts of a fixed length.
+// A program run by hand: copy it to `src/bench_dict.nv`, `nova build src/bench_dict.nv -o /tmp/bench-dict --mode release`,
+// then `bench-dict <op> <n> <repeats>` timed from the shell, and remove the copy (a second entry with `main` beside `alula.nv`
+// is not built by the suites).
+module alula.alula
+
+import std.os.{args}
+import std.collections.index_map.{IndexMap}
+import alula.machine.{Value, DictEntry, RecordField, make_dict, dict_get, value_compare, make_record, record_get}
+
+fn key(i int) -> Value => Text("key-${(((i * 7919) % 100003))}")
+
+fn entries_of(n int) -> []DictEntry {
+    mut out = []DictEntry.new()
+    for i in 0..n {
+        out.push(DictEntry { key: key(i), value: Int(i) })
+    }
+    out
+}
+
+fn list_of(d Value) -> []DictEntry {
+    match d {
+        Dict(entries) => entries
+        _ => []DictEntry.new()
+    }
+}
+
+fn parse(s str) -> int {
+    mut n = 0
+    for c in s.chars() { n = n * 10 + ((c as int) - 48) }
+    n
+}
+
+fn build_list(es []DictEntry) -> u64 {
+    ro d = make_dict(es)
+    list_of(d).len() as u64
+}
+
+fn get_list(d Value, es []DictEntry) -> u64 {
+    mut found = 0
+    for e in es { if dict_get(list_of(d), e.key) != None { found += 1 } }
+    found as u64
+}
+
+// A write to every key as a snapshot does: a copy of the list, then the place of each key by a search.
+fn update_list(d Value, es []DictEntry) -> u64 {
+    mut out = list_of(d).clone()
+    for e in es {
+        mut i = 0
+        while i < out.len() {
+            if value_compare(out[i].key, e.key) == 0 {
+                out[i] = DictEntry { key: out[i].key, value: Int(1) }
+                break
+            }
+            i += 1
+        }
+    }
+    out.len() as u64
+}
+
+
+// ---- the fields of a record: the sorted array of today, `IndexMap[str, Value]`, the array with a binary search -----------------------------
+
+fn Value @len_of() -> int {
+    match @ {
+        Record { name, fields } => fields.len()
+        _ => 0
+    }
+}
+
+// `f0000`, `f0001`, ...: the canonical order of the names is the order of the numbers.
+fn field_name(i int) -> str => "f${(i / 1000) % 10}${(i / 100) % 10}${(i / 10) % 10}${i % 10}"
+
+fn fields_sorted(n int) -> []RecordField {
+    mut out = []RecordField.new()
+    for i in 0..n { out.push(RecordField { name: field_name(i), value: Int(i) }) }
+    out
+}
+
+// The worst order of arrival: the names come against the canonical order.
+fn fields_reversed(n int) -> []RecordField {
+    mut out = []RecordField.new()
+    for i in 0..n { out.push(RecordField { name: field_name(n - 1 - i), value: Int(i) }) }
+    out
+}
+
+fn unused_names_of(r Value) -> []str {
+    mut out = []str.new()
+    match r {
+        Record { name, fields } => for f in fields { out.push(f.name) }
+        _ => ()
+    }
+    out
+}
+
+// A read of every field by a linear search (the `record_get` of today).
+fn names_of_n(n int) -> []str {
+    mut out = []str.new()
+    for i in 0..n { out.push(field_name(i)) }
+    out
+}
+
+fn rec_get_linear(r Value, names []str) -> u64 {
+    mut found = 0
+    for want in names { if record_get(fields_of(r), want) != None { found += 1 } }
+    found as u64
+}
+
+fn fields_of(r Value) -> []RecordField {
+    match r {
+        Record { name, fields } => fields
+        _ => []RecordField.new()
+    }
+}
+
+// A read of every field by a binary search over the canonical order (positional names first by their number, then the other names).
+fn rec_get_binary(r Value, names []str) -> u64 {
+    ro fs = fields_of(r)
+    mut found = 0
+    for want in names {
+        mut lo = 0
+        mut hi = fs.len()
+        mut ok = false
+        while lo < hi {
+            ro mid = (lo + hi) / 2
+            if fs[mid].name == want {
+                ok = true
+                break
+            }
+            if fs[mid].name < want { lo = mid + 1 } else { hi = mid }
+        }
+        if ok { found += 1 }
+    }
+    found as u64
+}
+
+fn fields_map(n int) -> IndexMap[str, Value] {
+    mut m = IndexMap[str, Value].new()
+    for f in fields_sorted(n) { m.insert(f.name, f.value) }
+    m
+}
+
+fn rec_get_map(m IndexMap[str, Value], names []str) -> u64 {
+    mut found = 0
+    for want in names { if m.get(want) != None { found += 1 } }
+    found as u64
+}
+
+// A write of one field as a snapshot does with the array: a copy, then the place of the name by a search.
+fn rec_update_one(r Value, half str) -> u64 {
+    mut out = fields_of(r).clone()
+    for i in 0..out.len() {
+        if out[i].name == half {
+            out[i] = RecordField { name: out[i].name, value: Int(1) }
+            break
+        }
+    }
+    out.len() as u64
+}
+
+// `bench-dict <build-list|get-list|update-list|rec-*|map-*|bin-*> <n> <repeats>`: one operation `repeats` times; the time is taken outside.
+fn main() Os Fs Io -> () {
+    ro a = args()
+    ro op = a[1]
+    ro n = parse(a[2])
+    ro repeats = parse(a[3])
+    ro es = entries_of(n)
+    ro d = make_dict(es)
+    mut sink = 0 as u64
+    for r in 0..repeats {
+        if op == "build-list" { sink = sink ^ build_list(es) }
+        if op == "get-list" { sink = sink ^ get_list(d, es) }
+        if op == "update-list" { sink = sink ^ update_list(d, es) }
+        ro fs = fields_sorted(n)
+        ro fr = fields_reversed(n)
+        ro rec = make_record("R", fs)
+        ro fm = fields_map(n)
+        ro names = names_of_n(n)
+        ro half = field_name(n / 2)
+        if op == "rec-build-sorted" { sink = sink ^ (make_record("R", fs).len_of() as u64) }
+        if op == "rec-build-reversed" { sink = sink ^ (make_record("R", fr).len_of() as u64) }
+        if op == "map-build" { sink = sink ^ fields_map(n).len() as u64 }
+        if op == "rec-get-linear" { sink = sink ^ rec_get_linear(rec, names) }
+        if op == "rec-get-binary" { sink = sink ^ rec_get_binary(rec, names) }
+        if op == "map-get" { sink = sink ^ rec_get_map(fm, names) }
+        if op == "rec-update-one" { sink = sink ^ rec_update_one(rec, half) }
+    }
+    println("${sink}")
+}
