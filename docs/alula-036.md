@@ -97,6 +97,12 @@ Before implementation compare `IndexMap[DictKey, Value]` with `IndexMap[Value, V
 
 For record fields compare the `[]RecordField` baseline, `IndexMap[str, Value]` and a canonically sorted array with binary search. At 3, 10, 30 and 100 fields measure construction, reads, single and multiple updates including copying and normalization, memory and serialization. Justify the choice with measurements. Eliminate repeated quadratic reconstruction on update. Check all construction paths, tuple positions 0 through 10, variants, duplicate names, `UnknownField` paths, comparison, JSON, snapshots and original value preservation. For Oracle workaround 45, test direct assignment and explicit cloning on 0.1.19, including copy independence. Remove only when verified.
 
+## 5.3. Package-wide collection copying
+
+Review unchanged element transfers in `for` and indexed `while` loops across implementation, tests and probes. Check `clone` for independent copies, `append` for extending buffers, `concat` for joining lists and standard collection for iterators. Replace equivalent loops across all modules. Check type bounds, copy depth, ownership, aliases, ordering and failures. Verify independence of lists returned by the engine. Record before and after counts, reasons for retained loops and retirement criteria for compiler workarounds.
+
+Run a guard for simple manual copies with self-tests in the regular suite. Detect single-line and multiline transfers into new and existing buffers. Include controls for filtering, transformation, early exits, comments, strings and justified exceptions. Run normal and `--strict-effects` tests.
+
 ## 6. Decisions driven by probes
 
 queue requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
