@@ -266,6 +266,175 @@ def appends_form(text, english):
     return '\n'.join(lines)
 
 
+# ---- the names of the official kit ------------------------------------------------------------------------------------------
+# The official machines and libraries are named in the language of their file since 0.36 (design 5.1 (3)): the words an author
+# declared in Latin in a Russian file are Russian, and what leaves the machine keeps its key by a row of `## Имена`. A table per
+# machine: the identifiers outside strings (`words`), the literal edits (`fix`: a party name beside its Latin id and kind), the
+# rows after the marker row (`rows`), the names changed only by `fix` (`inner`: what the paired tree may differ in). The table
+# is applied to a source that has the machine of its key and every anchor of `fix` and `rows`: another file is left as it is.
+IDENT_WORD = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+OFFICIAL_NAMES = {
+    'callee': {
+        'words': {'label': 'метка', 'count': 'счёт', 'profile': 'профиль', 'agent_attempt': 'agent_attempt', 'agent_text': 'текст_агента',
+                  'ASK_TERM': 'СРОК_ЗАПРОСА', 'CallOutput': 'РезультатВызова', 'answer': 'ответ', 'score': 'оценка', 'reason': 'причина'},
+        'fix': [('| agent | agent | agent(', '| агент | agent | agent('), ('- Сторона: agent', '- Сторона: агент')],
+        # the party beside its Latin id and kind: renamed by `fix`, judged by the tree
+        'inner': {'agent': 'агент'},
+        'rows': ('| КОНЕЦ | Done |', ['| РезультатВызова | CallOutput |', '| РезультатВызова.ответ | answer |',
+                                      '| РезультатВызова.оценка | score |', '| счёт | count |', '| текст_агента | agent_text |']),
+    },
+    'caller': {
+        'words': {'task': 'задание', 'child_result': 'результат_ребёнка', 'child_code': 'код_ребёнка', 'child_attempt': 'child_attempt',
+                  'CallOutput': 'РезультатВызова', 'label': 'метка', 'count': 'счёт', 'answer': 'ответ', 'score': 'оценка', 'code': 'код'},
+        'fix': [('| child | callee | machine callee |', '| ребёнок | callee | machine callee |'), ('- Сторона: child', '- Сторона: ребёнок')],
+        'inner': {'child': 'ребёнок'},
+        'rows': ('| ОТКАЗ | Failed |', ['| задание | task |', '| результат_ребёнка | child_result |', '| код_ребёнка | child_code |',
+                                        '| ответ | answer |', '| оценка | score |']),
+    },
+    'fan': {
+        'words': {'order': 'заказ', 'to_send': 'к_отправке', 'lenses': 'линзы', 'Lens': 'Линза', 'name': 'название', 'attempt': 'попытка',
+                  'answered': 'ответившие', 'lost': 'потерянные', 'label': 'метка', 'count': 'счёт', 'LIMIT': 'ПРЕДЕЛ',
+                  'party': 'участник', 'answer': 'ответ', 'code': 'код', 'reason': 'причина'},
+        'fix': [('| lens | — | machine callee |', '| линза | — | machine callee |'), ('- Сторона: lens', '- Сторона: линза')],
+        'inner': {'lens': 'линза'},
+        'rows': ('| КОНЕЦ | Done |', ['| заказ | order |', '| Линза.название | name |', '| ответившие | answered |',
+                                      '| потерянные | lost |', '| участник | party |', '| ответ | answer |']),
+    },
+    'pause': {
+        'words': {'author': 'автор', 'request': 'запрос', 'previous': 'предыдущее'},
+        'fix': [],
+        'rows': None,
+    },
+    'ChatSession': {
+        'words': {},
+        'fix': [('text: сообщение)', 'текст: сообщение)'), ('text: кусок)', 'текст: кусок)'), ('code: строка(код))', 'код: строка(код))')],
+        'rows': None,
+    },
+    'AskRu': {
+        'words': {'str': 'строка'},
+        'fix': [],
+        'rows': None,
+    },
+}
+
+
+def _outside_strings(line):
+    """The line with its string literals blanked (the same length) and the index ranges of the words outside them."""
+    out = []
+    spans = []
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if c in '"`':
+            j = i + 1
+            while j < n and line[j] != c:
+                j += 2 if line[j] == '\\' else 1
+            out.append(' ' * (j - i + 1))
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    masked = ''.join(out)
+    for m in IDENT_WORD.finditer(masked):
+        spans.append((m.start(), m.end()))
+    return masked, spans
+
+
+HEADER_KEY = re.compile(r'^\s*-\s*(machine|library|alula_version|revision|File|Hash|File|Хеш)\s*:', re.I)
+
+
+def official_table(text):
+    """The table of the official names of this source (its machine or library is the key and every anchor is in place), or None."""
+    m = re.search(r'^-\s*(?:machine|library)\s*:\s*(\S+)', text, re.M)
+    table = OFFICIAL_NAMES.get(m[1]) if m else None
+    if table is None:
+        return None
+    marker = table['rows'][0] if table['rows'] else None
+    if any(old not in text for old, _ in table['fix']) or (marker is not None and text.count(marker) != 1):
+        return None
+    return table
+
+
+def official_names(text, english):
+    """The source of an official machine or library with the names of 0.36; another source is returned as it is."""
+    table = None if english else official_table(text)
+    if table is None:
+        return text
+    marker, rows = table['rows'] if table['rows'] else (None, [])
+    out = []
+    fence = False
+    for line in text.split('\n'):
+        if line.lstrip().startswith('```'):
+            fence = not fence
+            out.append(line)
+            continue
+        # the declarations are in the tables, the keys of the lists and the blocks of code; a paragraph is prose and stays
+        if HEADER_KEY.match(line) or not fence and not line.lstrip().startswith(('|', '- ')):
+            out.append(line)
+            continue
+        masked, spans = _outside_strings(line)
+        for a, b in reversed(spans):
+            w = line[a:b]
+            if w in table['words']:
+                line = line[:a] + table['words'][w] + line[b:]
+        out.append(line)
+    text = '\n'.join(out)
+    for old, new in table['fix']:
+        text = text.replace(old, new)
+    if marker is not None:
+        text = text.replace(marker, marker + '\n' + '\n'.join(rows), 1)
+    return text
+
+
+# the letters of the transliteration of the compiler (the automatic name of an internal Russian name: `к_отправке` -> `k_otpravke`)
+TRANSLIT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыьэюя',
+                    ['a', 'b', 'v', 'g', 'd', 'e', 'e', 'zh', 'z', 'i', 'y', 'k', 'l', 'm', 'n', 'o', 'p', 'r', 's', 't', 'u', 'f', 'kh', 'ts', 'ch', 'sh', 'shch', '', 'y', '', 'e', 'yu', 'ya']))
+
+
+def internal_name(word):
+    """The name of a declaration that stays inside the machine, as the tree writes it: the word as it is or in Latin letters."""
+    out = []
+    for c in word:
+        low = c.lower()
+        if low in TRANSLIT:
+            t = TRANSLIT[low]
+            out.append(t.upper() if c != low else t)
+        else:
+            out.append(c)
+    return ''.join(out)
+
+
+def leaves(x, y, path='', out=None):
+    """The leaves that differ: `(path, old, new)`."""
+    if out is None:
+        out = []
+    if isinstance(x, dict) and isinstance(y, dict):
+        for k in sorted(set(x) | set(y)):
+            if k not in x or k not in y:
+                out.append((f'{path}.{k}', x.get(k), y.get(k)))
+            else:
+                leaves(x[k], y[k], f'{path}.{k}', out)
+    elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+        for i, (a, b) in enumerate(zip(x, y)):
+            leaves(a, b, f'{path}[{i}]', out)
+    elif x != y:
+        out.append((path, x, y))
+    return out
+
+
+def names_only(rebuilt, expected, words):
+    """Whether the rebuilt tree differs from the expected one by the names of the table only: every differing leaf is a string
+    that was a word of the table and is now the same declaration under its Russian name (as the tree writes an internal name)."""
+    for _, new, old in leaves(rebuilt, expected):
+        if not isinstance(old, str) or not isinstance(new, str):
+            return False
+        # a constant or a parameter of upper-case letters keeps its letters; the rest is written in Latin ones
+        if not any(old == o and new in (n, internal_name(n)) for o, n in words.items()):
+            return False
+    return True
+
+
 def header_kind(text, p):
     """`machine`, `library`, or a refusal: a source names one machine or one library in its header, not both, not none."""
     found = header_of.findall(text)
@@ -290,6 +459,8 @@ def migrate(paths, cli=None, dry=False):
     inputs = {Path(p).resolve() for p in candidates(paths)}
     sources = {}
     trees = {}
+    # the sources that got the names of the official kit, with the words of their table
+    named = {}
     for p in sorted(inputs):
         if p.name.endswith('.alula.md') or p.name == 'registry.md':
             text, crlf = decode(p.read_bytes())
@@ -298,6 +469,10 @@ def migrate(paths, cli=None, dry=False):
                 if p.name.endswith('.alula.md'):
                     moved_text = appends_form(moved_text, bool(re.search(r'^- language:[ \t]*en[ \t]*$', moved_text, re.M))
                                               or '.en.alula.md' in p.name)
+                    if not '.en.alula.md' in p.name and official_table(moved_text):
+                        table = official_table(moved_text)
+                        named[p] = dict(table['words'], **table.get('inner', {}))
+                        moved_text = official_names(moved_text, False)
                 sources[p] = [moved_text, crlf]
         elif p.name.endswith('.alula.json'):
             tree = json.loads(p.read_bytes())
@@ -423,11 +598,12 @@ def migrate(paths, cli=None, dry=False):
             rebuilt_path = target.with_suffix('.rebuilt.json')
             subprocess.run([cli, 'compile', str(stage(pairs[p])), '-o', str(rebuilt_path)], check=True)
             rebuilt = json.loads(rebuilt_path.read_bytes())
-            if rebuilt != expected:
+            words = named.get(pairs[p])
+            if rebuilt != expected and not (words and names_only(rebuilt, expected, words)):
                 raise ValueError(f'rebuilt tree differs from the original beyond alula_version and library '
                                  f'hashes: {p}: {difference(rebuilt, expected)}')
-            # the pair is written as the compiler writes it (the same tree; its form is the form of 0.36)
-            moved[p] = (rebuilt_path.read_bytes().decode('utf-8'), expected, moved[p][2])
+            # the pair is written as the compiler writes it (the same tree, or the tree of the official names; its form is the form of 0.36)
+            moved[p] = (rebuilt_path.read_bytes().decode('utf-8'), rebuilt, moved[p][2])
         for p in moved:
             p.write_bytes(encode(moved[p][0], moved[p][2]))
         for p in sources:

@@ -234,6 +234,23 @@ class Forms(unittest.TestCase):
         # the same row in a Russian file is not an English action
         self.assertIn('| answered.добавить(party) |', form(HEADER_R + '| a |  | answered += [party] | Go |', False))
 
+    def test_the_names_of_the_official_kit(self):
+        """The Russian sources of the kit are what the migration makes of 0.35: the words of the author in Russian, the keys by rows."""
+        form = FORMS['official_names']
+        table = FORMS['official_table']
+        for name, machine in (('callee', 'callee'), ('caller', 'caller'), ('fan', 'fan')):
+            base = subprocess.check_output(['git', 'show', f'{BASE}:examples/{name}.alula.md'], cwd=ROOT).decode('utf-8')
+            moved = form(FORMS['appends_form'](FORMS['header'].sub(r'\g<1>0.36\2', base), False), False)
+            now = (ROOT / 'examples' / f'{name}.alula.md').read_text(encoding='utf-8')
+            # the hash of the library is written by the migration after the library itself: not compared here
+            self.assertEqual([l for l in moved.split('\n') if not l.startswith('- Хеш:')], [l for l in now.split('\n') if not l.startswith('- Хеш:')], name)
+        pause = subprocess.check_output(['git', 'show', f'{BASE}:examples/libs/pause.alula.md'], cwd=ROOT).decode('utf-8')
+        self.assertEqual(form(FORMS['header'].sub(r'\g<1>0.36\2', pause), False), (ROOT / 'examples/libs/pause.alula.md').read_text(encoding='utf-8'))
+        # the second pass changes nothing; a file that only shares the name of the machine is left as it is
+        self.assertEqual(form((ROOT / 'examples/fan.alula.md').read_text(encoding='utf-8'), False), (ROOT / 'examples/fan.alula.md').read_text(encoding='utf-8'))
+        self.assertIsNone(table('# Машина: Веер\n\n- machine: fan\n- alula_version: 0.36\n'))
+        self.assertIsNone(table((ROOT / 'examples/batch.alula.md').read_text(encoding='utf-8')))
+
     def test_the_whole_action(self):
         """The review of b9eff93: the action is read whole, with its brackets, keys, calls and nested literals."""
         form = FORMS['appends_form']
