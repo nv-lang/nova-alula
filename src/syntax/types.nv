@@ -1,6 +1,7 @@
 module alula.syntax
 
 import std.text
+import std.runtime.string_builder.{StringBuilder}
 import std.unicode.{GeneralCategory}
 
 export type SyntaxType enum
@@ -30,13 +31,13 @@ fn syn_peek(r SyntaxReader) -> str {
 }
 
 fn syn_slice(r SyntaxReader, start int, end int) -> str {
-    mut value = ""
+    consume value = StringBuilder.new(end - start)
     mut i = start
     while i < end {
-        value = "${value}${r.chars[i]}"
+        value.append(r.chars[i])
         i += 1
     }
-    value
+    value.into_str()
 }
 
 fn syn_skip(mut r SyntaxReader) -> () {
@@ -79,27 +80,30 @@ fn syn_quoted(mut r SyntaxReader) -> Result[str, SyntaxError] {
     syn_skip(r)
     if syn_peek(r) != "\"" { return Err(syn_error(r, "a quoted word is expected")) }
     r.at += 1
-    mut value = ""
+    consume value = StringBuilder.new()
+    mut failure = ""
+    mut closed = false
     while r.at < r.chars.len() {
         ro c = syn_peek(r)
         r.at += 1
-        if c == "\"" { return Ok(value) }
-        if c == "\n" || c == "\r" { return Err(syn_error(r, "the quoted word is not closed on its line")) }
+        if c == "\"" { closed = true; break }
+        if c == "\n" || c == "\r" { failure = "the quoted word is not closed on its line"; break }
         if c == "\\" {
-            if r.at >= r.chars.len() { return Err(syn_error(r, "the quoted word is not closed")) }
+            if r.at >= r.chars.len() { failure = "the quoted word is not closed"; break }
             ro escaped = syn_peek(r)
             r.at += 1
-            if escaped == "\"" || escaped == "\\" { value = "${value}${escaped}" }
-            else if escaped == "n" { value = "${value}\n" }
-            else if escaped == "r" { value = "${value}\r" }
-            else if escaped == "t" { value = "${value}\t" }
-            else if escaped == "$" { value = "${value}$" }
-            else if escaped == "0" { value = "${value}${(0).to_char() ?? ' '}" }
+            if escaped == "\"" || escaped == "\\" { value.append(escaped) }
+            else if escaped == "n" { value.append("\n") }
+            else if escaped == "r" { value.append("\r") }
+            else if escaped == "t" { value.append("\t") }
+            else if escaped == "$" { value.append("$") }
+            else if escaped == "0" { value.append((0).to_char() ?? ' ') }
             else if escaped == "u" {
-                if syn_peek(r) != "{" { return Err(syn_error(r, "a Unicode escape is u{HEX}")) }
+                if syn_peek(r) != "{" { failure = "a Unicode escape is u{HEX}"; break }
                 r.at += 1
                 mut code = 0
                 mut count = 0
+                mut over = false
                 while true {
                     ro hex = syn_peek(r)
                     ro found = "0123456789abcdefABCDEF".find(hex) ?? -1
@@ -108,18 +112,22 @@ fn syn_quoted(mut r SyntaxReader) -> Result[str, SyntaxError] {
                     code = code * 16 + digit
                     count += 1
                     r.at += 1
-                    if count > 6 { return Err(syn_error(r, "a Unicode escape has one to six hex digits")) }
+                    if count > 6 { over = true; break }
                 }
-                if count == 0 || syn_peek(r) != "}" || code > 1114111 || (code >= 55296 && code <= 57343) { return Err(syn_error(r, "invalid Unicode scalar escape")) }
+                if over { failure = "a Unicode escape has one to six hex digits"; break }
+                if count == 0 || syn_peek(r) != "}" || code > 1114111 || (code >= 55296 && code <= 57343) { failure = "invalid Unicode scalar escape"; break }
                 r.at += 1
-                value = "${value}${code.to_char() ?? '?'}"
+                value.append(code.to_char() ?? '?')
             }
-            else { return Err(syn_error(r, "unknown quoted-word escape")) }
+            else { failure = "unknown quoted-word escape"; break }
         } else {
-            value = "${value}${c}"
+            value.append(c)
         }
     }
-    Err(syn_error(r, "the quoted word is not closed"))
+    ro text = value.into_str()
+    if failure != "" { return Err(syn_error(r, failure)) }
+    if !closed { return Err(syn_error(r, "the quoted word is not closed")) }
+    Ok(text)
 }
 
 fn syn_number(mut r SyntaxReader) -> Result[int, SyntaxError] {
