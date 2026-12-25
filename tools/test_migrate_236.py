@@ -258,6 +258,30 @@ class Forms(unittest.TestCase):
         # the first action is whole even when the second is not
         self.assertEqual(moved('x += [a] ; y += [b'), 'x.добавить(a) ; y += [b')
 
+    def test_nested_blocks(self):
+        """The review of 586fe47: an action inside the body of a loop or of a choice, on both languages."""
+        form = FORMS['appends_form']
+
+        def moved(actions, english=False):
+            head = (HEADER_EN if english else HEADER) + '| a |  | '
+            return form(head + actions + ' | Go |', english)[len(head):-len(' | Go |')]
+
+        self.assertEqual(moved('for i in [party] { answered += [i] }<br>journal("x", p: party)'),
+                         'for i in [party] { answered.добавить(i) }<br>journal("x", p: party)')
+        self.assertEqual(moved('for i in [party] { answered += [i] }', True), 'for i in [party] { answered.push(i) }')
+        self.assertEqual(moved('для и из [сторона] { гнездо += [и] }; lost += [p]'), 'для и из [сторона] { гнездо.добавить(и) }; lost.добавить(p)')
+        self.assertEqual(moved('для и из [сторона] { гнездо += [и] }', True), 'для и из [сторона] { гнездо.push(и) }')
+        self.assertEqual(moved('if c { x += [a]; y += [b] } else { z += [c] }', True),
+                         'if c { x.push(a); y.push(b) } else { z.push(c) }')
+        self.assertEqual(moved('если у { x += [a] } иначе { для и из xs { y += [и] } }'),
+                         'если у { x.добавить(a) } иначе { для и из xs { y.добавить(и) } }')
+        # the braces of a literal are not the start of an action: a record before the target
+        self.assertEqual(moved('x += [{ a: 1 }]; y += [b]'), 'x.добавить({ a: 1 }); y.добавить(b)')
+        # the action of the body is still not one element; the text of a condition is left (the action of the body is read)
+        self.assertEqual(moved('for i in xs { x += [a] + [b] }', True), 'for i in xs { x += [a] + [b] }')
+        self.assertEqual(moved('if x += [a] { y += [b] }', True), 'if x += [a] { y.push(b) }')
+        self.assertEqual(moved('for i in [x += [a]] { y += [b] }', True), 'for i in [x += [a]] { y.push(b) }')
+
     def test_only_the_column_of_actions(self):
         form = FORMS['appends_form']
         # the column of the condition, a column of data, a row without a header, a list, a comment, a text and a fence are left

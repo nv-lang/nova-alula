@@ -159,11 +159,11 @@ def action_form(cell, english):
         k = cell.find('+=', at)
         if k < 0:
             break
-        # the `+=` of a whole action: after it a bracket group, then the end of the cell or the end of the action
+        # the `+=` of a whole action: after it a bracket group, then the end of the cell, of the action or of the body (`}`)
         m = re.compile(r'\+=[ \t]*\[').match(cell, k)
         end = _closed(cell, m.end() - 1, '[', ']') if m else -1
         # ... and after the group the cell or the action ends: `x += [a] + [b]` is a joining of two lists, not the action
-        tail = re.compile(r'[ \t]*(?=<br>|;|$)').match(cell, end)
+        tail = re.compile(r'[ \t]*(?=<br>|;|}|$)').match(cell, end)
         if not m or end < 0 or tail is None or not cell[m.end():end - 1].strip() or not _plain(cell[m.end():end - 1]):
             at = k + 2
             continue
@@ -171,8 +171,9 @@ def action_form(cell, english):
         a = k
         while a > 0 and cell[a - 1] in ' \t':
             a -= 1
-        cut = max(cell.rfind('<br>', 0, a), cell.rfind(';', 0, a))
-        b = cut + 4 if cell.startswith('<br>', cut) and cut >= 0 else cut + 1
+        # the action begins at the start of the cell or right after `<br>`, `;` or `{` (the body of a loop or of a choice)
+        cut = max(cell.rfind('<br>', 0, a), cell.rfind(';', 0, a), cell.rfind('{', 0, a))
+        b = cut + 4 if cell.startswith('<br>', cut) else cut + 1
         while b < a and cell[b] in ' \t':
             b += 1
         if b >= a or _target_end(cell, b) != a:

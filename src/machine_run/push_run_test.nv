@@ -4,7 +4,8 @@ module alula.machine_run
 
 import alula.machine.{NamedText}
 import alula.machine_text.{translate_checked_with}
-import alula.examples.{sample_registry}
+import alula.examples.{sample_registry, sample_registry_text}
+import alula.machine.{load_host, without_journal, find_tool}
 
 const PUSH_RUN_MACHINE = `# Машина: Носитель
 
@@ -154,5 +155,63 @@ test "a binding keeps what it saw: nested bindings, a loop, an element of a push
     // a fresh literal is not the stored list: the series of nested lists stays one copy per push of the datum
     ro e = after_stop("для и из 1..=50 { гнездо.добавить([и]) }")
     if e.state.datum_json_probe("gnezdo").split("],[").collect().len() != 50 { panic("e") }
+}
+
+
+// A host of the test that answers a text and remembers the calls.
+type KeyHost { calls []str }
+
+fn KeyHost mut @call_tool(name str, args []Value) -> Result[Value, EvalError] {
+    @calls.push(name)
+    Ok(Text("k"))
+}
+
+fn full_machine(actions str, size int) -> AlulaMachine {
+    mut parts = []str.new()
+    for i in 0..size { parts.push("${i}") }
+    ro src = PUSH_RUN_MACHINE.replace("VERSION", "0.36").replace("| список | []число | [] | — |", "| список | []число | [${parts.join(",")}] | — |")
+        .replace("| число | число | 0 | — |", "| число | число | 0 | — |\n| таблица | словарь[строка, []число] | [\"k\": []] | — |")
+        .replace("@@ACTIONS@@", actions)
+        // the tool of the test: volatile, answers a text
+        .replace("## Состояния", "## Инструменты\n\n```\nkey_source() изменчивая -> строка\n```\n\n## Состояния")
+    // the registry of the samples with the tool of the test
+    ro reg_text = sample_registry_text().replace("close_agent_turn() acting -> nothing", "close_agent_turn() acting -> nothing\nkey_source() volatile -> str")
+        .replace("| close_agent_turn | — | — |", "| close_agent_turn | — | — |\n| key_source | — | — |")
+    ro reg = match load_host(reg_text, "") {
+        Ok(r) => without_journal(r)
+        Err(errors) => panic("the registry is wrong: ${errors.join(" | ")}")
+    }
+    if find_tool(reg, "key_source") is None { panic("the tool is not in the registry") }
+    ro report = translate_checked_with(src, reg, []NamedText.new())
+    for e in report.errors { panic("the machine does not translate: ${e.message}") }
+    match load_alula_machine(report.json, reg) {
+        Ok(m) => m
+        Err(e) => panic("the machine does not load: ${e}")
+    }
+}
+
+test "evpush the key of the target is taken once and the tool of the element once" {
+    ro m = full_machine("таблица[key_source()].добавить(1)", 0)
+    mut host = KeyHost { calls: []str.new() }
+    ro begun = run_with(m, m.initial(), stamped(EventKind.Input, "start", None, ""), host)
+    ro r = run_with(m, begun.state, stop(), host)
+    if r.state.name != "Done" { panic(r.state.name) }
+    // the first push into the list copies it (the list is read by the key), the key is still taken once
+    if host.calls.len() != 1 { panic("calls ${host.calls.len()}") }
+    if r.state.datum_json_probe("tablitsa") != "{\"k\":[1]}" { panic(r.state.datum_json_probe("tablitsa")) }
+}
+
+test "evpush a push over the limit of a list is refused and the step leaves the list as it was" {
+    // the first push fills the list to the limit, the second goes over it: the whole step is undone
+    ro m = full_machine("список.добавить(1)<br>список.добавить(2)", 9999)
+    ro begun = run1(m, m.initial(), stamped(EventKind.Input, "start", None, ""))
+    if begun.state.datum_json_probe("spisok").split(",").collect().len() != 9999 { panic("the datum of 9 999") }
+    ro r = run1(m, begun.state, stop())
+    if r.state.name != "Zhdu" { panic("state ${r.state.name}") }
+    if r.state.datum_json_probe("spisok").split(",").collect().len() != 9999 { panic("after: ${r.state.datum_json_probe("spisok").split(",").collect().len()}") }
+    // one push to the limit is accepted
+    ro a = full_machine("список.добавить(1)", 9999)
+    ro ok = run1(a, a.initial(), stop())
+    if ok.state.datum_json_probe("spisok").split(",").collect().len() != 10000 { panic("to the limit") }
 }
 
