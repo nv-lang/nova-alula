@@ -1,0 +1,96 @@
+// push_run_test.nv - the action `добавить` of 0.36 in the executor: one element, a nested list, the list read by its own element,
+// a refusal without a partial write, the element is taken once.
+module alula.machine_run
+
+import alula.machine.{NamedText}
+import alula.machine_text.{translate_checked_with}
+import alula.examples.{sample_registry}
+
+const PUSH_RUN_MACHINE = `# Машина: Носитель
+
+- machine: Holder
+- revision: 1
+- alula_version: VERSION
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| список | []число | [] | — |
+| гнездо | [][]число | [] | — |
+| число | число | 0 | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| человек | user | свободный_ввод | — | — | — | стоп | — |
+
+## Состояния
+
+- Начальное состояние: Жду
+
+### Жду — обращение
+- Сторона: человек
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| сигнал(стоп) |  | @@ACTIONS@@ | Готово |
+
+### Готово — конец
+
+## Выход
+
+- Результат: число
+
+| конец | когда | ответ |
+|---|---|---|
+| Готово | истина | Ответ(число) |
+`
+
+
+const Q = "\""
+
+
+fn push_machine(actions str) -> AlulaMachine {
+    ro report = translate_checked_with(PUSH_RUN_MACHINE.replace("VERSION", "0.36").replace("@@ACTIONS@@", actions), sample_registry(), []NamedText.new())
+    for e in report.errors { panic("the machine does not translate: ${e.message}") }
+    build_from(report.json)
+}
+
+fn stop() -> Incoming => signal_in("stop", "")
+
+// The machine with the row is started and receives the stop of the person.
+fn after_stop(actions str) -> Out {
+    ro m = push_machine(actions)
+    ro begun = run1(m, m.initial(), stamped(EventKind.Input, "start", None, ""))
+    assert(begun.state.name == "Zhdu")
+    run1(m, begun.state, stop())
+}
+
+test "evpush one element, by the action and by the literal; a nested list is one element" {
+    ro r = after_stop("список.добавить(1)<br>список += [2]<br>гнездо.добавить([1])")
+    assert(r.state.name == "Done")
+    assert(r.state.datum_json_probe("spisok") == "[1,2]")
+    assert(r.state.datum_json_probe("gnezdo") == "[[1]]")
+}
+
+test "evpush the element may read the list itself: it is the value before the action" {
+    ro r = after_stop("список.добавить(1)<br>список.добавить(список[0] + 1)<br>гнездо.добавить([1])<br>гнездо.добавить(гнездо[0])")
+    assert(r.state.datum_json_probe("spisok") == "[1,2]")
+    assert(r.state.datum_json_probe("gnezdo") == "[[1],[1]]")
+}
+
+// A list put into a flat list is one element of the wrong type: the row is refused by the bound of the datum, the machine ends by refusal.
+test "evpush a list as an element of a flat list is one element: the bound of the datum refuses it" {
+    ro r = after_stop("список.добавить(1)<br>список.добавить(список)")
+    assert(summary(r.orders).contains("bound_violation"))
+    assert(r.state.datum_json_probe("spisok") == "[1]")
+}
+
+test "evpush a target that is no list refuses the row and writes nothing" {
+    ro r = after_stop("список.добавить(1)<br>число.добавить(1)<br>список.добавить(2)")
+    assert(r.state.name != "Done")
+    assert(r.state.datum_json_probe("spisok") == "[]")
+    assert(r.state.datum_json_probe("number_value") == "0")
+}
