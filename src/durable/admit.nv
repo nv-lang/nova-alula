@@ -39,6 +39,8 @@
 //   run and goes through the same steps without taking it again (see THE CORE, WITHOUT A LOCK).
 module alula.durable
 
+import std.collections.index_map.{IndexMap}
+
 import alula.durable.{DiskError, Durable, VisibleNotSynced, write_whole, append_synced, append_synced_broken, append_whole_unsynced, read_opt, repair_tail, take, release, Lock}
 
 /// The result of a send as the caller learned it. The three are not one: a lost reply is not a refusal and not a success.
@@ -66,10 +68,14 @@ export type Admission enum
 /// of its own there (the fields `dir` and `name` are "not a member" — shown by the review).
 export type SendPermit consume { dir str, name str, id str, consume lock Lock, spent bool }
 
-// `open`: the ids admitted and without a result; `closed`: the ids nothing more is written for (a recorded result, a
-// resolution). The resolutions keep their own three lists, beside those of the results.
-type SendJournal { ids []str, open []str, closed []str, done_ids []str, kinds []str, words []str,
-    resolved_ids []str, resolved_kinds []str, resolved_words []str, due_ids []str, due_ats []int, due_gens []str }
+// Only the latest verified phase per id is needed. A resolution replaces a
+// lost answer. The timer survives both completion and resolution.
+type SendEntry { admitted bool, kind str, word str, at int, generation str }
+type SendJournal { by_id IndexMap[str, SendEntry] }
+
+fn empty_entry() -> SendEntry => { admitted: false, kind: "", word: "", at: 0, generation: "" }
+fn entry(j SendJournal, id str) -> SendEntry => j.by_id.get(id) ?? empty_entry()
+fn pending(e SendEntry) -> bool => e.admitted && e.kind == ""
 
 // The text of a file of the journal. Strict: bytes that are not UTF-8 are an error of the file, not a replaced
 // character — a lossy read would decide on data that is not on the disk (the review of 32256c0).
@@ -109,12 +115,6 @@ fn safe_word(word str) -> bool {
 }
 
 fn known_kind(kind str) -> bool => kind == "applied" || kind == "refused" || kind == "lost"
-
-fn without(xs []str, x str) -> []str {
-    mut out = xs.clone()
-    out.retain(|w| w != x)
-    out
-}
 
 fn result_word(r SendResult) -> (str, str) {
     match r {
@@ -160,48 +160,50 @@ fn answer_text(dir str, name str, id str, word str) Fs -> Result[str, DiskError]
 
 // Every complete line is a line of the protocol and the steps are in order; anything else is an error of the journal.
 fn read_journal(text str, path str) -> Result[SendJournal, DiskError] {
-    mut j = SendJournal { ids: []str.new(), open: []str.new(), closed: []str.new(), done_ids: []str.new(), kinds: []str.new(), words: []str.new(),
-        resolved_ids: []str.new(), resolved_kinds: []str.new(), resolved_words: []str.new(),
-        due_ids: []str.new(), due_ats: []int.new(), due_gens: []str.new() }
-    mut lines = text.split("\n").collect()
-    for line in lines {
+    mut j = SendJournal { by_id: IndexMap[str, SendEntry].new() }
+    for line in text.split("\n") {
         if line == "" { continue }
-        mut parts = line.split(" ").collect()
-        ro n = parts.len()
-        if n == 2 && parts[0] == "intend" && safe_word(parts[1]) {
-            if j.ids.contains(parts[1]) { return Err(fail("journal", path, "line \"${line}\": a second intention of one id")) }
-            j.ids.push(parts[1])
-        } else if n == 2 && parts[0] == "admit" && safe_word(parts[1]) && j.ids.contains(parts[1]) && !j.open.contains(parts[1]) && !j.closed.contains(parts[1]) {
-            j.open.push(parts[1])
-        } else if n == 4 && parts[0] == "done" && safe_word(parts[1]) && known_kind(parts[2]) && plain(parts[3]) && j.open.contains(parts[1]) {
-            j.open = without(j.open, parts[1])
-            j.closed.push(parts[1])
-            j.done_ids.push(parts[1])
-            j.kinds.push(parts[2])
-            j.words.push(parts[3])
-        } else if n == 4 && parts[0] == "due" && safe_word(parts[1]) && number(parts[2]) && safe_word(parts[3]) && j.open.contains(parts[1]) && !j.due_ids.contains(parts[1]) {
-            // the term of a wait (a timer): absolute, with the generation of the wait — once, while the id is admitted
-            j.due_ids.push(parts[1])
-            // a number the journal cannot hold is not a term of 0: it is no line to decide on
-            ro at = match parts[2].to_int() {
-                Ok(n) => n
-                Err(e) => return Err(fail("journal", path, "line \"${line}\": the term is not a number the journal can hold"))
-            }
-            j.due_ats.push(at)
-            j.due_gens.push(parts[3])
-        } else if n == 5 && parts[0] == "resolved" && safe_word(parts[1]) && known_resolution(parts[2]) && plain(parts[3]) && plain(parts[4]) && may_resolve(j, parts[1]) {
-            // the resolution of an unknown outcome by the lookup of the provider (section 4, item 4): allowed once, for an
-            // id admitted without a result or whose result is lost; nothing is written for the id after it
-            j.open = without(j.open, parts[1])
-            j.closed.push(parts[1])
-            j.resolved_ids.push(parts[1])
-            j.resolved_kinds.push(parts[2])
-            j.resolved_words.push(parts[3])
-        } else {
-            return Err(fail("journal", path, "line \"${line}\": not a line of the protocol, or a step out of order"))
-        }
+        ro _ = apply_line(j, line, path)?
     }
     Ok(j)
+}
+
+// Validate the entire transition before updating the index. The same reducer
+// can be used after a confirmed append and when replaying the disk journal.
+fn apply_line(mut j SendJournal, line str, path str) -> Result[(), DiskError] {
+    ro parts = line.split(" ").collect()
+    ro n = parts.len()
+    ro invalid = fail("journal", path, "line \"${line}\": not a line of the protocol, or a step out of order")
+    if n < 2 || !safe_word(parts[1]) { return Err(invalid) }
+    ro id = parts[1]
+    if n == 2 && parts[0] == "intend" {
+        if j.by_id.contains(id) { return Err(fail("journal", path, "line \"${line}\": a second intention of one id")) }
+        j.by_id.insert(id, empty_entry())
+        return Ok(())
+    }
+    mut e = match j.by_id.get(id) {
+        Some(found) => found
+        None => return Err(invalid)
+    }
+    if n == 2 && parts[0] == "admit" && !e.admitted {
+        e.admitted = true
+    } else if n == 4 && parts[0] == "due" && pending(e) && e.generation == "" && number(parts[2]) && safe_word(parts[3]) {
+        e.at = match parts[2].to_int() {
+            Ok(at) => at
+            Err(_) => return Err(fail("journal", path, "line \"${line}\": the term is not a number the journal can hold"))
+        }
+        e.generation = parts[3]
+    } else if n == 4 && parts[0] == "done" && pending(e) && known_kind(parts[2]) && plain(parts[3]) {
+        e.kind = parts[2]
+        e.word = parts[3]
+    } else if n == 5 && parts[0] == "resolved" && may_resolve(j, id) && known_resolution(parts[2]) && plain(parts[3]) && plain(parts[4]) {
+        e.kind = parts[2]
+        e.word = parts[3]
+    } else {
+        return Err(invalid)
+    }
+    j.by_id.insert(id, e)
+    Ok(())
 }
 
 // A resolution is `applied` or `refused`: a lookup that settled nothing writes nothing.
@@ -209,20 +211,8 @@ fn known_resolution(kind str) -> bool => kind == "applied" || kind == "refused"
 
 // May a `resolved` line stand for this id now: it is admitted without a result, or its result is lost.
 fn may_resolve(j SendJournal, id str) -> bool {
-    if j.resolved_ids.contains(id) { return false }
-    if j.open.contains(id) { return true }
-    for i in 0..j.done_ids.len() {
-        if j.done_ids[i] == id { return j.kinds[i] == "lost" }
-    }
-    false
-}
-
-// The result recorded for the id: its kind and the word of its line.
-fn held_result(j SendJournal, id str) -> Option[(str, str)] {
-    for i in 0..j.done_ids.len() {
-        if j.done_ids[i] == id { return Some((j.kinds[i], j.words[i])) }
-    }
-    None
+    ro e = entry(j, id)
+    pending(e) || e.kind == "lost"
 }
 
 // The result as the caller gets it: the word, or the text of the file the line names.
@@ -265,7 +255,7 @@ fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission],
         Ok(j) => j
         Err(e) => return Err(e)
     }
-    ro known = j.ids.contains(id)
+    ro known = j.by_id.contains(id)
     // the body is compared before any answer of a known id, whatever its phase
     if known {
         match read_opt(body_path) {
@@ -274,28 +264,12 @@ fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission],
             Err(e) => return Err(e)
         }
     }
-    // an outcome resolved by a lookup is known before anything else: nothing is sent again for it, the provider is not
-    // asked again either
-    for i in 0..j.resolved_ids.len() {
-        if j.resolved_ids[i] == id {
-            ro r = match held_answer(dir, name, id, j.resolved_kinds[i], j.resolved_words[i]) {
-                Ok(r) => r
-                Err(e) => return Err(e)
-            }
-            return Ok(Some(AlreadyDone(r)))
-        }
+    ro state = entry(j, id)
+    if state.kind != "" {
+        ro r = held_answer(dir, name, id, state.kind, state.word)?
+        return Ok(Some(AlreadyDone(r)))
     }
-    match held_result(j, id) {
-        Some((kind, word)) => {
-            ro r = match held_answer(dir, name, id, kind, word) {
-                Ok(r) => r
-                Err(e) => return Err(e)
-            }
-            return Ok(Some(AlreadyDone(r)))
-        }
-        None => ()
-    }
-    if j.open.contains(id) { return Ok(Some(Unknown)) }
+    if pending(state) { return Ok(Some(Unknown)) }
     if !known {
         // the body and the intention are on the disk before anything is given out
         match write_whole(body_path, body, "body") {
@@ -485,8 +459,8 @@ fn check_arm(dir str, name str, id str, at int, generation str) Fs -> Result[(),
         Ok(j) => j
         Err(e) => return Err(e)
     }
-    if !j.open.contains(id) { return Err(fail("due", journal, "the id ${id} is not admitted without a result here: a term may not be armed for it")) }
-    if j.due_ids.contains(id) { return Err(fail("due", journal, "the wait ${id} is armed already: one term for one wait")) }
+    if !pending(entry(j, id)) { return Err(fail("due", journal, "the id ${id} is not admitted without a result here: a term may not be armed for it")) }
+    if entry(j, id).generation != "" { return Err(fail("due", journal, "the wait ${id} is armed already: one term for one wait")) }
     Ok(())
 }
 
@@ -563,9 +537,8 @@ export fn due_of(dir str, name str, id str) Fs -> Result[Option[(int, str)], Dis
         Ok(j) => j
         Err(e) => return Err(e)
     }
-    for i in 0..j.due_ids.len() {
-        if j.due_ids[i] == id { return Ok(Some((j.due_ats[i], j.due_gens[i]))) }
-    }
+    ro state = entry(j, id)
+    if state.generation != "" { return Ok(Some((state.at, state.generation))) }
     Ok(None)
 }
 
