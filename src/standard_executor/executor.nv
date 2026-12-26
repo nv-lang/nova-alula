@@ -1,7 +1,7 @@
 // Initial Linux profile: one typed service call at a time, explicit resume.
 module alula.standard_executor
 
-import std.fs.{Path, create_dir_all, create_dir, read, symlink_metadata}
+import std.fs.{Path, read, symlink_metadata}
 import std.io.{stdout, stderr}
 import std.os.{args, Os}
 import std.os.proc.{real_proc}
@@ -14,7 +14,7 @@ import alula.machine_table.{ServiceParty}
 import alula.machine_text.{translate_checked_with, error_text}
 import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
 import alula.engine.{Pins, Journal, Store, Link, EventKind, Incoming, start_engine_pinned, resume_engine_pinned}
-import alula.durable.{take, release, write_whole, sync_folder, file_journal, file_store, owner_index}
+import alula.durable.{take, release, write_whole, instance_dirs, file_journal, file_store, owner_index}
 import http.transport.{real_http}
 
 fn report(line str) Io -> () {
@@ -89,7 +89,7 @@ fn settings(text str) -> Result[Settings, str] {
         } else if key == "authority" || key == "grant_sha256" {
             ro val = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
             if key == "authority" {
-                if !val.starts_with("/") || val.bytes().contains(0) { return Err("invalid authority path") }
+                if !absolute_location(val) || val.bytes().contains(0) { return Err("invalid authority path") }
                 authority = val
             } else {
                 if val.byte_len() != 64 || !word(val) { return Err("invalid grant hash") }
@@ -122,6 +122,7 @@ fn settings(text str) -> Result[Settings, str] {
         if authority == "" || grant == "" || timeout == 0 || out_limit < 0 || err_limit < 0 { return Err("incomplete process binding") }
     }
     if (queue > 0) != (grace >= 0) || (queue > 0 && authority == "") { return Err("incomplete supervisor binding") }
+    if queue > 0 && !supports_supervisor() { return Err("supervisor requires Linux") }
     Ok(Settings { port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
 }
 
@@ -260,8 +261,7 @@ export fn execute_instance() Fs Os Io Time -> int {
     ro b = match prepare(a[2], a[4], a[6], a[8]) { Ok(x) => x, Err(e) => return error(e) }
     ro id = "i-${Time.now().unix_millis()}-${Os.pid()}"
     ro dir = "${root}/${id}"
-    if create_dir_all(Path.posix(root)).is_err() || create_dir(Path.posix(dir)).is_err() { return error("cannot create instance directory") }
-    if sync_folder(root).is_err() || sync_folder(dir).is_err() { return error("cannot sync instance directory") }
+    if !instance_dirs(root, dir, id) { return error("cannot publish instance directory") }
     locked(dir, id, b, true)
 }
 
@@ -298,3 +298,21 @@ fn process_binding(m AlulaMachine, managed bool) -> bool {
     if !operation_shape(m, "ProcessResult", "Observed", ["identifier:str", "running:bool"], 4) { return false }
     operation_shape(m, "ProcessResult", "StopRequested", ["identifier:str"], 4)
 }
+
+#cfg(os.windows)
+fn absolute_location(path str) -> bool {
+    ro b = path.bytes()
+    if b.len() < 3 || b[1] != 58 || b[2] != 47 || b[0] < 65 || b[0] > 90 { return false }
+    if path.contains("\\") || path.contains("//") || path[2..].contains(":") { return false }
+    for part in path.split("/") {
+        if part == ".." || part == "." || part.ends_with(" ") || part.ends_with(".") { return false }
+    }
+    true
+}
+
+#cfg(!os.windows)
+fn absolute_location(path str) -> bool => path.starts_with("/")
+#cfg(os.linux)
+fn supports_supervisor() -> bool => true
+#cfg(!os.linux)
+fn supports_supervisor() -> bool => false

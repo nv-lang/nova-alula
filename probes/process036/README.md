@@ -27,3 +27,26 @@ lookup in this profile. Timeout stops the group with 100 ms grace. The
 deadline covers launch and execution, not filesystem stalls or an escaped
 descendant holding a pipe. The authority directory and instance files must
 be protected by the operator.
+
+## Windows foreground profile
+
+Build with Oracle 0.1.19 (5813ace76) plus the Windows Tree.Group runtime
+fix in 528aeac98. The version string alone does not establish this property.
+Run `python -I probes/process036/windows.py target/alula.exe` on local NTFS.
+Use absolute paths with uppercase drive letters and forward slashes for the
+authority, program and working directory. Supply the executable's full name.
+The profile rejects Linux supervisor settings. Keep the instance and grant
+directories private and free of reparse points.
+
+The holder locks byte zero of a stable file with nonblocking CRT _locking.
+For managed revocation on Windows take the identical byte lock on authority.lock.
+Whole-file publication uses a flushed temporary file and MoveFileExW with
+WRITE_THROUGH in the same directory. The owner note is cleared by replacing
+its contents. The journal is reopened with write access for FlushFileBuffers.
+A torn last line is removed on recovery. A complete invalid line blocks dispatch.
+
+The test kills the actual CLI after an observable command write. It verifies
+that a live owner excludes a competing resume, the child exits, repeated
+resume returns unknown without repeating the write, and a finished instance
+replays binary output. This covers process death, not a power cut or a
+network drive. Detached jobs remain Linux-only.

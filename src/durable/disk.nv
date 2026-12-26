@@ -14,7 +14,8 @@
 // (`repair_tail`) before it repeats.
 module alula.durable
 
-import std.fs.{File, OpenOptions, Path, read, rename, remove_file, try_exists}
+import std.encoding.utf16
+import std.fs.{create_dir_all, remove_dir, create_dir, symlink_metadata, File, OpenOptions, Path, read, rename, remove_file, try_exists}
 import std.io.{IoError, ErrorKind}
 
 /// The failure of a step on the disk: the place and the error. A failure is final for the step: the caller stops.
@@ -103,6 +104,38 @@ fn write_whole_impl(path str, data []u8, nonce str, break_folder bool) Fs -> Res
         ro _ = remove_file(Path.posix(tmp))
         return Err(err("write", tmp, failure))
     }
+    publish(tmp, path, break_folder)
+}
+
+#cfg(os.windows)
+extern "C" fn MoveFileExW(source *u16, target *u16, flags u32) -> i32
+
+// Same parent, no cross-device copy. MOVEFILE_WRITE_THROUGH is part of
+// the publication itself. A directory is never allowed to replace a peer.
+#cfg(os.windows)
+export fn publish_windows(tmp str, path str, replace bool) Fs -> bool {
+    if tmp.bytes().contains(0) || path.bytes().contains(0) { return false }
+    mut src = tmp.encode_utf16()
+    mut dst = path.encode_utf16()
+    src.push(0 as u16)
+    dst.push(0 as u16)
+    ro flags = if replace { 9 } else { 8 }
+    ro ok = unsafe { MoveFileExW(src.ptr(), dst.ptr(), flags as u32) }
+    ok != 0
+}
+
+#cfg(os.windows)
+fn publish(tmp str, path str, break_folder bool) Fs -> Result[Written, DiskError] {
+    if !publish_windows(tmp, path, true) {
+        ro _ = remove_file(Path.posix(tmp))
+        return Err(err("MoveFileExW", path, "write-through replacement failed"))
+    }
+    if break_folder { return Ok(VisibleNotSynced("injected")) }
+    Ok(Durable)
+}
+
+#cfg(!os.windows)
+fn publish(tmp str, path str, break_folder bool) Fs -> Result[Written, DiskError] {
     match rename(Path.posix(tmp), Path.posix(path)) {
         Ok(()) => { () }
         Err(e) => {
@@ -220,13 +253,12 @@ fn repair_tail_impl(path str, break_file bool) Fs -> Result[int, DiskError] {
 /// Of the two syncs only the one of the file is broken by injection in the tests (`repair_tail_with_broken_file_sync`); a
 /// failure of `sync_folder` here is refused by its own code and has no test of its own.
 fn resync_file(path str, break_file bool) Fs -> Result[(), DiskError] {
-    // the portable flag `OPEN_READ` (1) of the std
-    ro fd = Fs.open(path.bytes(), 1, 0)
+    ro fd = Fs.open(path.bytes(), resync_access(), 0)
     if fd < 0 { return Err(err("open", path, "errno ${0 - fd}")) }
     ro synced = if break_file { -1 } else { Fs.sync_all(fd) }
     ro closed = Fs.close(fd)
     if synced != 0 || closed != 0 { return Err(err("fsync", path, "fsync ${synced}, close ${closed}")) }
-    sync_folder(path)
+    after_file_flush(path)
 }
 
 /// The bytes of a file, or None when there is none.
@@ -253,4 +285,39 @@ fn parent_of(path str) -> str {
     mut out = parts[0]
     for i in 1..parts.len() - 1 { out = "${out}/${parts[i]}" }
     out
+}
+
+// FlushFileBuffers requires write access. Existing journal names were
+// committed by the write-through move. Only their contents change here.
+#cfg(os.windows)
+fn resync_access() -> int => 2
+#cfg(!os.windows)
+fn resync_access() -> int => 1
+#cfg(os.windows)
+fn after_file_flush(path str) Fs -> Result[(), DiskError] => Ok(())
+#cfg(!os.windows)
+fn after_file_flush(path str) Fs -> Result[(), DiskError] => sync_folder(path)
+
+// Publish a new, empty directory by a non-replacing same-parent move.
+// A crash can strand a temporary directory, never a partially started run.
+#cfg(os.windows)
+export fn instance_dirs(root str, dir str, id str) Fs -> bool {
+    ro rtmp = "${root}.${id}.tmp"
+    if create_dir(Path.posix(rtmp)).is_err() { return false }
+    if !publish_windows(rtmp, root, false) {
+        ro _ = remove_dir(Path.posix(rtmp))
+        match symlink_metadata(Path.posix(root)) {
+            Ok(m) => { if !m.is_dir() { return false } }
+            Err(_) => return false
+        }
+    }
+    ro tmp = "${dir}.tmp"
+    if create_dir(Path.posix(tmp)).is_err() { return false }
+    publish_windows(tmp, dir, false)
+}
+
+#cfg(!os.windows)
+export fn instance_dirs(root str, dir str, id str) Fs -> bool {
+    if create_dir_all(Path.posix(root)).is_err() || create_dir(Path.posix(dir)).is_err() { return false }
+    sync_folder(root).is_ok() && sync_folder(dir).is_ok()
 }
