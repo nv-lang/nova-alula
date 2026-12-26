@@ -22,9 +22,9 @@ def run(cli, root):
     def configure(script):
         spec = dict(program=Path(sys.executable).as_posix(), argv=['-I', '-c', script],
                     folder=root.as_posix(), stdin='')
-        raw = json.dumps(spec).encode()
+        raw = json.dumps(dict(spec, lifetime='foreground')).encode()
         (root/'grant.json').write_bytes(raw)
-        (root/'input.json').write_bytes(raw)
+        (root/'input.json').write_bytes(json.dumps(spec).encode())
         (root/'executor.toml').write_text(f"""authority = "{root.as_posix()}"
 grant_sha256 = "{hashlib.sha256(raw).hexdigest()}"
 timeout_ms = 30000

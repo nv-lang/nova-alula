@@ -7,7 +7,15 @@ The trusted operator supplies the config and owns the authority directory.
 The machine supplies the RunIt request. The config pins the SHA-256 of
 the exact UTF-8 bytes of grant.json. The grant is one JSON object with
 program (absolute), folder (absolute), argv (array of strings), stdin (text).
-All four must match. See proof.py for config generation, start and resume.
+All four must match. A fifth field in the grant only, `"lifetime": "foreground"`,
+authorizes this exact invocation of RunIt without a supervisor queue.
+Use this only for trusted commands that do not detach background work.
+The operator classifies the exact invocation. The executor cannot infer
+what an arbitrary executable will do. If uncertain use the managed profile.
+Old grants without lifetime are rejected. Issue a new grant, recompute
+grant_sha256 and start a new instance. Do not edit pinned instances.
+Run `python -I probes/process036/lifetime.py PATH_TO_CLI` to check both
+accepted and rejected combinations. See proof.py for config generation, start and resume.
 Command arguments are passed literally with an empty environment. Only
 bind programs, working trees and inputs trusted by the operator. This is
 not an OS sandbox. A program such as Git can consult files in its working tree.

@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (repo/'untracked').touch()
     grant = dict(program='/usr/bin/git',argv=['status','--short'],folder=str(repo),stdin='')
     def configure(spec):
-        body = json.dumps(spec).encode()
+        body = json.dumps(dict(spec, lifetime='foreground')).encode()
         (root/'grant.json').write_bytes(body)
         (root/'executor.toml').write_text(f'''authority = "{root}"
 grant_sha256 = "{hashlib.sha256(body).hexdigest()}"

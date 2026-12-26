@@ -44,7 +44,9 @@ def call(args,rc):
 
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp)
-    grant=json.dumps(dict(program='/usr/bin/python3',argv=['-c',script],folder=tmp,stdin='')).encode()
+    request=dict(program='/usr/bin/python3',argv=['-c',script],folder=tmp,stdin='')
+    (root/'input.json').write_bytes(json.dumps(request).encode())
+    grant=json.dumps(dict(request,lifetime='managed')).encode()
     (root/'grant.json').write_bytes(grant)
     (root/'cfg').write_text(f'''authority = "{tmp}"
 grant_sha256 = "{hashlib.sha256(grant).hexdigest()}"
@@ -57,12 +59,26 @@ get = "ready"
 queue_ms = 2500
 stop_ms = 500
 ''')
+    # A foreground-only grant cannot authorize even a queued launch.
+    profile_text=(root/'cfg').read_text()
+    for wrong in [request, dict(request,lifetime="foreground")]:
+        raw=json.dumps(wrong).encode()
+        (root/'grant.json').write_bytes(raw)
+        (root/'cfg').write_text(profile_text.replace(hashlib.sha256(grant).hexdigest(),
+                                                      hashlib.sha256(raw).hexdigest()))
+        call(['start',here/'process.alula.md','--registry',here/'registry.md',
+              '--config','cfg','--input','input.json'],1)
+        if list(root.glob('job_*.job')) or (root/'starts').exists():
+            raise RuntimeError("unapproved service submitted")
+    (root/'grant.json').write_bytes(grant)
+    (root/'cfg').write_text(profile_text)
+    print("PASS no submission with unclassified or foreground-only grant")
     manager=sp.Popen([cli,'supervise','cfg'],cwd=root)
     try:
         until=time.monotonic()+3
         while not (root/'supervisor.owner').exists() and time.monotonic()<until:time.sleep(.01)
         call(['supervise','cfg'],1)
-        started=call(['start',here/'process.alula.md','--registry',here/'registry.md','--config','cfg','--input','grant.json'],3)
+        started=call(['start',here/'process.alula.md','--registry',here/'registry.md','--config','cfg','--input','input.json'],3)
         print(started)
         assert 'waiting' in started, list(root.iterdir())
         key=started.split()[1]
@@ -81,7 +97,7 @@ stop_ms = 500
         assert len((root/'starts').read_text().splitlines())==1
         assert (root/'probes').read_text().splitlines()==['/ready/health?key='+key+'-http-1']
         (root/'unready').touch()
-        second=call(['start',here/'process.alula.md','--registry',here/'registry.md','--config','cfg','--input','grant.json'],3)
+        second=call(['start',here/'process.alula.md','--registry',here/'registry.md','--config','cfg','--input','input.json'],3)
         key2=second.split()[1]
         failed=call(['resume',key2],1)
         assert 'finished Failed' in failed, failed
@@ -93,7 +109,7 @@ stop_ms = 500
         (root/'unready').unlink()
         manager.terminate()
         manager.wait(timeout=3)
-        command=['start',here/'process.alula.md','--registry',here/'registry.md','--config','cfg','--input','grant.json']
+        command=['start',here/'process.alula.md','--registry',here/'registry.md','--config','cfg','--input','input.json']
         before=set(root.glob('job_*.job'))
         client=sp.Popen([cli,*command],cwd=root,stdout=sp.PIPE,stderr=sp.PIPE)
         try:

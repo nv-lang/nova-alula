@@ -45,6 +45,8 @@ if (-not (Test-Path -LiteralPath $exe)) { Write-Error "the build did not leave $
 
 if ($Test -or $Release) {
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        & python -I probes/process036/lifetime.py $exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & python -I probes/process036/windows.py $exe
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

@@ -14,7 +14,11 @@ Use the same trusted config file in `alula supervise FILE` and
 `alula start MACHINE --registry REGISTRY --config FILE --input INPUT`.
 Keep the supervisor in a separate process from start and resume. Use a
 private authority directory for one profile, owned by the operator. See
-[the foreground profile](../process036/README.md) for the exact grant.
+[the foreground profile](../process036/README.md) for the four request fields. The fifth field
+in grant.json must be `"lifetime": "managed"`. Keep it out of the machine
+input. Hash all five fields together as serialized. The queue refuses
+RunIt, including calls with the same executable, arguments, input and
+folder as a permitted StartIt. The observer checks StartIt again.
 Add queue_ms (1 to 60000) and stop_ms (0 to 60000) in milliseconds.
 The fixture adds a loopback GET binding and a timer to check readiness.
 No shell is involved. No arguments come from the supervisor command line
