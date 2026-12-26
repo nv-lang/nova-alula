@@ -8,7 +8,6 @@ import std.fs.{Fs, Path, read, write_text, try_exists, read_dir, create_dir_all}
 import std.os.{args}
 import std.io.{stderr, stdout}
 import std.text
-import std.runtime.string_builder.{StringBuilder}
 import alula.machine.{NamedText, Registry}
 import alula.machine.{load_host_report, migrate_registry_v1}
 import alula.service_bindings.{BindingHost, unconfigured_binding_host}
@@ -161,6 +160,8 @@ fn show_host_warnings(warnings []str) Io -> () {
 fn deliver(made CmdResult, command str, a Args) Fs Io -> int {
     put_err(made.err)
     if a.has_output && made.out != "" {
+        // the folders of the path are made here, for every command that writes a file
+        make_folders(dir_of(a.output))
         match write_text(path_of(a.output), made.out) {
             Ok(written) => return made.code
             Err(e) => return usage_error(command, "cannot write ${a.output}")
@@ -254,20 +255,16 @@ fn twins_clash(twins []NamedText, a Args) Fs -> str {
 // ORACLE-WORKAROUND(55): the memory file system makes only the LAST folder of `create_dir_all`, so every folder of the path is made one by one; make the path in one call when item 55 is fixed
 fn make_folders(dir str) Fs -> () {
     if dir == "." || dir == "/" || dir == "" { return }
-    consume acc = StringBuilder.new(dir.byte_len())
-    mut first = true
+    // every prefix of the path is a slice of it: no text is built, the position of its end is counted
+    mut at = -1
     for part in dir.split("/") {
-        if first {
-            acc.append(part)
-            first = false
-        } else {
-            acc.append("/"); acc.append(part)
-        }
-        if part != "" && part != "." && part != ".." && !part.ends_with(":") {
-            ro made = create_dir_all(path_of(acc.clone().into_str()))
+        at += 1 + part.byte_len()
+        // a path that is written to is plain (`path_problem` refused `.`, `..` and empty pieces in the middle before
+        // anything was written): only a leading separator and a drive letter are not folders
+        if part != "" && !part.ends_with(":") {
+            ro made = create_dir_all(path_of(dir[..at]))
         }
     }
-    acc.into_str()
 }
 
 // The twins written beside the file of `-o` (a file with the same text is left as it is); the code 2 when one can not be written.
@@ -301,7 +298,6 @@ fn convert_deliver(text str, file str, language str, a Args, registry Registry, 
         put_err(made.err)
         return usage_error("convert", clash)
     }
-    if twins.len() > 0 { make_folders(dir_of(a.output)) }
     ro code = deliver(made, "convert", a)
     if code != 0 { return code }
     write_twins(twins, a, "convert")
@@ -486,5 +482,7 @@ export fn execute_with_bindings(bindings BindingHost) Os Fs Io -> int {
     ro wanted_files = if first == "version" { 0 } else { 1 }
     ro files_problem = files_error(first, a, wanted_files)
     if files_problem != "" { return usage_error(first, files_problem) }
+    ro paths_problem = paths_error(a)
+    if paths_problem != "" { return usage_error(first, paths_problem) }
     command_function(first, a, bindings)
 }

@@ -4,7 +4,6 @@ module alula.alula_cli
 
 import std.fs.{Path, MemFs, mock_fs, write_text, read_text, create_dir_all, try_exists}
 import std.text
-import std.runtime.string_builder.{StringBuilder}
 import std.io.{IoCapture, mock_io}
 import std.os.{MockOs, mock_os}
 import alula.machine.{NamedText}
@@ -52,16 +51,16 @@ fn run_full(argv []str, files []NamedText, back_path str, fail_writes bool) -> R
 // ORACLE-WORKAROUND(55): the memory file system makes only the LAST folder of `create_dir_all`, so every folder above the file is made one by one; make the path in one call when item 55 is fixed
 fn make_parents(path str) Fs -> () {
     mut names = path.split("/").collect()
-    consume acc = StringBuilder.new(path.byte_len())
+    // every folder above the file is a slice of the path: no text is built, the position of its end is counted
+    mut at = -1
     mut i = 0
     while i + 1 < names.len() {
+        at += 1 + names[i].byte_len()
         if names[i] != "" {
-            acc.append("/"); acc.append(names[i])
-            ro made = create_dir_all(Path.posix(acc.clone().into_str()))
+            ro made = create_dir_all(Path.posix(path[..at]))
         }
         i += 1
     }
-    acc.into_str()
 }
 
 fn run0(argv []str) -> Ran => run_cli(argv, []NamedText.new(), "")
@@ -286,3 +285,29 @@ fn one_in_host(name str, text str) -> []NamedText {
 
 // The tables of the examples.
 fn example_tables() -> []str => ["callee.alula.md", "caller.alula.md", "fan.alula.md", "echo.alula.md", "retry.alula.md", "verdict.alula.md", "router.alula.md", "pausable.alula.md", "keeper.alula.md", "batch.alula.md"]
+
+// A path that is written to must be plain: `.`, `..` and an empty piece in the middle are refused; a plain path, a
+// leading separator, a drive letter and a trailing separator are not.
+test "cli paths: a path that is written to must be plain" {
+    assert(path_problem("out/a.json") == "")
+    assert(path_problem("/tmp/out/a.json") == "")
+    assert(path_problem("C:\\tmp\\out\\a.json") == "")
+    assert(path_problem("out/") == "")
+    assert(path_problem("a/../b/c.json").contains("the piece \"..\" at the place 2"))
+    assert(path_problem("../a.json").contains("the piece \"..\" at the place 1"))
+    assert(path_problem("a/./b.json").contains("the piece \".\" at the place 2"))
+    assert(path_problem("a//b.json").contains("empty piece at the place 2"))
+    assert(path_problem("a\\..\\b.json").contains("the piece \"..\" at the place 2"))
+}
+
+test "cli paths: the check is on the output the command was given, and on nothing when there is none" {
+    ro none = parse_args("compile", ["x.alula.md"].collect())
+    assert(paths_error(none) == "")
+    ro plain = parse_args("compile", ["x.alula.md", "-o", "out/x.json"].collect())
+    assert(paths_error(plain) == "")
+    ro dotdot = parse_args("compile", ["x.alula.md", "-o", "out/../x.json"].collect())
+    assert(paths_error(dotdot).contains("the piece \"..\""))
+    // the file of the manifest is written to as well: the same rule
+    ro manifest = parse_args("compile", ["x.alula.md", "--manifest", "out/../m.json"].collect())
+    assert(paths_error(manifest).contains("the piece \"..\""))
+}
