@@ -1,0 +1,37 @@
+module pilot_jsonl
+
+import std.os.{args}
+import std.text
+import alula.host_impls.{jsonl_batch}
+import alula.durable.{take, release, write_whole, on_disk, read_opt}
+
+extern "C" fn raise(sig int) -> int
+
+// Fixture reducer: commit cursor and count together under the instance lock.
+fn update(dir str, stage str) Fs -> () {
+    ro prior = match read_opt("${dir}/snapshot").unwrap() {
+        Some(bytes) => bytes.to_str().unwrap()
+        None => "0 0"
+    }
+    ro fields = prior.split(" ").collect()
+    ro offset = fields[0].to_int().unwrap()
+    ro count = fields[1].to_int().unwrap()
+    ro data = read_opt("${dir}/events").unwrap().unwrap()
+    if data.len() < offset { panic("truncated source") }
+    ro batch = jsonl_batch(data[offset..], 256).unwrap()
+    if stage == "before" { ro _ = raise(19) }
+    ro next = "${offset + batch.consumed} ${count + batch.records.len()}"
+    if !on_disk(write_whole("${dir}/snapshot", next.bytes(), "step")) { panic("save") }
+    if stage == "after" { ro _ = raise(19) }
+}
+
+fn main() Fs Os -> () {
+    ro a = args()
+    match take(a[1], "pilot", "test").unwrap() {
+        Taken(consume lock) => {
+            update(a[1], a[2])
+            release(lock).unwrap()
+        }
+        _ => panic("owned")
+    }
+}
