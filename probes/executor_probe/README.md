@@ -18,7 +18,7 @@ The program is the executor of the design on one machine — [the CI poll](../st
 The provider `timer` is the real one — another process: the same program as `alarm <dir> <id> <due> <generation>`. Under the admission the executor writes the term into the admission journal — `due <id> <unix-ms> <generation>`, once, between `admit` and `done` (`OwnerPermit.arm`, `due_of` of `src/durable/admit.nv`) — starts the alarm and waits for it. The alarm answers at the due moment by the file `<dir>/timer-fire-<id>` holding the generation (the pid of the executor that armed the wait). So:
 
 - after a restart the term is the same one: the wait is not counted anew, and the resume finds the id unknown and looks it up by the term;
-- a fire of another generation is not the answer of the wait;
+- a fire of another generation is a stale event of the intention: it is not the answer before the term and not after it (checked apart from the clock); with no fire, the term that passed is the evidence by itself;
 - the alarm outlives an executor killed with 9 (it is a child waited for while the executor lives; the SDK has no detached child, D492), and writes its fire later, to the disk;
 - a cancelled wait is a resolution by refusal (`cancel <dir> <id>` → `resolved <id> refused cancelled due=cancelled`): nothing is written for the id after it, and its late answer is the answer of nothing.
 
@@ -50,7 +50,7 @@ Before a call the ci provider records the key of the provider under the key of t
 | 16 | the secret is sent to the server (`auth=yes` in its hits) and is in no file of the instance: not in the journal of the admission, of the engine, nor in the snapshot |
 | 17 | an answer of several words over HTTP goes whole into the file of the answer (`done ci-1 applied file`): the journal holds one word and stays readable |
 | 18 | the timer killed after the term was written and the alarm started: the alarm goes on, answers at the moment of the term with the generation of the wait; the resume looks the same term up, settles the wait by it (`resolved timer-1 applied elapsed due=<the moment>`), and the machine ends in `Done` |
-| 19 | before the term, a fire of another generation put under the intention is not the answer of the wait: the run stops, the journal decides nothing by it; the alarm's own fire settles it |
+| 19 | a fire of another generation put under the intention is not the answer of the wait — before the term and after it: the run stops, the journal decides nothing by it; the alarm's own fire settles it |
 | 20 | the owner cancels an open wait: a resolution by refusal; the machine ends in its error state, and the late answer of the cancelled wait, and a second run after it, change nothing |
 | 21 | two executors over two folders: two instances of one machine run at once, each over its own timer (two generations), its own journal and its own two calls of ci |
 | 22 | killed after the admission of ci-2, before the call; the secret is withdrawn (its file is gone): the resume sends nothing — not the call, not the lookup — and the instance waits for a person |

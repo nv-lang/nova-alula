@@ -431,7 +431,7 @@ armed othergen
 printf '7' > "$d/timer-fire-timer-1"      # before the term, a fire of another generation is put under the intention
 : > "$d/reconcile"
 run r2
-check "19 before the term, a fire of another generation is not the answer of the wait: the run stops" bash -c "grep -q 'another generation (7, the wait is' '$d/r2.out' && grep -q 'not due yet' '$d/r2.out' && grep -q 'stopped: the outcome of a request is unknown' '$d/r2.out'"
+check "19 before the term, a fire of another generation is not the answer of the wait: the run stops" bash -c "grep -q 'a stale event — the fire is of the wait 7' '$d/r2.out' && grep -q 'stopped: the outcome of a request is unknown' '$d/r2.out'"
 check "19 ... the journal decides nothing by it" journal "$d" "intend ci-1
 admit ci-1
 done ci-1 applied pending
@@ -442,6 +442,21 @@ due timer-1 AT GEN
 fires "$d"
 run r3
 check "19 the alarm's own fire, with the generation of the wait, or the term itself, settles it" bash -c "test \"\$(cat '$d/timer-fire-timer-1')\" = \"\$(gen '$d')\" && grep -q 'resolved timer-1 by due=' '$d/r3.out' && grep -q 'finished Done' '$d/r3.out'"
+
+# the same after the term: a stale event is not made right by the clock
+armed stale
+fires "$d"
+printf '7' > "$d/timer-fire-timer-1"
+: > "$d/reconcile"
+run r2
+check "19 ... after the term as well: a fire of another generation stops the run, the journal decides nothing by it" bash -c "grep -q 'a stale event — the fire is of the wait 7' '$d/r2.out' && grep -q 'stopped: the outcome of a request is unknown' '$d/r2.out'"
+check "19 ... the journal after the stopped run" journal "$d" "intend ci-1
+admit ci-1
+done ci-1 applied pending
+intend timer-1
+admit timer-1
+due timer-1 AT GEN
+"
 
 armed cancelled
 "$P" cancel "$d" timer-1 > "$d/cancel.out" 2>&1
