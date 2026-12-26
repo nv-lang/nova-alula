@@ -1,4 +1,4 @@
-import os, signal, socket, hashlib, json, subprocess as sp, sys, tempfile, time
+import fcntl, os, signal, socket, hashlib, json, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 from http.client import HTTPConnection
 
@@ -17,7 +17,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if os.fork()==0:
                 os.setsid()
                 signal.alarm(12)
-                with open('descendant','w') as f: print(os.getpid(),file=f)
+                with open('descendant.tmp','w') as f: print(os.getpid(),file=f)
+                os.replace('descendant.tmp','descendant')
                 signal.pause()
         if self.path.startswith('/ready/health?key='):
             with open('probes','a') as f: print(self.path,file=f)
@@ -27,7 +28,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 srv=http.server.HTTPServer(('127.0.0.1',PORT),Handler)
 signal.signal(signal.SIGTERM,lambda *_:exit(0))
 print('bye',flush=True)
-with open('starts','a') as f: print(os.getpid(),srv.server_port,file=f)
+with open('starts.tmp','w') as f:
+    if os.path.exists('starts'):
+        with open('starts') as old: f.write(old.read())
+    print(os.getpid(),srv.server_port,file=f)
+os.replace('starts.tmp','starts')
 signal.alarm(12)
 srv.serve_forever()
 """.replace("PORT",str(port))
@@ -99,7 +104,21 @@ stop_ms = 500
         finally:
             client.kill()
             client.wait(timeout=3)
-        manager=sp.Popen([cli,'supervise','cfg'],cwd=root)
+        # Force the exact pre-admission race. The unit must be alive while
+        # the lock is held, but it may not launch until we release the lock.
+        with pending.with_suffix('.lock').open('a') as blocker:
+            fcntl.flock(blocker,fcntl.LOCK_EX)
+            manager=sp.Popen([cli,'supervise','cfg'],cwd=root)
+            profile=hashlib.sha256((root/'cfg').read_bytes()).hexdigest()
+            unit='alula-'+hashlib.sha256(f'{profile}:{pending.stem}'.encode()).hexdigest()+'.service'
+            until=time.monotonic()+1.5
+            while time.monotonic()<until:
+                if sp.run(['systemctl','--user','is-active','--quiet',unit]).returncode==0:break
+                time.sleep(.02)
+            else: raise AssertionError('observer not running')
+            time.sleep(.15)
+            assert not pending.with_suffix('.started').exists()
+            assert len((root/'starts').read_text().splitlines())==2
         until=time.monotonic()+3
         while len((root/'starts').read_text().splitlines())<3 and time.monotonic()<until:time.sleep(.01)
         assert len((root/'starts').read_text().splitlines())==3
@@ -111,6 +130,11 @@ stop_ms = 500
         key4=fourth.split()[1]
         until=time.monotonic()+3
         while len((root/'starts').read_text().splitlines())<4 and time.monotonic()<until:time.sleep(.01)
+        if len((root/'starts').read_text().splitlines())!=4:
+            print(fourth,manager.poll(),flush=True)
+            for x in root.glob('job_'+key4+'*'):
+                print(x.name, x.read_bytes()[:300],flush=True)
+            raise AssertionError('fourth server never announced readiness')
         pid4=int((root/'starts').read_text().splitlines()[3].split()[0])
         handle=os.pidfd_open(pid4)
         try:
