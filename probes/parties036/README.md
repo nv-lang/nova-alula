@@ -5,7 +5,7 @@
 From the repository root with the SDK of Oracle 0.1.19 on `PATH`:
 
     nova build src/alula.nv -o "$PWD/target/alula"
-    bash probes/parties036/proof.sh target/alula        # 18 checks: the stand, the limits of the language, what is not applied
+    bash probes/parties036/proof.sh target/alula        # 26 checks: the stand, the limits of the language, what is not applied
 
 The stand is the first task of the contract (the plan of the parties, edition 2): a minimal machine, `process.alula.md`, and the registry of the host, `registry.md`, for ONE party `process` with TWO operations — run to the end and ask the state. Nothing is run: the tests feed the answers. The compiler is not changed.
 
@@ -16,15 +16,31 @@ The stand is the first task of the contract (the plan of the parties, edition 2)
 - The identifier of the process is its own field of the input, never the argument of the command.
 - The tree is one party with two operations: the types and the party are those of the lead's copy (`~/work/stage0.P3G6yAoR/single`).
 
-## The Russian problem (`russian-type-name/`)
+## The Russian stand (`russian-type-name/`)
 
-The same stand named in Russian throughout, the type of the variant included (`Обращение`), is refused: the field of the record that refers to the type keeps its source name in the tree — `the type Обращение is not declared at 0`. The Cyrillic names of the forms, of the fields and of the record are not the cause (each was tried apart). A Latin name of the type would be the way round, and it was tried: the stand compiled — but a type may not be named in Latin in a Russian file (the guard of the source language, `scripts/guards/check-source-language.py`), and it refuses that. So a Russian file cannot use the preferred form today; the stand is English for that reason, and the fixture keeps the Russian problem by its message. Not a change of the format is needed but a fix of the renaming of a nested type name (the lead's reading: the resolution of Russian names of a nested type).
+The same stand named in Russian throughout, the type of the variant included (`Обращение`), with a Russian registry. Its external names are those of the English stand (the rows
+of `## Имена`), so the tests are the same 8 files (`tests/`); what stays Russian is internal: the name of the party and the names of the bindings of the rows.
+
+It was refused at first (`the type Обращение is not declared at 0`). **The cause** was in the reader of the host registry (`src/machine/host.nv`, `hs_rename_fields`): the rows of
+`## Имена` renamed the types, the forms and the fields, but the type that a field of a record (or of a form) named kept the name as written — `ЗапросПроцесса { обращение Обращение }`
+gave the field the type `Обращение`, though the type is `ProcessCall` by its row. The machine takes the names of the contract of the service from the registry, so it registered
+`Обращение` as a type of its own before reading `## Типы`, and the declaration of the machine came second. For a Latin name the written name IS the JSON name, so an English registry
+never showed it (an English registry with a row that renames a type shows the same). The Cyrillic names of the forms, of the fields and of the record were not the cause.
+
+**The fix**: one place, the field takes the JSON name of the type it names by the same rows (`hs_rename_spec`). No change of the format; no guard is bypassed. The test:
+`src/machine/registry_v2_test.nv`, "registry v2 ru names: a field that names a type takes the JSON name of that type" — on the base it fails on the first field
+(`spec` is `RecordType("ОтветСервиса")`), on the fix it passes.
+
+What else was met while writing the Russian stand (not defects of the translator): a readable name of the contract (`код`, `аргумент`) has its JSON name fixed (`code`, `argument`)
+and a row of `## Имена` for it is an error; a word of the glossary (`Вердикт`, `Готово`, `программа`) gets its name without a row, a row for it is an error (AL-60); `идентификатор`
+gets `id` from the glossary, the row `| идентификатор | identifier |` is what keeps the name of the stand. The tests of the Russian stand must run on the folder without a compiled
+tree: a tree beside the source hides the errors of the source.
 
 ## The limits met on the way (each is a check of the proof)
 
 | | What | The message |
 |---|---|---|
-| R | the Russian problem above | `the type Обращение is not declared at 0` |
+| R | the Russian stand above (was: the Russian problem, `the type Обращение is not declared at 0` — fixed in the reader of the registry) | passes the check, the tests, compile -> render -> compile |
 | L2 | a variant as the input of a service | `service input must be a declared record` |
 | L3 | an id of a party with a dot (two bindings of one implementation) | `the id of a party must be lower case latin`; such a stand compiled with `process_run` and `process_state` (the alternative of the plan; not kept) |
 | L4 | a condition on a row of an answer | `a row of an appeal has no condition` — the branch by the payload is a fork |

@@ -1,14 +1,13 @@
 #!/bin/bash
 # The proof of the stand of step 1 (the plan of the parties, v2): two operations of ONE party through the existing
 # variant types, and what was met on the way — each by its own message or its own observation.
-#   1. the stand: the check is ok, 8 tests pass, compile -> render -> compile gives the same tree (apart from the title),
+#   1. the stand: the check is ok, the tests pass (8 on the English stand and the same 8 on the Russian one), compile -> render -> compile gives the same tree (apart from the title),
 #      the tree carries one party whose request is a variant and whose result is a variant;
 #   2. the limits of the language (a copy of the stand is changed, and `alula check` MUST refuse it, or MUST let it
 #      through where the limit is exactly that):
-#      R  the Russian problem (the fixture russian-type-name/): with a Cyrillic name of the TYPE OF THE VARIANT the
-#         field of the record that refers to it keeps its source name in the tree ("is not declared"). A type may not be
-#         named in Latin in a Russian file (the guard of the source language), so a Russian file cannot use this form
-#         today; the stand is English for that reason.
+#      R  the Russian stand (russian-type-name/): the same stand named in Russian throughout, the type of the variant included. It passes the check,
+#         the same 8 tests, compile -> render -> compile, its external names are those of the English stand, an unknown type is still refused.
+#         The cause (the host registry kept the written name of a type that a field named) is fixed in src/machine/host.nv.
 #      L2 a variant as the input of a service: "service input must be a declared record";
 #      L3 an id of a party with a dot: "must be lower case latin" (two bindings of one implementation are named
 #         without a dot — such a stand compiled too);
@@ -45,7 +44,8 @@ mut() {
 out=$("$A" check "$here/process.alula.md" --registry "$here/registry.md" --journal "$journal" 2>&1)
 check "1 the check of the stand is ok" test "$out" = ok
 out=$("$A" test "$here" -v --registry "$here/registry.md" --journal "$journal" 2>&1)
-check "1 eight tests pass (4 of the way, 4 of what is not applied)" bash -c "printf '%s' \"\$0\" | grep -q '^8 of 8 tests passed'" "$out"
+# the folder holds the Russian stand too (its tests are the same 8): 16 = 8 + 8
+check "1 sixteen tests pass: the 8 of the English stand and the same 8 on the Russian one (4 of the way, 4 of what is not applied, each)" bash -c "printf '%s' \"\$0\" | grep -q '^16 of 16 tests passed'" "$out"
 "$A" compile "$here/process.alula.md" --registry "$here/registry.md" --journal "$journal" -o "$work/a.alula.json" > /dev/null 2>&1
 "$A" render "$work/a.alula.json" --registry "$here/registry.md" --journal "$journal" -o "$work/a.rendered.alula.md" > "$work/render.out" 2>&1
 "$A" compile "$work/a.rendered.alula.md" --registry "$here/registry.md" --journal "$journal" -o "$work/b.alula.json" > /dev/null 2>&1
@@ -77,10 +77,54 @@ check "1 ... the second request is the form QueryIt with its own one field" grep
 check "1 ... the rows of the answers name the forms with their own fields" bash -c "grep -qF \"row Run answer_variant Completed ['code', 'output']\" '$work/tree.txt' && grep -qF \"row Run answer_variant NotStarted ['reason']\" '$work/tree.txt' && grep -qF \"row Ask answer_variant State ['identifier', 'running']\" '$work/tree.txt'"
 
 # ---- 2. the limits -------------------------------------------------------------------------------------------------
-# R: the Russian problem, on the fixture: everything is named in Russian, the type of the variant included
-refused "R the Russian problem: a Cyrillic name of the type of the variant — the field of the record keeps the source name in the tree" \
-    "$here/russian-type-name/process.alula.md" "$here/russian-type-name/registry.md" 'the type Обращение is not declared'
-check "R ... the fixture is all Russian (a Latin name of a type is refused in a Russian file by the guard of the source language)" bash -c "! grep -qE '^(ProcessCall|\\| RunIt|  \\| RunIt|  \\| QueryIt)' '$here/russian-type-name/process.alula.md'"
+# R: the Russian stand (russian-type-name/): everything is named in Russian, the type of the variant included. The cause was in the host registry: the
+# field of a record that named a type kept the name as written (`Обращение`), though the rows of `## Имена` named the type (`ProcessCall`); the machine
+# took the names of the contract of the service from the registry and could not find the type. For a Latin name the written name IS the JSON name,
+# so an English registry never showed it. Fixed in `src/machine/host.nv` (`hs_rename_fields`); the test is in `src/machine/registry_v2_test.nv`.
+ru=$here/russian-type-name
+# the folder holds no compiled tree: the tests must read the source (a tree beside it would hide its errors)
+check "R the Russian folder has no compiled tree (the tests read the source)" bash -c "! ls '$ru'/*.alula.json >/dev/null 2>&1"
+check "R the Russian stand passes the check" bash -c "'$A' check '$ru/process.alula.md' --registry '$ru/registry.md' --journal '$journal' > '$work/ru-check.out' 2>&1"
+ru_out=$("$A" test "$ru" --registry "$ru/registry.md" --journal "$journal" 2>&1)
+check "R the Russian stand passes the same 8 tests" bash -c "printf '%s' \"\$0\" | grep -qF '8 of 8 tests passed'" "$ru_out"
+check "R ... the fixture is all Russian (a Latin name of a type is refused in a Russian file by the guard of the source language)" bash -c "! grep -qE '^(ProcessCall|\| RunIt|  \| RunIt|  \| QueryIt)' '$ru/process.alula.md'"
+"$A" compile "$ru/process.alula.md" --registry "$ru/registry.md" --journal "$journal" -o "$work/ru.alula.json" > /dev/null 2>&1
+# the external names are those of the English stand: the types, the input, the data, the ends, the ids of the parties, the names and the kinds of the states,
+# the fields of the requests and of the rows. What stays Russian is internal: the name of the party and the names of the bindings of the rows.
+check "R the external names are those of the English stand" python3 - "$work/a.alula.json" "$work/ru.alula.json" <<'PY'
+import json, sys
+a, b = (json.load(open(f)) for f in sys.argv[1:3])
+def outside(t):
+    return {"types": t["types"], "input": t["input"], "data": t["data"], "ends": t["ends"], "initial": t["initial"],
+            "parties": [p["id"] for p in t["parties"]], "states": [(s["name"], s["kind"]) for s in t["states"]],
+            "requests": [[i["field"] for i in s.get("inputs", [])] for s in t["states"]],
+            "rows": [[(r["event"].get("variant"), [x.get("target") for x in r.get("actions", [])], r.get("to")) for r in s.get("rows", [])] for s in t["states"]]}
+x, y = outside(a), outside(b)
+if x != y:
+    for k in x:
+        if x[k] != y[k]: print(k, "differs:", x[k], "!=", y[k])
+    sys.exit(1)
+PY
+"$A" render "$work/ru.alula.json" --language ru -o "$work/ru.rendered.alula.md" > "$work/ru-render.out" 2>&1
+"$A" compile "$work/ru.rendered.alula.md" --registry "$ru/registry.md" --journal "$journal" -o "$work/ru.again.alula.json" > /dev/null 2>&1
+check "R the Russian stand: compile -> render (ru) -> compile gives the same tree" cmp -s "$work/ru.alula.json" "$work/ru.again.alula.json"
+"$A" render "$work/ru.alula.json" --language en -o "$work/ru.en.alula.md" > /dev/null 2>&1
+"$A" compile "$work/ru.en.alula.md" --registry "$here/registry.md" --journal "$journal" -o "$work/ru.en.alula.json" > /dev/null 2>&1
+check "R ... render (en) -> compile with the English registry gives the same tree" cmp -s "$work/ru.alula.json" "$work/ru.en.alula.json"
+mkdir -p "$work/ru-neg"; cp "$ru/registry.md" "$work/ru-neg/"
+sed 's/{ обращение Обращение }/{ обращение ОбращениеНет }/' "$ru/process.alula.md" > "$work/ru-neg/process.alula.md"
+refused "R an unknown type in the Russian machine is still refused" "$work/ru-neg/process.alula.md" "$work/ru-neg/registry.md" 'is not declared'
+sed 's/{ обращение Обращение }/{ обращение ОбращениеНет }/' "$ru/registry.md" > "$work/ru-neg/bad-registry.md"
+refused "R an unknown type in the Russian registry is still refused" "$ru/process.alula.md" "$work/ru-neg/bad-registry.md" 'is not declared'
+# the record before the variant it names: the forward reference is resolved the same way
+python3 - "$ru/process.alula.md" "$work/ru-neg/forward.alula.md" <<'PY'
+import sys
+s = open(sys.argv[1]).read(); rec = "ЗапросПроцесса { обращение Обращение }\n"
+s = s.replace(rec, "", 1).replace("Обращение перечисление\n", rec + "Обращение перечисление\n", 1)
+open(sys.argv[2], "w").write(s)
+PY
+"$A" compile "$work/ru-neg/forward.alula.md" --registry "$ru/registry.md" --journal "$journal" -o "$work/ru.forward.alula.json" > /dev/null 2>&1
+check "R a record written before the variant it names gives the same tree" cmp -s "$work/ru.alula.json" "$work/ru.forward.alula.json"
 mkdir -p "$work/l2"; cp "$here/process.alula.md" "$work/l2/"
 sed 's/^| process | ProcessRequest |/| process | ProcessCall |/' "$here/registry.md" > "$work/l2/registry.md"
 refused "L2 a variant as the input of a service" "$work/l2/process.alula.md" "$work/l2/registry.md" 'service input must be a declared record'
@@ -104,9 +148,9 @@ mut l7 's/folder: input.folder/folder: input.no_such/'
 refused "L7 a field of the input that the machine does not have" "$work/l7/process.alula.md" "$work/l7/registry.md" 'l7/process.alula.md'
 
 # ---- 3. what is not applied ----------------------------------------------------------------------------------------
-n8=$(printf '%s' "$out" | grep -c '^8 of 8 tests passed')
+n8=$(printf '%s' "$out" | grep -c '^16 of 16 tests passed')
 nx=$(printf '%s' "$out" | grep -c '^ok .*tests/x-')
-check "3 a variant of another operation and a wrong payload close the request and give the machine nothing (the appeal stays, no failure); an answer to a request that is not open is not applied" test "$n8" -eq 1 -a "$nx" -eq 4
+check "3 a variant of another operation and a wrong payload close the request and give the machine nothing (the appeal stays, no failure); an answer to a request that is not open is not applied — on both stands" test "$n8" -eq 1 -a "$nx" -eq 8
 
 rm -rf "$work"
 if [ "$fails" -eq 0 ]; then say "parties036 proof: all passed"; else say "parties036 proof: $fails failed"; exit 1; fi
