@@ -4,7 +4,10 @@ module alula.process_runner
 
 import std.os.{Command, Stdio, Tree, Child, Proc}
 import std.io.{Read, write_all}
-import std.fs.{Path}
+import std.fs.{Path, read}
+import std.os.{Os}
+import std.crypto.sha256.{Sha256}
+import alula.durable.{take, release}
 import std.time.duration
 import alula.durable.{Capture, SendResult}
 
@@ -36,7 +39,7 @@ fn drain[R Read](mut reader R, limit int) -> Capture {
     Capture { data: kept, total }
 }
 
-fn collect_child(consume handle Child, spec Launch) Proc -> SendResult {
+fn collect_child(consume handle Child, spec Launch, budget int) Proc -> SendResult {
     consume child = handle
     consume so = match child.take_stdout() { Some(consume s) => s, None => return Lost("stdout") }
     consume se = match child.take_stderr() { Some(consume s) => s, None => return Lost("stderr") }
@@ -44,7 +47,10 @@ fn collect_child(consume handle Child, spec Launch) Proc -> SendResult {
     ro (err_tx, err_rx) = Channel[[]u8].new(1)
     ro (count_tx, count_rx) = Channel[int].new(1)
     ro (input_tx, input_rx) = Channel[bool].new(1)
-    mut out = Capture { data: []u8.new(), total: -1 }
+    ro (out_tx, out_rx) = Channel[[]u8].new(1)
+    ro (size_tx, size_rx) = Channel[int].new(1)
+    mut timed_out = false
+    mut wait_failed = false
     supervised {
         spawn consume pipe = si {
             ro written = write_all(pipe, spec.input)
@@ -56,8 +62,22 @@ fn collect_child(consume handle Child, spec Launch) Proc -> SendResult {
             err_tx.send(errors.data)
             count_tx.send(errors.total)
         }
-        out = drain(so, spec.stdout_limit)
+        spawn consume pipe = so {
+            ro output = drain(pipe, spec.stdout_limit)
+            out_tx.send(output.data)
+            size_tx.send(output.total)
+        }
+        // A pipe read can block until exit. Keep the timer on the waiting
+        // fiber and stop the process group before joining the drains.
+        match child.wait_timeout(budget.to_millis()) {
+            Ok(Some(_)) => ()
+            Ok(None) => { timed_out = true; ro _ = child.stop(100.to_millis()) }
+            Err(_) => { wait_failed = true; ro _ = child.stop(0.to_millis()) }
+        }
     }
+    if timed_out { return Refused("Timeout") }
+    if wait_failed { return Lost("wait") }
+    ro out = Capture { data: out_rx.recv() ?? []u8.new(), total: size_rx.recv() ?? -1 }
     ro errors = Capture { data: err_rx.recv() ?? []u8.new(), total: count_rx.recv() ?? -1 }
     ro input_ok = input_rx.recv() ?? false
     ro status = match child.wait() { Ok(s) => s, Err(_) => return Lost("wait") }
@@ -66,8 +86,7 @@ fn collect_child(consume handle Child, spec Launch) Proc -> SendResult {
     ExitV1(status.code, out, errors)
 }
 
-export fn run_argv(spec Launch) Proc -> SendResult {
-    if spec.timeout_ms <= 0 || spec.stdout_limit < 0 || spec.stderr_limit < 0 { return Refused("limits") }
+fn command_of(spec Launch) -> Command {
     mut command = Command.new(spec.program)
     command.args(spec.argv)
     command.dir(Path.posix(spec.cwd))
@@ -76,15 +95,44 @@ export fn run_argv(spec Launch) Proc -> SendResult {
     command.stdin(Stdio.Piped)
     command.stdout(Stdio.Piped)
     command.stderr(Stdio.Piped)
-    mut result = SendResult.Lost("interrupted")
-    ro finished = with Fail[TimeoutError] = |_e| { interrupt false } {
-        supervised(timeout: spec.timeout_ms.to_millis()) {
+    command
+}
+
+fn run_argv(spec Launch) Proc -> SendResult {
+    if spec.timeout_ms <= 0 || spec.stdout_limit < 0 || spec.stderr_limit < 0 { return Refused("limits") }
+    mut command = command_of(spec)
+    match command.start() {
+        Ok(consume child) => collect_child(child, spec, spec.timeout_ms)
+        Err(_) => Refused("not-started")
+    }
+}
+
+// A managed withdrawal and the OS handoff share one authority lock across
+// instances. Never hold it while waiting for the process or its pipes.
+export fn run_granted(spec Launch, folder str, fingerprint str, token str, deadline int) Fs Os Proc Time -> SendResult {
+    mut command = command_of(spec)
+    match take(folder, "authority", token) {
+        Ok(Taken(consume lock)) => {
+            ro granted = match read(Path.posix("${folder}/grant.json")) {
+                Ok(data) => Sha256.hash_str(data) == fingerprint
+                Err(_) => false
+            }
+            if !granted || (Time.now().unix_millis() as int) >= deadline {
+                ro _ = release(lock)
+                return Refused("NoResult")
+            }
             match command.start() {
-                Ok(consume child) => { result = collect_child(child, spec) }
-                Err(_) => { result = Refused("not-started") }
+                Err(_) => { ro _ = release(lock); return Refused("NoResult") }
+                Ok(consume handle) => {
+                    consume child = handle
+                    ro unlocked = release(lock)
+                    if unlocked.is_err() { return Lost("unlock") }
+                    ro remaining = deadline - (Time.now().unix_millis() as int)
+                    if remaining <= 0 { return Refused("Timeout") }
+                    return collect_child(child, spec, remaining)
+                }
             }
         }
-        true
+        _ => return Refused("NoResult")
     }
-    if finished { result } else { Refused("timeout") }
 }

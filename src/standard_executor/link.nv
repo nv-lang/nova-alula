@@ -3,6 +3,8 @@ module alula.standard_executor
 import std.encoding.json.{Json}
 import std.time.duration
 import std.text
+import std.os.{Proc, Os}
+import alula.process_runner.{run_granted}
 import alula.machine.{Text, value_json}
 import alula.engine.{Link, Incoming, EventKind}
 import alula.durable.{OwnerIndex, indexed_admit, indexed_due, indexed_resolve, SendResult, Capture}
@@ -69,7 +71,7 @@ fn enqueue(mut run Session, id str, result SendResult) -> () {
             }
         }
         Lost(reason) => { run.stop = "unknown ${id} ${reason} - resume to reconcile" }
-        ExitV1(_, _, _) => { run.stop = "unsupported result for ${id}" }
+        ExitV1(code, out, err) => run.answers.push(Incoming.incoming(EventKind.Answered, "answer", Some(id), exit_payload(code, out, err)))
     }
 }
 
@@ -117,7 +119,7 @@ fn interval(input str) -> int {
     match record.get("interval_ms") { Some(v) => v.int() ?? 0, None => 0 }
 }
 
-fn perform(mut run Session, id str, party str, input str) Fs Http Time -> () {
+fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -> () {
     run.done.push(id)
     match indexed_admit(run.index, run.dir, "inst", id, input.bytes()) {
         Err(e) => { run.stop = "admission error ${id}: ${e.detail}" }
@@ -144,7 +146,22 @@ fn perform(mut run Session, id str, party str, input str) Fs Http Time -> () {
                 }
             }
             mut result = SendResult.Refused("NoResult")
-            if party == "http" {
+            if party == "process" {
+                match launch_of(input, run.cfg) {
+                    Some(spec) => {
+                        ro at = (Time.now().unix_millis() as int) + spec.timeout_ms
+                        match p.arm(at, id) {
+                            Ok(true) => { result = run_granted(spec, run.cfg.authority, run.cfg.grant, run.id, at) }
+                            _ => {
+                                ro _ = p.abandon()
+                                run.stop = "unconfirmed process deadline ${id}"
+                                return
+                            }
+                        }
+                    }
+                    None => ()
+                }
+            } else if party == "http" {
                 ro key = "${run.id}-${id}"
                 // request_text transmits a single text field verbatim.
                 ro resource = input

@@ -54,16 +54,21 @@ fn word(s str) -> bool {
 }
 
 type Bundle { tree str, registry str, config str, input str }
-type Settings { port int, route str, lookup str, timer bool }
+type Settings { port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int }
 
 fn settings(text str) -> Result[Settings, str] {
     // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
-    // constructor. Accept only the four documented scalar assignments.
+    // constructor. Accept only the documented scalar assignments.
     mut seen = []str.new()
     mut port = 0
     mut route = ""
     mut lookup = ""
     mut timer = false
+    mut authority = ""
+    mut grant = ""
+    mut timeout = 0
+    mut out_limit = -1
+    mut err_limit = -1
     for raw in text.split("\n") {
         ro line = raw.trim_ascii()
         if line == "" || line.starts_with("#") { continue }
@@ -72,7 +77,26 @@ fn settings(text str) -> Result[Settings, str] {
         if seen.contains(key) { return Err("duplicate setting ${key}") }
         seen.push(key)
         ro value = line[at + 1..].trim_ascii()
-        if key == "timer" {
+        if key == "authority" || key == "grant_sha256" {
+            ro val = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
+            if key == "authority" {
+                if !val.starts_with("/") || val.bytes().contains(0) { return Err("invalid authority path") }
+                authority = val
+            } else {
+                if val.byte_len() != 64 || !word(val) { return Err("invalid grant hash") }
+                grant = val
+            }
+        } else if key == "timeout_ms" || key == "stdout_limit" || key == "stderr_limit" {
+            ro n = value.to_int() ?? -1
+            if n < 0 || "${n}" != value { return Err("invalid limit") }
+            if key == "timeout_ms" {
+                if n < 1 || n > 86400000 { return Err("invalid timeout") }
+                timeout = n
+            } else {
+                if n > 65536 { return Err("invalid stream limit") }
+                if key == "stdout_limit" { out_limit = n } else { err_limit = n }
+            }
+        } else if key == "timer" {
             if value != "true" && value != "false" { return Err("invalid timer permission") }
             timer = value == "true"
         } else if key == "loopback_port" {
@@ -85,7 +109,10 @@ fn settings(text str) -> Result[Settings, str] {
         } else { return Err("unknown setting ${key}") }
     }
     if (port == 0) != (route == "") || (lookup != "" && port == 0) { return Err("incomplete HTTP binding") }
-    Ok(Settings { port, route, lookup, timer })
+    if authority != "" || grant != "" || timeout > 0 || out_limit >= 0 || err_limit >= 0 {
+        if authority == "" || grant == "" || timeout == 0 || out_limit < 0 || err_limit < 0 { return Err("incomplete process binding") }
+    }
+    Ok(Settings { port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit })
 }
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
@@ -123,7 +150,7 @@ fn http_result(m AlulaMachine, name str) -> bool {
     false
 }
 
-fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Io Time -> Result[int, str] {
+fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result[int, str] {
     ro host = match load_host(b.registry, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
     ro machine = match load_alula_machine(b.tree, host) { Ok(m) => m, Err(_) => return Err("invalid machine tree") }
     ro cfg = settings(b.config)?
@@ -133,6 +160,7 @@ fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Io Time -> Result[in
         if p.input_fields.len() != 1 || p.result_spec.len() != 1 { return Err("unsupported service signature ${p.id}") }
         ro field = p.input_fields[0]
         ro result = spec_text(p.result_spec[0])
+        if p.id == "process" && cfg.authority != "" && field.name == "call" && spec_text(field.spec) == "ProcessCall" && result == "ProcessResult" && process_binding(machine) { continue }
         if p.id == "timer" && cfg.timer && field.name == "interval_ms" && spec_text(field.spec) == "int" && result == "str" { continue }
         if p.id == "http" && cfg.port > 0 && field.name == "resource" && spec_text(field.spec) == "str" && http_result(machine, result) { continue }
         return Err("no authorized binding for ${p.id}")
@@ -225,4 +253,26 @@ export fn execute_instance() Fs Os Io Time -> int {
     if create_dir_all(Path.posix(root)).is_err() || create_dir(Path.posix(dir)).is_err() { return error("cannot create instance directory") }
     if sync_folder(root).is_err() || sync_folder(dir).is_err() { return error("cannot sync instance directory") }
     locked(dir, id, b, true)
+}
+
+// Validate the entire wire shape before an effect can escape. Matching a
+// nominal type name alone would allow an incompatible registry to run code.
+fn operation_shape(m AlulaMachine, name str, form str, expected []str) -> bool {
+    for v in m.def.types.variants {
+        if v.name != name { continue }
+        if v.cases.len() != 1 { return false }
+        ro arm = v.cases[0]
+        if arm.name != form || arm.fields.len() != expected.len() { return false }
+        for f in arm.fields {
+            if !expected.contains("${f.name}:${spec_text(f.spec)}") { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn process_binding(m AlulaMachine) -> bool {
+    ro request = ["program:str", "argv:[]str", "folder:str", "stdin:str"]
+    ro answer = ["code:int", "stdout_hex:str", "stderr_hex:str", "stdout_total:int", "stderr_total:int", "stdout_truncated:bool", "stderr_truncated:bool"]
+    operation_shape(m, "ProcessCall", "RunIt", request) && operation_shape(m, "ProcessResult", "Completed", answer)
 }
