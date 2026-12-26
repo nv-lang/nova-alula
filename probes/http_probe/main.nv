@@ -1,0 +1,74 @@
+// main.nv - the HTTP provider of the executor on a real transport (design 0.36, section 3: "HTTP"; E1).
+//
+//   get <origin> <path>
+//
+// One GET to a named route of one allowed origin; every observation is a line of the standard output. The answer is
+// classified the way the design asks — an HTTP status and a lost reply are not one thing:
+//   a status came         2xx — `applied <body>` (one word); any other status — `refused status=<code>`: the provider
+//                         answered, and the answer is a refusal. A redirect is not followed: it is a status too;
+//   no status came        `lost <kind>`: the connection did not open, was closed before the answer, timed out, or the
+//                         origin is not allowed. The work may or may not have been done: only a lookup settles it.
+// The policy of the client: the origin is in an allow-list (no other host is ever asked), redirects are not followed
+// (`NoFollow`), the body is bounded (64 KiB), the whole exchange is bounded in time.
+module http_probe
+
+import std.os.{args}
+import std.io.{stdout}
+import std.time.duration
+import std.unicode
+import http.{Http, HttpConfig}
+import http.client.{HttpClient, RedirectPolicy}
+import http.transport.{real_http}
+
+fn say(text str) Io -> () {
+    mut o = stdout()
+    ro n = o.write("${text}\n".bytes())
+    if n.is_err() { panic("the standard output is closed") }
+}
+
+// The kind of a failure of the transport as one word.
+fn kind_of(text str) -> str {
+    ro lower = text.to_lower()
+    ro k = if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") { "timeout" } else if lower.contains("connect") || lower.contains("dns") { "connect" } else if lower.contains("closed") || lower.contains("reset") || lower.contains("eof") { "closed" } else if lower.contains("blocked") || lower.contains("private") { "blocked" } else if lower.contains("url") { "url" } else { "transport" }
+    k
+}
+
+fn main() Io Time -> () {
+    ro a = args().collect()
+    if a.len() < 4 { panic("http_probe get <allowed origin> <url path and query>") }
+    ro origin = a[2]
+    ro path = a[3]
+    mut config = HttpConfig.new()
+    config.connect_timeout = 3.to_seconds()
+    config.total_timeout = 5.to_seconds()
+    config.encoded_body_bytes = 65536
+    config.decoded_body_bytes = 65536
+    mut builder = HttpClient.builder()
+    ro _ = builder.config(config)
+    ro _ = builder.redirect(RedirectPolicy.NoFollow)
+    ro _ = builder.allowed_origins([origin])
+    with Http = real_http() {
+        ro client = match builder.into_client() {
+            Ok(c) => c
+            Err(e) => { say("lost client"); return }
+        }
+        ro request = client.get("${origin}${path}")
+        match request.send() {
+            Ok(consume response) => {
+                ro code = response.status().code()
+                ro text = match response.into_text() {
+                    Ok(t) => t.trim_ascii()
+                    Err(e) => ""
+                }
+                // the answer of the journal is one word: a body that is not one is named `body` and is not the answer
+                ro word = if text.contains(" ") || text.contains("\n") || text == "" { "body" } else { text }
+                if code >= 200 && code < 300 {
+                    say("applied ${word} status=${code}")
+                } else {
+                    say("refused status=${code}")
+                }
+            }
+            Err(e) => say("lost ${kind_of(e.to_str())}: ${e.to_str()}")
+        }
+    }
+}
