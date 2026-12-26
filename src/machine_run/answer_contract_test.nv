@@ -1,0 +1,200 @@
+// answer_contract_test.nv - the contract of the answers of the operations on the stand of the parties itself (probes/parties036): the real machine, the real registry
+// of the host, the explicit contract (`answer_contract.md` beside the stand), the engine of the product over the world in memory. The executor hands the answers through
+// `guarded_arrival`; the tests `x-*` of the stand are the DIRECT injection of an event (the former path `on_arrival`), apart.
+module alula.machine_run
+
+import alula.engine.{Journal, Store, Link, Time, MemoryWorld, memory_journal, memory_store, memory_link, memory_time, start_engine, resume_engine, EventKind, Incoming, JournalEntry}
+import alula.machine.{Registry, load_host, value_json, NamedText}
+import alula.examples.{example_journal_text}
+import alula.machine_text.{translate_checked_with, TranslateReport}
+import alula.answer_contract.{OperationRule, parse_rules, guarded_arrival}
+
+// The stand and its contract as the package keeps them.
+fn ac_stand_machine() -> str => embed_str("../../probes/parties036/process.alula.md")
+fn ac_stand_registry() -> str => embed_str("../../probes/parties036/registry.md")
+fn ac_stand_contract() -> str => embed_str("../../probes/parties036/answer_contract.md")
+
+fn ac_rules() -> []OperationRule {
+    match parse_rules(ac_stand_contract()) {
+        Ok(r) => r
+        Err(e) => panic("the contract of the stand: ${e}")
+    }
+}
+
+fn ac_loaded() -> AlulaMachine {
+    ro registry = match load_host(ac_stand_registry(), example_journal_text()) {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the stand: ${errors.len()} error(s)")
+    }
+    ro report = translate_checked_with(ac_stand_machine(), registry, []NamedText.new())
+    if report.json == "" || report.errors.len() > 0 { panic("the stand does not translate: ${report.errors.len()} error(s)") }
+    match load_alula_machine(report.json, registry) {
+        Ok(m) => m
+        Err(e) => panic("load: ${e}")
+    }
+}
+
+fn ac_start() -> Incoming => Incoming.incoming(EventKind.Input, "start", None, `{"program":"sh","argument":"-c","folder":"/tmp","identifier":"proc-7"}`)
+fn ac_state() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), `{"case":"State","fields":{"identifier":"proc-7","running":true}}`)
+fn ac_completed_ok() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), `{"case":"Completed","fields":{"code":0,"output":"ok"}}`)
+fn ac_completed_on_ask() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-2"), `{"case":"Completed","fields":{"code":0,"output":"again"}}`)
+fn ac_state_on_ask() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-2"), `{"case":"State","fields":{"identifier":"proc-7","running":true}}`)
+
+fn ac_lines(all []JournalEntry, step int) -> []str {
+    mut out = []str.new()
+    for e in all {
+        if e.step == step {
+            mut line = e.event.code
+            for p in e.event.params { line = "${line} ${p.name}=${p.value}" }
+            out.push(line)
+        }
+    }
+    out
+}
+
+fn ac_count(all []JournalEntry, code str) -> int {
+    mut n = 0
+    for e in all {
+        if e.event.code == code { n += 1 }
+    }
+    n
+}
+
+fn ac_has(lines []str, needle str) -> bool {
+    for l in lines {
+        if l.contains(needle) { return true }
+    }
+    false
+}
+
+// The stand started and its first request sent.
+fn ac_run(m AlulaMachine, mut w MemoryWorld, session str) -> Engine[AlulaMachine, AlulaState] {
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, session)
+        e.on_arrival(ac_start())
+        e.dispatch()
+        e
+    }
+}
+
+test "stand under the contract: State to the request RunIt is not given to the machine — the request closes once as a refusal of the form, nothing is sent again" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "stand-contract-state-to-run")
+        assert(e.state().name == "Run" && e.open_count() == 1 && w.sent.len() == 1)
+        // the engine keeps the request that was really sent: the party and the operation call.RunIt
+        ro kept = e.open_request("process-1").unwrap()
+        assert(kept.party == "process" && kept.input.contains("\"name\":\"RunIt\""))
+        e.guarded_arrival(ac_state(), ac_rules())
+        assert(e.state().name == "Failed")
+        assert(e.open_count() == 0)
+        assert(w.sent.len() == 1)
+        ro lines = ac_lines(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=refused code=form_not_fixed")
+        assert(!ac_has(lines, "how=answered"))
+        assert(!ac_has(lines, "event_ignored"))
+        // the row `failure` of the state ran: its word is in the datum
+        assert(value_json(e.state().data).contains("\"output\":\"form_not_fixed\""))
+        assert(ac_count(w.journal_entries(), "request_closed") == 1)
+    }
+}
+
+test "stand under the contract: Completed to the request QueryIt (the second appeal) is a refusal too; the count of the sends is one per appeal" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "stand-contract-completed-to-query")
+        e.guarded_arrival(ac_completed_ok(), ac_rules())
+        e.dispatch()
+        assert(e.state().name == "Ask" && e.open_count() == 1 && w.sent.len() == 2)
+        e.guarded_arrival(ac_completed_on_ask(), ac_rules())
+        assert(e.state().name == "Failed")
+        assert(e.open_count() == 0)
+        assert(w.sent.len() == 2)
+        ro lines = ac_lines(w.journal_entries(), 4)
+        assert(lines[1] == "request_closed how=refused code=form_not_fixed")
+        assert(ac_count(w.journal_entries(), "request_closed") == 2)
+    }
+}
+
+test "stand under the contract: the control — both correct answers are taken, two sends, the machine ends with the answer" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "stand-contract-control")
+        e.guarded_arrival(ac_completed_ok(), ac_rules())
+        e.dispatch()
+        assert(e.state().name == "Ask" && w.sent.len() == 2)
+        e.guarded_arrival(ac_state_on_ask(), ac_rules())
+        assert(e.state().name == "Done")
+        assert(w.sent.len() == 2)
+        ro all = w.journal_entries()
+        assert(ac_count(all, "request_closed") == 2)
+        assert(ac_count(all, "request_sent") == 2)
+        assert(ac_lines(all, 3)[1] == "request_closed how=answered")
+        assert(ac_lines(all, 4)[1] == "request_closed how=answered")
+    }
+}
+
+test "stand under the contract: a foreign id is not touched; the open request stays and takes its right answer after it" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "stand-contract-foreign")
+        e.guarded_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-9"), `{"case":"State","fields":{"identifier":"x","running":false}}`), ac_rules())
+        assert(e.state().name == "Run" && e.open_count() == 1 && w.sent.len() == 1)
+        assert(ac_has(ac_lines(w.journal_entries(), 3), "reply_discarded reason=unknown_request"))
+        e.guarded_arrival(ac_completed_ok(), ac_rules())
+        e.dispatch()
+        assert(e.state().name == "Ask" && w.sent.len() == 2)
+    }
+}
+
+test "stand under the contract: after a restore the answer is compared with the request the engine kept" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "stand-contract-restore")
+        mut again = resume_engine[AlulaState, AlulaMachine](m, "stand-contract-restore").unwrap()
+        assert(again.state().name == "Run" && again.open_count() == 1)
+        again.guarded_arrival(ac_state(), ac_rules())
+        assert(again.state().name == "Failed" && again.open_count() == 0)
+        assert(w.sent.len() == 1)
+        assert(ac_count(w.journal_entries(), "request_closed") == 1)
+        assert(ac_count(w.journal_entries(), "request_sent") == 1)
+    }
+}
+
+test "stand without the contract: the same answer goes to the machine as it is — the former behaviour, the same as the direct injection of the tests x-*" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "stand-no-contract")
+        e.guarded_arrival(ac_state(), []OperationRule.new())
+        // the request is closed as answered and the machine gets nothing: the stall the stand showed (not changed here)
+        assert(e.state().name == "Run" && e.open_count() == 0 && w.sent.len() == 1)
+        ro lines = ac_lines(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=answered")
+        assert(ac_has(lines, "event_ignored"))
+    }
+}
+
+test "after restart the second operation keeps its contract and a late delivery cannot close it twice" {
+    ro m = ac_loaded()
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = ac_run(m, w, "restore-query")
+        e.guarded_arrival(ac_completed_ok(), ac_rules())
+        e.dispatch()
+        mut again = resume_engine[AlulaState, AlulaMachine](m, "restore-query").unwrap()
+        assert(again.state().name == "Ask" && again.open_count() == 1)
+        again.guarded_arrival(ac_completed_on_ask(), ac_rules())
+        assert(again.state().name == "Failed" && again.open_count() == 0)
+        again.guarded_arrival(ac_state_on_ask(), ac_rules())
+        again.dispatch()
+        assert(again.state().name == "Failed" && w.sent.len() == 2)
+        assert(ac_count(w.journal_entries(), "request_closed") == 2)
+        assert(ac_count(w.journal_entries(), "request_sent") == 2)
+    }
+}

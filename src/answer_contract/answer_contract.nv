@@ -1,0 +1,169 @@
+// answer_contract.nv - the contract of the answer of an operation of a typed service (0.36): a request of the form (the case of the variant) `operation` sent to the party
+// `party` (the operation is the variant of the field `field` of the request) is answered by one of the forms `results`. The contract is EXPLICIT data of the host that binds the implementation of the service; the machine says nothing about it
+// (the format of the machine is as it was), and nothing is derived from the rows of the states, from their order or from their names.
+//
+// Where it works: at the boundary of the executor, BEFORE the answer is given to the machine. The engine keeps every open request (its id, its party and the text of the
+// request) in its state and in the snapshot; the answer is compared with THAT request: the same id, the operation that was really sent. So the comparison holds after a restore
+// too. Three outcomes:
+//   - the request is not named by any rule (another service, a request that is not a variant, no contract): the answer goes to the machine as it is — the semantics of the
+//     services without a contract do not change;
+//   - the form of the answer is among the allowed ones: the answer goes as it is;
+//   - the request IS named by a rule and the form of the answer is not allowed: the answer is not given to the machine; the executor hands the engine a refusal with the code
+//     FormNotFixed — the existing path of a refusal of the form (the request closes once as `request_closed refused`, the row `failure` of the state runs).
+// An answer to a request that is not open is not touched: the engine discards it before the step (`reply_discarded`), as before.
+module alula.answer_contract
+
+import std.text
+import alula.engine.{Incoming, EventKind, Engine, Machine, OpenRequest, FailCode}
+import std.encoding.json.{Json}
+import alula.machine.{Value, Record, Variant, parse_value}
+
+/// OperationRule: one operation of one party: the request whose field `field` carries the variant of the case `operation` is answered by one of the forms `results`.
+export type OperationRule { party str, field str, operation str, results []str }
+
+export type Verdict enum
+    | NoRule
+    | Allowed
+    | Incompatible { rule OperationRule, result str }
+
+// The operation of the request: the engine keeps the request as the core writes it (`value_json`: a record with its fields); the rule names the field that carries
+// the variant of the operation. "" when the request is not that record with that variant.
+fn operation_of(request str, field str) -> str {
+    match parse_value(request) {
+        Ok(Record { name: _, fields }) => {
+            for f in fields {
+                if f.name == field {
+                    match f.value {
+                        Variant { type_name: _, name, fields: _ } => return name
+                        _ => return ""
+                    }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+// The form of the answer: the wire form of a variant (the codec of the answers, `src/machine/decode.nv`): an object with exactly the keys `case` and `fields`.
+// "" when the answer is not of that form — then whether it is of the form is judged by the machine itself (the path of the unreadable answer).
+fn result_of(answer str) -> str {
+    match Json.parse(answer) {
+        Ok(j) => {
+            ro o = match j.object() {
+                Some(x) => x
+                None => return ""
+            }
+            if o.len() != 2 || !o.contains("case") || !o.contains("fields") { return "" }
+            match o.get("case") {
+                Some(v) => v.str() ?? ""
+                None => ""
+            }
+        }
+        Err(e) => ""
+    }
+}
+
+// The stand uses the external names of the contract, not the source names.
+fn wire_name(word str) -> bool {
+    if word == "" { return false }
+    for c in word.chars() {
+        if !c.is_ascii_lowercase() && !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '_' { return false }
+    }
+    true
+}
+
+/// The table of the contract: one rule on a line, `party field.operation -> result, result, …`; a line that is empty or starts with `#` is a comment.
+export fn parse_rules(text str) -> Result[[]OperationRule, str] {
+    mut out = []OperationRule.new()
+    for raw in text.split("\n") {
+        ro line = raw.trim_ascii()
+        if line == "" || line.starts_with("#") { continue }
+        ro arrow = line.find("->") ?? -1
+        if arrow < 0 { return Err("a rule is `party field.operation -> result, result`: ${line}") }
+        ro head = line[..arrow].trim_ascii()
+        ro at = head.find(" ") ?? -1
+        if at < 0 { return Err("a rule names the party and `field.operation`: ${line}") }
+        ro party = head[..at].trim_ascii()
+        ro path = head[at + 1..].trim_ascii()
+        ro dot = path.find(".") ?? -1
+        if dot < 0 { return Err("the operation is `field.operation`: ${line}") }
+        ro field = path[..dot].trim_ascii()
+        ro operation = path[dot + 1..].trim_ascii()
+        if !wire_name(party) || !wire_name(field) || !wire_name(operation) { return Err("a rule names the party, the field and the operation: ${line}") }
+        mut results = []str.new()
+        for part in line[arrow + 2..].split(",") {
+            ro r = part.trim_ascii()
+            if !wire_name(r) || results.contains(r) { return Err("invalid or duplicate result in rule: ${line}") }
+            results.push(r)
+        }
+        if results.len() == 0 { return Err("a rule names at least one result: ${line}") }
+        for prior in out {
+            if prior.party != party { continue }
+            if prior.field != field { return Err("two operation fields for party ${party}") }
+            if prior.operation == operation { return Err("the operation ${field}.${operation} of the party ${party} has two rules") }
+        }
+        out.push(OperationRule { party, field, operation, results })
+    }
+    Ok(out)
+}
+
+/// The verdict on an answer: the request `request` is the one the engine keeps for the id of the answer (its party and the text that was really sent), `answer` is the
+/// text of the answer. `NoRule`: nothing is proven, the answer goes as it is.
+export fn verdict(rules []OperationRule, request OpenRequest, answer str) -> Verdict {
+    for rule in rules {
+        if rule.party != request.party { continue }
+        ro operation = operation_of(request.input, rule.field)
+        if operation == "" || operation != rule.operation { continue }
+        ro result = result_of(answer)
+        if result == "" { return NoRule }
+        if rule.results.contains(result) { return Allowed }
+        return Incompatible { rule, result }
+    }
+    NoRule
+}
+
+// A copy of the optional id of the request.
+fn same_option(request Option[str]) -> Option[str] => match request {
+    Some(x) => Some(x)
+    None => None
+}
+
+// A copy of the event: the event is a value with a heap field (`request`), a readonly parameter is not returned as it is.
+fn same_event(event Incoming) -> Incoming => {
+    id: event.id, trace: event.trace, step: event.step, kind: event.kind, name: event.name, request: same_option(event.request), input: event.input, at: event.at
+}
+
+// The event the executor hands to the engine instead of an incompatible answer: a refusal with the code of a form that is not fixed, the same id, request and name.
+fn as_refusal(event Incoming) -> Incoming => {
+    id: event.id, trace: event.trace, step: event.step, kind: EventKind.Refused, name: event.name, request: same_option(event.request), input: FailCode.FormNotFixed.name(), at: event.at
+}
+
+/// The event to give to the engine for an answer: `open` is the request the engine keeps for the id of the event (none: the id is not open).
+export fn guarded(rules []OperationRule, event Incoming, open Option[OpenRequest]) -> Incoming {
+    if event.kind != EventKind.Answered { return same_event(event) }
+    ro request = match open {
+        Some(r) => r
+        None => return same_event(event)
+    }
+    match event.request {
+        Some(id) => { if id != request.id { return same_event(event) } }
+        None => return same_event(event)
+    }
+    match verdict(rules, request, event.input) {
+        Incompatible { rule: _, result: _ } => as_refusal(event)
+        _ => same_event(event)
+    }
+}
+
+/// `Engine.on_arrival` under the contract: the executor that hands the answers of the parties to the engine calls this instead of `on_arrival`, and an answer of another
+/// operation of a service with a contract never reaches the machine. Everything else is the path of `on_arrival`.
+export fn Engine[M Machine[S], S] mut @guarded_arrival(raw Incoming, rules []OperationRule) Journal Store Link Time -> () {
+    ro rid = match raw.request {
+        Some(x) => x
+        None => ""
+    }
+    ro open = if rid == "" { None } else { @open_request(rid) }
+    ro event = guarded(rules, raw, open)
+    @on_arrival(event)
+}

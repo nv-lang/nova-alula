@@ -90,6 +90,23 @@ Both paths of "not of the form" are covered: an answer that does not read as the
 
 How the fix is made: the engine closes an answered request **after** the step of the machine (before: before it); the machine refuses an unreadable answer of a typed service through the environment (`order_refusal`, a channel apart like the signals — the orders of the product machines and the journal codes are as they were), and the engine writes the line of the closing as a refusal. The other parties and the trees that carry a former version keep `event_malformed`. The tests of the engine itself: `src/machine_run/typed_answer_test.nv` (the order of the journal lines, one closing, the restart, the redelivery, a foreign id, the control, a tree of 0.35; with a parse: the refusal of the parse, a text the codec does not read, a defect of the host, a refusal of a party, the control).
 
-The stall on a variant of another operation is the open finding for the contract: the canon says an accepted answer waits for the transition by its event (rules 14, 16 of the methodology), so "to keep the request open and to take the right answer after it" is an interpretation to decide before a change of the semantics.
+## Checking the operation at the executor boundary
+
+The direct event tests deliberately bypass the executor. The separate integration tests
+in `src/machine_run/answer_contract_test.nv` use the same machine and registry with
+[an explicit operation table](answer_contract.md). Run them from the package root with
+`nova test src/answer_contract src/machine_run`.
+
+Before delivering an answer, `guarded_arrival` looks up the open request by ID in
+the engine snapshot. The party and the operation in the saved request select the
+allowed result cases. For example, `Completed` can answer `RunIt` but causes a
+single `FormNotFixed` refusal for `QueryIt`, including after a restart. The
+executor issues no retry. The engine still handles unknown and closed IDs.
+The typed decoder checks the payload itself.
+
+This is an opt-in experiment for variant results on the wire. Unlisted operations
+retain ordinary delivery. The host must supply the same binding on resume.
+The CLI does not load this table. A standard binding will need coverage checks
+against the service types and a pinned contract before dispatch.
 
 Not shown here: the other five parties (they take the same form); any real run of a command; the alternative of several typed declarations as a kept stand.

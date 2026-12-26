@@ -1,0 +1,217 @@
+// answer_contract_test.nv - the contract of the answer of an operation: the table, the verdict, and the engine under the contract (a machine that is not Alula: the contract
+// does not read the machine, it reads the request the engine keeps and the text of the answer).
+module alula.answer_contract
+
+import alula.machine.{value_json, make_record, make_variant, RecordField, Text}
+import alula.engine.{Machine, Engine, MemoryWorld, memory_journal, memory_store, memory_link, memory_time, start_engine, resume_engine, Incoming, EventKind, Transition, Go, Stay, SendOrder, Conclusion, JournalEntry, OpenRequest, Waiting, JournalParam, JournalEvent}
+
+// A machine of one appeal: `start` sends the request written in the line of start; an answer ends the machine; a refusal ends it as a failure.
+export type Asker { unit bool }
+
+export fn Asker @name() -> str => "asker"
+export fn Asker @initial() -> str => "Idle"
+export fn Asker @state_name(state str) -> str => state
+export fn Asker @encode_state(state str) -> str => state
+export fn Asker @decode_state(text str) -> Option[str] => Some(text)
+
+export fn Asker @step(current str, event Incoming, mut environment Environment) -> Transition[str] {
+    match event.kind {
+        EventKind.Input => {
+            if event.name == "start" {
+                environment.order_send(SendOrder { party: "process", input: event.input, idle_term: 0 })
+                return Go("Wait")
+            }
+            Stay
+        }
+        EventKind.Answered => {
+            environment.write_journal(JournalEvent { code: "machine_got_answer", params: [JournalParam { name: "case", value: event.input }] })
+            environment.order_finish(Conclusion { failure: None, text: event.input })
+            Go("Done")
+        }
+        EventKind.Refused => {
+            environment.write_journal(JournalEvent { code: "machine_got_failure", params: [JournalParam { name: "code", value: event.input }] })
+            environment.order_finish(Conclusion { failure: None, text: event.input })
+            Go("Failed")
+        }
+        _ => Stay
+    }
+}
+
+fn ac_table() -> str => "# the contract of the stand of the parties: two operations of ONE party, the operation is the variant of the field `call`\nprocess call.RunIt -> Completed, NotStarted\nprocess call.QueryIt -> State\n"
+
+fn ac_rules() -> []OperationRule => parse_rules(ac_table()).unwrap()
+
+// The request as the core writes it (the engine keeps this text): a record with the one field `call` that carries the variant of the operation.
+fn ac_request() -> str => value_json(make_record("Request", [RecordField { name: "call", value: make_variant("ProcessCall", "RunIt", [
+    RecordField { name: "program", value: Text("sh") }, RecordField { name: "argument", value: Text("-c") }, RecordField { name: "folder", value: Text("/tmp") }
+]) }]))
+
+fn ac_query() -> str => value_json(make_record("Request", [RecordField { name: "call", value: make_variant("ProcessCall", "QueryIt", [
+    RecordField { name: "identifier", value: Text("proc-7") }
+]) }]))
+fn ac_query_other() -> str => value_json(make_record("Request", [RecordField { name: "call", value: make_variant("ProcessCall", "Reap", []RecordField.new()) }]))
+
+fn ac_state() -> str => `{"case":"State","fields":{"identifier":"proc-7","running":true}}`
+fn ac_completed() -> str => `{"case":"Completed","fields":{"code":0,"output":"ok"}}`
+
+fn ac_open(input str) -> OpenRequest => { id: "process-1", party: "process", attempt: 1, step: 1, input, waiting: Waiting { sent: 0, term: 0 } }
+
+fn ac_says(lines []str, needle str) -> bool {
+    for l in lines {
+        if l == needle { return true }
+    }
+    false
+}
+
+fn ac_codes(all []JournalEntry, step int) -> []str {
+    mut out = []str.new()
+    for e in all {
+        if e.step == step {
+            mut line = e.event.code
+            for p in e.event.params { line = "${line} ${p.name}=${p.value}" }
+            out.push(line)
+        }
+    }
+    out
+}
+
+fn ac_any(all []JournalEntry, needle str) -> bool {
+    for e in all {
+        mut line = e.event.code
+        for p in e.event.params { line = "${line} ${p.name}=${p.value}" }
+        if line == needle { return true }
+    }
+    false
+}
+
+fn ac_count(all []JournalEntry, code str) -> int {
+    mut n = 0
+    for e in all {
+        if e.event.code == code { n += 1 }
+    }
+    n
+}
+
+test "contract: the table is read; a wrong line and a doubled rule are refused" {
+    ro rules = ac_rules()
+    assert(rules.len() == 2)
+    assert(rules[0].party == "process" && rules[0].field == "call" && rules[0].operation == "RunIt" && rules[0].results.len() == 2 && rules[0].results[1] == "NotStarted")
+    assert(rules[1].operation == "QueryIt" && rules[1].results[0] == "State")
+    assert(parse_rules("process call.RunIt -> Completed\nprocess call.RunIt -> State\n").is_err())
+    assert(parse_rules("process call.RunIt Completed\n").is_err())
+    assert(parse_rules("process call.RunIt ->\n").is_err())
+    assert(parse_rules("process RunIt -> State\n").is_err())
+    assert(parse_rules("process call.RunIt -> Completed\nprocess other.QueryIt -> State").is_err())
+    assert(parse_rules("process call.RunIt -> Completed, Completed").is_err())
+    assert(parse_rules("process call.RunIt -> Completed -> State").is_err())
+    assert(parse_rules("process call.RunIt.again -> Completed").is_err())
+    assert(parse_rules("# only a comment\n\n").unwrap().len() == 0)
+}
+
+test "contract: the verdict compares the answer with the operation of the request that was really sent" {
+    ro rules = ac_rules()
+    // the form of another operation of the same type: incompatible under an explicit rule
+    match verdict(rules, ac_open(ac_request()), ac_state()) {
+        Incompatible { rule: _, result } => assert(result == "State")
+        _ => panic("State to RunIt must be incompatible")
+    }
+    match verdict(rules, ac_open(ac_query()), ac_completed()) {
+        Incompatible { rule: _, result } => assert(result == "Completed")
+        _ => panic("Completed to QueryIt must be incompatible")
+    }
+    // the forms the operation allows
+    for good in [ac_completed(), `{"case":"NotStarted","fields":{"reason":"no"}}`] {
+        match verdict(rules, ac_open(ac_request()), good) {
+            Allowed => ()
+            _ => panic("an allowed form is refused")
+        }
+    }
+    // no rule: a service without a contract, a request that is not a variant, a party of another name
+    assert(verdict([], ac_open(ac_request()), ac_state()) == NoRule)
+    assert(verdict(rules, ac_open("just text"), ac_state()) == NoRule)
+    assert(verdict(rules, ac_open(ac_query_other()), ac_state()) == NoRule)
+    // the answer does not read as a variant: not of the form is the machine's judgement (the unreadable answer)
+    assert(verdict(rules, ac_open(ac_request()), "not json") == NoRule)
+    // the guarded event: the incompatible answer becomes a refusal with the code of a form that is not fixed; everything else is the same event
+    ro answer = Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), ac_state())
+    ro refused = guarded(rules, answer, Some(ac_open(ac_request())))
+    assert(refused.kind == EventKind.Refused && refused.input == "FormNotFixed" && refused.request == answer.request && refused.name == answer.name)
+    ro good = guarded(rules, Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), ac_completed()), Some(ac_open(ac_request())))
+    assert(good.kind == EventKind.Answered && good.input == ac_completed())
+    // a request that is not open: not touched (the engine discards it)
+    ro wrong_id = Incoming.incoming(EventKind.Answered, "answer", Some("process-9"), ac_state())
+    ro untouched = guarded(rules, wrong_id, Some(ac_open(ac_request())))
+    assert(untouched.kind == EventKind.Answered && untouched.input == ac_state())
+    ro foreign = guarded(rules, answer, None)
+    assert(foreign.kind == EventKind.Answered && foreign.input == ac_state())
+}
+
+test "contract: under the engine an answer of another operation closes the request once as a refusal of the form; the machine never sees the answer" {
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[str, Asker](Asker { unit: true }, "contract")
+        e.on_arrival(Incoming.incoming(EventKind.Input, "start", None, ac_request()))
+        e.dispatch()
+        ro sent_before = w.sent.len()
+        assert(sent_before == 1 && e.open_count() == 1)
+        // the engine keeps the request that was really sent
+        ro kept = e.open_request("process-1").unwrap()
+        assert(kept.party == "process" && kept.input == ac_request())
+        e.guarded_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), ac_state()), ac_rules())
+        assert(e.state() == "Failed")
+        assert(e.open_count() == 0)
+        assert(w.sent.len() == sent_before)
+        ro lines = ac_codes(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=refused code=form_not_fixed")
+        assert(ac_says(lines, "machine_got_failure code=FormNotFixed"))
+        assert(!ac_says(lines, "machine_got_answer case=${ac_state()}"))
+        assert(ac_count(w.journal_entries(), "request_closed") == 1)
+    }
+}
+
+test "contract: after a restore the answer is compared with the request the engine kept; a foreign id and an allowed answer are the controls" {
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[str, Asker](Asker { unit: true }, "contract-restore")
+        e.on_arrival(Incoming.incoming(EventKind.Input, "start", None, ac_request()))
+        e.dispatch()
+        mut again = resume_engine[str, Asker](Asker { unit: true }, "contract-restore").unwrap()
+        assert(again.open_count() == 1)
+        // a foreign id: not open — not touched, discarded by the engine before the step, the request stays open
+        again.guarded_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-9"), ac_state()), ac_rules())
+        assert(again.state() == "Wait" && again.open_count() == 1)
+        assert(ac_any(w.journal_entries(), "reply_discarded reason=unknown_request"))
+        // the form of another operation after the restore: the refusal
+        again.guarded_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), ac_state()), ac_rules())
+        assert(again.state() == "Failed" && again.open_count() == 0)
+        assert(ac_any(w.journal_entries(), "request_closed how=refused code=form_not_fixed"))
+        assert(ac_count(w.journal_entries(), "request_closed") == 1)
+        assert(w.sent.len() == 1)
+    }
+    // the control without a restore: the allowed answer reaches the machine
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[str, Asker](Asker { unit: true }, "contract-control")
+        e.on_arrival(Incoming.incoming(EventKind.Input, "start", None, ac_request()))
+        e.dispatch()
+        e.guarded_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), ac_completed()), ac_rules())
+        assert(e.state() == "Done")
+        ro lines = ac_codes(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=answered")
+        assert(ac_says(lines, "machine_got_answer case=${ac_completed()}"))
+    }
+}
+
+test "contract: a direct arrival (the executor without a contract) gives the answer to the machine as it is" {
+    // the bypass of the executor boundary: `on_arrival` is the former path, the semantics of the services without a contract do not change
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[str, Asker](Asker { unit: true }, "contract-bypass")
+        e.on_arrival(Incoming.incoming(EventKind.Input, "start", None, ac_request()))
+        e.dispatch()
+        e.on_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), ac_state()))
+        ro lines = ac_codes(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=answered")
+        assert(ac_says(lines, "machine_got_answer case=${ac_state()}"))
+    }
+}
