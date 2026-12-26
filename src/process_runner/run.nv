@@ -4,7 +4,7 @@ module alula.process_runner
 
 import std.os.{Command, Stdio, Tree, Child, Proc}
 import std.io.{Read, write_all}
-import std.fs.{Path, read}
+import std.fs.{Path, read, write_text, read_text}
 import std.os.{Os}
 import std.crypto.sha256.{Sha256}
 import alula.durable.{take, release, write_whole, on_disk, read_opt}
@@ -39,7 +39,7 @@ fn drain[R Read](mut reader R, limit int) -> Capture {
     Capture { data: kept, total }
 }
 
-fn collect_child(consume handle Child, spec Launch, budget int, job str, grace int) Proc Fs Time -> SendResult {
+fn collect_child(consume handle Child, spec Launch, budget int, job str, grace int, leaf str) Proc Fs Time -> SendResult {
     consume child = handle
     consume so = match child.take_stdout() { Some(consume s) => s, None => return Lost("stdout") }
     consume se = match child.take_stderr() { Some(consume s) => s, None => return Lost("stderr") }
@@ -100,6 +100,9 @@ fn collect_child(consume handle Child, spec Launch, budget int, job str, grace i
                 _ => ()
             }
         }
+        // A setsid descendant may outlive the process group and hold a
+        // pipe. Close the whole payload subtree before joining its readers.
+        if leaf != "" && write_text(Path.posix("${leaf}/cgroup.kill"), "1").is_err() { wait_failed = true }
     }
     if timed_out { return Refused("Timeout") }
     if wait_failed { return Lost("wait") }
@@ -128,7 +131,7 @@ fn run_argv(spec Launch) Proc Fs Time -> SendResult {
     if spec.timeout_ms <= 0 || spec.stdout_limit < 0 || spec.stderr_limit < 0 { return Refused("limits") }
     mut command = command_of(spec)
     match command.start() {
-        Ok(consume child) => collect_child(child, spec, spec.timeout_ms, "", 100)
+        Ok(consume child) => collect_child(child, spec, spec.timeout_ms, "", 100, "")
         Err(_) => Refused("not-started")
     }
 }
@@ -136,10 +139,10 @@ fn run_argv(spec Launch) Proc Fs Time -> SendResult {
 // A managed withdrawal and the OS handoff share one authority lock across
 // instances. Never hold it while waiting for the process or its pipes.
 export fn run_granted(spec Launch, folder str, fingerprint str, token str, deadline int) Fs Os Proc Time -> SendResult {
-    run_managed(spec, folder, fingerprint, token, deadline, "", 100)
+    run_managed(spec, folder, fingerprint, token, deadline, "", 100, "")
 }
 
-export fn run_managed(spec Launch, folder str, fingerprint str, token str, deadline int, job str, grace int) Fs Os Proc Time -> SendResult {
+export fn run_managed(spec Launch, folder str, fingerprint str, token str, deadline int, job str, grace int, leaf str) Fs Os Proc Time -> SendResult {
     mut command = command_of(spec)
     match take(folder, "authority", token) {
         Ok(Taken(consume lock)) => {
@@ -157,10 +160,19 @@ export fn run_managed(spec Launch, folder str, fingerprint str, token str, deadl
                     consume child = handle
                     ro unlocked = release(lock)
                     if unlocked.is_err() { return Lost("unlock") }
+                    // The child inherits payload. Move the entire observer
+                    // process away before killing any remaining descendants.
+                    if leaf != "" {
+                        ro parent = leaf[..leaf.byte_len()-8]
+                        ro target = "${parent}/observer"
+                        if write_text(Path.posix("${target}/cgroup.procs"), "0").is_err() { return Lost("cgroup-move") }
+                        ro moved = match read_text(Path.posix("/proc/self/cgroup")) { Ok(v) => v.trim_ascii(), Err(_) => "" }
+                        if !moved.starts_with("0::/") || target != "/sys/fs/cgroup${moved[3..]}" { return Lost("cgroup-check") }
+                    }
                     if job != "" && !on_disk(write_whole("${job}.started", token.bytes(), "start")) { return Lost("receipt") }
                     ro remaining = deadline - (Time.now().unix_millis() as int)
                     if remaining <= 0 { return Refused("Timeout") }
-                    return collect_child(child, spec, remaining, job, grace)
+                    return collect_child(child, spec, remaining, job, grace, leaf)
                 }
             }
         }

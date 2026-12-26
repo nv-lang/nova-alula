@@ -11,6 +11,14 @@ script = """
 import http.server,os,signal
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path=='/flood':
+            for fd in [1,2]:
+                for _ in range(128): os.write(fd,b'x'*65536)
+            if os.fork()==0:
+                os.setsid()
+                signal.alarm(12)
+                with open('descendant','w') as f: print(os.getpid(),file=f)
+                signal.pause()
         if self.path.startswith('/ready/health?key='):
             with open('probes','a') as f: print(self.path,file=f)
         self.send_response(503 if os.path.exists('unready') else 200)
@@ -108,11 +116,24 @@ stop_ms = 500
         try:
             manager.kill()
             manager.wait(timeout=3)
+            c=HTTPConnection('127.0.0.1',int(port),timeout=4)
+            c.request('GET','/flood')
+            assert c.getresponse().read().decode()==str(pid4)
+            c.close()
+            until=time.monotonic()+2
+            while not (root/'descendant').exists() and time.monotonic()<until:time.sleep(.01)
+            descendant=int((root/'descendant').read_text())
+            assert '/payload' in Path(f'/proc/{descendant}/cgroup').read_text()
             manager=sp.Popen([cli,'supervise','cfg'],cwd=root)
-            unknown=call(['resume',key4],3)
-            assert 'unknown process-2' in unknown,unknown
+            restored=call(['resume',key4],0)
+            assert 'job_'+key4+'_process-1:true:6279650a'+'78'*508 in restored,restored
             assert len((root/'starts').read_text().splitlines())==4
-            print('PASS supervisor killed, stale receipt cannot assert running, no relaunch')
+            proc=Path(f'/proc/{descendant}/stat')
+            assert not proc.exists() or proc.read_text().split()[2]=='Z'
+            receipt=(root/('job_'+key4+'_process-1.journal')).read_text().split('done run exit1 ')[1].strip().split(':')
+            assert receipt[1:3]==['512',str(8388608+4)],receipt
+            assert receipt[4]=='512' and int(receipt[5])>=8388608,receipt
+            print('PASS dispatcher killed, 16 MiB drained, same server, setsid descendant reaped')
         finally:
             try: signal.pidfd_send_signal(handle,signal.SIGKILL)
             except ProcessLookupError: pass
@@ -134,6 +155,55 @@ stop_ms = 500
         assert 'finished Failed' in call(['resume',last],1)
         assert len((root/'starts').read_text().splitlines())==4
         print('PASS expired queue item refused before launch')
+    finally:
+        manager.terminate()
+        manager.wait(timeout=3)
+    # Simulate the prior boot in a queued envelope only. Do not reboot the host.
+    (root/'cfg').write_text((root/'cfg').read_text().replace('queue_ms = 250','queue_ms = 15000'))
+    before=set(root.glob('job_*.job'))
+    client=sp.Popen([cli,*command],cwd=root,stdout=sp.PIPE,stderr=sp.PIPE)
+    try:
+        until=time.monotonic()+3
+        while not set(root.glob('job_*.job'))-before and time.monotonic()<until:time.sleep(.01)
+        [prior]=set(root.glob('job_*.job'))-before
+    finally:
+        client.kill()
+        client.wait(timeout=3)
+    parts=prior.read_text().splitlines()
+    assert len(parts)==4
+    parts[2]='prior-boot'
+    prior.write_text('\n'.join(parts))
+    manager=sp.Popen([cli,'supervise','cfg'],cwd=root)
+    try:
+        job=prior.with_suffix('.journal')
+        until=time.monotonic()+4
+        while (not job.exists() or 'done run' not in job.read_text()) and time.monotonic()<until:
+            time.sleep(.02)
+        assert 'done run refused Timeout' in job.read_text()
+        assert len((root/'starts').read_text().splitlines())==4
+        assert call(['resume',key],0)==result
+        print('PASS stale boot refused, completed result still available')
+        key5=call(command,3).split()[1]
+        until=time.monotonic()+3
+        while len((root/'starts').read_text().splitlines())<5 and time.monotonic()<until:time.sleep(.01)
+        assert len((root/'starts').read_text().splitlines())==5
+        pid5=int((root/'starts').read_text().splitlines()[4].split()[0])
+        group=Path(f'/proc/{pid5}/cgroup').read_text().strip()
+        profile=hashlib.sha256((root/'cfg').read_bytes()).hexdigest()
+        unit='alula-'+hashlib.sha256(f'{profile}:job_{key5}_process-1'.encode()).hexdigest()+'.service'
+        assert group.endswith('/'+unit+'/payload')
+        observer=int(sp.check_output(['systemctl','--user','show','-p','MainPID','--value',unit]))
+        assert observer>1 and Path(f'/proc/{observer}/cgroup').read_text().strip().endswith('/'+unit+'/observer')
+        handle=os.pidfd_open(observer)
+        try: signal.pidfd_send_signal(handle,signal.SIGKILL)
+        finally: os.close(handle)
+        manager.terminate()
+        manager.wait(timeout=3)
+        manager=sp.Popen([cli,'supervise','cfg'],cwd=root)
+        assert 'unknown process-2' in call(['resume',key5],3)
+        assert len((root/'starts').read_text().splitlines())==5
+        assert not Path(f'/proc/{pid5}').exists()
+        print('PASS observer killed, group cleaned, no false outcome or second launch')
     finally:
         manager.terminate()
         manager.wait(timeout=3)

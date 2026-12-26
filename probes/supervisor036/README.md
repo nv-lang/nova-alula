@@ -3,7 +3,10 @@
 Run `python3 probes/supervisor036/proof.py target/release-cli` in the repository.
 The test uses Python, Linux pidfds, loopback and an empty disposable directory.
 It does not contact an external service. The test owns its server process,
-including cleanup by pidfd in the supervisor crash test.
+including cleanup by pidfd in the observer crash test.
+Linux requires a running systemd user manager, delegated cgroup v2 with
+cgroup.kill, and systemd-run with DelegateSubgroup and --expand-environment.
+The test host uses systemd 255. There is no silent fallback to PID tracking.
 
 ## Operator contract
 
@@ -17,8 +20,16 @@ The fixture adds a loopback GET binding and a timer to check readiness.
 No shell is involved. No arguments come from the supervisor command line
 except the trusted config path.
 
-One supervisor owns one serial execution slot. Additional jobs may expire
-while a server occupies it. Admission records the absolute queue deadline.
+One supervisor dispatches jobs for the profile. Each accepted job has
+a deterministic transient user service name and a dedicated observer.
+The observer starts in the payload subgroup and moves to its sibling
+after launching the child. It drains both pipes even if the dispatcher
+dies. After the leader exits it uses cgroup.kill on the payload before
+joining readers, including descendants which created a new session.
+The systemd unit has KillMode=control-group and a final runtime ceiling.
+Admission records the absolute queue deadline and Linux boot identity.
+Jobs queued on a previous boot cannot launch. Keep the executable and
+configuration at stable, protected paths during dispatch.
 The worker checks the same config digest and exact grant, persists a run
 deadline and rechecks the grant under the authority lock at handoff.
 timeout_ms is the execution budget. stop_ms is the grace before forceful
@@ -37,9 +48,20 @@ only. WaitFor reads the settled outcome with the original stream bytes,
 counts and truncation flags. Pending waits return code 3 and can be resumed.
 The sample checks status 200 and stops the server on both 200 and 503.
 
-A client crash after submission cannot authorize another start. A supervisor
-crash after admission can leave the child alive. A restarted supervisor does
-not adopt or signal that process by PID. Without a verified outcome the job
-remains unknown, even when a start receipt exists. Operator reconciliation
-is required. Preserve the private job directory and its journals. Removing
-a job or reusing an instance namespace invalidates the recovery guarantee.
+A client or dispatcher crash after submission cannot authorize another
+start. If the observer dies, systemd cleans up the unit. Without an outcome
+receipt, the status remains unknown even if the operating system reports
+no remaining processes. Operator reconciliation is then required. Preserve
+the private job directory and its journals. Removing a job or reusing an
+instance namespace invalidates the recovery guarantee.
+
+## Windows platform proof
+
+Compile job.c in a scratch directory with the Windows SDK and
+`clang -Wall -Werror -O2 job.c -o job.exe`, then run job.exe. The probe
+checks atomic membership via PROC_THREAD_ATTRIBUTE_JOB_LIST and closure
+of the last job handle on observer death. Both immediate descendants must
+be members and both must exit. The test binary starts only copies of itself.
+This is a platform test, not a Windows implementation of alula supervise.
+The ordinary process path of Nova 0.1.19 assigns a job after spawn. This
+is insufficient to guarantee containment of the first descendant.
