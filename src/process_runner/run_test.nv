@@ -59,3 +59,30 @@ test "the group closes descendant pipes when its leader exits successfully" {
         _ => panic("group leader failed")
     }
 }
+
+test "a detached descendant retaining both pipes cannot manufacture a successful result" {
+    if host_os() != "linux" { return }
+    ro start = Timestamp.now().unix_millis()
+    // The parent exits only after the new session owns both descriptors.
+    // The fixture is finite even on the old unbounded join path.
+    ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.setsid(),os.write(1,b'C'),os.write(2,b'E'),os.write(w,b'!'),time.sleep(6)) if pid==0 else os.read(r,1)"
+    match probe("/usr/bin/python3", ["-c", script], [], 800) {
+        Lost(reason) => assert(reason == "pipe-timeout")
+        _ => panic("inherited pipes outlived their budget")
+    }
+    assert(Timestamp.now().unix_millis() - start < 4000)
+}
+
+test "the post-exit bound is independent of the run deadline and also cancels stdin" {
+    if host_os() != "linux" { return }
+    mut input = []u8.new()
+    input.resize(1048576, 65 as u8)
+    ro start = Timestamp.now().unix_millis()
+    // Only the escaped stdin reader remains. It never consumes any bytes.
+    ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.setsid(),os.close(1),os.close(2),os.write(w,b'!'),time.sleep(6)) if pid==0 else os.read(r,1)"
+    match probe("/usr/bin/python3", ["-c", script], input, 30000) {
+        Lost(reason) => assert(reason == "pipe-timeout")
+        _ => panic("blocked stdin was not cancelled at exit")
+    }
+    assert(Timestamp.now().unix_millis() - start < 4000)
+}

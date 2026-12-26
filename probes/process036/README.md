@@ -24,8 +24,12 @@ flags. Each retained stream is limited to 65536 bytes. The sample machine
 returns only stdout_hex. An interrupted launch without a recorded outcome
 stays unknown on resume. There is no automatic retry or detached process
 lookup in this profile. Timeout stops the group with 100 ms grace. The
-deadline covers launch and execution, not filesystem stalls or an escaped
-descendant holding a pipe. The authority directory and instance files must
+deadline covers launch and execution, not filesystem stalls. Once the
+wait or stop returns, all three pipe tasks share a 500 ms completion
+budget. If it expires, the executor cancels those tasks and records
+an unknown outcome (pipe-timeout). Resume does not launch again.
+The foreground POSIX group cannot terminate a descendant in a new
+session. Use the supervised cgroup profile for that requirement. The authority directory and instance files must
 be protected by the operator.
 
 ## Windows foreground profile

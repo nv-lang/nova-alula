@@ -83,3 +83,17 @@ stderr_limit = 512
     out=call(start(sleep),1)
     assert time.monotonic()-before < 5
     print('PASS timeout')
+    escaped=dict(grant,program='/usr/bin/python3',argv=['-c',
+        "import os,time; r,w=os.pipe(); pid=os.fork(); "
+        "(os.setsid(),open('escaped','ab').write(b'x'),os.write(w,b'!'),time.sleep(7)) "
+        "if pid==0 else os.read(r,1)"])
+    configure(escaped)
+    config.write_text(config.read_text().replace('timeout_ms = 5000','timeout_ms = 30000'))
+    before=time.monotonic()
+    out=call(start(escaped),3)
+    assert 'unknown process-1 pipe-timeout' in out and time.monotonic()-before < 5,out
+    key=out.split()[1]
+    for _ in range(2):
+        assert 'unknown process-1' in call([cli,'resume',key],3)
+    assert (repo/'escaped').read_bytes()==b'x'
+    print('PASS detached pipe holder, bounded join and no repeat on recovery')

@@ -51,21 +51,26 @@ fn collect_child(consume handle Child, spec Launch, budget int, job str, grace i
     ro (size_tx, size_rx) = Channel[int].new(1)
     mut timed_out = false
     mut wait_failed = false
-    supervised {
+    ro pipes = CancelToken.new()
+    ro (finished, joins) = Channel[bool].new(3)
+    supervised(cancel: pipes) {
         spawn consume pipe = si {
             ro written = write_all(pipe, spec.input)
             pipe.close()
             input_tx.send(written.is_ok())
+            finished.send(true)
         }
         spawn consume pipe = se {
             ro errors = drain(pipe, spec.stderr_limit)
             err_tx.send(errors.data)
             count_tx.send(errors.total)
+            finished.send(true)
         }
         spawn consume pipe = so {
             ro output = drain(pipe, spec.stdout_limit)
             out_tx.send(output.data)
             size_tx.send(output.total)
+            finished.send(true)
         }
         // A pipe read can block until exit. Keep the timer on the waiting
         // fiber and stop the process group before joining the drains.
@@ -103,7 +108,17 @@ fn collect_child(consume handle Child, spec Launch, budget int, job str, grace i
         // A setsid descendant may outlive the process group and hold a
         // pipe. Close the whole payload subtree before joining its readers.
         if leaf != "" && write_text(Path.posix("${leaf}/cgroup.kill"), "1").is_err() { wait_failed = true }
+        // A detached descendant may keep stdin, stdout or stderr open.
+        // Bound all three together after exit, independently of run time.
+        ro drained = with Fail[TimeoutError] = |_e| { interrupt false } {
+            supervised(timeout: 500.to_millis()) {
+                for _ in 0..3 { ro _ = joins.recv() }
+            }
+            true
+        }
+        if !drained { pipes.cancel("pipe-timeout") }
     }
+    if pipes.is_cancelled() { return Lost("pipe-timeout") }
     if timed_out { return Refused("Timeout") }
     if wait_failed { return Lost("wait") }
     ro out = Capture { data: out_rx.recv() ?? []u8.new(), total: size_rx.recv() ?? -1 }
