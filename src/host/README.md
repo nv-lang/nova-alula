@@ -101,3 +101,11 @@ nova test src/host --jobs 2          # the contract and the test host
 nova test src/host_impls --jobs 2    # the reference implementations through the host
 sh scripts/accept-179.sh             # the criterion of the task: the specification, the negative compilations, the test host, the guard, --strict-effects
 ```
+
+For a declared pure tool `stable_order(keys [][]int) -> []int`, bind
+`alula.host_impls.stable_order_tool` with that name. Keys are computed
+before the call. The result is a permutation of zero-based indices.
+Keys compare lexicographically, with a shorter equal prefix first.
+Equal keys are ordered by input index. The function does not require
+host state and gives the same order when called after recovery with the
+same keys. For example, [[1,0,1],[0,0,0],[1,0,1]] yields [1,0,2].
