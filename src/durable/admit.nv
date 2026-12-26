@@ -12,7 +12,9 @@
 //   3. the journal is recovered: a torn or an unsynced end is no journal to decide on (`repair_tail`; an error of the repair
 //      stops here);
 //   4. every complete line of the journal is a line of the protocol and the steps are in order — of every id:
-//      `intend <id>` once; `admit <id>` once, after it; `done <id> <kind> <word>` once, after that; nothing after a done.
+//      `intend <id>` once; `admit <id>` once, after it; `due <id> <unix-ms> <generation>` once, between the admission and
+//      the result (the term of a wait, see THE TERM OF A WAIT); `done <id> <kind> <word>` once, after that; nothing
+//      after a done.
 //      An unknown, a damaged or an out-of-order line is an error of the journal: nothing is sent until a person looks;
 //   5. the id is looked up in the journal — with a whole last line as well: a whole end says that the file is on the disk,
 //      not that this intention is or is not in it. In every phase the id is known in, the body is compared FIRST: the body
@@ -64,7 +66,19 @@ export type Admission enum
 /// of its own there (the fields `dir` and `name` are "not a member" — shown by the review).
 export type SendPermit consume { dir str, name str, id str, consume lock Lock }
 
-type SendJournal { ids []str, open []str, closed []str, done_ids []str, kinds []str, words []str }
+// `open`: the ids admitted and without a result; `closed`: the ids nothing more is written for (a recorded result, a
+// resolution). The resolutions keep their own three lists, beside those of the results.
+type SendJournal { ids []str, open []str, closed []str, done_ids []str, kinds []str, words []str,
+    resolved_ids []str, resolved_kinds []str, resolved_words []str, due_ids []str, due_ats []int, due_gens []str }
+
+/// A non-negative whole number, as a cell of a line.
+fn number(word str) -> bool {
+    if word == "" { return false }
+    for b in word.bytes() {
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
 
 fn fail(op str, path str, detail str) -> DiskError => { op, path, detail, tail_unknown: false }
 
@@ -87,26 +101,9 @@ fn safe_word(word str) -> bool {
 
 fn known_kind(kind str) -> bool => kind == "applied" || kind == "refused" || kind == "lost"
 
-fn same_bytes(a []u8, b []u8) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
-fn has_word(xs []str, x str) -> bool {
-    for w in xs {
-        if w == x { return true }
-    }
-    false
-}
-
 fn without(xs []str, x str) -> []str {
-    mut out = []str.new()
-    for w in xs {
-        if w != x { out.push(w) }
-    }
+    mut out = xs.clone()
+    out.retain(|w| w != x)
     out
 }
 
@@ -122,25 +119,70 @@ fn result_of(kind str, word str) -> SendResult {
     if kind == "applied" { Applied(word) } else if kind == "refused" { Refused(word) } else { Lost(word) }
 }
 
+// THE ANSWER THAT IS NOT ONE WORD. A line of the journal is made of words; the answer of a send often is not one — the
+// output of a command, the body of a reply. Such an answer goes to a file beside the journal, `<dir>/<name>.<id>.answer`,
+// written whole BEFORE the line that names it, and the line names it by the word `file`. An answer that is itself the
+// word `file` goes to the file too, so that one line never means two things. Before, such an answer was recorded as
+// `invalid`: the journal stayed readable, and the answer was lost without a word.
+fn answer_path(dir str, name str, id str) -> str => "${dir}/${name}.${id}.answer"
+
+// The answer as the journal keeps it: the word of the line. `Err`: the file is not on the disk, and nothing is recorded.
+fn answer_cell(dir str, name str, id str, answer str) Fs -> Result[str, DiskError] {
+    if plain(answer) && answer != "file" { return Ok(answer) }
+    ro path = answer_path(dir, name, id)
+    match write_whole(path, answer.bytes(), "answer") {
+        Ok(Durable) => Ok("file")
+        Ok(VisibleNotSynced(detail)) => Err(fail("write_whole", path, detail))
+        Err(e) => Err(e)
+    }
+}
+
+// The answer the journal names: the word of the line, or the text of the file (a file that is not there is a damaged
+// journal: it decides nothing).
+fn answer_text(dir str, name str, id str, word str) Fs -> Result[str, DiskError] {
+    if word != "file" { return Ok(word) }
+    ro path = answer_path(dir, name, id)
+    match read_opt(path) {
+        Ok(Some(data)) => Ok(data.to_str_lossy())
+        Ok(None) => Err(fail("journal", "${dir}/${name}.journal", "the answer of ${id} is named a file that is not there: ${path}"))
+        Err(e) => Err(e)
+    }
+}
+
 // Every complete line is a line of the protocol and the steps are in order; anything else is an error of the journal.
 fn read_journal(text str, path str) -> Result[SendJournal, DiskError] {
-    mut j = SendJournal { ids: []str.new(), open: []str.new(), closed: []str.new(), done_ids: []str.new(), kinds: []str.new(), words: []str.new() }
+    mut j = SendJournal { ids: []str.new(), open: []str.new(), closed: []str.new(), done_ids: []str.new(), kinds: []str.new(), words: []str.new(),
+        resolved_ids: []str.new(), resolved_kinds: []str.new(), resolved_words: []str.new(),
+        due_ids: []str.new(), due_ats: []int.new(), due_gens: []str.new() }
     mut lines = text.split("\n").collect()
     for line in lines {
         if line == "" { continue }
         mut parts = line.split(" ").collect()
         ro n = parts.len()
         if n == 2 && parts[0] == "intend" && safe_word(parts[1]) {
-            if has_word(j.ids, parts[1]) { return Err(fail("journal", path, "line \"${line}\": a second intention of one id")) }
+            if j.ids.contains(parts[1]) { return Err(fail("journal", path, "line \"${line}\": a second intention of one id")) }
             j.ids.push(parts[1])
-        } else if n == 2 && parts[0] == "admit" && safe_word(parts[1]) && has_word(j.ids, parts[1]) && !has_word(j.open, parts[1]) && !has_word(j.closed, parts[1]) {
+        } else if n == 2 && parts[0] == "admit" && safe_word(parts[1]) && j.ids.contains(parts[1]) && !j.open.contains(parts[1]) && !j.closed.contains(parts[1]) {
             j.open.push(parts[1])
-        } else if n == 4 && parts[0] == "done" && safe_word(parts[1]) && known_kind(parts[2]) && plain(parts[3]) && has_word(j.open, parts[1]) {
+        } else if n == 4 && parts[0] == "done" && safe_word(parts[1]) && known_kind(parts[2]) && plain(parts[3]) && j.open.contains(parts[1]) {
             j.open = without(j.open, parts[1])
             j.closed.push(parts[1])
             j.done_ids.push(parts[1])
             j.kinds.push(parts[2])
             j.words.push(parts[3])
+        } else if n == 4 && parts[0] == "due" && safe_word(parts[1]) && number(parts[2]) && safe_word(parts[3]) && j.open.contains(parts[1]) && !j.due_ids.contains(parts[1]) {
+            // the term of a wait (a timer): absolute, with the generation of the wait — once, while the id is admitted
+            j.due_ids.push(parts[1])
+            j.due_ats.push(parts[2].to_int() ?? 0)
+            j.due_gens.push(parts[3])
+        } else if n == 5 && parts[0] == "resolved" && safe_word(parts[1]) && known_resolution(parts[2]) && plain(parts[3]) && plain(parts[4]) && may_resolve(j, parts[1]) {
+            // the resolution of an unknown outcome by the lookup of the provider (section 4, item 4): allowed once, for an
+            // id admitted without a result or whose result is lost; nothing is written for the id after it
+            j.open = without(j.open, parts[1])
+            j.closed.push(parts[1])
+            j.resolved_ids.push(parts[1])
+            j.resolved_kinds.push(parts[2])
+            j.resolved_words.push(parts[3])
         } else {
             return Err(fail("journal", path, "line \"${line}\": not a line of the protocol, or a step out of order"))
         }
@@ -148,11 +190,34 @@ fn read_journal(text str, path str) -> Result[SendJournal, DiskError] {
     Ok(j)
 }
 
-fn held_result(j SendJournal, id str) -> Option[SendResult] {
+// A resolution is `applied` or `refused`: a lookup that settled nothing writes nothing.
+fn known_resolution(kind str) -> bool => kind == "applied" || kind == "refused"
+
+// May a `resolved` line stand for this id now: it is admitted without a result, or its result is lost.
+fn may_resolve(j SendJournal, id str) -> bool {
+    if j.resolved_ids.contains(id) { return false }
+    if j.open.contains(id) { return true }
     for i in 0..j.done_ids.len() {
-        if j.done_ids[i] == id { return Some(result_of(j.kinds[i], j.words[i])) }
+        if j.done_ids[i] == id { return j.kinds[i] == "lost" }
+    }
+    false
+}
+
+// The result recorded for the id: its kind and the word of its line.
+fn held_result(j SendJournal, id str) -> Option[(str, str)] {
+    for i in 0..j.done_ids.len() {
+        if j.done_ids[i] == id { return Some((j.kinds[i], j.words[i])) }
     }
     None
+}
+
+// The result as the caller gets it: the word, or the text of the file the line names.
+fn held_answer(dir str, name str, id str, kind str, word str) Fs -> Result[SendResult, DiskError] {
+    ro text = match answer_text(dir, name, id, word) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+    }
+    Ok(result_of(kind, text))
 }
 
 // THE CORE, WITHOUT A LOCK. An instance has one lock (lock.nv): it is held either by the standalone `admit` from its
@@ -183,20 +248,37 @@ fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission],
         Ok(j) => j
         Err(e) => return Err(e)
     }
-    ro known = has_word(j.ids, id)
+    ro known = j.ids.contains(id)
     // the body is compared before any answer of a known id, whatever its phase
     if known {
         match read_opt(body_path) {
-            Ok(Some(held)) => { if !same_bytes(held, body) { return Ok(Some(Conflict)) } }
+            Ok(Some(held)) => { if held != body { return Ok(Some(Conflict)) } }
             Ok(None) => return Ok(Some(Conflict))
             Err(e) => return Err(e)
         }
     }
+    // an outcome resolved by a lookup is known before anything else: nothing is sent again for it, the provider is not
+    // asked again either
+    for i in 0..j.resolved_ids.len() {
+        if j.resolved_ids[i] == id {
+            ro r = match held_answer(dir, name, id, j.resolved_kinds[i], j.resolved_words[i]) {
+                Ok(r) => r
+                Err(e) => return Err(e)
+            }
+            return Ok(Some(AlreadyDone(r)))
+        }
+    }
     match held_result(j, id) {
-        Some(r) => return Ok(Some(AlreadyDone(r)))
+        Some((kind, word)) => {
+            ro r = match held_answer(dir, name, id, kind, word) {
+                Ok(r) => r
+                Err(e) => return Err(e)
+            }
+            return Ok(Some(AlreadyDone(r)))
+        }
         None => ()
     }
-    if has_word(j.open, id) { return Ok(Some(Unknown)) }
+    if j.open.contains(id) { return Ok(Some(Unknown)) }
     if !known {
         // the body and the intention are on the disk before anything is given out
         match write_whole(body_path, body, "body") {
@@ -236,8 +318,11 @@ fn mark_admit(dir str, name str, id str) Fs -> Result[(), DiskError] {
 /// it still stops a repeat.
 fn record(dir str, name str, id str, result SendResult) Fs -> Result[bool, DiskError] {
     ro (kind, given) = result_word(result)
-    mut word = given
-    if !plain(word) { word = "invalid" }
+    // the answer that is not one word goes to its file first; only then does the line name it
+    ro word = match answer_cell(dir, name, id, given) {
+        Ok(w) => w
+        Err(e) => return Err(e)
+    }
     ro journal = "${dir}/${name}.journal"
     Ok(match append_synced(journal, "done ${id} ${kind} ${word}\n".bytes()) {
         Ok(Durable) => true
@@ -273,7 +358,8 @@ export fn admit(dir str, name str, id str, body []u8, token str) Fs Os -> Result
     }
 }
 
-/// The end of a permitted send: the result is recorded and the lock is released.
+/// The end of a permitted send: the result is recorded and the lock is released. An answer that is not one word is kept
+/// in `<dir>/<name>.<id>.answer`, and the line names it `file`.
 export fn SendPermit consume @settle(result SendResult) Fs -> Result[bool, DiskError] {
     ro recorded = match record(@dir, @name, @id, result) {
         Ok(r) => r
@@ -335,6 +421,128 @@ export fn OwnerPermit consume @settle(result SendResult) Fs -> Result[bool, Disk
 /// The owner could not send: nothing changes on the disk — the journal keeps `admit` without `done`, and the next resume
 /// reads `Unknown`. The lock stays with the owner.
 export fn OwnerPermit consume @abandon() -> Result[(), DiskError] { consume @; Ok(()) }
+
+// THE TERM OF A WAIT. A timer is admitted like any send, and what the provider is to answer later must be on the disk
+// before the executor waits: the absolute due moment (ms of Unix time) and the generation of the wait. After a restart
+// the term is the same one — the wait is not counted anew. A late answer, or one of another generation, is not the
+// answer of this wait. A cancelled wait is a recorded result (`refused`): nothing is written for the id after it, and
+// the answer of the cancelled wait meets `AlreadyDone`.
+
+/// Record the term of a permitted wait (see THE TERM OF A WAIT): the `due` line. The permission stays with the caller —
+/// the wait ends by `settle` like any send. Answers whether the line is on the disk — `false`: nothing is waited for, and
+/// the next resume reads `Unknown` for this id. The term is written before the line of the result, so the journal stays a
+/// protocol: `admit`, `due`, `done`.
+export fn OwnerPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
+    if !safe_word(generation) { return Err(fail("due", "${@dir}/${@name}.journal", "the generation is not a safe word: \"${generation}\"")) }
+    ro journal = "${@dir}/${@name}.journal"
+    Ok(match append_synced(journal, "due ${@id} ${at} ${generation}\n".bytes()) {
+        Ok(Durable) => true
+        _ => false
+    })
+}
+
+/// The same under the lock of the standalone `admit`: the permission keeps the lock until `settle` or `abandon`.
+export fn SendPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
+    if !safe_word(generation) { return Err(fail("due", "${@dir}/${@name}.journal", "the generation is not a safe word: \"${generation}\"")) }
+    ro journal = "${@dir}/${@name}.journal"
+    Ok(match append_synced(journal, "due ${@id} ${at} ${generation}\n".bytes()) {
+        Ok(Durable) => true
+        _ => false
+    })
+}
+
+/// The term recorded for the id: `None` when the id has no `due` line. The journal is recovered and read first.
+export fn due_of(dir str, name str, id str) Fs -> Result[Option[(int, str)], DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    ro _ = match repair_tail(journal) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+    }
+    ro text = match read_opt(journal) {
+        Ok(None) => ""
+        Ok(Some(data)) => data.to_str_lossy()
+        Err(e) => return Err(e)
+    }
+    ro j = match read_journal(text, journal) {
+        Ok(j) => j
+        Err(e) => return Err(e)
+    }
+    for i in 0..j.due_ids.len() {
+        if j.due_ids[i] == id { return Ok(Some((j.due_ats[i], j.due_gens[i]))) }
+    }
+    Ok(None)
+}
+
+// THE RESOLUTION. An unknown outcome (admitted without a result, or a lost reply) is settled by the lookup of the
+// provider, never by a repeat. The settlement is a line of the journal — `resolved <id> <kind> <answer> <evidence>` — so
+// that the next resume knows the outcome without asking the provider again, and a person sees by what it was settled:
+// `kind` is `applied` or `refused`, `answer` is what goes to the engine, `evidence` is what the provider holds under the
+// key of the intention (`call=2`, `due=…`). One line per id, and nothing is written for the id after it.
+
+// The line is written only where the journal allows it (see `may_resolve`): the journal is recovered and read first.
+fn resolve_core(dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    ro (kind, word) = result_word(result)
+    if kind == "lost" { return Err(fail("resolve", journal, "a lost result settles nothing: ${word}")) }
+    // the answer and the evidence are cells of a line: one that is not one word would make the journal unreadable
+    // (the review of 65ea091 reproduced it: a line of six cells, and the whole journal refused from then on). The
+    // evidence is an audited decision: a lost reason is worse than a refusal, so both are refused, nothing is written.
+    if word == "" { return Err(fail("resolve", journal, "the answer is empty")) }
+    if !plain(evidence) { return Err(fail("resolve", journal, "the evidence is not one word: \"${evidence}\"")) }
+    ro shown = evidence
+    ro _ = match repair_tail(journal) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+    }
+    ro text = match read_opt(journal) {
+        Ok(None) => ""
+        Ok(Some(data)) => data.to_str_lossy()
+        Err(e) => return Err(e)
+    }
+    ro j = match read_journal(text, journal) {
+        Ok(j) => j
+        Err(e) => return Err(e)
+    }
+    if !may_resolve(j, id) {
+        return Err(fail("resolve", journal, "the id ${id} is not an unknown outcome here: a line `resolved` may not stand for it"))
+    }
+    // `false`: the line is visible but the folder entry is not synced — the caller feeds nothing, the next resume looks
+    // the provider up again (a lookup by the key is idempotent)
+    // the answer that is not one word goes to its file first; only then does the line name it
+    ro cell = match answer_cell(dir, name, id, word) {
+        Ok(w) => w
+        Err(e) => return Err(e)
+    }
+    Ok(match append_synced(journal, "resolved ${id} ${kind} ${cell} ${shown}\n".bytes()) {
+        Ok(Durable) => true
+        _ => false
+    })
+}
+
+/// Record the resolution as the owner of the instance (the lock is held by the caller for the whole run).
+export fn resolve_as_owner(dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
+    if !safe_word(id) { return Err(fail("resolve", "${dir}/${name}.journal", "the id is not a safe word: \"${id}\"")) }
+    if !safe_word(name) { return Err(fail("resolve", "${dir}/${name}.journal", "the name is not a safe word: \"${name}\"")) }
+    resolve_core(dir, name, id, result, evidence)
+}
+
+/// Record the resolution as the one that does not hold the instance: the lock is taken here and given back at once. A lock
+/// held by another is an error naming the pid — the line is not written.
+export fn resolve(dir str, name str, id str, result SendResult, evidence str, token str) Fs Os -> Result[bool, DiskError] {
+    if !safe_word(id) { return Err(fail("resolve", "${dir}/${name}.journal", "the id is not a safe word: \"${id}\"")) }
+    if !safe_word(name) { return Err(fail("resolve", "${dir}/${name}.journal", "the name is not a safe word: \"${name}\"")) }
+    match take(dir, name, token) {
+        Err(e) => Err(e)
+        Ok(NotTaken(pid, detail)) => Err(fail("resolve", "${dir}/${name}.journal", "the lock is held by ${pid}: ${detail}"))
+        Ok(Taken(consume l)) => {
+            ro r = resolve_core(dir, name, id, result, evidence)
+            match release(l) {
+                Err(e) => Err(e)
+                Ok(()) => r
+            }
+        }
+    }
+}
 
 /// The journal of an instance as it is on the disk (for the proofs between processes).
 export fn journal_text(dir str, name str) Fs -> Result[str, DiskError] {

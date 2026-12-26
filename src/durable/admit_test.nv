@@ -5,8 +5,8 @@
 // The proof on real processes (a kill between the admission and the send, two executors) is the next probe.
 module alula.durable
 
-import std.fs.{create_dir_all, Path, write_text, remove_dir_all}
-import alula.durable.{admit, take, release, append_synced, admit_as_owner}
+import std.fs.{create_dir_all, Path, write_text, remove_dir_all, remove_file}
+import alula.durable.{admit, take, release, append_synced, admit_as_owner, resolve_as_owner, resolve, Lost, due_of}
 
 fn admit_scratch(name str) Fs -> str {
     ro dir = "/tmp/alula-admit-test-${own_pid()}-${name}"
@@ -189,7 +189,7 @@ fn admit_proof_7() Fs Os -> () {
     }
     assert(answer(dir, "i2", "y", "A") == "refused no")
     assert(answer(dir, "i2", "y", "A") != "lost no")
-    // a result of two words is recorded as `invalid`, and still stops a repeat
+    // a result of two words is kept in its file, and still stops a repeat
     match admit(dir, "inst", "i3", "z".bytes(), "A").unwrap() {
         Permitted(consume p) => {
             transport(dir)
@@ -197,7 +197,7 @@ fn admit_proof_7() Fs Os -> () {
         }
         _ => panic("not permitted")
     }
-    assert(answer(dir, "i3", "z", "A") == "lost invalid")
+    assert(answer(dir, "i3", "z", "A") == "lost no reply")
     assert(sends(dir) == "x\nx\nx\n")
     gone(dir)
 }
@@ -271,7 +271,15 @@ fn admit_proof_11() Fs Os -> () {
     ro bad = ["forged i1\n", "intend\n", "intend i1 extra\n", "admit i1\n", "intend i1\nintend i1\n",
         "intend i1\nadmit i1\nadmit i1\n", "intend i1\ndone i1 applied ok\n", "intend i1\nadmit i1\ndone i1 applied ok\nadmit i1\n",
         "intend i1\nadmit i1\ndone i1 applied\n", "intend i1\nadmit i1\ndone i1 maybe ok\n", "intend i1\nadmit i1\ndone i1 applied two words\n",
-        "intend a.b\n", "intend i2\nadmit i1\n"]
+        "intend a.b\n", "intend i2\nadmit i1\n",
+        // the line of a resolution: where it may not stand
+        "intend i1\nresolved i1 applied ok call=1\n",
+        "intend i1\nadmit i1\ndone i1 applied ok\nresolved i1 applied ok call=1\n",
+        "intend i1\nadmit i1\nresolved i1 applied ok call=1\nresolved i1 refused no call=1\n",
+        "intend i1\nadmit i1\nresolved i1 applied ok call=1\ndone i1 applied ok\n",
+        "intend i1\nadmit i1\nresolved i1 lost ok call=1\n",
+        "intend i1\nadmit i1\nresolved i1 applied ok\n",
+        "intend i1\nadmit i1\nresolved i1 applied ok call=1 extra\n"]
     ro body = "the send"
     mut n = 0
     for text in bad {
@@ -283,7 +291,7 @@ fn admit_proof_11() Fs Os -> () {
         assert(journal(dir) == text)
         n += 1
     }
-    assert(n == 13)
+    assert(n == 20)
     assert(sends(dir) == "<none>")
     // the same lines in order are the protocol
     setup(dir, "intend i1\nadmit i1\ndone i1 applied ok\nintend i2\nadmit i2\ndone i2 lost no\n", body)
@@ -386,3 +394,200 @@ fn admit_proof_13() Fs Os -> () {
 
 test "durable admit: the owner of the lock asks without taking it again, sends once, and a stranger is refused meanwhile" { admit_proof_12() }
 test "durable admit: an unused permission of the owner leaves the disk as it was; the states written by hand read the same" { admit_proof_13() }
+
+// ---- the resolution of an unknown outcome ------------------------------------------------------------------------
+
+// The grammar allows the line once, for an id admitted without a result or with a lost one; the body is compared first;
+// the answer is the resolution.
+fn admit_proof_14() Fs Os -> () {
+    ro dir = admit_scratch("n")
+    // admitted without a result: the line stands, and the id answers by it
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    assert(resolve_as_owner(dir, "inst", "i1", Applied("ok"), "call=1").unwrap())
+    assert(journal(dir) == "intend i1\nadmit i1\nresolved i1 applied ok call=1\n")
+    assert(answer(dir, "i1", "the send", "A") == "applied ok")
+    assert(journal(dir) == "intend i1\nadmit i1\nresolved i1 applied ok call=1\n")
+    assert(answer(dir, "i1", "another send", "A") == "conflict")
+    // nothing more stands for the id: a second line is refused
+    assert(resolve_as_owner(dir, "inst", "i1", Refused("no"), "call=1").is_err())
+    // a lost reply: the line stands once, a refusal by the lookup is a resolution too
+    setup(dir, "intend i2\nadmit i2\ndone i2 lost call=2\n", "")
+    ro _ = write_text(Path.posix("${dir}/inst.i2.body"), "the send")
+    assert(resolve_as_owner(dir, "inst", "i2", Refused("no"), "call=2").unwrap())
+    assert(answer(dir, "i2", "the send", "A") == "refused no")
+    assert(journal(dir) == "intend i2\nadmit i2\ndone i2 lost call=2\nresolved i2 refused no call=2\n")
+    gone(dir)
+}
+
+// The line is refused where it may not stand: a lost result settles nothing, a recorded result and an intention that was
+// not admitted are not unknown outcomes, and a journal that is not the protocol is refused as everywhere.
+fn admit_proof_15() Fs Os -> () {
+    ro dir = admit_scratch("o")
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    assert(resolve_as_owner(dir, "inst", "i1", Lost("x"), "call=1").is_err())
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    setup(dir, "intend i2\nadmit i2\ndone i2 applied ok\n", "the send")
+    assert(resolve_as_owner(dir, "inst", "i2", Applied("ok"), "call=2").is_err())
+    setup(dir, "intend i3\n", "the send")
+    assert(resolve_as_owner(dir, "inst", "i3", Applied("ok"), "call=3").is_err())
+    setup(dir, "forged i4\n", "")
+    assert(resolve_as_owner(dir, "inst", "i4", Applied("ok"), "call=4").is_err())
+    assert(resolve_as_owner(dir, "inst", "a.b", Applied("ok"), "call=4").is_err())
+    assert(journal(dir) == "forged i4\n")
+    gone(dir)
+}
+
+// An evidence that is not one word is refused, and the journal stays as it was: one such line would make the whole
+// journal of the instance unreadable (the review of 65ea091). An answer that is not one word is kept in a file (proof 18).
+fn admit_proof_17() Fs Os -> () {
+    ro dir = admit_scratch("q")
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    assert(resolve_as_owner(dir, "inst", "i1", Applied("two words"), "two words").is_err())
+    assert(resolve_as_owner(dir, "inst", "i1", Applied(""), "two words").is_err())
+    assert(resolve_as_owner(dir, "inst", "i1", Applied("ok"), "").is_err())
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    // the journal reads as before: the outcome is unknown, nothing is sent
+    assert(answer(dir, "i1", "the send", "A") == "unknown")
+    assert(journal(dir) == "intend i1\nadmit i1\n")
+    // a one-word answer and evidence are written
+    assert(resolve_as_owner(dir, "inst", "i1", Applied("ok"), "call=1").unwrap())
+    assert(journal(dir) == "intend i1\nadmit i1\nresolved i1 applied ok call=1\n")
+    gone(dir)
+}
+
+// The standalone resolution takes the lock: a stranger holding it refuses the line, and the journal is not touched.
+fn admit_proof_16() Fs Os -> () {
+    ro dir = admit_scratch("p")
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    match take(dir, "inst", "holder").unwrap() {
+        Taken(consume l) => {
+            assert(resolve(dir, "inst", "i1", Applied("ok"), "call=1", "stranger").is_err())
+            assert(journal(dir) == "intend i1\nadmit i1\n")
+            release(l).unwrap()
+        }
+        NotTaken(p, d) => panic("not taken: ${p} ${d}")
+    }
+    assert(resolve(dir, "inst", "i1", Applied("ok"), "call=1", "stranger").unwrap())
+    assert(journal(dir) == "intend i1\nadmit i1\nresolved i1 applied ok call=1\n")
+    assert(answer(dir, "i1", "the send", "A") == "applied ok")
+    gone(dir)
+}
+
+test "durable admit: the resolution of an unknown outcome is a line of the journal, once, and answers by it" { admit_proof_14() }
+test "durable admit: a line of resolution is refused where it may not stand" { admit_proof_15() }
+test "durable admit: the standalone resolution needs the lock" { admit_proof_16() }
+
+test "durable admit: an evidence that is not one word is refused, and the journal stays readable" { admit_proof_17() }
+
+// An answer that is not one word — the output of a command, the body of a reply — is kept in a file beside the journal,
+// written before the line that names it; the line names it `file`. It is read back as it was. An answer that is itself
+// the word `file` goes to the file too.
+fn admit_proof_18() Fs Os -> () {
+    ro dir = admit_scratch("r")
+    ro long = "exit 0\nstdout: 3 files\nstderr: none"
+    match admit_as_owner(dir, "inst", "i1", "the send".bytes()).unwrap() {
+        OwnerPermitted(consume p) => assert(p.settle(Applied(long)).unwrap())
+        _ => panic("not permitted")
+    }
+    assert(journal(dir) == "intend i1\nadmit i1\ndone i1 applied file\n")
+    assert(text_of("${dir}/inst.i1.answer") == long)
+    assert(answer(dir, "i1", "the send", "A") == "applied ${long}")
+    // a refusal is kept the same way
+    match admit_as_owner(dir, "inst", "i2", "the send".bytes()).unwrap() {
+        OwnerPermitted(consume p) => assert(p.settle(Refused("status 502 bad gateway")).unwrap())
+        _ => panic("not permitted")
+    }
+    assert(answer(dir, "i2", "the send", "A") == "refused status 502 bad gateway")
+    assert(journal(dir).ends_with("done i2 refused file\n"))
+    // the word `file` itself is an answer of the file, not a name
+    match admit_as_owner(dir, "inst", "i3", "the send".bytes()).unwrap() {
+        OwnerPermitted(consume p) => assert(p.settle(Applied("file")).unwrap())
+        _ => panic("not permitted")
+    }
+    assert(answer(dir, "i3", "the send", "A") == "applied file")
+    assert(text_of("${dir}/inst.i3.answer") == "file")
+    gone(dir)
+}
+
+// A resolution keeps an answer that is not one word the same way; a line that names a file which is not there decides
+// nothing — the journal is refused; an empty answer is still refused for a resolution.
+fn admit_proof_19() Fs Os -> () {
+    ro dir = admit_scratch("s")
+    setup(dir, "intend i1\nadmit i1\n", "the send")
+    assert(resolve_as_owner(dir, "inst", "i1", Applied("build 421 passed in 3 min"), "call=1").unwrap())
+    assert(journal(dir) == "intend i1\nadmit i1\nresolved i1 applied file call=1\n")
+    assert(answer(dir, "i1", "the send", "A") == "applied build 421 passed in 3 min")
+    // the file is gone: the line names something that is not there
+    ro _ = remove_file(Path.posix("${dir}/inst.i1.answer"))
+    assert(admit_as_owner(dir, "inst", "i1", "the send".bytes()).is_err())
+    setup(dir, "intend i2\nadmit i2\n", "")
+    ro _ = write_text(Path.posix("${dir}/inst.i2.body"), "the send")
+    assert(resolve_as_owner(dir, "inst", "i2", Applied(""), "call=2").is_err())
+    gone(dir)
+}
+
+test "durable admit: an answer that is not one word is kept in a file and read back as it was" { admit_proof_18() }
+test "durable admit: a resolution keeps such an answer too; a line naming a missing file decides nothing" { admit_proof_19() }
+
+// The term of a wait: the absolute due moment and the generation stand between `admit` and `done`, once; they are read
+// back by the id, and nothing else is written for the id after its result. The owner and the standalone way agree; the permission stays until the end of the send.
+fn admit_proof_20() Fs Os -> () {
+    ro dir = admit_scratch("r")
+    match admit_as_owner(dir, "inst", "t1", "{\"interval_ms\":200}".bytes()).unwrap() {
+        OwnerPermitted(consume p) => {
+            assert(p.arm(1767000000123, "3").unwrap())
+            // a second term for one wait is not a line of the journal; the lock stays with the owner
+            assert(p.settle(Applied("elapsed")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(journal(dir) == "intend t1\nadmit t1\ndue t1 1767000000123 3\ndone t1 applied elapsed\n")
+    assert(due_of(dir, "inst", "t1").unwrap() == Some((1767000000123, "3")))
+    assert(due_of(dir, "inst", "nobody").unwrap() == None)
+    // the standalone way: the term is written under the lock, and the permission is given back by `abandon`
+    match admit(dir, "inst", "t2", "{\"interval_ms\":300}".bytes(), "A").unwrap() {
+        Permitted(consume p) => {
+            assert(p.arm(1767000000500, "4").unwrap())
+            ro _ = p.abandon()
+        }
+        _ => panic("not permitted")
+    }
+    assert(due_of(dir, "inst", "t2").unwrap() == Some((1767000000500, "4")))
+    assert(answer(dir, "t2", "{\"interval_ms\":300}", "B") == "unknown")
+    // a generation that is not a safe word is refused, nothing is written
+    match admit_as_owner(dir, "inst", "t3", "{\"interval_ms\":100}".bytes()).unwrap() {
+        OwnerPermitted(consume p) => {
+            assert(p.arm(1767000000600, "a b").is_err())
+            assert(p.settle(Applied("elapsed")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(journal(dir) == "intend t1\nadmit t1\ndue t1 1767000000123 3\ndone t1 applied elapsed\nintend t2\nadmit t2\ndue t2 1767000000500 4\nintend t3\nadmit t3\ndone t3 applied elapsed\n")
+    // a cancelled wait is a recorded refusal: the late answer of the provider meets the record, nothing is waited for
+    match admit_as_owner(dir, "inst", "t4", "{\"interval_ms\":100}".bytes()).unwrap() {
+        OwnerPermitted(consume p) => {
+            assert(p.arm(1767000000700, "5").unwrap())
+            assert(p.settle(Refused("cancelled")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(due_of(dir, "inst", "t4").unwrap() == Some((1767000000700, "5")))
+    assert(answer(dir, "t4", "{\"interval_ms\":100}", "C") == "refused cancelled")
+    gone(dir)
+}
+
+// A `due` line that is not the protocol makes the journal no journal to decide on: before the admission, with a term that
+// is not a number, with a generation that is not a safe word, twice for one id.
+fn admit_proof_21() Fs Os -> () {
+    ro dir = admit_scratch("s")
+    for bad in ["due i1 1767000000123 1\nintend i1\nadmit i1\n", "intend i1\nadmit i1\ndue i1 soon 1\n",
+                "intend i1\nadmit i1\ndue i1 1767000000123 a.b\n", "intend i1\nadmit i1\ndue i1 1767000000123 1\ndue i1 1767000000200 2\n"] {
+        setup(dir, bad, "the send")
+        assert(due_of(dir, "inst", "i1").is_err())
+        assert(journal(dir) == bad)
+    }
+    gone(dir)
+}
+
+test "durable admit: the term of a wait — the due moment and the generation — is a line of the journal, once, and is read back" { admit_proof_20() }
+test "durable admit: a term out of order, not a number, not a safe generation, or twice decides nothing" { admit_proof_21() }
