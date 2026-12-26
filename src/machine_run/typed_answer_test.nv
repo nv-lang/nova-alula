@@ -7,9 +7,10 @@ module alula.machine_run
 import std.text
 import std.runtime.string_builder.{StringBuilder}
 import alula.engine.{Journal, Store, Time, MemoryWorld, memory_journal, memory_store, memory_time, start_engine, resume_engine, EventKind, Incoming, JournalEntry, memory_link}
-import alula.machine.{Registry, NamedText, load_host, value_json}
+import alula.machine.{Registry, NamedText, load_host, value_json, Text, Int}
 import alula.machine_text.{translate_checked_with, TranslateReport}
 import alula.machine_table.{load_machine, MachineDef, ServiceParty}
+import alula.machine_run.{with_replies, ScriptedReply, AlulaMachine, AlulaState}
 import alula.examples.{example_journal_text}
 
 // One appeal to a typed service with two forms of the result; the failure takes the machine to the end Failed2 with the word of the reason in the datum.
@@ -289,5 +290,249 @@ test "typed answer: a tree that carries 0.35 keeps event_malformed, as before" {
         assert(ta_has(lines, "event_malformed name=answer"))
         assert(lines[1] == "request_closed how=answered")
         assert(!ta_has(lines, "refused"))
+    }
+}
+
+// ---- the service with a parse of its own and a block "On accept" -------------------------------------------------------------------------------
+
+// The same appeal with a parse (a volatile function of the host: the text of the answer -> the result) and the block "On accept": one row for an answer, one for a failure.
+fn tp_machine() -> str => `# Машина: Разбор
+
+- machine: Parse2
+- revision: 1
+- alula_version: 0.36
+- language: ru
+
+## Типы
+
+~~~alula
+Запрос { команда строка }
+Итог перечисление
+  | Готово { код число }
+  | Жив { идентификатор строка }
+~~~
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| Запрос | Query |
+| Запрос.команда | command |
+| Итог | Result |
+| Итог.Жив | Alive |
+| Итог.Жив.идентификатор | identifier |
+| заметка | note |
+| след | footprint |
+| попытки | attempts |
+| ЖДЁМ | Waiting |
+| КОНЕЦ | Done2 |
+| ПРОВАЛ | Failed2 |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| заметка | строка | "" | — |
+| след | строка | "" | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| процесс | process | сервис | — | parse_it | — | — | попытки |
+
+## Состояния
+
+- Начальное состояние: ЖДЁМ
+
+### ЖДЁМ — обращение
+- Сторона: процесс
+- Запрос:
+
+| поле запроса | выражение |
+|---|---|
+| команда | "ls" |
+
+- При приёме:
+
+| событие | действия |
+|---|---|
+| ответ(значение) | заметка = "accept-answer" |
+| сбой | заметка = "accept-failure" |
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ: Готово { код: к } |  | след = строка(к) | КОНЕЦ |
+| ответ: Жив { идентификатор: и } |  | след = и | КОНЕЦ |
+| сбой(причина) |  | след = строка(причина) | ПРОВАЛ |
+
+### КОНЕЦ — конец
+
+### ПРОВАЛ — конец
+
+## Выход
+
+- Результат: строка
+
+| конец | когда | ответ |
+|---|---|---|
+| КОНЕЦ | истина | Ответ(след) |
+| ПРОВАЛ | истина | Отказ(КодСбоя.НетРезультата, след) |
+
+## Инструменты
+
+~~~
+parse_it(ответ строка) изменчивая -> Итог
+~~~`.replace("~~~", "\u{60}\u{60}\u{60}")
+
+fn tp_registry_text() -> str => `# Реестр
+
+registry_version: 2
+alula_version: 0.36
+language: ru
+
+## Типы
+
+~~~alula
+Запрос { команда строка }
+Итог перечисление
+  | Готово { код число }
+  | Жив { идентификатор строка }
+~~~
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| Запрос | Query |
+| Запрос.команда | command |
+| Итог | Result |
+| Итог.Готово | Done |
+| Итог.Готово.код | code |
+| Итог.Жив | Alive |
+| Итог.Жив.идентификатор | identifier |
+
+## Сервисы
+
+| ид | вход | результат |
+|---|---|---|
+| process | Запрос | Итог |
+
+## Инструменты
+
+~~~alula
+parse_it(ответ строка) изменчивая -> Итог
+~~~
+
+## Метаданные инструментов
+
+| имя | читает | пишет |
+|---|---|---|
+| parse_it | — | — |`.replace("~~~", "\u{60}\u{60}\u{60}")
+
+fn tp_machine_of(replies []ScriptedReply) -> AlulaMachine {
+    ro registry = match load_host(tp_registry_text(), example_journal_text()) {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the test: ${ta_join(errors)}")
+    }
+    ro report = translate_checked_with(tp_machine(), registry, []NamedText.new())
+    if report.json == "" || report.errors.len() > 0 { panic("the machine of the test does not translate: ${report.errors.len()} error(s), the first at ${report.errors[0].line}:${report.errors[0].col}: ${report.errors[0].message}") }
+    ro loaded = match load_alula_machine(report.json, registry) {
+        Ok(m) => m
+        Err(e) => panic("load: ${e}")
+    }
+    with_replies(loaded, replies)
+}
+
+// The engine after the start and the send; the answer of the service is a text (the party answers with a text, the parse reads it).
+fn tp_started(m AlulaMachine, mut w MemoryWorld, session str) -> Engine[AlulaMachine, AlulaState] {
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, session)
+        e.on_arrival(ta_start())
+        e.dispatch()
+        e
+    }
+}
+
+fn tp_answer() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), "text of the answer")
+
+fn tp_data(e Engine[AlulaMachine, AlulaState]) -> str => value_json(e.state().data)
+
+test "typed answer with a parse: the parse refuses — the request closes once as a refusal form_not_fixed; the row of the answer of On accept does not run, the row of the failure does" {
+    // no answer of the host for the parse: the tool fails — an answer not of the form (the format, section 1), not a defect of the host
+    ro m = tp_machine_of([]ScriptedReply.new())
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = tp_started(m, w, "typed-parse-refused")
+        ro sent_before = w.sent.len()
+        e.on_arrival(tp_answer())
+        assert(e.state().name == "Failed2")
+        assert(w.sent.len() == sent_before)
+        ro lines = ta_step_lines(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=refused code=form_not_fixed")
+        assert(!ta_has(lines, "how=answered"))
+        assert(!ta_has(lines, "machine_defect"))
+        // "On accept": the answer is not taken, so its row did not run; the failure is its own event, its row ran (once, as for a refusal of a party)
+        ro data = tp_data(e)
+        assert(data.contains("\"note\":\"accept-failure\""))
+        assert(!data.contains("accept-answer"))
+        assert(data.contains("\"footprint\":\"form_not_fixed\""))
+        assert(ta_count(w.journal_entries(), "request_closed") == 1)
+    }
+}
+
+test "typed answer with a parse: a text that the codec does not read into the result is an answer not of the form too" {
+    ro m = tp_machine_of([ScriptedReply { name: "parse_it", value: Text("not json") }])
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = tp_started(m, w, "typed-parse-codec")
+        e.on_arrival(tp_answer())
+        assert(e.state().name == "Failed2")
+        assert(ta_step_lines(w.journal_entries(), 3)[1] == "request_closed how=refused code=form_not_fixed")
+        assert(tp_data(e).contains("\"note\":\"accept-failure\""))
+    }
+}
+
+test "typed answer with a parse: a value of the parse that is not of its type is a defect of the host, not an answer not of the form" {
+    // the parse answered with a number where the transport of the answer is a text: a defect of the program (the format, 3.3)
+    ro m = tp_machine_of([ScriptedReply { name: "parse_it", value: Int(5) }])
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = tp_started(m, w, "typed-parse-defect")
+        e.on_arrival(tp_answer())
+        ro lines = ta_step_lines(w.journal_entries(), 3)
+        assert(ta_has(lines, "machine_defect"))
+        assert(!ta_has(lines, "how=refused"))
+        assert(!ta_has(lines, "event_malformed"))
+    }
+}
+
+test "typed answer with a parse: a refusal of the party is taken as before, the row of the failure of On accept runs for it" {
+    ro m = tp_machine_of([]ScriptedReply.new())
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = tp_started(m, w, "typed-parse-party-refusal")
+        e.on_arrival(Incoming.incoming(EventKind.Refused, "refused", Some("process-1"), "ConnectionLost"))
+        assert(e.state().name == "Failed2")
+        ro lines = ta_step_lines(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=refused code=connection_lost")
+        ro data = tp_data(e)
+        assert(data.contains("\"note\":\"accept-failure\""))
+        assert(data.contains("\"footprint\":\"connection_lost\""))
+    }
+}
+
+test "typed answer with a parse: the control — a correct answer is taken, the row of the answer of On accept runs, the request closes as answered" {
+    ro m = tp_machine_of([ScriptedReply { name: "parse_it", value: Text("{\"case\":\"Done\",\"fields\":{\"code\":0}}") }])
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = tp_started(m, w, "typed-parse-control")
+        e.on_arrival(tp_answer())
+        assert(e.state().name == "Done2")
+        ro lines = ta_step_lines(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=answered")
+        ro data = tp_data(e)
+        assert(data.contains("\"note\":\"accept-answer\""))
+        assert(data.contains("\"footprint\":\"0\""))
     }
 }

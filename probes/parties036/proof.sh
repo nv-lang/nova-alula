@@ -215,7 +215,9 @@ refused "L7 a field of the input that the machine does not have" "$work/l7/proce
 # a wrong payload of the answer (0.36, the format section 1 "Сбой разбора"): the request closes ONCE as a failure FormNotFixed — the journal says `request_closed refused`
 # (never `answered` before it), "On accept" does not run, nothing is written as an accepted answer, nothing is sent again; the step of the machine is the step of that
 # failure (the row `failure` of the state); a redelivery and an answer after a restart are discarded before the step (`reply_discarded`). The order of the journal lines and
-# the single closing are checked by the unit tests `src/machine_run/typed_answer_test.nv` on the engine itself.
+# the single closing are checked by the unit tests `src/machine_run/typed_answer_test.nv` on the engine itself — with a parse of the service too (the refusal of the
+# parse and a text the codec does not read close as a refusal; a value of the parse not of its type is a defect of the host; "On accept": the row of the answer does not
+# run, the row of the failure does). The stands have no parse: their path is the answer that does not read.
 n8=$(printf '%s' "$out" | grep -c '^16 of 16 tests passed')
 nx=$(printf '%s' "$out" | grep -c '^ok .*tests/x-')
 check "3 the tests of the wrong payload pass on both stands: the refusal, one send, the restart, the redelivery; the tests x-mismatched-variant and x-operation-mismatch (a form of another operation) and x-wrong-request (a request that is not open) pass as before" test "$n8" -eq 1 -a "$nx" -eq 8
