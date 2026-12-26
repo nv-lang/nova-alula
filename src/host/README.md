@@ -109,3 +109,12 @@ Keys compare lexicographically, with a shorter equal prefix first.
 Equal keys are ordered by input index. The function does not require
 host state and gives the same order when called after recovery with the
 same keys. For example, [[1,0,1],[0,0,0],[1,0,1]] yields [1,0,2].
+
+For a growing JSONL file, use alula.host_impls.jsonl_batch on a bounded
+byte window. Advance by consumed only after committing records and cursor
+together. Keep or reread the unconsumed suffix from that byte offset.
+File identity and rotation belong to the file provider and consumer.
+LF commits a record, and CRLF is supported. A final unterminated record
+remains pending even if it is valid JSON. Invalid complete records or
+oversized records return an error with the byte offset relative to the
+window. An error returns no cursor or records.
