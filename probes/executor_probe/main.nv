@@ -1,0 +1,646 @@
+// main.nv - the standard executor on the machine of the CI poll: a probe program (design 0.36, sections 3 and 4; E1).
+//
+//   run <dir> <machine.md> <registry.md> <input.json> [token]
+//
+//   alarm <dir> <id> <due> <generation>    (started by `run`; not for a person)
+//   cancel <dir> <id>
+//
+// One instance, one process, the files of the instance in <dir>:
+//   1. the lock is taken for the whole run (lock.nv): a second run on the same folder is refused and sends nothing;
+//   2. the kit is loaded (the machine and the registry of the host) and the engine starts over the files, or resumes from
+//      them (engine_disk.nv: the journal and the snapshot are on the disk or the process stops);
+//   3. a step is committed by the engine as everywhere (journal, snapshot, then the sends). THE SEND IS MADE INSIDE
+//      `Link.send`, under the conditional admission of the owner (admit.nv, `admit_as_owner`: the owner holds the lock,
+//      so it does not take it again), and the engine marks the request when `send` returns;
+//        admitted now            the provider is called, the answer is recorded (`settle`), and fed to the engine;
+//        recorded as applied     the provider answered before (a restart between the record and the feeding): the answer
+//                                is fed again, the provider is not called;
+//        unknown                 admitted without a result, or a lost reply: the run STOPS — nothing more goes out of it.
+//                                It goes on only through the lookup of the provider by the key of the intention, and the
+//                                lookup's answer is first a line of the admission journal (`resolved <id> <kind>
+//                                <answer> <evidence>`, resolve_as_owner) and only then the answer fed; a lookup that
+//                                holds nothing is no answer, nothing is repeated;
+//        a conflict              another body under the same id: the run stops and says so;
+//   4. at a resume the walk over the open requests is the recovery: the engine does not send again what it marked as
+//      sent, and the admission says for each open request what is known about it;
+//   5. the engine takes the answers (`pump`), commits the steps, orders the next requests — until the machine ends or
+//      the run stops on an unknown outcome.
+// The providers of the proof:
+//   timer   `{"interval_ms":N}`: the real one — another process (THE REAL TIMER below). The term (the absolute due
+//            moment and the generation of the wait) is a line of the admission journal, `due <id> <ms> <generation>`;
+//            the alarm answers at the due moment by `<dir>/timer-fire-<id>` holding the generation; the answer is
+//            `elapsed`. After a restart the term is the same one;
+//   ci      by files: the number of the call is recorded under the key of the intention, then the n-th line of
+//            `<dir>/ci-answers` is the answer (the last line repeats); `<dir>/ci-lost-once` makes the first call a lost
+//            one. Over HTTP (THE HTTP PROVIDER): one GET to the route of the configuration. The lookup (`<dir>/reconcile`)
+//            answers only by what is held under the key of the intention that asks.
+//   cancel <dir> <id>   the owner cancels an open wait: a resolution by refusal.
+// Every observation is a line of the standard output.
+module executor_probe
+
+import std.fs.{Path, read_text, try_exists, write_text, create_dir_all}
+import std.os.{args, Os}
+import std.fs.{canonicalize}
+import std.os.proc.{Command, Stdio, real_proc}
+import std.io.{stdout}
+import std.encoding.json.{Json}
+import alula.machine.{Registry, NamedText, load_host}
+import alula.machine_text.{translate_checked_with, error_text}
+import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
+import alula.engine.{Journal, Store, Link, Incoming, EventKind, OpenRequest, Engine, start_engine, resume_engine}
+import alula.durable.{take, release, file_journal, file_store, admit_as_owner, resolve_as_owner, OwnerPermit, SendResult, write_whole, Durable, due_of}
+import std.time.duration
+import std.unicode
+import http.{Http, HttpConfig}
+import http.client.{HttpClient, RedirectPolicy}
+import http.transport.{real_http}
+
+// `raise(2)`: 9 kills the process at once, as a crash between two steps of the protocol
+extern "C" fn raise(sig int) -> int
+const SIGKILL = 9
+
+// The points where the proof kills the process: a file of the instance names the request and the moment.
+//   kill-before-provider   after the admission, before the provider is called;
+//   kill-after-provider    after the provider answered, before the result is recorded;
+//   kill-after-settle      after the result is recorded, before it is fed to the engine;
+//   kill-after-arm         (the timer) after the term is on the disk and the alarm is started, before the answer.
+fn kill_point(dir str, id str, point str) -> () {
+    if !has("${dir}/kill-${point}") { return }
+    if read_file("${dir}/kill-${point}").trim_ascii() != id { return }
+    say("killed ${point} ${id}")
+    ro _ = raise(SIGKILL)
+}
+
+// The state of the executor around the engine: the folder of the instance, the answers to feed, the requests already
+// performed, and whether the run stopped — on an unknown outcome nothing goes out of it any more.
+type Run { dir str, program str, answers []Incoming, done []str, stopped bool }
+
+fn say(text str) Io -> () {
+    mut o = stdout()
+    ro n = o.write("${text}\n".bytes())
+    if n.is_err() { panic("the standard output is closed") }
+}
+
+fn read_file(path str) -> str {
+    match read_text(Path.posix(path)) {
+        Ok(t) => t
+        Err(e) => panic("cannot read ${path}: ${e.to_str()}")
+    }
+}
+
+fn has(path str) -> bool => match try_exists(Path.posix(path)) { Ok(yes) => yes, Err(e) => false }
+
+// The `Link` of the executor. THE SEND IS MADE HERE: the engine committed the step (journal, snapshot) and marks the
+// request `request_sent` when `send` returns — so the request is performed inside `send`, under the admission, and the
+// order of rule 13 (commit, send, mark) holds for the real call too. The walk over the open requests is for recovery
+// only: a request the engine marked as sent is not sent again by the engine, and its answer may not have been fed.
+fn executor_link(mut run Run) -> Effect[Link] {
+    effect Link {
+        send(request) -> () {
+            if run.stopped {
+                say("not sent ${request.id}: the run is stopped")
+                return
+            }
+            if run.done.contains(request.id) {
+                say("already performed ${request.id}")
+                return
+            }
+            say("ordered ${request.id}")
+            if !perform(run, request.id, request.party, request.input) { run.stopped = true }
+        }
+        receive() -> Option[Incoming] {
+            if run.answers.len() == 0 { return None }
+            Some(run.answers.remove(0))
+        }
+        cancel(request_id) -> () { say("cancel ${request_id}") }
+        ack(source) -> () {}
+    }
+}
+
+// THE REAL TIMER. The timer is another process — the same program with `alarm <dir> <id> <due> <generation>` — that
+// the executor starts under the admission and that answers at the due moment by a file, `<dir>/timer-fire-<id>`, holding
+// the generation of the wait. The term (the absolute due moment and the generation, admit.nv: the `due` line) is on the
+// disk before the alarm is started. So:
+//   - after a restart the term is the same one: the alarm goes on waiting for the old moment, and the executor, finding
+//     the id unknown, looks it up — by the term, and by the fire if it is already there;
+//   - a fire of another generation is not the answer of this wait and is not taken;
+//   - the alarm outlives the executor that started it (it is asked for nothing when the executor is killed), and the
+//     fire it writes later is read from the disk.
+// The generation is the pid of the executor that armed the wait: one per arming, the same on every resume.
+//   alarm <dir> <id> <due> <generation>
+fn alarm(dir str, id str, due int, generation str) Fs Time -> () {
+    ro now = Time.now().unix_millis() as int
+    if due > now { Time.sleep((due - now).to_millis()) }
+    match write_whole("${dir}/timer-fire-${id}", generation.bytes(), "fire") {
+        Ok(Durable) => ()
+        _ => ()
+    }
+}
+
+
+// The answer of the alarm: the fire is read from the disk after the alarm ended. A fire of another generation is not
+// the answer of this wait. The alarm is a child of the executor and is waited for here (the SDK has no detached child:
+// a child that outlives its scope is killed, D492); killed with 9, the executor leaves it running, and it still writes.
+fn fired(dir str, id str, generation str) -> bool {
+    ro path = "${dir}/timer-fire-${id}"
+    if !has(path) { return false }
+    ro held = read_file(path).trim_ascii()
+    if held == generation { return true }
+    if held != "" { say("timer fire ${id}: another generation (${held}, the wait is ${generation}) is not its answer") }
+    false
+}
+
+// The timer under the admission, in three steps, each on the disk before the next: the term is written through the
+// permission (`arm`), the alarm is started, the answer is waited for. The plan is the term to arm; `Err`: the request is
+// not a timer's one — nothing is written.
+fn timer_plan(dir str, id str, input str) -> Result[(int, str), str] {
+    ro _ = dir
+    ro _ = id
+    ro v = match Json.parse(input) { Ok(v) => v, Err(e) => return Err("not-json") }
+    ro o = match v.object() { Some(o) => o, None => return Err("not-json") }
+    // the request of a typed party travels as the typed record: `{"$record":"Request","fields":{…}}`
+    ro fields = match o.get("fields") {
+        Some(x) => match x.object() { Some(f) => f, None => return Err("not-json") }
+        None => return Err("not-json")
+    }
+    ro ms = match fields.get("interval_ms") {
+        Some(x) => match x.int() { Some(n) => n, None => return Err("not-json") }
+        None => return Err("not-json")
+    }
+    if ms <= 0 { return Err("not-positive") }
+    // the generation is the pid of the executor that arms the wait: one per arming, the same on every resume
+    Ok((Time.now().unix_millis() as int + ms, "${Os.pid()}"))
+}
+
+// Starts the alarm for the armed term and waits for it. `Err`: the alarm did not start — nothing is waited for (the
+// result is left to the caller: `Lost`, and the next resume looks the term up).
+fn timer_wait(dir str, program str, id str, due int, generation str) Fs Io Time Proc -> Result[SendResult, str] {
+    ro full = canonicalize(Path.posix(program)).unwrap()
+    ro exe = full.display()
+    // Null streams: the alarm says nothing; its answer is the file
+    consume child = match Command.new(exe).arg("alarm").arg(dir).arg(id).arg("${due}").arg(generation).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).start() {
+        Err(e) => return Err("alarm-not-started: ${e}")
+        Ok(consume c) => c
+    }
+    kill_point(dir, id, "after-arm")
+    ro ended = child.wait()
+    match ended {
+        Err(e) => Ok(Lost("alarm-ended: ${e}"))
+        Ok(_) =>
+            if fired(dir, id, generation) { say("timer fired ${id}"); Ok(Applied("elapsed")) }
+            else { Ok(Lost("no-fire")) }
+    }
+}
+
+// THE HTTP PROVIDER. When the instance carries a configuration (`<dir>/executor.toml`), the ci party is asked over HTTP:
+// the design (section 3) names the routes, the allowed origins and the timeouts in the configuration of the environment,
+// not in the command line and not in the machine. The file read here is the three keys the proof needs, in the table `[ci]`:
+//   origin       the one origin allowed (`http://127.0.0.1:8080`);
+//   route        the named route of the check, `{revision}` is replaced by the revision asked (`/build/{revision}`);
+//   status_route the named route of the lookup by the number of the call (`/status/{call}`);
+//   token_file   optional: the file the secret is read from — it never enters the journals.
+// `credentialed`: the configuration names a file of the secret. Such a file that is not there is a withdrawn right:
+// nothing goes to the provider — neither the call nor the lookup (design, section 4: the withdrawal of a right between
+// the admission and the effect). A secret that is not named at all is an open provider.
+type CiHttp { origin str, route str, status_route str, token str, credentialed bool }
+
+fn unquote(text str) -> str {
+    ro t = text.trim_ascii()
+    if t.byte_len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..t.byte_len() - 1] } else { t }
+}
+
+// The configuration of the ci provider, or None: there is no configuration file.
+fn ci_config(dir str) -> Option[CiHttp] {
+    ro path = "${dir}/executor.toml"
+    if !has(path) { return None }
+    mut origin = ""
+    mut route = ""
+    mut status_route = ""
+    mut token_file = ""
+    mut in_ci = false
+    for line in read_file(path).split("\n").collect() {
+        ro t = line.trim_ascii()
+        if t.starts_with("[") { in_ci = t == "[ci]"; continue }
+        ro eq = match t.find("=") { None => continue, Some(at) => at }
+        ro key = t[..eq].trim_ascii()
+        ro value = unquote(t[eq + 1..])
+        if !in_ci { continue }
+        if key == "origin" { origin = value }
+        if key == "route" { route = value }
+        if key == "status_route" { status_route = value }
+        if key == "token_file" { token_file = value }
+    }
+    if origin == "" || route == "" || status_route == "" { return None }
+    mut token = ""
+    if token_file != "" && has(token_file) { token = read_file(token_file).trim_ascii() }
+    Some(CiHttp { origin, route, status_route, token, credentialed: token_file != "" })
+}
+
+// The kind of a failure of the transport as one word.
+fn kind_of(text str) -> str {
+    ro lower = text.to_lower()
+    if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") { "timeout" } else if lower.contains("connect") || lower.contains("dns") { "connect" } else if lower.contains("closed") || lower.contains("eof") || lower.contains("reset") { "closed" } else if lower.contains("blocked") || lower.contains("private") { "blocked" } else { "transport" }
+}
+
+// One GET to a named route of the allowed origin. A status that came is an answer — `applied <body>` for a 2xx, a refusal
+// that names the status for the rest; no status came is a loss. The code of the status is returned beside: it is the
+// evidence of the answer.
+fn http_get(cfg CiHttp, path str) Http Time -> (SendResult, str) {
+    mut config = HttpConfig.new()
+    config.connect_timeout = 3.to_seconds()
+    config.total_timeout = 5.to_seconds()
+    config.encoded_body_bytes = 65536
+    config.decoded_body_bytes = 65536
+    mut builder = HttpClient.builder()
+    ro _ = builder.config(config)
+    ro _ = builder.redirect(RedirectPolicy.NoFollow)
+    ro _ = builder.allowed_origins([cfg.origin])
+    ro client = match builder.into_client() {
+        Ok(c) => c
+        Err(e) => return (Lost("client"), "none")
+    }
+    mut request = client.get("${cfg.origin}${path}")
+    if cfg.token != "" { ro _ = request.bearer_auth(cfg.token) }
+    match request.send() {
+        Ok(consume response) => {
+            ro code = response.status().code()
+            ro text = match response.into_text() { Ok(t) => t.trim_ascii(), Err(e) => "" }
+            if code >= 200 && code < 300 { (Applied(text), "status=${code}") } else { (Refused("status=${code}"), "status=${code}") }
+        }
+        Err(e) => (Lost(kind_of(e.to_str())), "none")
+    }
+}
+
+// The n-th line of a file (the last one repeats), `""` when the file is not there.
+fn line_n(path str, n int) -> str {
+    if !has(path) { return "" }
+    ro lines = read_file(path).split("\n").collect()
+    mut last = ""
+    mut i = 0
+    for line in lines {
+        if line == "" { continue }
+        i += 1
+        last = line
+        if i == n { return line }
+    }
+    last
+}
+
+// How many times the ci provider was really called.
+fn ci_calls(dir str) -> int {
+    if !has("${dir}/ci-calls") { return 0 }
+    match read_file("${dir}/ci-calls").trim_ascii().to_int() { Ok(n) => n, Err(e) => 0 }
+}
+
+// The answer of ci to the n-th call. The number of the call is recorded under the key of the intention BEFORE the call
+// (`<dir>/ci-call-<id>` = n, written whole): that file is the mapping of the key of the intention to the key of the
+// provider — a lookup for an intention reads only its own file.
+fn ci_answer(dir str, id str, input str) Fs Io Http Time -> SendResult {
+    match ci_config(dir) {
+        Some(c) => {
+            if c.credentialed && c.token == "" {
+                say("ci ${id}: the right is withdrawn (no secret), nothing is asked")
+                return Refused("right-withdrawn")
+            }
+            // over HTTP: the call is counted, the route is named by the revision asked, the evidence is the status
+            ro n = ci_calls(dir) + 1
+            match write_whole("${dir}/ci-call-${id}", "${n}".bytes(), "call") {
+                Ok(Durable) => ()
+                _ => return Refused("key-not-recorded")
+            }
+            ro _ = write_text(Path.posix("${dir}/ci-calls"), "${n}")
+            ro path = c.route.replace("{revision}", input).replace("{call}", "${n}")
+            say("ci http call ${n} ${path}")
+            ro (outcome, evidence) = http_get(c, path)
+            match write_whole("${dir}/ci-http-${id}", evidence.bytes(), "evidence") {
+                Ok(Durable) => ()
+                _ => return Refused("evidence-not-recorded")
+            }
+            say("ci http call ${n}: ${evidence}")
+            return outcome
+        }
+        None => ()
+    }
+    ro n = ci_calls(dir) + 1
+    match write_whole("${dir}/ci-call-${id}", "${n}".bytes(), "call") {
+        Ok(Durable) => ()
+        _ => return Refused("key-not-recorded")
+    }
+    ro _ = write_text(Path.posix("${dir}/ci-calls"), "${n}")
+    // the proof: the first call loses its reply (once: the next calls answer)
+    if has("${dir}/ci-lost-once") && !has("${dir}/ci-lost-done") {
+        ro _ = write_text(Path.posix("${dir}/ci-lost-done"), "${n}")
+        say("ci call ${n} lost")
+        return Lost("call=${n}")
+    }
+    ro answer = line_n("${dir}/ci-answers", n)
+    say("ci call ${n} ${answer}")
+    Applied(answer)
+}
+
+fn file_int(path str) -> Option[int] {
+    if !has(path) { return None }
+    match read_file(path).trim_ascii().to_int() { Ok(n) => Some(n), Err(e) => None }
+}
+
+// What the provider holds for ONE intention, by its own key: only while `<dir>/reconcile` is there (the proof sets it).
+// An empty lookup is no answer: the caller repeats nothing.
+//   ci      the number of the call recorded under the id of the intention (`<dir>/ci-call-<id>`); no file — the provider
+//           was not called for this intention;
+//   timer   the term recorded under the id (the `due` line of the admission journal): the answer is due when the moment
+//           passed; a fire already on the disk is taken only with the generation of the wait.
+fn lookup(dir str, party str, id str) Http Time -> Option[SendResult] {
+    if !has("${dir}/reconcile") { return None }
+    if party == "timer" {
+        ro (due, generation) = match due_of(dir, "inst", id) {
+            Err(e) => { say("timer lookup ${id}: journal error ${e.op} ${e.detail}"); return None }
+            Ok(None) => return None
+            Ok(Some(t)) => t
+        }
+        // a fire already on the disk counts only with the generation of the wait; the term alone counts after its moment
+        ro fired = fired(dir, id, generation)
+        if Time.now().unix_millis() as int >= due || fired {
+            say("timer lookup ${id}: due ${due}, the time passed")
+            Some(Applied("elapsed"))
+        } else {
+            say("timer lookup ${id}: not due yet")
+            None
+        }
+    } else if party == "ci" {
+        // the right is checked before anything is read of the provider
+        match ci_config(dir) {
+            Some(c) => if c.credentialed && c.token == "" {
+                say("ci lookup ${id}: the right is withdrawn (no secret), nothing is asked")
+                return None
+            }
+            None => ()
+        }
+        ro n = match file_int("${dir}/ci-call-${id}") {
+            None => return None
+            Some(k) => k
+        }
+        match ci_config(dir) {
+            Some(c) => {
+                // over HTTP the lookup is a request of its own: the named route of the status of that call
+                ro path = c.status_route.replace("{call}", "${n}").replace("{revision}", "")
+                say("ci http lookup ${id}: ${path}")
+                ro (outcome, evidence) = http_get(c, path)
+                match outcome {
+                    Lost(k) => None
+                    _ => {
+                        match write_whole("${dir}/ci-http-${id}", evidence.bytes(), "evidence") {
+                            Ok(Durable) => ()
+                            _ => return None
+                        }
+                        say("ci http lookup ${id}: ${evidence}")
+                        Some(outcome)
+                    }
+                }
+            }
+            None => {
+                ro answer = line_n("${dir}/ci-answers", n)
+                say("ci lookup ${id}: call ${n} ${answer}")
+                Some(Applied(answer))
+            }
+        }
+    } else {
+        None
+    }
+}
+
+fn feed(mut run Run, request str, kind EventKind, text str) -> () {
+    run.answers.push(Incoming.incoming(kind, "answer", Some(request), text))
+}
+
+// What the provider holds under the key of the intention, as one word for the line of resolution.
+fn evidence_of(dir str, party str, id str) -> str {
+    // the http provider records the status of its answer under the key of the intention: that is the evidence
+    if party == "ci" && has("${dir}/ci-http-${id}") { return read_file("${dir}/ci-http-${id}").trim_ascii() }
+    ro key = "call"
+    if party == "timer" {
+        return match due_of(dir, "inst", id) { Ok(Some((at, _))) => "due=${at}", _ => "due=none" }
+    }
+    ro file = "${dir}/ci-call-${id}"
+    match file_int(file) {
+        None => "${key}=none"
+        Some(n) => "${key}=${n}"
+    }
+}
+
+// The lookup settled the unknown outcome: the resolution is a line of the journal BEFORE the answer is fed. `false`: the
+// line is not on the disk or is refused — nothing is fed, the run stops; the next resume looks the provider up again.
+fn resolve_and_feed(mut run Run, id str, party str, result SendResult) Fs Io -> bool {
+    kill_point(run.dir, id, "after-lookup")
+    ro evidence = evidence_of(run.dir, party, id)
+    match resolve_as_owner(run.dir, "inst", id, result, evidence) {
+        Ok(true) => {
+            say("resolved ${id} by ${evidence}")
+            kill_point(run.dir, id, "after-resolved")
+            match result {
+                Applied(w) => feed(run, id, EventKind.Answered, w)
+                Refused(w) => feed(run, id, EventKind.Refused, w)
+                Lost(w) => ()
+            }
+            true
+        }
+        Ok(false) => { say("resolution not on the disk ${id}"); false }
+        Err(e) => { say("resolution refused ${id}: ${e.detail}"); false }
+    }
+}
+
+// An outcome that is not known — admitted without a result, or a lost reply — is settled by the lookup of the provider
+// alone, never by a repeat.
+fn settle_unknown(mut run Run, id str, party str) Fs Io Http Time -> bool {
+    match lookup(run.dir, party, id) {
+        None => false
+        Some(Applied(answer)) => resolve_and_feed(run, id, party, Applied(answer))
+        Some(Refused(answer)) => resolve_and_feed(run, id, party, Refused(answer))
+        Some(other) => false
+    }
+}
+
+// The end of a permitted request: the provider answered (`outcome`); the result is recorded and the answer fed.
+// `false`: the outcome is unknown or the disk failed — the run stops here and nothing is fed.
+fn settle_and_feed(mut run Run, id str, outcome SendResult, consume p OwnerPermit) -> bool {
+    ro dir = run.dir
+    kill_point(dir, id, "after-provider")
+    // the result must be on the disk before the answer is fed. `settle` answers `false` when its line is not:
+    // nothing is fed then, the run stops, and the next resume reads `Unknown` and looks the provider up by the
+    // key — as after any unknown outcome.
+    ro settled = match p.settle(outcome) {
+        Ok(r) => r
+        Err(e) => { say("settle failed ${id}: ${e.op} ${e.detail}"); return false }
+    }
+    if !settled {
+        say("result not on the disk ${id}: nothing is fed")
+        return false
+    }
+    match outcome {
+        Applied(w) => {
+            kill_point(dir, id, "after-settle")
+            feed(run, id, EventKind.Answered, w)
+            true
+        }
+        Refused(w) => {
+            kill_point(dir, id, "after-settle")
+            feed(run, id, EventKind.Refused, w)
+            true
+        }
+        Lost(w) => {
+            say("lost ${id}: ${w}")
+            false
+        }
+    }
+}
+
+// Perform one request under the admission of the owner. `false`: the outcome is unknown, a conflict, or a failure of the
+// disk — the run stops here and nothing is fed.
+fn perform(mut run Run, id str, party str, input str) Fs Io Http Time -> bool {
+    ro dir = run.dir
+    run.done.push(id)
+    match admit_as_owner(dir, "inst", id, input.bytes()) {
+        Err(err) => { say("admit error ${id}: ${err.op} ${err.detail}"); false }
+        Ok(Conflict) => { say("conflict ${id}"); false }
+        Ok(OwnerPermitted(consume p)) => {
+            kill_point(dir, id, "before-provider")
+            // the timer is another process; its term and its fire go through the permission and the disk
+            if party == "timer" {
+                match timer_plan(dir, id, input) {
+                    Err(why) => { say("timer ${id} not armed: ${why}"); ro _ = p.abandon(); false }
+                    Ok((due, generation)) => {
+                        // the term is on the disk before anything waits for it; `false`: it is not, and the next resume
+                        // reads `Unknown`
+                        ro armed = match p.arm(due, generation) {
+                            Ok(r) => r
+                            Err(e) => { say("timer ${id}: the term is not recorded: ${e.op} ${e.detail}"); ro _ = p.abandon(); return false }
+                        }
+                        if !armed { say("timer ${id}: the term is not on the disk"); ro _ = p.abandon(); return false }
+                        say("timer call ${id}: due ${due}, the wait ${generation}")
+                        match timer_wait(dir, run.program, id, due, generation) {
+                            Err(why) => { say("timer ${id}: ${why}"); settle_and_feed(run, id, Lost(why), p) }
+                            Ok(outcome) => settle_and_feed(run, id, outcome, p)
+                        }
+                    }
+                }
+            } else {
+                settle_and_feed(run, id, ci_answer(dir, id, input), p)
+            }
+        }
+        Ok(AlreadyDone(Applied(w))) => {
+            say("recorded ${id}: applied ${w}, fed again")
+            feed(run, id, EventKind.Answered, w)
+            true
+        }
+        Ok(AlreadyDone(Refused(w))) => {
+            say("recorded ${id}: refused ${w}, fed again")
+            feed(run, id, EventKind.Refused, w)
+            true
+        }
+        Ok(AlreadyDone(Lost(w))) => {
+            say("unknown ${id}: lost (${w})")
+            settle_unknown(run, id, party)
+        }
+        Ok(Unknown) => {
+            say("unknown ${id}: admitted, no result recorded")
+            settle_unknown(run, id, party)
+        }
+    }
+}
+
+fn main() Fs Io Time Proc -> () {
+    ro a = args().collect()
+    if a.len() == 6 && a[1] == "alarm" { alarm(a[2], a[3], (a[4].to_int() ?? 0), a[5]); return }
+    // cancel <dir> <id>: the owner cancels an open wait — a resolution by refusal, as the lookup settles one; nothing is
+    // written for the id after it, and the answer of the cancelled wait, when it comes, is not the answer of anything
+    if a.len() == 4 && a[1] == "cancel" {
+        ro dir = a[2]
+        match take(dir, "inst", "cancel") {
+            Err(e) => say("lock error ${e.op} ${e.detail}")
+            Ok(NotTaken(pid, d)) => say("busy pid=${pid} ${d}")
+            Ok(Taken(consume l)) => {
+                match resolve_as_owner(dir, "inst", a[3], Refused("cancelled"), "due=cancelled") {
+                    Ok(true) => say("cancelled ${a[3]}")
+                    Ok(false) => say("cancel not on the disk ${a[3]}")
+                    Err(e) => say("cancel error ${e.op} ${e.detail}")
+                }
+                ro _ = release(l)
+            }
+        }
+        return
+    }
+    if a.len() < 6 { panic("executor_probe run <dir> <machine.md> <registry.md> <input.json> [token]") }
+    ro dir = a[2]
+    ro token = if a.len() > 6 { a[6] } else { "run" }
+    ro _ = create_dir_all(Path.posix(dir))
+    match take(dir, "inst", token) {
+        Err(e) => { say("lock error ${e.op} ${e.detail}"); return }
+        Ok(NotTaken(pid, d)) => { say("busy pid=${pid} ${d}"); return }
+        Ok(Taken(consume l)) => {
+            ro said = run_instance(dir, a[0], read_file(a[3]), read_file(a[4]), read_file(a[5]))
+            match release(l) {
+                Ok(()) => ()
+                Err(e) => say("release error ${e.op} ${e.detail}")
+            }
+            said
+        }
+    }
+}
+
+fn run_instance(dir str, program str, machine_text str, registry_text str, input str) Fs Io Time Proc -> () {
+    ro registry = match load_host(registry_text, "") {
+        Ok(r) => r
+        Err(errors) => { say("registry refused"); return }
+    }
+    // the Markdown of the machine is translated into its tree first (the loader takes the tree, as the CLI does)
+    ro report = translate_checked_with(machine_text.replace("\r\n", "\n"), registry, []NamedText.new())
+    if report.errors.len() > 0 {
+        say("machine refused: ${report.errors.len()} errors, the first: ${error_text(report.errors[0], "machine.md")}")
+        return
+    }
+    ro machine = match load_alula_machine(report.json, registry) {
+        Ok(m) => m
+        Err(e) => { say("machine refused: ${e}"); return }
+    }
+    mut run = Run { dir, program, answers: []Incoming.new(), done: []str.new(), stopped: false }
+    with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = executor_link(run) {
+        mut resumed = true
+        mut e = match resume_engine[AlulaState, AlulaMachine](machine, "inst") {
+            Some(e) => e
+            None => {
+                resumed = false
+                start_engine[AlulaState, AlulaMachine](machine, "inst")
+            }
+        }
+        if resumed {
+            say("resumed step ${e.step_number()}")
+        } else {
+            say("started")
+            e.feed(Incoming.incoming(EventKind.Input, "start", None, input))
+        }
+        // RECOVERY: every request the engine holds open is performed once. The engine does not send again what it marked
+        // as sent; its answer may not have been fed (a death between the mark and the feeding), or its outcome may be
+        // unknown — the admission says which.
+        for id in e.open_ids() {
+            if !run.stopped && !run.done.contains(id) {
+                match e.open_request(id) {
+                    Some(r) => { if !perform(run, id, r.party, r.input) { run.stopped = true } }
+                    None => ()
+                }
+            }
+        }
+        // THE RUN: each `pump` takes the answers, commits the steps, and makes the sends of the next step (inside
+        // `Link.send`). An unknown outcome stops the run: nothing more goes out of it.
+        mut rounds = 0
+        while !run.stopped && !e.is_finished() && rounds < 32 {
+            ro _ = e.pump()
+            rounds += 1
+        }
+        if run.stopped {
+            say("stopped: the outcome of a request is unknown, ${e.open_count()} open")
+        } else if e.is_finished() {
+            say("finished ${e.state().name}")
+        } else {
+            say("stuck: ${e.open_count()} open, ${rounds} rounds")
+        }
+    }
+}
