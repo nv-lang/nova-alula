@@ -427,6 +427,18 @@ done ci-2 applied passed
 "
 check "18 ... to the end, by the same steps as the direct run" bash -c "grep -q 'finished Done' '$d/r2.out' && test \"\$(n_calls '$d')\" -eq 2"
 
+# the descriptor of the lock is not inherited by the alarm: with the alarm alive after the kill of the executor, another
+# process takes the instance at once — long before the term (the review of 9c24a91: to stop the parent only)
+armed inherit
+check "fd the alarm is alive after the executor was killed" bash -c "pgrep -f '$P alarm $d timer-1' > /dev/null"
+"$P" run "$d" "$kit/poll.alula.md" "$kit/registry.md" "$d/input.json" another > "$d/r2.out" 2>&1 &
+ip=$!
+sleep 0.2
+check "fd ... and another process takes the instance at once, long before the term" bash -c "grep -q 'resumed step' '$d/r2.out' && ! grep -q 'busy pid=' '$d/r2.out'"
+kill -9 $ip 2>/dev/null; wait $ip 2>/dev/null
+run r3
+check "fd ... the alarm still answers at the moment of its term" fires "$d"
+
 armed othergen
 printf '7' > "$d/timer-fire-timer-1"      # before the term, a fire of another generation is put under the intention
 : > "$d/reconcile"
