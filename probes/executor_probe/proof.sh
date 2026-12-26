@@ -60,8 +60,8 @@ n_calls() { echo "$(cat "$1/ci-calls" 2>/dev/null || echo 0)"; }
 export d
 calls_are() { test "$(n_calls "$d")" -eq "$1"; }       # the folder of the instance is in $d
 # the admission journal, exactly
-# `due <id> AT GEN`: the due moment is the clock, the generation is the pid of the executor that armed the wait.
-journal() { sed -E -e 's/^(due [A-Za-z0-9_-]+) [0-9]+ [0-9]+$/\1 AT GEN/' -e 's/^(resolved [A-Za-z0-9_-]+ applied elapsed due=)[0-9]+$/\1AT/' "$1/inst.journal" | cmp -s - <(printf '%s' "$2"); }
+# `due <id> AT GEN`: the due moment is the clock, the generation is the pid of the executor that armed the wait and the moment.
+journal() { sed -E -e 's/^(due [A-Za-z0-9_-]+) [0-9]+ [0-9-]+$/\1 AT GEN/' -e 's/^(resolved [A-Za-z0-9_-]+ applied elapsed due=)[0-9]+$/\1AT/' "$1/inst.journal" | cmp -s - <(printf '%s' "$2"); }
 # a file of the engine, normalised. The trace is "t<the start moment>-inst"; every line carries the time; and a resume is
 # a step of the engine of its own (the number of the step that died, `engine_resumed`), so after a resume every later step
 # and every cause carry a number one greater than in the direct run. All four are normalised; the codes of the events in
@@ -381,7 +381,7 @@ check "17 ... the file holds the body as it came" bash -c "printf 'pending with 
 check "17 ... and the machine, not knowing such a status, ends in its error state" has "$d/r1.out" "finished Errored"
 check "17 ... the same as the provider of files answers with several words" bash -c "test \"\$(builds)\" -eq 1"
 
-gen() { sed -n "s/^due timer-1 [0-9]* \([0-9]*\)$/\1/p" "$1/inst.journal"; }
+gen() { sed -n "s/^due timer-1 [0-9]* \([0-9-]*\)$/\1/p" "$1/inst.journal"; }
 export -f gen n_calls builds
 # fires <folder>: the alarm answered — the file holds the generation of the wait (a forged file does not count)
 fires() { i=0; while [ "$i" -lt 300 ] && [ "$(cat "$1/timer-fire-timer-1" 2>/dev/null)" != "$(gen "$1")" ]; do i=$((i + 1)); sleep 0.01; done; [ "$(cat "$1/timer-fire-timer-1" 2>/dev/null)" = "$(gen "$1")" ]; }
