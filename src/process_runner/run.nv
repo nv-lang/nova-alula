@@ -1,0 +1,90 @@
+// The caller holds admission for a single, already authorized argv. No shell.
+// A detached process is deliberately not returned by the synchronous operation.
+module alula.process_runner
+
+import std.os.{Command, Stdio, Tree, Child, Proc}
+import std.io.{Read, write_all}
+import std.fs.{Path}
+import std.time.duration
+import alula.durable.{Capture, SendResult}
+
+export type Launch {
+    program str, argv []str, cwd str, input []u8,
+    stdout_limit int, stderr_limit int, timeout_ms int
+}
+
+// Continue draining after the retained prefix fills. Keep bytes and count on
+// separate channels to avoid the Oracle 0.1.19 result-channel issue.
+fn drain[R Read](mut reader R, limit int) -> Capture {
+    mut buffer = []u8.new()
+    buffer.resize(16384, 0 as u8)
+    mut kept = []u8.new()
+    mut total = 0
+    loop {
+        ro n = match reader.read(buffer) {
+            Ok(n) => n
+            Err(_) => return Capture { data: kept, total: -1 }
+        }
+        if n == 0 { break }
+        total += n
+        ro room = limit - kept.len()
+        if room > 0 {
+            ro take_bytes = if room < n { room } else { n }
+            kept.append(buffer[..take_bytes])
+        }
+    }
+    Capture { data: kept, total }
+}
+
+fn collect_child(consume handle Child, spec Launch) Proc -> SendResult {
+    consume child = handle
+    consume so = match child.take_stdout() { Some(consume s) => s, None => return Lost("stdout") }
+    consume se = match child.take_stderr() { Some(consume s) => s, None => return Lost("stderr") }
+    consume si = match child.take_stdin() { Some(consume s) => s, None => return Lost("stdin") }
+    ro (err_tx, err_rx) = Channel[[]u8].new(1)
+    ro (count_tx, count_rx) = Channel[int].new(1)
+    ro (input_tx, input_rx) = Channel[bool].new(1)
+    mut out = Capture { data: []u8.new(), total: -1 }
+    supervised {
+        spawn consume pipe = si {
+            ro written = write_all(pipe, spec.input)
+            pipe.close()
+            input_tx.send(written.is_ok())
+        }
+        spawn consume pipe = se {
+            ro errors = drain(pipe, spec.stderr_limit)
+            err_tx.send(errors.data)
+            count_tx.send(errors.total)
+        }
+        out = drain(so, spec.stdout_limit)
+    }
+    ro errors = Capture { data: err_rx.recv() ?? []u8.new(), total: count_rx.recv() ?? -1 }
+    ro input_ok = input_rx.recv() ?? false
+    ro status = match child.wait() { Ok(s) => s, Err(_) => return Lost("wait") }
+    if status.sig != 0 { return Refused("signal-${status.sig}") }
+    if !input_ok || out.total < 0 || errors.total < 0 { return Lost("io") }
+    ExitV1(status.code, out, errors)
+}
+
+export fn run_argv(spec Launch) Proc -> SendResult {
+    if spec.timeout_ms <= 0 || spec.stdout_limit < 0 || spec.stderr_limit < 0 { return Refused("limits") }
+    mut command = Command.new(spec.program)
+    command.args(spec.argv)
+    command.dir(Path.posix(spec.cwd))
+    command.env_clear()
+    command.tree(Tree.Group)
+    command.stdin(Stdio.Piped)
+    command.stdout(Stdio.Piped)
+    command.stderr(Stdio.Piped)
+    mut result = SendResult.Lost("interrupted")
+    ro finished = with Fail[TimeoutError] = |_e| { interrupt false } {
+        supervised(timeout: spec.timeout_ms.to_millis()) {
+            match command.start() {
+                Ok(consume child) => { result = collect_child(child, spec) }
+                Err(_) => { result = Refused("not-started") }
+            }
+        }
+        true
+    }
+    if finished { result } else { Refused("timeout") }
+}

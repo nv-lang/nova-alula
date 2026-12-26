@@ -1,0 +1,59 @@
+module alula.process_runner
+
+import std.os.{host_os}
+import std.time.duration
+import alula.durable.{SendResult}
+
+fn probe(program str, argv []str, input []u8, timeout int) Proc -> SendResult {
+    run_argv(Launch { program, argv, cwd: "/tmp", input, stdout_limit: 37, stderr_limit: 13, timeout_ms: timeout })
+}
+
+test "parallel pipes drain after both prefixes fill and stdin is larger than a pipe" {
+    if host_os() != "linux" { return }
+    mut input = []u8.new()
+    input.resize(262144, 65 as u8)
+    ro script = "import sys; sys.stdout.buffer.write(b'x'*262144); sys.stderr.buffer.write(b'y'*262144); sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(7)"
+    match probe("/usr/bin/python3", ["-c", script], input, 5000) {
+        ExitV1(code, out, errors) => {
+            assert(code == 7)
+            assert(out.total == 524288 && out.data.len() == 37)
+            assert(errors.total == 262144 && errors.data.len() == 13)
+            assert(out.data[0] == 120 && errors.data[0] == 121)
+        }
+        _ => panic("missing exit")
+    }
+}
+
+test "arguments are literal and missing executable differs from timeout and signal" {
+    if host_os() != "linux" { return }
+    ro empty = []u8.new()
+    match probe("/usr/bin/printf", ["%s", "a b; $HOME *"], empty, 2000) {
+        ExitV1(code, out, errors) => {
+            assert(code == 0 && out.data.to_str().unwrap() == "a b; $HOME *")
+            assert(errors.total == 0)
+        }
+        _ => panic("argv failed")
+    }
+    match probe("/no/such/program", [], empty, 1000) { Refused(reason) => assert(reason == "not-started"), _ => panic("start") }
+    match probe("/bin/sleep", ["10"], empty, 150) { Refused(reason) => assert(reason == "timeout"), _ => panic("timeout") }
+    match probe("/usr/bin/python3", ["-c", "import os; os.kill(os.getpid(), 15)"], empty, 2000) {
+        Refused(reason) => assert(reason == "signal-15")
+        _ => panic("signal")
+    }
+}
+
+test "the group closes descendant pipes when its leader exits successfully" {
+    if host_os() != "linux" { return }
+    ro start = Timestamp.now().unix_millis()
+    // The parent waits for a byte before exiting, so the descendant has
+    // definitely inherited stdout. Tree.Group reaps the remaining group.
+    ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.write(1,b'C'),os.write(w,b'!'),time.sleep(10)) if pid==0 else os.read(r,1)"
+    match probe("/usr/bin/python3", ["-c", script], [], 2000) {
+        ExitV1(code, out, errors) => {
+            assert(code == 0 && errors.total == 0)
+            assert(out.total == 1 && out.data[0] == 67)
+            assert(Timestamp.now().unix_millis() - start < 5000)
+        }
+        _ => panic("group leader failed")
+    }
+}
