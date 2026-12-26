@@ -39,7 +39,7 @@
 //   run and goes through the same steps without taking it again (see THE CORE, WITHOUT A LOCK).
 module alula.durable
 
-import alula.durable.{DiskError, Durable, VisibleNotSynced, write_whole, append_synced, read_opt, repair_tail, take, release, Lock}
+import alula.durable.{DiskError, Durable, VisibleNotSynced, write_whole, append_synced, append_synced_broken, append_whole_unsynced, read_opt, repair_tail, take, release, Lock}
 
 /// The result of a send as the caller learned it. The three are not one: a lost reply is not a refusal and not a success.
 export type SendResult enum
@@ -64,7 +64,7 @@ export type Admission enum
 /// The permission to send one intention: the lock stays held until `settle` or `abandon`. A consume type: a permission is
 /// used once. The type is `SendPermit`: Oracle 0.1.19 names its generated struct by the type, and `Permit` meets a struct
 /// of its own there (the fields `dir` and `name` are "not a member" — shown by the review).
-export type SendPermit consume { dir str, name str, id str, consume lock Lock }
+export type SendPermit consume { dir str, name str, id str, consume lock Lock, spent bool }
 
 // `open`: the ids admitted and without a result; `closed`: the ids nothing more is written for (a recorded result, a
 // resolution). The resolutions keep their own three lists, beside those of the results.
@@ -370,7 +370,7 @@ export fn admit(dir str, name str, id str, body []u8, token str) Fs Os -> Result
                 Err(e) => return give_back(l, Err(e))
                 Ok(()) => ()
             }
-            Ok(Permitted(SendPermit { lock: l, dir, name, id }))
+            Ok(Permitted(SendPermit { lock: l, dir, name, id, spent: false }))
         }
     }
 }
@@ -378,15 +378,20 @@ export fn admit(dir str, name str, id str, body []u8, token str) Fs Os -> Result
 /// The end of a permitted send: the result is recorded and the lock is released. An answer that is not one word is kept
 /// in `<dir>/<name>.<id>.answer`, and the line names it `file`.
 export fn SendPermit consume @settle(result SendResult) Fs -> Result[bool, DiskError] {
-    ro recorded = match record(@dir, @name, @id, result) {
-        Ok(r) => r
-        Err(e) => { ro _ = release(@lock); consume @; return Err(e) }
+    // a spent permission records nothing: the lock is given back all the same, and the error says why
+    ro recorded = if @spent {
+        Err(fail("settle", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}"))
+    } else {
+        match record(@dir, @name, @id, result) {
+            Ok(r) => Ok(r)
+            Err(e) => Err(e)
+        }
     }
     ro back = release(@lock)
     consume @
     match back {
         Err(e) => Err(e)
-        Ok(()) => Ok(recorded)
+        Ok(()) => recorded
     }
 }
 
@@ -396,7 +401,7 @@ export fn SendPermit consume @abandon() Fs -> Result[(), DiskError] { ro r = rel
 
 /// THE OWNER. The executor holds the lock of the instance for the whole run (two runs would overwrite the snapshot of
 /// one another blindly), so it does not take it again for a send: it asks as the owner.
-export type OwnerPermit consume { dir str, name str, id str }
+export type OwnerPermit consume { dir str, name str, id str, spent bool }
 
 /// What `admit_as_owner` decided. There is no `NotTaken`: the owner is not refused by its own lock.
 export type OwnerAdmission enum
@@ -425,12 +430,17 @@ export fn admit_as_owner(dir str, name str, id str, body []u8) Fs -> Result[Owne
         Err(e) => return Err(e)
         Ok(()) => ()
     }
-    Ok(OwnerPermitted(OwnerPermit { dir, name, id }))
+    Ok(OwnerPermitted(OwnerPermit { dir, name, id, spent: false }))
 }
 
 /// The end of the send of the owner: the result is recorded. The lock stays with the owner.
 export fn OwnerPermit consume @settle(result SendResult) Fs -> Result[bool, DiskError] {
-    ro recorded = record(@dir, @name, @id, result)
+    // a spent permission records nothing; the lock stays with the owner, and the error says why
+    ro recorded = if @spent {
+        Err(fail("settle", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}"))
+    } else {
+        record(@dir, @name, @id, result)
+    }
     consume @
     recorded
 }
@@ -445,12 +455,17 @@ export fn OwnerPermit consume @abandon() -> Result[(), DiskError] { consume @; O
 // answer of this wait. A cancelled wait is a recorded result (`refused`): nothing is written for the id after it, and
 // the answer of the cancelled wait meets `AlreadyDone`.
 
-// The term is written only where the journal allows it: the journal is recovered and read first — the id is admitted
-// without a result, and has no term yet. A wait is armed once: a second arming is refused, and so is an arming after a
-// term that did not reach the disk (the journal says whether it did; what it does not say is settled by the lookup
-// first, never by a repeat). A negative term and a generation that is not a safe word are refused before anything is
-// written.
-fn arm_core(dir str, name str, id str, at int, generation str) Fs -> Result[bool, DiskError] {
+// THE SPENT PERMISSION. `spent`: the permission made a write whose outcome is not known — a line that is whole but not
+// synced, or an append with an unknown tail. Nothing more is written through it: no second term, no ordinary `settle`
+// (its line would stand after an end nobody can read). What stays: `abandon` — the lock is released — and the next
+// resume, which reads `Unknown` for the id and looks the provider up. In the journal: a torn half is repaired away; a
+// whole unsynced line stays what it is — a whole line of the protocol, synced by the next repair — so the journal may
+// say the wait is armed while nothing waits for it; that is why the permission is spent and the id is looked up. A
+// refusal BEFORE the write (the journal, the term,
+// the generation) spends nothing: the permission is as it was.
+
+// The checks before the term is written: the generation, the term, and the journal — recovered and read — must allow it.
+fn check_arm(dir str, name str, id str, at int, generation str) Fs -> Result[(), DiskError] {
     ro journal = "${dir}/${name}.journal"
     if !safe_word(generation) { return Err(fail("due", journal, "the generation is not a safe word: \"${generation}\"")) }
     if at < 0 { return Err(fail("due", journal, "the term is before the epoch: ${at}")) }
@@ -472,23 +487,61 @@ fn arm_core(dir str, name str, id str, at int, generation str) Fs -> Result[bool
     }
     if !j.open.contains(id) { return Err(fail("due", journal, "the id ${id} is not admitted without a result here: a term may not be armed for it")) }
     if j.due_ids.contains(id) { return Err(fail("due", journal, "the wait ${id} is armed already: one term for one wait")) }
-    Ok(match append_synced(journal, "due ${id} ${at} ${generation}\n".bytes()) {
-        Ok(Durable) => true
-        _ => false
-    })
+    Ok(())
+}
+
+// The write of the term. `Durable`: on the disk. Anything else — a whole line not synced, an error with an unknown
+// tail — is not a term to wait for, and the error keeps its own detail.
+fn write_arm(dir str, name str, id str, at int, generation str, mode int) Fs -> Result[bool, DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    ro line = "due ${id} ${at} ${generation}\n".bytes()
+    // `mode` is the executor's 0; 1 and 2 are the proofs of the torn and of the unsynced line (the tests of the module)
+    ro written = if mode == 1 {
+        append_synced_broken(journal, line)
+    } else if mode == 2 {
+        append_whole_unsynced(journal, line)
+    } else {
+        append_synced(journal, line)
+    }
+    match written {
+        Ok(Durable) => Ok(true)
+        Ok(VisibleNotSynced(detail)) => Err(fail("due", journal, "the term is on the disk but not synced: ${detail}"))
+        Err(e) => Err(e)
+    }
 }
 
 /// Record the term of a permitted wait (see THE TERM OF A WAIT): the `due` line. The permission stays with the caller —
-/// the wait ends by `settle` like any send. `Err`: the term is refused by `arm_core`, nothing is written. `Ok(false)`:
-/// the line is not on the disk — nothing is waited for, the next resume reads `Unknown` for this id; a repeat `arm`
-/// is refused, by the journal.
-export fn OwnerPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
-    arm_core(@dir, @name, @id, at, generation)
+/// the wait ends by `settle` like any send. `Ok(true)`: the term is on the disk. `Err`: nothing is waited for. A refusal
+/// of the journal, of the term or of the generation spends nothing (the same permission may be used again); a write
+/// whose outcome is not known spends the permission (see THE SPENT PERMISSION): then `arm` and `settle` answer `Err`,
+/// `abandon` still releases the lock, and the next resume reads `Unknown` and looks the provider up.
+export fn OwnerPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] { @arm_with(at, generation, 0) }
+
+export fn OwnerPermit mut @arm_with(at int, generation str, mode int) Fs -> Result[bool, DiskError] {
+    if @spent { return Err(fail("due", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}")) }
+    match check_arm(@dir, @name, @id, at, generation) {
+        Err(e) => return Err(e)
+        Ok(()) => ()
+    }
+    match write_arm(@dir, @name, @id, at, generation, mode) {
+        Ok(yes) => Ok(yes)
+        Err(e) => { @spent = true; Err(e) }
+    }
 }
 
 /// The same under the lock of the standalone `admit`: the permission keeps the lock until `settle` or `abandon`.
-export fn SendPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
-    arm_core(@dir, @name, @id, at, generation)
+export fn SendPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] { @arm_with(at, generation, 0) }
+
+export fn SendPermit mut @arm_with(at int, generation str, mode int) Fs -> Result[bool, DiskError] {
+    if @spent { return Err(fail("due", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}")) }
+    match check_arm(@dir, @name, @id, at, generation) {
+        Err(e) => return Err(e)
+        Ok(()) => ()
+    }
+    match write_arm(@dir, @name, @id, at, generation, mode) {
+        Ok(yes) => Ok(yes)
+        Err(e) => { @spent = true; Err(e) }
+    }
 }
 
 /// The term recorded for the id: `None` when the id has no `due` line. The journal is recovered and read first.

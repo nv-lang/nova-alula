@@ -684,3 +684,64 @@ fn admit_proof_23() Fs Os -> () {
 
 test "durable admit: a wait is armed once; a second arming and a negative term are refused, the bytes do not change (both forms)" { admit_proof_22() }
 test "durable admit: a term the journal cannot hold and bytes that are not UTF-8 are an error of the journal on reading" { admit_proof_23() }
+
+// The permission is spent by a write whose outcome is not known (the review of e0fe1b9: a torn line was repaired away
+// and the next `arm` wrote another term as if nothing had happened). Both forms, both shapes of the write — the line
+// torn half-way (`append_synced_broken`), and the line whole but not synced: after it `arm` and `settle` answer `Err`,
+// the journal holds no term, and what stays is to release the lock and to read `Unknown`. A refusal BEFORE the write
+// spends nothing (proof 22 goes on using the same permission after one).
+fn admit_proof_24() Fs Os -> () {
+    for mode in [1, 2] {
+        ro tag = "${mode}"
+        ro dir = admit_scratch("v${tag}")
+        // the owner
+        match admit_as_owner(dir, "inst", "t1", "{\"interval_ms\":200}".bytes()).unwrap() {
+            OwnerPermitted(mut p) => {
+                assert(p.arm_with(81818181, "3", mode).is_err())
+                assert(p.arm(91919191, "4").is_err())
+                assert(p.settle(Applied("elapsed")).is_err())
+            }
+            _ => panic("not permitted")
+        }
+        // the torn half is repaired away: no term. The whole unsynced line stays a whole line of the protocol (the next
+        // repair syncs it): the journal says the wait is armed — and nothing waits for it; the id still reads `Unknown`
+        assert(due_of(dir, "inst", "t1").unwrap() == if mode == 1 { None } else { Some((81818181, "3")) })
+        assert(admit_as_owner(dir, "inst", "t1", "{\"interval_ms\":200}".bytes()).unwrap() == Unknown)
+        assert(journal(dir).contains("91919191") == false)   // the second term was never written
+        // the standalone way: the spent permission still gives the lock back by `abandon`, and by a refused `settle`
+        ro dir2 = admit_scratch("w${tag}")
+        match admit(dir2, "inst", "t2", "{\"interval_ms\":300}".bytes(), "A").unwrap() {
+            Permitted(mut p) => {
+                assert(p.arm_with(81818181, "3", mode).is_err())
+                assert(p.arm(91919191, "4").is_err())
+                assert(p.settle(Applied("elapsed")).is_err())
+            }
+            _ => panic("not permitted")
+        }
+        // the lock is free: another process's token takes it, and the id reads `Unknown`
+        assert(answer(dir2, "t2", "{\"interval_ms\":300}", "B") == "unknown")
+        ro dir3 = admit_scratch("x${tag}")
+        match admit(dir3, "inst", "t3", "{\"interval_ms\":100}".bytes(), "A").unwrap() {
+            Permitted(mut p) => {
+                assert(p.arm_with(81818181, "3", mode).is_err())
+                ro _ = p.abandon()
+            }
+            _ => panic("not permitted")
+        }
+        assert(answer(dir3, "t3", "{\"interval_ms\":100}", "B") == "unknown")
+        assert(due_of(dir3, "inst", "t3").unwrap() == if mode == 1 { None } else { Some((81818181, "3")) })
+    }
+    // the executor's own mode: the term is on the disk, the permission is not spent
+    ro dir = admit_scratch("y")
+    match admit_as_owner(dir, "inst", "t4", "{\"interval_ms\":100}".bytes()).unwrap() {
+        OwnerPermitted(mut p) => {
+            assert(p.arm_with(1767000000123, "3", 0).unwrap())
+            assert(p.settle(Applied("elapsed")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    assert(due_of(dir, "inst", "t4").unwrap() == Some((1767000000123, "3")))
+    gone(dir)
+}
+
+test "durable admit: a write of the term whose outcome is not known spends the permission — no second term, no settle; the lock is released and the id reads Unknown (both forms, torn and unsynced)" { admit_proof_24() }
