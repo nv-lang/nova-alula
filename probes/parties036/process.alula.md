@@ -1,123 +1,104 @@
-# Машина: Две операции одного процесса
+# Machine: ProcessStand
 
 - machine: ProcessStand
 - revision: 1
 - alula_version: 0.36
-- language: ru
+- language: en
 
-Стенд шага 1: одна сторона «process», две её операции — «выполнить» и «спросить состояние» — через существующие типы
-вариантов: в таблице запроса одно поле, вариант обращения с отдельной нагрузкой каждой операции; ответ — вариант итога.
-Ничего не запускается: ответы подают тесты. Типы объявлены и здесь, и в реестре хозяина: машина проверяет их по своим
-объявлениям, реестр даёт им JSON-имена. Имя типа-варианта в источнике латинское (`ProcessCall`): с кириллическим именем
-типа-варианта поле записи, ссылающееся на него, не переименовывается в дереве — русская проблема стенда, см. README.
+The stand of step 1 (the plan of the parties): one party, `process`, with two operations — run to the end and ask the
+state — through the existing variant types. The request of an appeal is a record with the one field of the variant of the
+call, each form with its own payload; the result is a variant. Nothing is run: the tests feed the answers.
 
-## Типы
+## Types
 
-```alula
-ProcessCall перечисление
-  | Выполнить { программа строка, аргумент строка, папка строка }
-  | Спросить { идентификатор строка }
-ЗапросПроцесса { обращение ProcessCall }
-ИтогПроцесса перечисление
-  | Завершено { код число, вывод строка }
-  | НеЗапущено { причина строка }
-  | Состояние { идентификатор строка, работает булево }
+```
+ProcessCall enum
+  | RunIt { program str, argument str, folder str }
+  | QueryIt { identifier str }
+ProcessRequest { call ProcessCall }
+ProcessResult enum
+  | Completed { code int, output str }
+  | NotStarted { reason str }
+  | State { identifier str, running bool }
 ```
 
-## Имена
+## Input
 
-| имя | JSON-имя |
-|---|---|
-| программа | program |
-| папка | folder |
-| идентификатор | identifier |
-| ProcessCall.Выполнить | RunIt |
-| ProcessCall.Спросить | QueryIt |
-| ЗапросПроцесса | ProcessRequest |
-| обращение | call |
-| ИтогПроцесса | ProcessResult |
-| ИтогПроцесса.Завершено | Completed |
-| ИтогПроцесса.Завершено.вывод | output |
-| ИтогПроцесса.НеЗапущено | NotStarted |
-| ИтогПроцесса.Состояние.работает | running |
-
-## Вход
-
-| имя | тип | примечание |
+| name | type | note |
 |---|---|---|
-| программа | строка | программа выполнения |
-| аргумент | строка | единственный аргумент |
-| папка | строка | рабочая папка |
-| идентификатор | строка | идентификатор запущенного процесса — отдельное поле, не аргумент команды |
+| program | str | the program to run |
+| argument | str | its single argument |
+| folder | str | the working folder |
+| identifier | str | the identifier of the started process — its own field, never the argument of the command |
 
-## Данные
+## Data
 
-| имя | тип | начальное | не убывает |
+| name | type | initial | non_decreasing |
 |---|---|---|---|
-| код | число | -1 | — |
-| вывод | строка | "" | — |
-| жив_ли | булево | ложь | — |
+| code | int | -1 | — |
+| output | str | "" | — |
+| alive | bool | false | — |
 
-## Стороны
+## Parties
 
-| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+| name | id | kind | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
-| выполнение | process | сервис | — | — | — | — | попытки |
+| process | process | service | — | — | — | — | attempts |
 
-## Состояния
+## States
 
-- Начальное состояние: ВЫПОЛНИТЬ
+- Initial state: Run
 
-### ВЫПОЛНИТЬ — обращение
-- Сторона: выполнение
-- Запрос:
+### Run — appeal
+- Party: process
+- Request:
 
-| поле запроса | выражение |
+| request_field | expression |
 |---|---|
-| обращение | ProcessCall.Выполнить { программа: вход.программа, аргумент: вход.аргумент, папка: вход.папка } |
+| call | ProcessCall.RunIt { program: input.program, argument: input.argument, folder: input.folder } |
 
-| Событие | Условие | Действия | Куда |
+| Event | Condition | Actions | To |
 |---|---|---|---|
-| ответ: Завершено { код: шифр, вывод: выведенное } | | код = шифр<br>вывод = выведенное | ВЫБОР |
-| ответ: НеЗапущено { причина: почему } | | вывод = почему<br>код = -2 | ОШИБКА |
-| сбой(причина) | | вывод = строка(причина)<br>код = -3 | ОШИБКА |
+| response: Completed { code: c, output: out } |  | code = c<br>output = out | Choice |
+| response: NotStarted { reason: why } |  | output = why<br>code = -2 | Failed |
+| failure(reason) |  | output = text(reason)<br>code = -3 | Failed |
 
-### ВЫБОР — развилка
+### Choice — fork
 
-| Условие | Действия | Куда |
+| Condition | Actions | To |
 |---|---|---|
-| код == 0 | | СПРОСИТЬ |
-| иначе | | ОШИБКА |
+| code == 0 |  | Ask |
+| else |  | Failed |
 
-### СПРОСИТЬ — обращение
-- Сторона: выполнение
-- Запрос:
+### Ask — appeal
+- Party: process
+- Request:
 
-| поле запроса | выражение |
+| request_field | expression |
 |---|---|
-| обращение | ProcessCall.Спросить { идентификатор: вход.идентификатор } |
+| call | ProcessCall.QueryIt { identifier: input.identifier } |
 
-| Событие | Условие | Действия | Куда |
+| Event | Condition | Actions | To |
 |---|---|---|---|
-| ответ: Состояние { идентификатор: кого, работает: жив } | | вывод = кого<br>жив_ли = жив | ВЕРДИКТ |
-| сбой(причина) | | вывод = строка(причина) | ОШИБКА |
+| response: State { identifier: whom, running: live } |  | output = whom<br>alive = live | Verdict |
+| failure(reason) |  | output = text(reason) | Failed |
 
-### ВЕРДИКТ — развилка
+### Verdict — fork
 
-| Условие | Действия | Куда |
+| Condition | Actions | To |
 |---|---|---|
-| жив_ли | | ГОТОВО |
-| иначе | | ОШИБКА |
+| alive |  | Done |
+| else |  | Failed |
 
-### ГОТОВО — конец
+### Done — end
 
-### ОШИБКА — конец
+### Failed — end
 
-## Выход
+## Output
 
-- Результат: строка
+- Result: str
 
-| конец | когда | ответ |
+| end | when | response |
 |---|---|---|
-| ГОТОВО | истина | Ответ(вывод) |
-| ОШИБКА | истина | Отказ(КодСбоя.НетРезультата, вывод) |
+| Done | true | Response(output) |
+| Failed | true | Refusal(FailCode.NoResult, output) |

@@ -1,46 +1,24 @@
-# Реестр хозяина (стенд шага 1: проба типизации стороны «процесс»)
+# Host registry (the stand of step 1: the typing probe of the party «process»)
 
 registry_version: 2
 alula_version: 0.36
-language: ru
+language: en
 
-## Типы
+## Types
 
 ```alula
-ProcessCall перечисление
-  | Выполнить { программа строка, аргумент строка, папка строка }
-  | Спросить { идентификатор строка }
-ЗапросПроцесса { обращение ProcessCall }
-ИтогПроцесса перечисление
-  | Завершено { код число, вывод строка }
-  | НеЗапущено { причина строка }
-  | Состояние { идентификатор строка, работает булево }
+ProcessCall enum
+  | RunIt { program str, argument str, folder str }
+  | QueryIt { identifier str }
+ProcessRequest { call ProcessCall }
+ProcessResult enum
+  | Completed { code int, output str }
+  | NotStarted { reason str }
+  | State { identifier str, running bool }
 ```
 
-## Сервисы
+## Services
 
-| ид | вход | результат |
+| id | input | result |
 |---|---|---|
-| process | ЗапросПроцесса | ИтогПроцесса |
-
-## Имена
-
-| имя | JSON-имя |
-|---|---|
-| ProcessCall.Выполнить | RunIt |
-| ProcessCall.Выполнить.программа | program |
-| ProcessCall.Выполнить.аргумент | argument |
-| ProcessCall.Выполнить.папка | folder |
-| ProcessCall.Спросить | QueryIt |
-| ProcessCall.Спросить.идентификатор | identifier |
-| ЗапросПроцесса | ProcessRequest |
-| ЗапросПроцесса.обращение | call |
-| ИтогПроцесса | ProcessResult |
-| ИтогПроцесса.Завершено | Completed |
-| ИтогПроцесса.Завершено.код | code |
-| ИтогПроцесса.Завершено.вывод | output |
-| ИтогПроцесса.НеЗапущено | NotStarted |
-| ИтогПроцесса.НеЗапущено.причина | reason |
-| ИтогПроцесса.Состояние | State |
-| ИтогПроцесса.Состояние.идентификатор | identifier |
-| ИтогПроцесса.Состояние.работает | running |
+| process | ProcessRequest | ProcessResult |

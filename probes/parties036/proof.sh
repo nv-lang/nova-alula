@@ -5,8 +5,10 @@
 #      the tree carries one party whose request is a variant and whose result is a variant;
 #   2. the limits of the language (a copy of the stand is changed, and `alula check` MUST refuse it, or MUST let it
 #      through where the limit is exactly that):
-#      R  the Russian problem: a Cyrillic name of the TYPE OF THE VARIANT — the field of the record that refers to it
-#         keeps its source name in the tree ("is not declared"); Cyrillic names of forms, fields and records are fine;
+#      R  the Russian problem (the fixture russian-type-name/): with a Cyrillic name of the TYPE OF THE VARIANT the
+#         field of the record that refers to it keeps its source name in the tree ("is not declared"). A type may not be
+#         named in Latin in a Russian file (the guard of the source language), so a Russian file cannot use this form
+#         today; the stand is English for that reason.
 #      L2 a variant as the input of a service: "service input must be a declared record";
 #      L3 an id of a party with a dot: "must be lower case latin" (two bindings of one implementation are named
 #         without a dot — such a stand compiled too);
@@ -45,9 +47,9 @@ check "1 the check of the stand is ok" test "$out" = ok
 out=$("$A" test "$here" -v --registry "$here/registry.md" --journal "$journal" 2>&1)
 check "1 eight tests pass (4 of the way, 4 of what is not applied)" bash -c "printf '%s' \"\$0\" | grep -q '^8 of 8 tests passed'" "$out"
 "$A" compile "$here/process.alula.md" --registry "$here/registry.md" --journal "$journal" -o "$work/a.alula.json" > /dev/null 2>&1
-"$A" render "$work/a.alula.json" --registry "$here/registry.md" --journal "$journal" -o "$work/a.ru.alula.md" > "$work/render.out" 2>&1
-"$A" compile "$work/a.ru.alula.md" --registry "$here/registry.md" --journal "$journal" -o "$work/b.alula.json" > /dev/null 2>&1
-# the render names the machine by its id in `title` (the Russian title is not carried through the tree); all else is compared
+"$A" render "$work/a.alula.json" --registry "$here/registry.md" --journal "$journal" -o "$work/a.rendered.alula.md" > "$work/render.out" 2>&1
+"$A" compile "$work/a.rendered.alula.md" --registry "$here/registry.md" --journal "$journal" -o "$work/b.alula.json" > /dev/null 2>&1
+# the render names the machine by its id in `title`; all else is compared
 check "1 compile -> render -> compile gives the same tree (apart from the title)" python3 - "$work/a.alula.json" "$work/b.alula.json" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
@@ -63,34 +65,30 @@ for p in t["parties"]:
 for s in t["states"]:
     if s["kind"] == "appeal":
         for i in s["inputs"]:
-            print("request", s["name"], json.dumps(i["value"], ensure_ascii=False, sort_keys=True))
+            v = i["value"]
+            print("request", s["name"], i["field"], v.get("type"), v.get("name"), sorted(v.get("fields", {})))
     for r in s.get("rows", []):
-        print("row", s["name"], json.dumps(r.get("event"), ensure_ascii=False, sort_keys=True))
+        e = r.get("event", {})
+        print("row", s["name"], e.get("kind"), e.get("variant"), sorted(e.get("bind", {})))
 PY
 check "1 the tree: one party; the record of the input has the one field call of the type ProcessCall" grep -qF "party process ProcessRequest ProcessResult [('call', 'ProcessCall')]" "$work/tree.txt"
-check "1 ... and exactly three fields" python3 - "$work/a.alula.json" <<'PY'
-import json, sys
-t = json.load(open(sys.argv[1]))
-v = t["states"][0]["inputs"][0]["value"]
-sys.exit(0 if v["op"] == "variant" and v["name"] == "RunIt" and sorted(v["fields"]) == ["argument", "folder", "program"] else 1)
-PY
-check "1 ... the rows of the answers name the forms with their own fields (Completed, NotStarted in the first appeal; State in the second)" bash -c "grep -F 'row Vypolnit' '$work/tree.txt' | grep -q Completed && grep -F 'row Vypolnit' '$work/tree.txt' | grep -q NotStarted && grep -F 'row Sprosit' '$work/tree.txt' | grep -q State"
+check "1 ... the first request is the form RunIt of ProcessCall with its own three fields" grep -qF "request Run call ProcessCall RunIt ['argument', 'folder', 'program']" "$work/tree.txt"
+check "1 ... the second request is the form QueryIt with its own one field" grep -qF "request Ask call ProcessCall QueryIt ['identifier']" "$work/tree.txt"
+check "1 ... the rows of the answers name the forms with their own fields" bash -c "grep -qF \"row Run answer_variant Completed ['code', 'output']\" '$work/tree.txt' && grep -qF \"row Run answer_variant NotStarted ['reason']\" '$work/tree.txt' && grep -qF \"row Ask answer_variant State ['identifier', 'running']\" '$work/tree.txt'"
 
 # ---- 2. the limits -------------------------------------------------------------------------------------------------
-# R: the type of the variant is given a Cyrillic name (with its row of the name) in both files
-mut r 's/ProcessCall/Обращение/g; s/^| ИтогПроцесса | ProcessResult |$/| Обращение | ProcessCall |\n| ИтогПроцесса | ProcessResult |/'
-refused "R a Cyrillic name of the type of the variant: the field of the record keeps the source name in the tree" \
-    "$work/r/process.alula.md" "$work/r/registry.md" 'the type Обращение is not declared'
-# ...while Cyrillic names of the forms, of the fields and of the record are the stand itself
-check "R ... Cyrillic names of the forms, of the fields and of the record are the stand itself (Выполнить, Спросить, обращение, ЗапросПроцесса)" grep -q 'Спросить { идентификатор строка }' "$here/process.alula.md"
+# R: the Russian problem, on the fixture: everything is named in Russian, the type of the variant included
+refused "R the Russian problem: a Cyrillic name of the type of the variant — the field of the record keeps the source name in the tree" \
+    "$here/russian-type-name/process.alula.md" "$here/russian-type-name/registry.md" 'the type Обращение is not declared'
+check "R ... the fixture is all Russian (a Latin name of a type is refused in a Russian file by the guard of the source language)" bash -c "! grep -qE '^(ProcessCall|\\| RunIt|  \\| RunIt|  \\| QueryIt)' '$here/russian-type-name/process.alula.md'"
 mkdir -p "$work/l2"; cp "$here/process.alula.md" "$work/l2/"
-sed 's/^| process | ЗапросПроцесса |/| process | ProcessCall |/' "$here/registry.md" > "$work/l2/registry.md"
+sed 's/^| process | ProcessRequest |/| process | ProcessCall |/' "$here/registry.md" > "$work/l2/registry.md"
 refused "L2 a variant as the input of a service" "$work/l2/process.alula.md" "$work/l2/registry.md" 'service input must be a declared record'
-mut l3 's/| выполнение | process |/| выполнение | process.run |/; s/^| process |/| process.run |/'
+mut l3 's/| process | process | service |/| process | process.run | service |/; s/^| process | ProcessRequest |/| process.run | ProcessRequest |/'
 refused "L3 an id of a party with a dot" "$work/l3/process.alula.md" "$work/l3/registry.md" 'the id of a party must be lower case latin'
-mut l4 's/^| ответ: Завершено { код: шифр, вывод: выведенное } | |/| ответ: Завершено { код: шифр, вывод: выведенное } | шифр == 0 |/'
+mut l4 's/response: Completed { code: c, output: out } |  | code = c/response: Completed { code: c, output: out } | c == 0 | code = c/'
 refused "L4 a condition on a row of an answer" "$work/l4/process.alula.md" "$work/l4/registry.md" 'a row of an appeal has no condition'
-mut l5 's/программа: вход.программа/программа: 5/'
+mut l5 's/program: input.program/program: 5/'
 out5=$("$A" check "$work/l5/process.alula.md" --registry "$work/l5/registry.md" --journal "$journal" 2>&1)
 check "L5 the check lets a wrong payload of the request through: a number where the form wants a string" test "$out5" = ok
 "$A" compile "$work/l5/process.alula.md" --registry "$work/l5/registry.md" --journal "$journal" -o "$work/l5.alula.json" > /dev/null 2>&1
@@ -100,9 +98,9 @@ t = json.load(open(sys.argv[1]))
 v = t["states"][0]["inputs"][0]["value"]["fields"]["program"]
 sys.exit(0 if v == {"op": "lit", "value": 5} else 1)
 PY
-mut l6 's/ответ: Завершено { код: шифр, вывод: выведенное } | |/ответ: Завершено2 { код: шифр, вывод: выведенное } | |/g'
+mut l6 's/response: Completed { code: c, output: out } |/response: Completed2 { code: c, output: out } |/g'
 refused "L6 a form that the type of the result does not have" "$work/l6/process.alula.md" "$work/l6/registry.md" 'l6/process.alula.md'
-mut l7 's/папка: вход.папка/папка: вход.нет_такого/'
+mut l7 's/folder: input.folder/folder: input.no_such/'
 refused "L7 a field of the input that the machine does not have" "$work/l7/process.alula.md" "$work/l7/registry.md" 'l7/process.alula.md'
 
 # ---- 3. what is not applied ----------------------------------------------------------------------------------------
