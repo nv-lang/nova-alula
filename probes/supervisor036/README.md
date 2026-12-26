@@ -83,3 +83,23 @@ The helpers also have bounded lifetimes. No global process scan is used.
 
 This exercises Command.start(Tree.Group) on host death. It does not test
 Alula admission, CLI recovery or the durability of an external result.
+
+## D492 runtime regression matrix on Windows
+
+Use a disposable Alula checkout, Windows CPython, Clang and an initialized
+Oracle SDK. For the tested combination use oracle-v0.1.19 with process.c
+from Nova 27d269ec8. NOVA_RT_DIR must point to the matching runtime source
+including vendored dependencies. Pass the Nova checkout containing the
+historical oracle-v0.1.19 tag. No checkout or tag is modified.
+
+    python -I probes/supervisor036/win_owner/runtime_matrix.py --nova (Get-Command nova).Source --nova-repo D:/path/to/nova
+
+The test rebuilds a small owner against temporary copies. The current
+launcher must contain an immediate grandchild. Forced rejection of group
+membership must prevent even the child's marker. The historical launcher
+with a deliberate delay must reproduce a surviving grandchild. That
+fixture exits on its own within ten seconds and the test waits for it.
+Finally the unmodified historical runtime must fail to link the real CLI
+at nova_proc_group_job_list_v1. An unrelated compilation failure does not
+pass this test. Use this matrix when changing the SDK. Ordinary Windows
+-Test and -Release builds run the shorter end-to-end CLI crash proof.

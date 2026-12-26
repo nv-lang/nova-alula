@@ -30,18 +30,24 @@ if (-not (Get-Command nova -ErrorAction SilentlyContinue)) {
 
 # The Oracle of this package is pinned once, in oracle.pin; the build runs on that compiler and no other.
 $pin = (Get-Content -LiteralPath (Join-Path $root 'oracle.pin') -Raw).Trim()
-$compiler = ((& nova --version) | Select-Object -First 1).Trim()
+$versionLines = @(& nova --version)
+if ($LASTEXITCODE -ne 0 -or $versionLines.Count -ne 1) { throw 'Cannot identify Nova compiler' }
+$compiler = $versionLines[0].Trim() -creplace '^nova ', ''
 if ($compiler -ne $pin) {
     Write-Error "nova $compiler is not the pinned Oracle $pin (oracle.pin): load the environment of the pinned release, see Build and check in README.md"
     exit 2
 }
 
 $exe = Join-Path $root 'target/alula.exe'
-& nova build src/alula.nv -o $exe
+& nova build src/alula.nv -o $exe --toolchain clang
 if ($LASTEXITCODE -ne 0) { Write-Error "nova build failed"; exit $LASTEXITCODE }
 if (-not (Test-Path -LiteralPath $exe)) { Write-Error "the build did not leave $exe"; exit 1 }
 
 if ($Test -or $Release) {
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        & python -I probes/process036/windows.py $exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
     & $exe test (Join-Path $root 'examples')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

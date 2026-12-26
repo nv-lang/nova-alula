@@ -31,7 +31,11 @@ be protected by the operator.
 ## Windows foreground profile
 
 Build with Oracle 0.1.19 (5813ace76) plus the Windows Tree.Group runtime
-fix in 528aeac98. The version string alone does not establish this property.
+fix and the nova_proc_group_job_list_v1 link contract. The Windows runner
+references the same function that supplies the startup attribute to Nova.
+Older runtime archives fail to link even when the version string matches.
+A successful link establishes the ABI, not OS support. The OS can refuse
+group creation before execution. Both -Test and -Release run the crash test.
 Run `python -I probes/process036/windows.py target/alula.exe` on local NTFS.
 Use absolute paths with uppercase drive letters and forward slashes for the
 authority, program and working directory. Supply the executable's full name.
