@@ -10,7 +10,7 @@
 //   2. the kit is loaded (the machine and the registry of the host) and the engine starts over the files, or resumes from
 //      them (engine_disk.nv: the journal and the snapshot are on the disk or the process stops);
 //   3. a step is committed by the engine as everywhere (journal, snapshot, then the sends). THE SEND IS MADE INSIDE
-//      `Link.send`, under the conditional admission of the owner (admit.nv, `admit_as_owner`: the owner holds the lock,
+//      `Link.send`, under the conditional admission of the owner (admit.nv, `indexed_admit`: the owner holds the lock,
 //      so it does not take it again), and the engine marks the request when `send` returns;
 //        admitted now            the provider is called, the answer is recorded (`settle`), and fed to the engine;
 //        recorded as applied     the provider answered before (a restart between the record and the feeding): the answer
@@ -48,7 +48,7 @@ import alula.machine.{Registry, NamedText, load_host}
 import alula.machine_text.{translate_checked_with, error_text}
 import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
 import alula.engine.{Journal, Store, Link, Incoming, EventKind, OpenRequest, Engine, start_engine, resume_engine}
-import alula.durable.{take, release, file_journal, file_store, admit_as_owner, resolve_as_owner, OwnerPermit, SendResult, write_whole, Durable, due_of}
+import alula.durable.{take, release, file_journal, file_store, indexed_admit, indexed_due, indexed_resolve, OwnerIndex, owner_index, resolve_as_owner, OwnerPermit, SendResult, write_whole, Durable}
 import std.time.duration
 import std.unicode
 import http.{Http, HttpConfig}
@@ -111,7 +111,7 @@ fn kill_point(dir str, id str, point str) -> () {
 
 // The state of the executor around the engine: the folder of the instance, the answers to feed, the requests already
 // performed, and whether the run stopped — on an unknown outcome nothing goes out of it any more.
-type Run { dir str, program str, answers []Incoming, done []str, stopped bool }
+type Run { index OwnerIndex, dir str, program str, answers []Incoming, done []str, stopped bool }
 
 fn say(text str) Io -> () {
     mut o = stdout()
@@ -402,10 +402,10 @@ fn file_int(path str) -> Option[int] {
 //           was not called for this intention;
 //   timer   the term recorded under the id (the `due` line of the admission journal): the answer is due when the moment
 //           passed; a fire already on the disk is taken only with the generation of the wait.
-fn lookup(dir str, party str, id str) Http Time -> Option[SendResult] {
+fn lookup(mut index OwnerIndex, dir str, party str, id str) Http Time -> Option[SendResult] {
     if !has("${dir}/reconcile") { return None }
     if party == "timer" {
-        ro (due, generation) = match due_of(dir, "inst", id) {
+        ro (due, generation) = match indexed_due(index, dir, "inst", id) {
             Err(e) => { say("timer lookup ${id}: journal error ${e.op} ${e.detail}"); return None }
             Ok(None) => return None
             Ok(Some(t)) => t
@@ -494,12 +494,12 @@ fn feed(mut run Run, request str, kind EventKind, text str) -> () {
 }
 
 // What the provider holds under the key of the intention, as one word for the line of resolution.
-fn evidence_of(dir str, party str, id str) -> str {
+fn evidence_of(mut index OwnerIndex, dir str, party str, id str) -> str {
     // the http provider records the status of its answer under the key of the intention: that is the evidence
     if party == "ci" && has("${dir}/ci-http-${id}") { return read_file("${dir}/ci-http-${id}").trim_ascii() }
     ro key = "call"
     if party == "timer" {
-        return match due_of(dir, "inst", id) { Ok(Some((at, _))) => "due=${at}", _ => "due=none" }
+        return match indexed_due(index, dir, "inst", id) { Ok(Some((at, _))) => "due=${at}", _ => "due=none" }
     }
     ro file = "${dir}/ci-call-${id}"
     match file_int(file) {
@@ -512,8 +512,8 @@ fn evidence_of(dir str, party str, id str) -> str {
 // line is not on the disk or is refused — nothing is fed, the run stops; the next resume looks the provider up again.
 fn resolve_and_feed(mut run Run, id str, party str, result SendResult) Fs Io -> bool {
     kill_point(run.dir, id, "after-lookup")
-    ro evidence = evidence_of(run.dir, party, id)
-    match resolve_as_owner(run.dir, "inst", id, result, evidence) {
+    ro evidence = evidence_of(run.index, run.dir, party, id)
+    match indexed_resolve(run.index, run.dir, "inst", id, result, evidence) {
         Ok(true) => {
             say("resolved ${id} by ${evidence}")
             kill_point(run.dir, id, "after-resolved")
@@ -532,7 +532,7 @@ fn resolve_and_feed(mut run Run, id str, party str, result SendResult) Fs Io -> 
 // An outcome that is not known — admitted without a result, or a lost reply — is settled by the lookup of the provider
 // alone, never by a repeat.
 fn settle_unknown(mut run Run, id str, party str) Fs Io Http Time -> bool {
-    match lookup(run.dir, party, id) {
+    match lookup(run.index, run.dir, party, id) {
         None => false
         Some(Applied(answer)) => resolve_and_feed(run, id, party, Applied(answer))
         Some(Refused(answer)) => resolve_and_feed(run, id, party, Refused(answer))
@@ -579,7 +579,7 @@ fn settle_and_feed(mut run Run, id str, outcome SendResult, consume p OwnerPermi
 fn perform(mut run Run, id str, party str, input str) Fs Io Http Time -> bool {
     ro dir = run.dir
     run.done.push(id)
-    match admit_as_owner(dir, "inst", id, input.bytes()) {
+    match indexed_admit(run.index, dir, "inst", id, input.bytes()) {
         Err(err) => { say("admit error ${id}: ${err.op} ${err.detail}"); false }
         Ok(Conflict) => { say("conflict ${id}"); false }
         Ok(OwnerPermitted(consume p)) => {
@@ -692,7 +692,7 @@ fn run_instance(dir str, program str, machine_text str, registry_text str, input
         Ok(m) => m
         Err(e) => { say("machine refused: ${e}"); return }
     }
-    mut run = Run { dir, program, answers: []Incoming.new(), done: []str.new(), stopped: false }
+    mut run = Run { index: owner_index(), dir, program, answers: []Incoming.new(), done: []str.new(), stopped: false }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = executor_link(run) {
         mut resumed = true
         mut e = match resume_engine[AlulaState, AlulaMachine](machine, "inst") {

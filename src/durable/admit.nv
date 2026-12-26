@@ -41,7 +41,7 @@ module alula.durable
 
 import std.collections.index_map.{IndexMap}
 
-import alula.durable.{DiskError, Durable, VisibleNotSynced, write_whole, append_synced, append_synced_broken, append_whole_unsynced, read_opt, repair_tail, take, release, Lock}
+import alula.durable.{Written, DiskError, Durable, VisibleNotSynced, write_whole, append_synced, append_synced_broken, append_whole_unsynced, read_opt, repair_tail, take, release, Lock}
 
 /// The result of a send as the caller learned it. The three are not one: a lost reply is not a refusal and not a success.
 export type SendResult enum
@@ -233,12 +233,23 @@ fn held_answer(dir str, name str, id str, kind str, word str) Fs -> Result[SendR
 //   record     the `done` line.
 // The permission is built by the entry point alone: with the lock for `admit`, without it for the owner.
 
-/// The journal is recovered and read; the body is compared first; then the last step of the id decides. `None`: the send
-/// goes on (the intention is recorded here when it was not).
-fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission], DiskError] {
-    ro journal = "${dir}/${name}.journal"
-    ro body_path = "${dir}/${name}.${id}.body"
-    // recovered first: a torn or an unsynced end is no journal to decide on
+// A fresh handle per ownership interval. All copies in the link and in
+// outstanding permits share one cell. Never reuse it across release/take.
+export type OwnerIndex { priv cells []IndexCell }
+type IndexCell { path str, verified bool, state SendJournal, reads int }
+
+export fn owner_index() -> OwnerIndex => { cells: [IndexCell { path: "", verified: false, state: SendJournal { by_id: IndexMap[str, SendEntry].new() }, reads: 0 }] }
+export fn OwnerIndex @recoveries() -> int => @cells[0].reads
+
+fn invalidate(mut index OwnerIndex) -> () {
+    mut cells = index.cells
+    cells[0].verified = false
+}
+
+fn recover(mut index OwnerIndex, journal str) Fs -> Result[SendJournal, DiskError] {
+    mut cells = index.cells
+    if cells[0].path != "" && cells[0].path != journal { return Err(fail("owner", journal, "the index belongs to a different journal")) }
+    if cells[0].verified { return Ok(cells[0].state) }
     ro _ = match repair_tail(journal) {
         Ok(n) => n
         Err(e) => return Err(e)
@@ -255,6 +266,38 @@ fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission],
         Ok(j) => j
         Err(e) => return Err(e)
     }
+    cells[0] = IndexCell { path: journal, verified: true, state: j, reads: cells[0].reads + 1 }
+    Ok(j)
+}
+
+// Only confirmed bytes advance the index. An uncertain append forces
+// tail repair and full validation before the next decision.
+fn append_line(mut index OwnerIndex, path str, line str) Fs -> Result[Written, DiskError] {
+    mut cells = index.cells
+    if cells[0].path != "" && cells[0].path != path { return Err(fail("owner", path, "the index belongs to a different journal")) }
+    ro written = append_synced(path, "${line}\n".bytes())
+    match written {
+        Ok(Durable) => {
+            if cells[0].verified {
+                mut state = cells[0].state
+                match apply_line(state, line, path) {
+                    Ok(_) => { cells[0].state = state }
+                    Err(e) => { invalidate(index); return Err(e) }
+                }
+            }
+        }
+        _ => invalidate(index)
+    }
+    written
+}
+
+/// The journal is recovered and read; the body is compared first; then the last step of the id decides. `None`: the send
+/// goes on (the intention is recorded here when it was not).
+fn prepare(mut index OwnerIndex, dir str, name str, id str, body []u8) Fs -> Result[Option[Admission], DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    ro body_path = "${dir}/${name}.${id}.body"
+    // recovered first: a torn or an unsynced end is no journal to decide on
+    ro j = recover(index, journal)?
     ro known = j.by_id.contains(id)
     // the body is compared before any answer of a known id, whatever its phase
     if known {
@@ -277,7 +320,7 @@ fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission],
             Ok(VisibleNotSynced(detail)) => return Err(fail("write_whole", body_path, detail))
             Err(e) => return Err(e)
         }
-        match append_synced(journal, "intend ${id}\n".bytes()) {
+        match append_line(index, journal, "intend ${id}") {
             Ok(Durable) => { () }
             Ok(VisibleNotSynced(detail)) => return Err(fail("append", journal, detail))
             Err(e) => return Err(e)
@@ -295,9 +338,9 @@ fn give_back(consume l Lock, r Result[Admission, DiskError]) Fs -> Result[Admiss
 }
 
 /// The `admit` line: on the disk before any send. A failure of it is an error, and nothing is sent.
-fn mark_admit(dir str, name str, id str) Fs -> Result[(), DiskError] {
+fn mark_admit(mut index OwnerIndex, dir str, name str, id str) Fs -> Result[(), DiskError] {
     ro journal = "${dir}/${name}.journal"
-    match append_synced(journal, "admit ${id}\n".bytes()) {
+    match append_line(index, journal, "admit ${id}") {
         Ok(Durable) => Ok(())
         Ok(VisibleNotSynced(detail)) => Err(fail("append", journal, detail))
         Err(e) => Err(e)
@@ -305,9 +348,12 @@ fn mark_admit(dir str, name str, id str) Fs -> Result[(), DiskError] {
 }
 
 /// The `done` line: the result of the send. Answers whether the line is on the disk — `false`: the caller holds the result,
-/// and the next resume reads `Unknown` for this id, as it must be. A result that is not one word is recorded as `invalid`:
-/// it still stops a repeat.
-fn record(dir str, name str, id str, result SendResult) Fs -> Result[bool, DiskError] {
+/// and the next resume reads `Unknown` for this id, as it must be. A non-word result is stored before the line that references it.
+fn record(mut index OwnerIndex, dir str, name str, id str, result SendResult) Fs -> Result[bool, DiskError] {
+    // A provider lookup may already have settled this id. Never overwrite
+    // its answer file or append a second result with an outstanding permit.
+    ro current = recover(index, "${dir}/${name}.journal")?
+    if !pending(entry(current, id)) { return Err(fail("settle", dir, "the request is not pending")) }
     ro (kind, given) = result_word(result)
     // the answer that is not one word goes to its file first; only then does the line name it
     ro word = match answer_cell(dir, name, id, given) {
@@ -315,7 +361,7 @@ fn record(dir str, name str, id str, result SendResult) Fs -> Result[bool, DiskE
         Err(e) => return Err(e)
     }
     ro journal = "${dir}/${name}.journal"
-    Ok(match append_synced(journal, "done ${id} ${kind} ${word}\n".bytes()) {
+    Ok(match append_line(index, journal, "done ${id} ${kind} ${word}") {
         Ok(Durable) => true
         _ => false
     })
@@ -332,7 +378,8 @@ export fn admit(dir str, name str, id str, body []u8, token str) Fs Os -> Result
         Err(e) => Err(e)
         Ok(NotTaken(pid, detail)) => Ok(NotTaken(pid, detail))
         Ok(Taken(consume l)) => {
-            ro before = match prepare(dir, name, id, body) {
+            mut index = owner_index()
+            ro before = match prepare(index, dir, name, id, body) {
                 Ok(x) => x
                 Err(e) => return give_back(l, Err(e))
             }
@@ -340,7 +387,7 @@ export fn admit(dir str, name str, id str, body []u8, token str) Fs Os -> Result
                 Some(answer) => return give_back(l, Ok(answer))
                 None => ()
             }
-            match mark_admit(dir, name, id) {
+            match mark_admit(index, dir, name, id) {
                 Err(e) => return give_back(l, Err(e))
                 Ok(()) => ()
             }
@@ -356,7 +403,7 @@ export fn SendPermit consume @settle(result SendResult) Fs -> Result[bool, DiskE
     ro recorded = if @spent {
         Err(fail("settle", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}"))
     } else {
-        match record(@dir, @name, @id, result) {
+        match record(owner_index(), @dir, @name, @id, result) {
             Ok(r) => Ok(r)
             Err(e) => Err(e)
         }
@@ -375,7 +422,7 @@ export fn SendPermit consume @abandon() Fs -> Result[(), DiskError] { ro r = rel
 
 /// THE OWNER. The executor holds the lock of the instance for the whole run (two runs would overwrite the snapshot of
 /// one another blindly), so it does not take it again for a send: it asks as the owner.
-export type OwnerPermit consume { dir str, name str, id str, spent bool }
+export type OwnerPermit consume { index OwnerIndex, dir str, name str, id str, spent bool }
 
 /// What `admit_as_owner` decided. There is no `NotTaken`: the owner is not refused by its own lock.
 export type OwnerAdmission enum
@@ -387,10 +434,12 @@ export type OwnerAdmission enum
 /// Ask for the right to send one intention as the owner of the instance. The same checks and the same lines as `admit`,
 /// without `take` and `release`: the caller holds the lock. `Err` says the id or the name is not a safe word, or the
 /// disk failed — nothing was sent.
-export fn admit_as_owner(dir str, name str, id str, body []u8) Fs -> Result[OwnerAdmission, DiskError] {
+export fn admit_as_owner(dir str, name str, id str, body []u8) Fs -> Result[OwnerAdmission, DiskError] => indexed_admit(owner_index(), dir, name, id, body)
+
+export fn indexed_admit(mut index OwnerIndex, dir str, name str, id str, body []u8) Fs -> Result[OwnerAdmission, DiskError] {
     if !safe_word(id) { return Err(fail("admit", "${dir}/${name}.journal", "the id is not a safe word: \"${id}\"")) }
     if !safe_word(name) { return Err(fail("admit", "${dir}/${name}.journal", "the name is not a safe word: \"${name}\"")) }
-    ro before = match prepare(dir, name, id, body) {
+    ro before = match prepare(index, dir, name, id, body) {
         Ok(x) => x
         Err(e) => return Err(e)
     }
@@ -400,11 +449,11 @@ export fn admit_as_owner(dir str, name str, id str, body []u8) Fs -> Result[Owne
         Some(Conflict) => return Ok(Conflict)
         _ => ()
     }
-    match mark_admit(dir, name, id) {
+    match mark_admit(index, dir, name, id) {
         Err(e) => return Err(e)
         Ok(()) => ()
     }
-    Ok(OwnerPermitted(OwnerPermit { dir, name, id, spent: false }))
+    Ok(OwnerPermitted(OwnerPermit { index, dir, name, id, spent: false }))
 }
 
 /// The end of the send of the owner: the result is recorded. The lock stays with the owner.
@@ -413,7 +462,7 @@ export fn OwnerPermit consume @settle(result SendResult) Fs -> Result[bool, Disk
     ro recorded = if @spent {
         Err(fail("settle", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}"))
     } else {
-        record(@dir, @name, @id, result)
+        record(@index, @dir, @name, @id, result)
     }
     consume @
     recorded
@@ -439,26 +488,11 @@ export fn OwnerPermit consume @abandon() -> Result[(), DiskError] { consume @; O
 // the generation) spends nothing: the permission is as it was.
 
 // The checks before the term is written: the generation, the term, and the journal — recovered and read — must allow it.
-fn check_arm(dir str, name str, id str, at int, generation str) Fs -> Result[(), DiskError] {
+fn check_arm(mut index OwnerIndex, dir str, name str, id str, at int, generation str) Fs -> Result[(), DiskError] {
     ro journal = "${dir}/${name}.journal"
     if !safe_word(generation) { return Err(fail("due", journal, "the generation is not a safe word: \"${generation}\"")) }
     if at < 0 { return Err(fail("due", journal, "the term is before the epoch: ${at}")) }
-    ro _ = match repair_tail(journal) {
-        Ok(n) => n
-        Err(e) => return Err(e)
-    }
-    ro text = match read_opt(journal) {
-        Ok(None) => ""
-        Ok(Some(data)) => match strict_text(data, "journal", journal) {
-            Ok(t) => t
-            Err(e) => return Err(e)
-        }
-        Err(e) => return Err(e)
-    }
-    ro j = match read_journal(text, journal) {
-        Ok(j) => j
-        Err(e) => return Err(e)
-    }
+    ro j = recover(index, journal)?
     if !pending(entry(j, id)) { return Err(fail("due", journal, "the id ${id} is not admitted without a result here: a term may not be armed for it")) }
     if entry(j, id).generation != "" { return Err(fail("due", journal, "the wait ${id} is armed already: one term for one wait")) }
     Ok(())
@@ -466,16 +500,18 @@ fn check_arm(dir str, name str, id str, at int, generation str) Fs -> Result[(),
 
 // The write of the term. `Durable`: on the disk. Anything else — a whole line not synced, an error with an unknown
 // tail — is not a term to wait for, and the error keeps its own detail.
-fn write_arm(dir str, name str, id str, at int, generation str, mode int) Fs -> Result[bool, DiskError] {
+fn write_arm(mut index OwnerIndex, dir str, name str, id str, at int, generation str, mode int) Fs -> Result[bool, DiskError] {
     ro journal = "${dir}/${name}.journal"
-    ro line = "due ${id} ${at} ${generation}\n".bytes()
+    ro text = "due ${id} ${at} ${generation}"
+    ro line = "${text}\n".bytes()
+    if mode != 0 { invalidate(index) }
     // `mode` is the executor's 0; 1 and 2 are the proofs of the torn and of the unsynced line (the tests of the module)
     ro written = if mode == 1 {
         append_synced_broken(journal, line)
     } else if mode == 2 {
         append_whole_unsynced(journal, line)
     } else {
-        append_synced(journal, line)
+        append_line(index, journal, text)
     }
     match written {
         Ok(Durable) => Ok(true)
@@ -493,11 +529,11 @@ export fn OwnerPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskEr
 
 export fn OwnerPermit mut @arm_with(at int, generation str, mode int) Fs -> Result[bool, DiskError] {
     if @spent { return Err(fail("due", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}")) }
-    match check_arm(@dir, @name, @id, at, generation) {
+    match check_arm(@index, @dir, @name, @id, at, generation) {
         Err(e) => return Err(e)
         Ok(()) => ()
     }
-    match write_arm(@dir, @name, @id, at, generation, mode) {
+    match write_arm(@index, @dir, @name, @id, at, generation, mode) {
         Ok(yes) => Ok(yes)
         Err(e) => { @spent = true; Err(e) }
     }
@@ -508,35 +544,22 @@ export fn SendPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskErr
 
 export fn SendPermit mut @arm_with(at int, generation str, mode int) Fs -> Result[bool, DiskError] {
     if @spent { return Err(fail("due", "${@dir}/${@name}.journal", "the permission is spent: the outcome of its write is not known; look the provider up for ${@id}")) }
-    match check_arm(@dir, @name, @id, at, generation) {
+    match check_arm(owner_index(), @dir, @name, @id, at, generation) {
         Err(e) => return Err(e)
         Ok(()) => ()
     }
-    match write_arm(@dir, @name, @id, at, generation, mode) {
+    match write_arm(owner_index(), @dir, @name, @id, at, generation, mode) {
         Ok(yes) => Ok(yes)
         Err(e) => { @spent = true; Err(e) }
     }
 }
 
 /// The term recorded for the id: `None` when the id has no `due` line. The journal is recovered and read first.
-export fn due_of(dir str, name str, id str) Fs -> Result[Option[(int, str)], DiskError] {
+export fn due_of(dir str, name str, id str) Fs -> Result[Option[(int, str)], DiskError] => indexed_due(owner_index(), dir, name, id)
+
+export fn indexed_due(mut index OwnerIndex, dir str, name str, id str) Fs -> Result[Option[(int, str)], DiskError] {
     ro journal = "${dir}/${name}.journal"
-    ro _ = match repair_tail(journal) {
-        Ok(n) => n
-        Err(e) => return Err(e)
-    }
-    ro text = match read_opt(journal) {
-        Ok(None) => ""
-        Ok(Some(data)) => match strict_text(data, "journal", journal) {
-            Ok(t) => t
-            Err(e) => return Err(e)
-        }
-        Err(e) => return Err(e)
-    }
-    ro j = match read_journal(text, journal) {
-        Ok(j) => j
-        Err(e) => return Err(e)
-    }
+    ro j = recover(index, journal)?
     ro state = entry(j, id)
     if state.generation != "" { return Ok(Some((state.at, state.generation))) }
     Ok(None)
@@ -549,7 +572,7 @@ export fn due_of(dir str, name str, id str) Fs -> Result[Option[(int, str)], Dis
 // key of the intention (`call=2`, `due=…`). One line per id, and nothing is written for the id after it.
 
 // The line is written only where the journal allows it (see `may_resolve`): the journal is recovered and read first.
-fn resolve_core(dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
+fn resolve_core(mut index OwnerIndex, dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
     ro journal = "${dir}/${name}.journal"
     ro (kind, word) = result_word(result)
     if kind == "lost" { return Err(fail("resolve", journal, "a lost result settles nothing: ${word}")) }
@@ -559,22 +582,7 @@ fn resolve_core(dir str, name str, id str, result SendResult, evidence str) Fs -
     if word == "" { return Err(fail("resolve", journal, "the answer is empty")) }
     if !plain(evidence) { return Err(fail("resolve", journal, "the evidence is not one word: \"${evidence}\"")) }
     ro shown = evidence
-    ro _ = match repair_tail(journal) {
-        Ok(n) => n
-        Err(e) => return Err(e)
-    }
-    ro text = match read_opt(journal) {
-        Ok(None) => ""
-        Ok(Some(data)) => match strict_text(data, "journal", journal) {
-            Ok(t) => t
-            Err(e) => return Err(e)
-        }
-        Err(e) => return Err(e)
-    }
-    ro j = match read_journal(text, journal) {
-        Ok(j) => j
-        Err(e) => return Err(e)
-    }
+    ro j = recover(index, journal)?
     if !may_resolve(j, id) {
         return Err(fail("resolve", journal, "the id ${id} is not an unknown outcome here: a line `resolved` may not stand for it"))
     }
@@ -585,17 +593,19 @@ fn resolve_core(dir str, name str, id str, result SendResult, evidence str) Fs -
         Ok(w) => w
         Err(e) => return Err(e)
     }
-    Ok(match append_synced(journal, "resolved ${id} ${kind} ${cell} ${shown}\n".bytes()) {
+    Ok(match append_line(index, journal, "resolved ${id} ${kind} ${cell} ${shown}") {
         Ok(Durable) => true
         _ => false
     })
 }
 
 /// Record the resolution as the owner of the instance (the lock is held by the caller for the whole run).
-export fn resolve_as_owner(dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
+export fn resolve_as_owner(dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] => indexed_resolve(owner_index(), dir, name, id, result, evidence)
+
+export fn indexed_resolve(mut index OwnerIndex, dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
     if !safe_word(id) { return Err(fail("resolve", "${dir}/${name}.journal", "the id is not a safe word: \"${id}\"")) }
     if !safe_word(name) { return Err(fail("resolve", "${dir}/${name}.journal", "the name is not a safe word: \"${name}\"")) }
-    resolve_core(dir, name, id, result, evidence)
+    resolve_core(index, dir, name, id, result, evidence)
 }
 
 /// Record the resolution as the one that does not hold the instance: the lock is taken here and given back at once. A lock
@@ -607,7 +617,7 @@ export fn resolve(dir str, name str, id str, result SendResult, evidence str, to
         Err(e) => Err(e)
         Ok(NotTaken(pid, detail)) => Err(fail("resolve", "${dir}/${name}.journal", "the lock is held by ${pid}: ${detail}"))
         Ok(Taken(consume l)) => {
-            ro r = resolve_core(dir, name, id, result, evidence)
+            ro r = resolve_core(owner_index(), dir, name, id, result, evidence)
             match release(l) {
                 Err(e) => Err(e)
                 Ok(()) => r

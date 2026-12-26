@@ -773,3 +773,72 @@ fn admit_proof_25() Fs Os -> () {
 
 test "durable admit: one pair of a term and a generation under two ids is two waits — the journal tells them apart by the id" { admit_proof_25() }
 
+
+test "owner index: all actions share one recovery, the next owner rebuilds from disk" {
+    ro dir = admit_scratch("owner-index")
+    mut index = owner_index()
+    for i in 0..100 {
+        ro id = "call-${i}"
+        match indexed_admit(index, dir, "inst", id, id.bytes()).unwrap() {
+            OwnerPermitted(mut p) => {
+                assert(p.arm(i, "gen").unwrap())
+                assert(p.settle(Lost("timeout")).unwrap())
+            }
+            _ => panic("not admitted")
+        }
+        assert(indexed_resolve(index, dir, "inst", id, Applied("ok"), "proof").unwrap())
+        assert(indexed_resolve(index, dir, "inst", id, Applied("again"), "proof").is_err())
+    }
+    assert(index.recoveries() == 1)
+    mut next = owner_index()
+    for i in 0..100 {
+        ro id = "call-${i}"
+        ro (at, generation) = indexed_due(next, dir, "inst", id).unwrap().unwrap()
+        assert(at == i && generation == "gen")
+        match indexed_admit(next, dir, "inst", id, id.bytes()).unwrap() {
+            AlreadyDone(Applied(word)) => assert(word == "ok")
+            _ => panic("lost the resolution")
+        }
+    }
+    assert(next.recoveries() == 1)
+    assert(indexed_due(next, dir, "other", "x").is_err())
+    ro _ = remove_dir_all(Path.posix(dir))
+}
+
+test "owner index: an uncertain append requires repair before another decision" {
+    for mode in [1, 2] {
+        ro dir = admit_scratch("repair-index-${mode}")
+        mut index = owner_index()
+        match indexed_admit(index, dir, "inst", "t", "wait".bytes()).unwrap() {
+            OwnerPermitted(mut p) => {
+                assert(p.arm_with(21, "gen", mode).is_err())
+                ro _ = p.abandon()
+            }
+            _ => panic("not admitted")
+        }
+        ro due = indexed_due(index, dir, "inst", "t").unwrap()
+        assert(due.is_some() == (mode == 2))
+        assert(index.recoveries() == 2)
+        match indexed_admit(index, dir, "inst", "t", "wait".bytes()).unwrap() {
+            Unknown => ()
+            _ => panic("a repeat was authorized")
+        }
+        ro _ = remove_dir_all(Path.posix(dir))
+    }
+}
+
+test "owner index: settlement after a resolution cannot overwrite the answer" {
+    ro dir = admit_scratch("resolved-permit")
+    mut index = owner_index()
+    match indexed_admit(index, dir, "inst", "x", "body".bytes()).unwrap() {
+        OwnerPermitted(consume p) => {
+            assert(indexed_resolve(index, dir, "inst", "x", Applied("original answer"), "lookup").unwrap())
+            ro before = journal(dir)
+            assert(p.settle(Applied("late answer")).is_err())
+            assert(before == journal(dir))
+            assert(answer(dir, "x", "body", "owner") == "applied original answer")
+        }
+        _ => panic("not admitted")
+    }
+    ro _ = remove_dir_all(Path.posix(dir))
+}
