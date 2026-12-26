@@ -5,7 +5,7 @@
 From the repository root with the SDK of Oracle 0.1.19 on `PATH`:
 
     nova build src/alula.nv -o "$PWD/target/alula"
-    bash probes/parties036/proof.sh target/alula        # 26 checks: the stand, the limits of the language, what is not applied
+    bash probes/parties036/proof.sh target/alula        # 35 checks: the stand, the limits of the language, what is not applied
 
 The stand is the first task of the contract (the plan of the parties, edition 2): a minimal machine, `process.alula.md`, and the registry of the host, `registry.md`, for ONE party `process` with TWO operations — run to the end and ask the state. Nothing is run: the tests feed the answers. The compiler is not changed.
 
@@ -36,6 +36,27 @@ and a row of `## Имена` for it is an error; a word of the glossary (`Вер
 gets `id` from the glossary, the row `| идентификатор | identifier |` is what keeps the name of the stand. The tests of the Russian stand must run on the folder without a compiled
 tree: a tree beside the source hides the errors of the source.
 
+## The types of the fields of the request (was the limit L5)
+
+Before: a number where the form of the request wanted a string passed `alula check`, and the tree carried the number. Now (`check_request_types` of
+`src/machine_table/check.nv`, called by the check of every machine): the expression of each field of the request of a party with a typed input (a service, a nested machine
+with an input type) is compared with the type of the field of the input, the payload of a variant or of a record field by field. A **statically provable** mismatch is an
+error at the place of the field: `$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str`. The text and a loaded tree are checked
+the same way (one function, `check_machine`); the machines of 0.35 too.
+
+What is a proof and what is not:
+
+- a literal of another family (a number where a string is wanted, a text where a number is wanted); a datum, a constant, a parameter or a field of the input of another
+  type; a variant or a record of another declared type; the same under `?`, `[]`, a dict, a tuple;
+- `int` and `int>=n` fit each other both ways (AL-47, as `specs_fit`): the bound is checked by the engine when the input is taken — a literal `0` in a field `int>=1`
+  is not an error of this check;
+- **not a proof**: a type the machine does not declare (another check names it), an expression whose type the check does not derive (a call of a tool, of a function of
+  the catalog, arithmetic), a bare value given to an optional field (it fits), an optional given to a bare field (left as it was), a list or a dict literal (its type is
+  not derived here).
+
+What remains outside this check: a field of the payload that the form does not have, and a field of the form that the payload does not give, pass the check (the names
+of the fields of the request itself are checked by AL-161); an expression like `input.program + 1` (arithmetic on a string) is not typed by any check today.
+
 ## The limits met on the way (each is a check of the proof)
 
 | | What | The message |
@@ -44,7 +65,7 @@ tree: a tree beside the source hides the errors of the source.
 | L2 | a variant as the input of a service | `service input must be a declared record` |
 | L3 | an id of a party with a dot (two bindings of one implementation) | `the id of a party must be lower case latin`; such a stand compiled with `process_run` and `process_state` (the alternative of the plan; not kept) |
 | L4 | a condition on a row of an answer | `a row of an appeal has no condition` — the branch by the payload is a fork |
-| L5 | **a wrong payload of the request is not caught by the check**: a number where the form wants a string passes `alula check`, and the tree carries the number | — |
+| L5 | the types of the fields of the request (was: **a wrong payload of the request was not caught by the check**) — fixed in 0.36, see below | `$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str` |
 | L6 | a form that the type of the result does not have | refused with the place |
 | L7 | a field of the input that the machine does not have | refused with the place |
 

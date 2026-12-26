@@ -1,0 +1,96 @@
+// request_types_test.nv - the types of the fields of the request of a party (0.36): a statically provable mismatch is refused at the place of the field, the payload of a
+// variant included; what is not proven (a type the machine does not declare, an expression of an unknown type) is not an error of this check.
+module alula.machine_table
+
+import alula.machine.{load_host}
+import alula.examples.{example_journal_text}
+
+// Two pieces of the fixture as texts: a field of the payload and a literal of another type.
+const PROGRAM_FIELD = "\"program\":{\"op\":\"field\",\"of\":{\"op\":\"name\",\"name\":\"input\"},\"name\":\"program\"}"
+const PROGRAM_FIVE = "\"program\":{\"op\":\"lit\",\"value\":5}"
+
+// The stand of the parties in one appeal: the party `process` of the kind service, the request is the form RunIt of the variant ProcessCall with three fields of the input.
+fn rt_tree() -> str {
+    ro t = `{"kind":"machine","alula_version":"0.36","machine":"ProcessStand","types":{"records":[{"name":"ProcessRequest","fields":[{"name":"call","type":"ProcessCall"}]}],"variants":[{"name":"ProcessCall","cases":[{"name":"RunIt","fields":[{"name":"program","type":"str"},{"name":"argument","type":"str"},{"name":"folder","type":"str"}]},{"name":"QueryIt","fields":[{"name":"identifier","type":"str"}]}]},{"name":"ProcessResult","cases":[{"name":"Completed","fields":[{"name":"code","type":"int"},{"name":"output","type":"str"}]},{"name":"NotStarted","fields":[{"name":"reason","type":"str"}]},{"name":"State","fields":[{"name":"identifier","type":"str"},{"name":"running","type":"bool"}]}]}]},"input":{"fields":[{"name":"program","type":"str"},{"name":"argument","type":"str"},{"name":"folder","type":"str"},{"name":"identifier","type":"str"}]},"data":[{"name":"code","type":"int","initial":{"expr":{"op":"lit","value":-1}}},{"name":"output","type":"str","initial":{"expr":{"op":"lit","value":""}}}],"parties":[{"name":"process","id":"process","kind":"service","counter":"attempts","input_type":"ProcessRequest","result":"ProcessResult","contract_types":["standard:ProcessCall","standard:ProcessRequest","standard:ProcessResult"],"input":[{"name":"call","type":"ProcessCall"}]}],"initial":"Run","states":[{"name":"Run","kind":"appeal","reads":[],"party":"process","inputs":[{"field":"call","value":{"op":"variant","type":"ProcessCall","name":"RunIt","fields":{"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"},"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"},"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}}},"reads":"party"}],"rows":[{"n":2,"event":{"kind":"answer_variant","variant":"NotStarted","bind":{"reason":"why"}},"actions":[{"do":"assign","target":"output","value":{"op":"name","name":"why"}},{"do":"assign","target":"code","value":{"op":"lit","value":-2}}],"to":"Failed"}]},{"name":"Failed","kind":"end"}],"ends":{"result":"str","rows":[{"state":"Failed","n":1,"when":{"op":"lit","value":true},"answer":{"kind":"refusal","code":{"op":"variant","type":"FailCode","name":"NoResult"},"text":{"op":"name","name":"output"}}}]}}`
+    t
+}
+// The registry of the host: the record of the service and the types of its contract.
+fn rt_registry() -> str => "# Registry\nregistry_version: 2\nalula_version: 0.36\nlanguage: en\n\n## Types\n\n\u{60}\u{60}\u{60}alula\nProcessCall enum\n  | RunIt { program str, argument str, folder str }\n  | QueryIt { identifier str }\nProcessRequest { call ProcessCall }\nProcessResult enum\n  | Completed { code int, output str }\n  | NotStarted { reason str }\n  | State { identifier str, running bool }\n\u{60}\u{60}\u{60}\n\n## Services\n| id | input | result |\n|---|---|---|\n| process | ProcessRequest | ProcessResult |"
+
+fn rt_issues(text str) -> []str {
+    mut out = []str.new()
+    ro reg = match load_host(rt_registry(), example_journal_text()) {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the fixture is wrong: ${errors.join(" | ")}")
+    }
+    match load_machine(text, reg) {
+        Ok(_) => ()
+        Err(list) => { for e in list { out.push(issue_text(e)) } }
+    }
+    out
+}
+
+// Does some issue of the tree say the needle? 
+fn rt_says(text str, needle str) -> bool {
+    for line in rt_issues(text) {
+        if line.contains(needle) { return true }
+    }
+    false
+}
+
+fn rt_ok(text str) -> bool => rt_issues(text).len() == 0
+
+fn rt_wants() -> str => "the field wants"
+
+test "request types: the tree of the fixture is ok, and a literal of the right type in the payload is ok" {
+    assert(rt_ok(rt_tree()))
+    assert(rt_ok(rt_tree().replace(`"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"}`, `"program":{"op":"lit","value":"sh"}`)))
+    // a datum of the type of the field
+    assert(rt_ok(rt_tree().replace(`"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}`, `"folder":{"op":"name","name":"output"}`)))
+}
+
+test "request types: a literal of another type in the payload of the variant is refused at the place of the field" {
+    ro bad = rt_tree().replace(`"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"}`, `"program":{"op":"lit","value":5}`)
+    assert(rt_says(bad, "$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str"))
+    ro bool_text = rt_tree().replace(`"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}`, `"folder":{"op":"lit","value":true}`)
+    assert(rt_says(bool_text, "$.states[0].inputs[0].value.folder: the expression true is of the type bool, the field wants str"))
+    // a datum of another type
+    ro datum = rt_tree().replace(`"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"}`, `"argument":{"op":"name","name":"code"}`)
+    assert(rt_says(datum, "$.states[0].inputs[0].value.argument: the expression is of the type int, the field wants str"))
+    // one issue says one field: the others are still named when they are wrong too
+    ro two = rt_tree().replace(`"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"}`, `"program":{"op":"lit","value":5}`).replace(`"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}`, `"folder":{"op":"lit","value":1}`)
+    mut n = 0
+    for line in rt_issues(two) {
+        if line.contains(rt_wants()) { n += 1 }
+    }
+    assert(n == 1)
+}
+
+test "request types: the field of the request itself against the type of the field of the input" {
+    // a text where the record of the input wants the variant
+    ro text = rt_tree().replace(`"value":{"op":"variant","type":"ProcessCall","name":"RunIt","fields":{"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"},"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"},"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}}}`, `"value":{"op":"lit","value":"no"}`)
+    ro q = "\""
+    assert(rt_says(text, "$.states[0].inputs[0].value: the expression ${q}no${q} is of the type str, the field wants ProcessCall"))
+    // a variant of another declared type where the field wants a record of the input... the variant State belongs to ProcessResult, not to ProcessCall
+    ro other = rt_tree().replace(`"type":"ProcessCall","name":"RunIt","fields":{"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"},"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"},"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}}`, `"type":"ProcessResult","name":"NotStarted","fields":{"reason":{"op":"lit","value":"x"}}`)
+    assert(rt_says(other, "$.states[0].inputs[0].value: the expression ProcessResult.NotStarted is of the type ProcessResult, the field wants ProcessCall"))
+    // another form of the wanted variant with its own payload is a correct request
+    ro form = rt_tree().replace(`"name":"RunIt","fields":{"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"},"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"},"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}}`, `"name":"QueryIt","fields":{"identifier":{"op":"field","of":{"op":"name","name":"input"},"name":"identifier"}}`)
+    assert(rt_ok(form))
+}
+
+test "request types: what is not proven is not an error of the check" {
+    // a variant of a type the machine does not declare: another check says it, this one proves nothing
+    ro unknown_type = rt_tree().replace(`"type":"ProcessCall","name":"RunIt"`, `"type":"NoSuchType","name":"RunIt"`)
+    assert(!rt_says(unknown_type, rt_wants()))
+    // a field of the payload that the form does not have: the type of the field is unknown here
+    ro unknown_field = rt_tree().replace(`"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}`, `"folder":{"op":"lit","value":5},"extra":{"op":"lit","value":1}`)
+    assert(rt_says(unknown_field, "$.states[0].inputs[0].value.folder: the expression 5 is of the type int, the field wants str"))
+    assert(!rt_says(unknown_field, ".extra:"))
+}
+
+test "request types: the tree of 0.35 is checked the same way" {
+    ro old = rt_tree().replace(`"alula_version":"0.36"`, `"alula_version":"0.35"`)
+    assert(rt_ok(old))
+    assert(rt_says(old.replace(PROGRAM_FIELD, PROGRAM_FIVE), "$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str"))
+}

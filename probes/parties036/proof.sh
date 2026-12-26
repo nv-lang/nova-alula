@@ -12,7 +12,8 @@
 #      L3 an id of a party with a dot: "must be lower case latin" (two bindings of one implementation are named
 #         without a dot — such a stand compiled too);
 #      L4 a condition on a row of an answer: "a row of an appeal has no condition" — the branch is a fork after it;
-#      L5 a wrong payload of the REQUEST is not caught by the check (shown, not refused);
+#      L5 the types of the fields of the REQUEST (fixed): a provable mismatch is refused at the place of the field, in the text and in a loaded tree,
+#         on the English stand, the Russian one and a machine of 0.35; what is not proven is not an error;
 #      L6 a form that the type of the result does not have; L7 a field of the input that is not there.
 #   3. what the engine does with an answer that is not the answer of the request (the tests x-*): a variant of another
 #      operation or a wrong payload closes the request and gives the machine nothing — the appeal stays without an open
@@ -132,16 +133,36 @@ mut l3 's/| process | process | service |/| process | process.run | service |/; 
 refused "L3 an id of a party with a dot" "$work/l3/process.alula.md" "$work/l3/registry.md" 'the id of a party must be lower case latin'
 mut l4 's/response: Completed { code: c, output: out } |  | code = c/response: Completed { code: c, output: out } | c == 0 | code = c/'
 refused "L4 a condition on a row of an answer" "$work/l4/process.alula.md" "$work/l4/registry.md" 'a row of an appeal has no condition'
+# L5: the types of the fields of the request (fixed in 0.36, `check_request_types` of `src/machine_table/check.nv`): a statically provable mismatch is refused at the
+# place of the field, the payload of the variant included; the text and a loaded tree are checked the same way; what is not proven is not an error of this check.
 mut l5 's/program: input.program/program: 5/'
-out5=$("$A" check "$work/l5/process.alula.md" --registry "$work/l5/registry.md" --journal "$journal" 2>&1)
-check "L5 the check lets a wrong payload of the request through: a number where the form wants a string" test "$out5" = ok
-"$A" compile "$work/l5/process.alula.md" --registry "$work/l5/registry.md" --journal "$journal" -o "$work/l5.alula.json" > /dev/null 2>&1
-check "L5 ... and the tree carries the number in the field of the string type" python3 - "$work/l5.alula.json" <<'PY'
-import json, sys
-t = json.load(open(sys.argv[1]))
-v = t["states"][0]["inputs"][0]["value"]["fields"]["program"]
-sys.exit(0 if v == {"op": "lit", "value": 5} else 1)
-PY
+refused "L5 a number where the form of the request wants a string" "$work/l5/process.alula.md" "$work/l5/registry.md" '$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str'
+"$A" compile "$work/l5/process.alula.md" --registry "$work/l5/registry.md" --journal "$journal" --lenient -o "$work/l5.alula.json" > /dev/null 2>&1
+refused "L5 ... the same tree loaded as it is (a direct load of the tree)" "$work/l5.alula.json" "$work/l5/registry.md" '$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str'
+mut l5b 's/argument: input.argument/argument: input.identifier/; s/RunIt { program: input.program, argument: input.identifier, folder: input.folder }/RunIt { program: input.program, argument: "a", folder: input.folder }/'
+check "L5 a literal of the right type in the payload is a correct request" bash -c "test \"\$('$A' check '$work/l5b/process.alula.md' --registry '$work/l5b/registry.md' --journal '$journal' 2>&1)\" = ok"
+mut l5c 's/program: input.program/program: output/'
+check "L5 a str datum (output) in a str field is a correct request" bash -c "test \"\$('$A' check '$work/l5c/process.alula.md' --registry '$work/l5c/registry.md' --journal '$journal' 2>&1)\" = ok"
+mut l5d 's/program: input.program/program: code/'
+refused "L5 an int datum (code) in a str field" "$work/l5d/process.alula.md" "$work/l5d/registry.md" '$.states[0].inputs[0].value.program: the expression is of the type int, the field wants str'
+mut l5e 's/ProcessCall.QueryIt { identifier: input.identifier }/ProcessCall.QueryIt { identifier: 7 }/'
+refused "L5 the second request too: a number where the form QueryIt wants a string" "$work/l5e/process.alula.md" "$work/l5e/registry.md" '$.states[2].inputs[0].value.identifier: the expression 7 is of the type int, the field wants str'
+# the Russian stand: the same in Russian
+mkdir -p "$work/l5ru"; cp "$ru/registry.md" "$work/l5ru/"
+sed 's/программа: вход.программа/программа: 5/' "$ru/process.alula.md" > "$work/l5ru/process.alula.md"
+refused "L5 the Russian stand: a number where the form wants a string" "$work/l5ru/process.alula.md" "$work/l5ru/registry.md" '$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str'
+# the machine of 0.35 with services (probes/standard-executor): a field of the record of the input itself, `int` and `int>=n` fit each other (AL-47)
+poll=$here/../standard-executor; mkdir -p "$work/l5p"; cp "$poll/registry.md" "$work/l5p/"
+sed 's/| ревизия | вход.ревизия |/| ревизия | вход.интервал |/' "$poll/poll.alula.md" > "$work/l5p/poll.alula.md"
+refused "L5 a machine of 0.35 (probes/standard-executor): an int>=1 datum in a str field" "$work/l5p/poll.alula.md" "$work/l5p/registry.md" '$.states[0].inputs[0].value: the expression is of the type int>=1, the field wants str'
+sed 's/| интервал | вход.интервал |/| интервал | 5 |/' "$poll/poll.alula.md" > "$work/l5p/poll.alula.md"
+check "L5 a machine of 0.35: a literal 5 in a field int>=1 is a correct request (the bound is checked by the engine, AL-47)" bash -c "test \"\$('$A' check '$work/l5p/poll.alula.md' --registry '$work/l5p/registry.md' --journal '$journal' 2>&1)\" = ok"
+sed 's/| интервал | вход.интервал |/| интервал | вход.ревизия |/' "$poll/poll.alula.md" > "$work/l5p/poll.alula.md"
+refused "L5 a machine of 0.35: a str datum in a field int" "$work/l5p/poll.alula.md" "$work/l5p/registry.md" '$.states[2].inputs[0].value: the expression is of the type str, the field wants int'
+# what is not proven: a variant of a type the machine does not declare is said by another check, an expression of an unknown type is not an error of this check
+mut l5f 's/program: input.program/program: input.program + 1/'
+out5f=$("$A" check "$work/l5f/process.alula.md" --registry "$work/l5f/registry.md" --journal "$journal" 2>&1)
+check "L5 an expression whose type this check does not derive (input.program + 1) raises no issue of the types of the request" bash -c "! printf '%s' \"\$0\" | grep -qF 'the field wants'" "$out5f"
 mut l6 's/response: Completed { code: c, output: out } |/response: Completed2 { code: c, output: out } |/g'
 refused "L6 a form that the type of the result does not have" "$work/l6/process.alula.md" "$work/l6/registry.md" 'l6/process.alula.md'
 mut l7 's/folder: input.folder/folder: input.no_such/'

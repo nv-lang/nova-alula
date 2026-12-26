@@ -3505,6 +3505,350 @@ fn check_services(mut cx Checker) -> () {
     }
 }
 
+// ---- the types of the fields of the request (0.36) --------------------------------------------------------------------------------------------------
+
+/// RequestProblem: a field of the request whose expression is provably not of the type of the field: the place in the tree and the reason.
+type RequestProblem { place str, message str }
+
+// Is a record or a variant with this name declared in the machine? A name that is not declared is not a proof of a mismatch: another check says it.
+fn named_type_known(def MachineDef, name str) -> bool {
+    for r in def.types.records { if r.name == name { return true } }
+    for v in def.types.variants { if v.name == name { return true } }
+    false
+}
+
+// Are both sides free of a name that the machine does not declare? Only then two different types are a proof.
+fn specs_concrete(def MachineDef, a TypeSpec, b TypeSpec) -> bool {
+    mut names = []str.new()
+    spec_type_names(a, names)
+    spec_type_names(b, names)
+    for n in names {
+        if !named_type_known(def, n) { return false }
+    }
+    true
+}
+
+// The fields of a case of a variant; none when the machine does not declare the type or the case (not a proof: another check says it).
+fn case_fields_of(def MachineDef, type_name str, case_name str) -> Option[[]FieldDef] {
+    for v in def.types.variants {
+        if v.name == type_name {
+            for c in v.cases {
+                if c.name == case_name { return Some(c.fields) }
+            }
+            return None
+        }
+    }
+    None
+}
+
+// The fields of a record; none when the machine does not declare the type.
+fn record_fields_named(def MachineDef, type_name str) -> Option[[]FieldDef] {
+    for r in def.types.records {
+        if r.name == type_name { return Some(r.fields) }
+    }
+    None
+}
+
+fn field_spec_of(fields []FieldDef, name str) -> Option[TypeSpec] {
+    for f in fields {
+        if f.name == name { return Some(f.spec) }
+    }
+    None
+}
+
+fn request_mismatch(def MachineDef, place str, e Expr, want TypeSpec) -> RequestProblem => { place, message: "the expression ${expr_shown(e)} is of the type ${expr_shown_type(def, e)}, the field wants ${spec_text(want)}" }
+
+// A short name of an expression for a message.
+fn expr_shown(e Expr) -> str {
+    match e {
+        Lit(Int(n)) => "${n}"
+        Lit(Float(x)) => "${x}"
+        Lit(Text(s)) => "\"${s}\""
+        Lit(Bool(b)) => "${b}"
+        VariantLit { type_name, name, fields: _ } => "${type_name}.${name}"
+        RecordLit { type_name, fields: _ } => "${type_name} { … }"
+        SomeExpr(_) => "some(…)"
+        _ => "…"
+    }
+}
+
+// The type of an expression as a text, when it is known.
+fn expr_shown_type(def MachineDef, e Expr) -> str {
+    match request_expr_spec(def, e) {
+        Some(t) => spec_text(t)
+        None => "an unknown type"
+    }
+}
+
+// The type of an expression of a request: what `expr_spec` knows, and a field of the input (`input.x`): `Name("input")` is not a datum, so `expr_spec` does not see it.
+fn request_expr_spec(def MachineDef, e Expr) -> Option[TypeSpec] {
+    match e {
+        Name(n) => {
+            if n == "input" && def.input.present { return Some(RecordType("")) }
+        }
+        FieldOf { target, name } => {
+            match target {
+                Name("input") => {
+                    if !def.input.present { return None }
+                    return field_spec_of(def.input.fields, name)
+                }
+                _ => ()
+            }
+        }
+        ListLit(_) => return None
+        _ => ()
+    }
+    expr_spec(def, []FieldDef.new(), e)
+}
+
+// The provable mismatch of an expression given to a field against the type of the field; none when it fits or when nothing is proven (an unknown type, an expression
+// of an unknown type). `place` is the place of the field in the tree; a nested field gets `.<name>`.
+fn request_problem(def MachineDef, want TypeSpec, e Expr, place str) -> Option[RequestProblem] {
+    match e {
+        Lit(v) => {
+            match v {
+                Int(_) => {
+                    match want {
+                        IntType | IntMin(_) => return None
+                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        _ => ()
+                    }
+                }
+                Float(_) => {
+                    match want {
+                        FloatType => return None
+                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        _ => ()
+                    }
+                }
+                Text(s) => {
+                    match want {
+                        TextType | TextSet(_) | IdType => {
+                            ro problem = text_problem(want, s)
+                            if problem == "" { return None }
+                            return Some(RequestProblem { place, message: problem })
+                        }
+                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        _ => ()
+                    }
+                }
+                Bool(_) => {
+                    match want {
+                        BoolType => return None
+                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        _ => ()
+                    }
+                }
+                _ => return None
+            }
+            return Some(request_mismatch(def, place, e, want))
+        }
+        VariantLit { type_name, name, fields } => {
+            ro inner = match want {
+                OptionalType(t) => t
+                _ => want
+            }
+            match inner {
+                VariantType(want_type) => {
+                    if want_type != type_name {
+                        if named_type_known(def, want_type) && named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
+                        return None
+                    }
+                }
+                _ => {
+                    if named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
+                    return None
+                }
+            }
+            ro case_fields = match case_fields_of(def, type_name, name) {
+                Some(f) => f
+                None => return None
+            }
+            for f in fields {
+                ro fspec = match field_spec_of(case_fields, f.name) {
+                    Some(t) => t
+                    None => return None
+                }
+                match request_problem(def, fspec, f.value, "${place}.${f.name}") {
+                    Some(problem) => return Some(problem)
+                    None => ()
+                }
+            }
+            None
+        }
+        RecordLit { type_name, fields } => {
+            ro inner = match want {
+                OptionalType(t) => t
+                _ => want
+            }
+            match inner {
+                RecordType(want_type) => {
+                    if want_type != type_name {
+                        if named_type_known(def, want_type) && named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
+                        return None
+                    }
+                }
+                _ => {
+                    if named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
+                    return None
+                }
+            }
+            ro record_fields = match record_fields_named(def, type_name) {
+                Some(f) => f
+                None => return None
+            }
+            for f in fields {
+                ro fspec = match field_spec_of(record_fields, f.name) {
+                    Some(t) => t
+                    None => return None
+                }
+                match request_problem(def, fspec, f.value, "${place}.${f.name}") {
+                    Some(problem) => return Some(problem)
+                    None => ()
+                }
+            }
+            None
+        }
+        SomeExpr(x) => {
+            match want {
+                OptionalType(inner) => return request_problem(def, inner, x, place)
+                _ => return Some(RequestProblem { place, message: "the expression some(…) is of the type ?${expr_shown_type(def, x)}, the field wants ${spec_text(want)} without `?`" })
+            }
+        }
+        _ => {
+            ro got = match request_expr_spec(def, e) {
+                Some(t) => t
+                None => return None
+            }
+            match spec_problem(def, got, want, place) {
+                Some(problem) => Some(problem)
+                None => None
+            }
+        }
+    }
+}
+
+// The provable mismatch of a value of a known type against the type of a field: the built-in types by their family, `int` and `int>=n` fit each other (AL-47), a record
+// or a variant by its name; under `?`, `[]`, a dict, a tuple the same at any depth. A bare type given to an optional field fits; an optional given to a bare field is
+// left to the engine (not a proof here); a name that the machine does not declare is not a proof.
+fn spec_problem(def MachineDef, got TypeSpec, want TypeSpec, place str) -> Option[RequestProblem] {
+    match want {
+        OptionalType(inner) => {
+            match got {
+                OptionalType(g) => return spec_problem(def, g, inner, place)
+                _ => return spec_problem(def, got, inner, place)
+            }
+        }
+        _ => ()
+    }
+    match got {
+        OptionalType(_) => return None
+        _ => ()
+    }
+    match got {
+        IntType | IntMin(_) => {
+            match want {
+                IntType | IntMin(_) => return None
+                _ => ()
+            }
+        }
+        FloatType => { if want == FloatType { return None } }
+        TextType => { if want == TextType { return None } }
+        BoolType => { if want == BoolType { return None } }
+        IdType => { if want == IdType { return None } }
+        TextSet(_) => { if spec_text(got) == spec_text(want) { return None } }
+        ListType(g) => {
+            match want {
+                ListType(w) => return spec_problem(def, g, w, place)
+                _ => ()
+            }
+        }
+        DictType { key, value } => {
+            match want {
+                DictType { key: wk, value: wv } => {
+                    match spec_problem(def, key, wk, place) {
+                        Some(problem) => return Some(problem)
+                        None => ()
+                    }
+                    return spec_problem(def, value, wv, place)
+                }
+                _ => ()
+            }
+        }
+        TupleType(items) => {
+            match want {
+                TupleType(others) => {
+                    if items.len() == others.len() {
+                        mut k = 0
+                        while k < items.len() {
+                            match spec_problem(def, items[k], others[k], place) {
+                                Some(problem) => return Some(problem)
+                                None => ()
+                            }
+                            k += 1
+                        }
+                        return None
+                    }
+                }
+                _ => ()
+            }
+        }
+        RecordType(a) => {
+            match want {
+                RecordType(b) => {
+                    if a == b || !named_type_known(def, a) || !named_type_known(def, b) { return None }
+                }
+                VariantType(_) => { if !named_type_known(def, a) { return None } }
+                _ => { if !named_type_known(def, a) { return None } }
+            }
+        }
+        VariantType(a) => {
+            match want {
+                VariantType(b) => {
+                    if a == b || !named_type_known(def, a) || !named_type_known(def, b) { return None }
+                }
+                RecordType(_) => { if !named_type_known(def, a) { return None } }
+                _ => { if !named_type_known(def, a) { return None } }
+            }
+        }
+        FullDictType { key: _, value: _ } | DecodeOutcomeType(_) => { if spec_text(got) == spec_text(want) { return None } }
+        NothingType => { if want == NothingType { return None } }
+    }
+    if !specs_concrete(def, got, want) { return None }
+    Some(RequestProblem { place, message: "the expression is of the type ${spec_text(got)}, the field wants ${spec_text(want)}" })
+}
+
+// The types of the fields of the request of every appeal to a party with a typed input (a service, a nested machine with an input type): a field of the request whose
+// expression is provably not of the type of the field of the input is an error at the place of the field; the payload of a variant or of a record is checked the
+// same way, field by field (0.36). The names of the fields are checked apart (`check_services`, `check_call_state`).
+fn check_request_types(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for st in def.states {
+        ro path = "$.states[${i}]"
+        i += 1
+        if st.party == "" || st.inputs.len() == 0 { continue }
+        ro pi = find_party(def, st.party)
+        if pi < 0 { continue }
+        ro fields = def.parties[pi].input_fields
+        if fields.len() == 0 { continue }
+        mut k = 0
+        for f in st.inputs {
+            ro place = "${path}.inputs[${k}].value"
+            k += 1
+            if !f.to_party { continue }
+            ro want = match field_spec_of(fields, f.field) {
+                Some(t) => t
+                None => continue
+            }
+            match request_problem(def, want, f.value, place) {
+                Some(problem) => cx_issue(cx, problem.place, problem.message)
+                None => ()
+            }
+        }
+    }
+}
+
 /// Every issue found in a decoded machine, in a fixed order; the registry gives the classes and the signatures of the tools.
 export fn check_machine(def MachineDef, registry Registry) -> []LoadError => check_machine_as(def, registry, "")
 
@@ -3515,6 +3859,7 @@ export fn check_machine_as(def MachineDef, registry Registry, rule_version str) 
     check_structure(cx)
     check_parties(cx)
     check_services(cx)
+    check_request_types(cx)
     check_nested_use(cx)
     check_data(cx)
     check_definitions(cx)
