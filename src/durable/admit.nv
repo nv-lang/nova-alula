@@ -48,6 +48,8 @@ export type SendResult enum
     | Applied(str)
     | Refused(str)
     | Lost(str)
+    | HttpV1(int, Capture)
+    | ExitV1(int, Capture, Capture)
 
 /// What `admit` decided:
 /// - `Permitted(permit)`: the intention and the admission are on the disk, the lock is held; the caller sends and answers
@@ -114,15 +116,7 @@ fn safe_word(word str) -> bool {
     true
 }
 
-fn known_kind(kind str) -> bool => kind == "applied" || kind == "refused" || kind == "lost"
-
-fn result_word(r SendResult) -> (str, str) {
-    match r {
-        Applied(w) => ("applied", w)
-        Refused(w) => ("refused", w)
-        Lost(w) => ("lost", w)
-    }
-}
+fn known_kind(kind str) -> bool => known_resolution(kind) || kind == "lost"
 
 fn result_of(kind str, word str) -> SendResult {
     if kind == "applied" { Applied(word) } else if kind == "refused" { Refused(word) } else { Lost(word) }
@@ -193,10 +187,10 @@ fn apply_line(mut j SendJournal, line str, path str) -> Result[(), DiskError] {
             Err(_) => return Err(fail("journal", path, "line \"${line}\": the term is not a number the journal can hold"))
         }
         e.generation = parts[3]
-    } else if n == 4 && parts[0] == "done" && pending(e) && known_kind(parts[2]) && plain(parts[3]) {
+    } else if n == 4 && parts[0] == "done" && pending(e) && known_kind(parts[2]) && valid_cell(parts[2], parts[3]) {
         e.kind = parts[2]
         e.word = parts[3]
-    } else if n == 5 && parts[0] == "resolved" && may_resolve(j, id) && known_resolution(parts[2]) && plain(parts[3]) && plain(parts[4]) {
+    } else if n == 5 && parts[0] == "resolved" && may_resolve(j, id) && known_resolution(parts[2]) && valid_cell(parts[2], parts[3]) && plain(parts[4]) {
         e.kind = parts[2]
         e.word = parts[3]
     } else {
@@ -207,7 +201,7 @@ fn apply_line(mut j SendJournal, line str, path str) -> Result[(), DiskError] {
 }
 
 // A resolution is `applied` or `refused`: a lookup that settled nothing writes nothing.
-fn known_resolution(kind str) -> bool => kind == "applied" || kind == "refused"
+fn known_resolution(kind str) -> bool => kind == "applied" || kind == "refused" || kind == "http1" || kind == "exit1"
 
 // May a `resolved` line stand for this id now: it is admitted without a result, or its result is lost.
 fn may_resolve(j SendJournal, id str) -> bool {
@@ -217,6 +211,7 @@ fn may_resolve(j SendJournal, id str) -> bool {
 
 // The result as the caller gets it: the word, or the text of the file the line names.
 fn held_answer(dir str, name str, id str, kind str, word str) Fs -> Result[SendResult, DiskError] {
+    if kind == "http1" || kind == "exit1" { return read_streams("${dir}/${name}.${id}", kind, word) }
     ro text = match answer_text(dir, name, id, word) {
         Ok(t) => t
         Err(e) => return Err(e)
@@ -354,12 +349,7 @@ fn record(mut index OwnerIndex, dir str, name str, id str, result SendResult) Fs
     // its answer file or append a second result with an outstanding permit.
     ro current = recover(index, "${dir}/${name}.journal")?
     if !pending(entry(current, id)) { return Err(fail("settle", dir, "the request is not pending")) }
-    ro (kind, given) = result_word(result)
-    // the answer that is not one word goes to its file first; only then does the line name it
-    ro word = match answer_cell(dir, name, id, given) {
-        Ok(w) => w
-        Err(e) => return Err(e)
-    }
+    ro (kind, word) = store_result(dir, name, id, result)?
     ro journal = "${dir}/${name}.journal"
     Ok(match append_line(index, journal, "done ${id} ${kind} ${word}") {
         Ok(Durable) => true
@@ -574,12 +564,11 @@ export fn indexed_due(mut index OwnerIndex, dir str, name str, id str) Fs -> Res
 // The line is written only where the journal allows it (see `may_resolve`): the journal is recovered and read first.
 fn resolve_core(mut index OwnerIndex, dir str, name str, id str, result SendResult, evidence str) Fs -> Result[bool, DiskError] {
     ro journal = "${dir}/${name}.journal"
-    ro (kind, word) = result_word(result)
-    if kind == "lost" { return Err(fail("resolve", journal, "a lost result settles nothing: ${word}")) }
-    // the answer and the evidence are cells of a line: one that is not one word would make the journal unreadable
-    // (the review of 65ea091 reproduced it: a line of six cells, and the whole journal refused from then on). The
-    // evidence is an audited decision: a lost reason is worse than a refusal, so both are refused, nothing is written.
-    if word == "" { return Err(fail("resolve", journal, "the answer is empty")) }
+    match result {
+        Lost(w) => return Err(fail("resolve", journal, "a lost result settles nothing: ${w}"))
+        Applied(w) | Refused(w) => { if w == "" { return Err(fail("resolve", journal, "the answer is empty")) } }
+        _ => ()
+    }
     if !plain(evidence) { return Err(fail("resolve", journal, "the evidence is not one word: \"${evidence}\"")) }
     ro shown = evidence
     ro j = recover(index, journal)?
@@ -589,10 +578,7 @@ fn resolve_core(mut index OwnerIndex, dir str, name str, id str, result SendResu
     // `false`: the line is visible but the folder entry is not synced — the caller feeds nothing, the next resume looks
     // the provider up again (a lookup by the key is idempotent)
     // the answer that is not one word goes to its file first; only then does the line name it
-    ro cell = match answer_cell(dir, name, id, word) {
-        Ok(w) => w
-        Err(e) => return Err(e)
-    }
+    ro (kind, cell) = store_result(dir, name, id, result)?
     Ok(match append_line(index, journal, "resolved ${id} ${kind} ${cell} ${shown}") {
         Ok(Durable) => true
         _ => false

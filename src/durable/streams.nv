@@ -1,0 +1,99 @@
+// The journal carries only the typed metadata. Paths are derived from
+// validated identities and fixed roles, never from an answer or a provider.
+module alula.durable
+
+import std.crypto.sha256.{Sha256}
+import std.fs.{Path, symlink_metadata}
+import alula.durable.{DiskError, SendResult, write_whole, read_opt}
+
+export type Capture { data []u8, total int }
+export fn Capture @truncated() -> bool => @total > @data.len()
+
+fn stream_path(base str, role str) -> str => "${base}.${role}.v1"
+fn stream_error(path str, detail str) -> DiskError => { op: "stream", path, detail, tail_unknown: false }
+
+fn put_stream(base str, role str, part Capture) Fs -> Result[str, DiskError] {
+    ro path = stream_path(base, role)
+    ro n = part.data.len()
+    if part.total < n { return Err(stream_error(path, "total smaller than stored length")) }
+    match write_whole(path, part.data, "capture") {
+        Ok(Durable) => Ok("${n}:${part.total}:${Sha256.hash_str(part.data)}")
+        Ok(VisibleNotSynced(detail)) => Err(stream_error(path, detail))
+        Err(e) => Err(e)
+    }
+}
+
+fn decimal(word str) -> int {
+    ro n = word.to_int() ?? -1
+    if n < 0 || "${n}" != word { return -1 }
+    n
+}
+
+fn valid_part(words []str, i int) -> bool {
+    ro size = decimal(words[i])
+    if size < 0 || decimal(words[i+1]) < size || words[i+2].byte_len() != 64 { return false }
+    for b in words[i+2].bytes() {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+fn valid_cell(kind str, cell str) -> bool {
+    if kind != "http1" && kind != "exit1" { return plain(cell) }
+    ro words = cell.split(":").collect()
+    if kind == "http1" {
+        if words.len() != 4 { return false }
+        ro status = decimal(words[0])
+        return status >= 100 && status <= 599 && valid_part(words, 1)
+    }
+    words.len() == 7 && decimal(words[0]) >= 0 && valid_part(words, 1) && valid_part(words, 4)
+}
+
+fn get_stream(base str, role str, words []str, i int) Fs -> Result[Capture, DiskError] {
+    ro path = stream_path(base, role)
+    ro size = decimal(words[i])
+    ro info = match symlink_metadata(Path.posix(path)) {
+        Ok(m) => m
+        Err(_) => return Err(stream_error(path, "capture missing or unreadable"))
+    }
+    if !info.is_file() || info.len() != size { return Err(stream_error(path, "invalid file or capture length")) }
+    ro data = match read_opt(path)? {
+        Some(d) => d
+        None => return Err(stream_error(path, "missing capture"))
+    }
+    if data.len() != size || Sha256.hash_str(data) != words[i+2] { return Err(stream_error(path, "capture changed")) }
+    Ok(Capture { data, total: decimal(words[i+1]) })
+}
+
+fn read_streams(base str, kind str, cell str) Fs -> Result[SendResult, DiskError] {
+    if !valid_cell(kind, cell) { return Err(stream_error(base, "invalid capture reference")) }
+    ro words = cell.split(":").collect()
+    ro code = decimal(words[0])
+    if kind == "http1" {
+        ro body = get_stream(base, "body-http", words, 1)?
+        return Ok(HttpV1(code, body))
+    }
+    ro out = get_stream(base, "stdout", words, 1)?
+    ro errors = get_stream(base, "stderr", words, 4)?
+    Ok(ExitV1(code, out, errors))
+}
+
+fn store_result(dir str, name str, id str, result SendResult) Fs -> Result[(str, str), DiskError] {
+    ro base = "${dir}/${name}.${id}"
+    match result {
+        HttpV1(code, body) => {
+            if code < 100 || code > 599 { return Err(stream_error(base, "invalid HTTP status")) }
+            ro ref_body = put_stream(base, "body-http", body)?
+            Ok(("http1", "${code}:${ref_body}"))
+        }
+        ExitV1(code, out, errors) => {
+            if code < 0 { return Err(stream_error(base, "invalid exit code")) }
+            ro a = put_stream(base, "stdout", out)?
+            ro b = put_stream(base, "stderr", errors)?
+            Ok(("exit1", "${code}:${a}:${b}"))
+        }
+        Applied(w) => Ok(("applied", answer_cell(dir, name, id, w)?))
+        Refused(w) => Ok(("refused", answer_cell(dir, name, id, w)?))
+        Lost(w) => Ok(("lost", answer_cell(dir, name, id, w)?))
+    }
+}
