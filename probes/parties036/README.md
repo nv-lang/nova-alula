@@ -5,7 +5,7 @@
 From the repository root with the SDK of Oracle 0.1.19 on `PATH`:
 
     nova build src/alula.nv -o "$PWD/target/alula"
-    bash probes/parties036/proof.sh target/alula        # 46 checks: the stand, the limits of the language, what is not applied
+    bash probes/parties036/proof.sh target/alula        # 47 checks: the stand, the limits of the language, what is not applied
 
 The stand is the first task of the contract (the plan of the parties, edition 2): a minimal machine, `process.alula.md`, and the registry of the host, `registry.md`, for ONE party `process` with TWO operations — run to the end and ask the state. Nothing is run: the tests feed the answers. The compiler is not changed.
 
@@ -82,9 +82,12 @@ Also met: the names of a machine are given by the table `## Names` in the machin
 
 | The answer | What happens |
 |---|---|
-| a variant of ANOTHER operation (`State` to the request `RunIt`; `Completed` to the request `QueryIt`), or a wrong payload (a string where the form wants a number) | the request is CLOSED, the machine gets neither an answer nor a failure: the appeal stays without an open request — a silent stall; the right answer after it is not taken either |
+| a **wrong payload** of the answer of the typed service (a string where the form wants a number) — fixed by the canon (the format, section 1 "Сбой разбора") | the request closes **once** as a failure `FormNotFixed`: the journal says `request_closed refused` and never `answered` before it; "On accept" does not run, nothing is written as an accepted answer, nothing is sent again; the step of the machine is the step of that failure — the row `failure` of the state takes it (here: `Failed`, the datum holds the word of the reason). A code outside the list of the state comes to the machine as `NoResult` (4.3). A redelivery, a correct answer after it, and an answer after a restart are discarded before the step (`reply_discarded`) |
+| a variant of ANOTHER operation (`State` to the request `RunIt`; `Completed` to the request `QueryIt`) — not changed yet | the request is CLOSED, the machine gets neither an answer nor a failure: the appeal stays without an open request — a silent stall; the right answer after it is not taken either |
 | an answer to a request that is not open | not applied; the open request stays and takes its right answer after it |
 
-The stall is the finding for the contract: the plan says "to check that the variant of the answer fits the request before it is given to the machine" — that is the executor's boundary, and what the executor does on a mismatch (a refusal to the machine, or keeping the request open) is a decision to take before the providers are moved.
+How the fix is made: the engine closes an answered request **after** the step of the machine (before: before it); the machine refuses an unreadable answer of a typed service through the environment (`order_refusal`, a channel apart like the signals — the orders of the product machines and the journal codes are as they were), and the engine writes the line of the closing as a refusal. The other parties and the trees that carry a former version keep `event_malformed`. The tests of the engine itself: `src/machine_run/typed_answer_test.nv` (the order of the journal lines, one closing, the restart, the redelivery, a foreign id, the control, a tree of 0.35).
+
+The stall on a variant of another operation is the open finding for the contract: the canon says an accepted answer waits for the transition by its event (rules 14, 16 of the methodology), so "to keep the request open and to take the right answer after it" is an interpretation to decide before a change of the semantics.
 
 Not shown here: the other five parties (they take the same form); any real run of a command; the alternative of several typed declarations as a kept stand.

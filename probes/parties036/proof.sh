@@ -16,9 +16,9 @@
 #         on the English stand, the Russian one and a machine of 0.35; the payload has exactly the fields of the form; an id and a set of texts
 #         are texts on the wire; what is not proven is not an error;
 #      L6 a form that the type of the result does not have; L7 a field of the input that is not there.
-#   3. what the engine does with an answer that is not the answer of the request (the tests x-*): a variant of another
-#      operation or a wrong payload closes the request and gives the machine nothing — the appeal stays without an open
-#      request and without a failure; an answer to a request that is not open is not applied, the request stays open.
+#   3. the answer of the typed service with a wrong payload (0.36, fixed by the canon, the format section 1): the request closes once as a failure
+#      FormNotFixed (the journal: `request_closed refused`), the failure row of the state runs, nothing is sent again; a redelivery and an answer after a
+#      restart are discarded. The tests x-*: the wrong payload on both stands, the coercion to NoResult; the form of another operation is not changed yet.
 # Run: bash proof.sh <the built alula>        (the journal of the host is taken from examples/journal.md of the package)
 set -u
 A=${1:?pass the built alula}
@@ -211,10 +211,31 @@ refused "L6 a form that the type of the result does not have" "$work/l6/process.
 mut l7 's/folder: input.folder/folder: input.no_such/'
 refused "L7 a field of the input that the machine does not have" "$work/l7/process.alula.md" "$work/l7/registry.md" 'l7/process.alula.md'
 
-# ---- 3. what is not applied ----------------------------------------------------------------------------------------
+# ---- 3. what the engine does with an answer of the typed service (the tests x-*) ------------------------------------------------------------------
+# a wrong payload of the answer (0.36, the format section 1 "Сбой разбора"): the request closes ONCE as a failure FormNotFixed — the journal says `request_closed refused`
+# (never `answered` before it), "On accept" does not run, nothing is written as an accepted answer, nothing is sent again; the step of the machine is the step of that
+# failure (the row `failure` of the state); a redelivery and an answer after a restart are discarded before the step (`reply_discarded`). The order of the journal lines and
+# the single closing are checked by the unit tests `src/machine_run/typed_answer_test.nv` on the engine itself.
 n8=$(printf '%s' "$out" | grep -c '^16 of 16 tests passed')
 nx=$(printf '%s' "$out" | grep -c '^ok .*tests/x-')
-check "3 a variant of another operation and a wrong payload close the request and give the machine nothing (the appeal stays, no failure); an answer to a request that is not open is not applied — on both stands" test "$n8" -eq 1 -a "$nx" -eq 8
+check "3 the tests of the wrong payload pass on both stands: the refusal, one send, the restart, the redelivery; the tests x-mismatched-variant and x-operation-mismatch (a form of another operation) and x-wrong-request (a request that is not open) pass as before" test "$n8" -eq 1 -a "$nx" -eq 8
+# the control: a correct answer is taken (the tests run-ok-alive, run-failed, run-not-started, state-gone are among the 16)
+check "3 ... the control: the 8 tests of the way pass on the English stand" bash -c "printf '%s' \"\$0\" | grep -c '^ok .*parties036/tests/run-\|^ok .*parties036/tests/state-gone'" "$out" | grep -qx 4
+# a code outside the list of the state comes to the machine as NoResult (4.3): the list of the state is [NoResult] only
+mkdir -p "$work/coerce"
+sed 's/^| failure(reason) |  | output = text(reason)<br>code = -3 | Failed |$/| failure(reason in [NoResult]) |  | output = text(reason)<br>code = -3 | Failed |/' "$here/process.alula.md" > "$work/coerce/process.alula.md"
+cp "$here/registry.md" "$work/coerce/"
+"$A" compile "$work/coerce/process.alula.md" --registry "$work/coerce/registry.md" --journal "$journal" -o "$work/coerce/process.alula.json" > /dev/null 2>&1
+python3 - "$here/tests/x-wrong-payload.alula.test.json" "$work/coerce/coerce.alula.test.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1])); t["name"] = "coerce"
+t["steps"] = t["steps"][:2]
+t["steps"][1]["expect"]["data"] = {"output": "no_result"}
+json.dump(t, open(sys.argv[2], "w"))
+PY
+outc=$("$A" test "$work/coerce" --registry "$work/coerce/registry.md" --journal "$journal" 2>&1)
+check "3 a code outside the list of the state comes to the machine as NoResult (4.3): the datum holds the word of the reason the machine saw" bash -c "printf '%s' \"\$0\" | grep -q '^1 of 1 tests passed'" "$outc"
+# the refusal is of the typed service of 0.36 only: a tree that carries 0.35 keeps `event_malformed` (the unit tests), the other parties are not touched
 
 rm -rf "$work"
 if [ "$fails" -eq 0 ]; then say "parties036 proof: all passed"; else say "parties036 proof: $fails failed"; exit 1; fi

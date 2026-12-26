@@ -1,0 +1,293 @@
+// typed_answer_test.nv - 0.36: the answer of a typed service that does not read as the result of the service is not of the form (the format, section 1 "Сбой разбора"): the answer is
+// not taken (no "On accept", nothing is written as an accepted answer), the request closes ONCE as a failure FormNotFixed — the journal says `request_closed refused`, never
+// `answered` before it —, there is no second send; a code outside the list of the state comes to the machine as NoResult (4.3). The other parties and the trees of 0.35 keep
+// `event_malformed`. The engine of the product over the world in memory: the journal, the snapshot and the restart are checked as they are written.
+module alula.machine_run
+
+import std.text
+import std.runtime.string_builder.{StringBuilder}
+import alula.engine.{Journal, Store, Time, MemoryWorld, memory_journal, memory_store, memory_time, start_engine, resume_engine, EventKind, Incoming, JournalEntry, memory_link}
+import alula.machine.{Registry, NamedText, load_host, value_json}
+import alula.machine_text.{translate_checked_with, TranslateReport}
+import alula.machine_table.{load_machine, MachineDef, ServiceParty}
+import alula.examples.{example_journal_text}
+
+// One appeal to a typed service with two forms of the result; the failure takes the machine to the end Failed2 with the word of the reason in the datum.
+fn ta_machine(version str) -> str => `# Машина: Опрос
+
+- machine: Poll2
+- revision: 1
+- alula_version: 0.36
+- language: ru
+
+## Типы
+
+~~~alula
+Запрос { команда строка }
+Итог перечисление
+  | Готово { код число }
+  | Жив { идентификатор строка }
+~~~
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| Запрос | Query |
+| Запрос.команда | command |
+| Итог | Result |
+| Итог.Жив | Alive |
+| Итог.Жив.идентификатор | identifier |
+| отметка | mark |
+| попытки | attempts |
+| ЖДЁМ | Waiting |
+| КОНЕЦ | Done2 |
+| ПРОВАЛ | Failed2 |
+
+## Данные
+
+| имя | тип | начальное | не убывает |
+|---|---|---|---|
+| отметка | строка | "" | — |
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| процесс | process | сервис | — | — | — | — | попытки |
+
+## Состояния
+
+- Начальное состояние: ЖДЁМ
+
+### ЖДЁМ — обращение
+- Сторона: процесс
+- Запрос:
+
+| поле запроса | выражение |
+|---|---|
+| команда | "ls" |
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ: Готово { код: к } |  | отметка = строка(к) | КОНЕЦ |
+| ответ: Жив { идентификатор: и } |  | отметка = и | КОНЕЦ |
+| FAILURE_ROW |  | отметка = строка(причина) | ПРОВАЛ |
+
+### КОНЕЦ — конец
+
+### ПРОВАЛ — конец
+
+## Выход
+
+- Результат: строка
+
+| конец | когда | ответ |
+|---|---|---|
+| КОНЕЦ | истина | Ответ(отметка) |
+| ПРОВАЛ | истина | Отказ(КодСбоя.НетРезультата, отметка) |
+`.replace("~~~", "\u{60}\u{60}\u{60}").replace("alula_version: 0.36", "alula_version: ${version}").replace("FAILURE_ROW", "сбой(причина)")
+
+fn ta_registry_text() -> str => `# Реестр
+
+registry_version: 2
+alula_version: 0.36
+language: ru
+
+## Типы
+
+~~~alula
+Запрос { команда строка }
+Итог перечисление
+  | Готово { код число }
+  | Жив { идентификатор строка }
+~~~
+
+## Имена
+
+| имя | JSON-имя |
+|---|---|
+| Запрос | Query |
+| Запрос.команда | command |
+| Итог | Result |
+| Итог.Готово | Done |
+| Итог.Готово.код | code |
+| Итог.Жив | Alive |
+| Итог.Жив.идентификатор | identifier |
+
+## Сервисы
+
+| ид | вход | результат |
+|---|---|---|
+| process | Запрос | Итог |
+`.replace("~~~", "\u{60}\u{60}\u{60}")
+
+// The lines as one text (`;` between): no `join` on a list here — in a merged unit it does not build (the runner's note at its own import of `std.text` says the same).
+fn ta_join(lines []str) -> str {
+    consume out = StringBuilder.new()
+    mut first = true
+    for l in lines {
+        if !first { out.append("; ") }
+        out.append(l)
+        first = false
+    }
+    out.into_str()
+}
+
+fn ta_registry() -> Registry {
+    match load_host(ta_registry_text(), example_journal_text()) {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the test: ${ta_join(errors)}")
+    }
+}
+
+fn ta_json(text str, registry Registry) -> str {
+    ro report = translate_checked_with(text, registry, []NamedText.new())
+    if report.json == "" || report.errors.len() > 0 { panic("the machine of the test does not translate: ${report.errors.len()} error(s), the first at ${report.errors[0].line}:${report.errors[0].col}: ${report.errors[0].message}") }
+    report.json
+}
+
+fn ta_machine(version str, failure_row str) -> AlulaMachine {
+    ro registry = ta_registry()
+    ro text = ta_machine(version).replace("сбой(причина)", failure_row)
+    match load_alula_machine(ta_json(text, registry), registry) {
+        Ok(m) => m
+        Err(e) => panic("load: ${e}")
+    }
+}
+
+fn ta_start() -> Incoming => Incoming.incoming(EventKind.Input, "start", None, `{"command":"ls"}`)
+fn ta_bad() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), `{"case":"Done","fields":{"code":"zero"}}`)
+fn ta_good() -> Incoming => Incoming.incoming(EventKind.Answered, "answer", Some("process-1"), `{"case":"Done","fields":{"code":0}}`)
+
+// The codes of the journal lines of one step, with the first parameter.
+fn ta_step_lines(all []JournalEntry, step int) -> []str {
+    mut out = []str.new()
+    for e in all {
+        if e.step == step {
+            mut line = e.event.code
+            for p in e.event.params { line = "${line} ${p.name}=${p.value}" }
+            out.push(line)
+        }
+    }
+    out
+}
+
+fn ta_count(all []JournalEntry, code str) -> int {
+    mut n = 0
+    for e in all {
+        if e.event.code == code { n += 1 }
+    }
+    n
+}
+
+fn ta_has(lines []str, needle str) -> bool {
+    for l in lines {
+        if l.contains(needle) { return true }
+    }
+    false
+}
+
+test "typed answer: a payload that does not read closes the request once as a failure form_not_fixed, never as answered" {
+    ro m = ta_machine("0.36", "сбой(причина)")
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, "typed-answer")
+        e.on_arrival(ta_start())
+        e.dispatch()
+        assert(e.state().name == "Waiting")
+        ro sent_before = w.sent.len()
+        assert(sent_before == 1)
+        // the answer of the form Done with a text where the form wants a number
+        e.on_arrival(ta_bad())
+        assert(e.state().name == "Failed2")
+        assert(e.open_count() == 0)
+        // nothing is sent again: the failure is an outcome, not a new attempt
+        assert(w.sent.len() == sent_before)
+        assert(w.cancelled.len() == 0)
+        ro all = w.journal_entries()
+        ro lines = ta_step_lines(all, 3)
+        // the order: the event is accepted, the request closes as a REFUSAL (before the lines of the machine), the machine takes the failure
+        assert(lines.len() >= 2)
+        assert(lines[0].contains("event_accepted"))
+        assert(!ta_has(lines, "how=answered"))
+        assert(!ta_has(lines, "event_malformed"))
+        assert(!ta_has(lines, "event_ignored"))
+        // one closing for the whole session: the second answer to the closed request is discarded before the step
+        assert(ta_count(all, "request_closed") == 1)
+        e.on_arrival(ta_good())
+        assert(e.state().name == "Failed2")
+        assert(w.sent.len() == sent_before)
+        ro again = ta_step_lines(w.journal_entries(), 4)
+        assert(ta_has(again, "reply_discarded reason=closed_request"))
+        assert(!ta_has(again, "request_closed"))
+        assert(ta_count(w.journal_entries(), "request_closed") == 1)
+        // the snapshot: a new engine over the same world keeps the end and knows the request is closed
+        mut restored = resume_engine[AlulaState, AlulaMachine](m, "typed-answer").unwrap()
+        assert(restored.state().name == "Failed2")
+        restored.on_arrival(ta_bad())
+        ro after = ta_step_lines(w.journal_entries(), 6)
+        assert(ta_count(w.journal_entries(), "request_closed") == 1)
+    }
+}
+
+test "typed answer: a code outside the list of the state comes to the machine as NoResult (4.3); the journal keeps the code of the refusal" {
+    ro m = ta_machine("0.36", "сбой(причина в [НетРезультата])")
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, "typed-answer-list")
+        e.on_arrival(ta_start())
+        e.dispatch()
+        e.on_arrival(ta_bad())
+        assert(e.state().name == "Failed2")
+        ro lines = ta_step_lines(w.journal_entries(), 3)
+        assert(lines[1] == "request_closed how=refused code=form_not_fixed")
+        // the datum holds the word of the reason the machine saw
+        assert(value_json(e.state().data).contains("no_result"))
+    }
+}
+
+test "typed answer: a foreign id is not touched; a correct answer is taken; the answer is closed as answered" {
+    ro m = ta_machine("0.36", "сбой(причина)")
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, "typed-answer-control")
+        e.on_arrival(ta_start())
+        e.dispatch()
+        // an answer to a request that is not open: discarded before the step, the request of the machine stays open
+        e.on_arrival(Incoming.incoming(EventKind.Answered, "answer", Some("process-9"), `{"case":"Done","fields":{"code":"zero"}}`))
+        assert(e.state().name == "Waiting")
+        assert(e.open_count() == 1)
+        assert(ta_has(ta_step_lines(w.journal_entries(), 3), "reply_discarded reason=unknown_request"))
+        // the correct answer closes the request as answered
+        e.on_arrival(ta_good())
+        assert(e.state().name == "Done2")
+        assert(e.open_count() == 0)
+        ro lines = ta_step_lines(w.journal_entries(), 4)
+        assert(lines[1] == "request_closed how=answered")
+        assert(ta_count(w.journal_entries(), "request_closed") == 1)
+    }
+}
+
+test "typed answer: a tree that carries 0.35 keeps event_malformed, as before" {
+    // a source with `alula_version: 0.35` is translated into a tree of the current version; the former behaviour stays with the trees that carry the former version
+    ro registry = ta_registry()
+    ro old_json = ta_json(ta_machine("0.36").replace("сбой(причина)", "сбой(причина)"), registry).replace("\"alula_version\":\"0.36\"", "\"alula_version\":\"0.35\"")
+    assert(old_json.contains("\"alula_version\":\"0.35\""))
+    ro m = match load_alula_machine(old_json, registry) {
+        Ok(x) => x
+        Err(e) => panic("load: ${e}")
+    }
+    assert(m.def.alula_version == "0.35")
+    mut w = MemoryWorld.at(1000)
+    with Journal = memory_journal(w), Store = memory_store(w), Link = memory_link(w), Time = memory_time(w) {
+        mut e = start_engine[AlulaState, AlulaMachine](m, "typed-answer-old")
+        e.on_arrival(ta_start())
+        e.dispatch()
+        e.on_arrival(ta_bad())
+        ro lines = ta_step_lines(w.journal_entries(), 3)
+        assert(ta_has(lines, "event_malformed name=answer"))
+        assert(lines[1] == "request_closed how=answered")
+        assert(!ta_has(lines, "refused"))
+    }
+}
