@@ -50,7 +50,7 @@ alula --help | alula <command> --help | alula help [<command>]
 default name of the output file: a file is written only for an explicit `-o`. A file of Alula is read with CR LF or LF line ends. The extension of a file of Alula is not looked at (`compile`, `convert`); `check` and
 `summary` take a name ending in `.json` for a JSON and any other name for a text of Alula.
 
-The path of `-o` must be plain: no piece `.`, no piece `..`, no empty piece in the middle (`a//b`). Such a path is refused before anything is written (the code 2, the path and the piece named): `a/../b` is `b` once `a` exists, and a file must land where its path says. A leading separator, a drive letter and a trailing separator are allowed. The folders of the path are made by the command: `-o out/a/b.json` writes the file when `out` does not exist yet. The same two rules hold for `--manifest`.
+The path of `-o` must be plain: no piece `.`, no piece `..`, no empty piece in the middle (`a//b`). Such a path is refused before anything is written (the code 2, the path and the piece named): `a/../b` is `b` once `a` exists, and a file must land where its path says. A leading separator, a drive letter and a trailing separator are allowed. The folders of the path are made by the command: `-o out/a/machine.alula.json` writes the file when `out` does not exist yet. The same two rules hold for `--manifest`.
 
 ## The host: the registry and the journal as data (0.4.0, spec 7a, AL-113)
 
