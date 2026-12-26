@@ -17,7 +17,7 @@
 // П-2а: the tree of the host may be a FOREST of independent mounting points
 // (`new_battle_host_mounts(roots, producer)`): the machine paths name their point in the first
 // segment, the child's dir and log may be in different points, both are made ABSOLUTE canonical
-// paths (the child's cwd would otherwise reinterpret a relative path). The log redirect is a plain
+// paths (the child's cwd would otherwise reinterpret a relative path). On Windows the log redirect is a plain
 // `cmd` line without quotes (libuv quotes the whole argument; quotes around the target break cmd's
 // parsing — probed on 0.1.6): a log path with spaces is not supported by the battle host v1.
 //
@@ -40,7 +40,7 @@ module alula.battle_host
 
 import std.fs.{Path, Fs, read_text, write_text, remove_file, read_dir, create_dir_all, try_exists, DirEntry, File}
 import std.runtime.string_builder.{StringBuilder}
-import std.os.{Command, Proc, Child, Signal, Tree}
+import std.os.{host_os, Command, Proc, Child, Signal, Tree}
 import std.encoding.json.{Json}
 import std.crypto.sha256.{Sha256}
 import alula.machine.{Value, Text, Bool, Int, Null, List, Dict, DictEntry, RecordField, EvalError, ToolFailed, make_record}
@@ -138,7 +138,16 @@ fn next_battle_id(mut h BattleThinHost, name str) -> str {
 // line as one quoted argument, and quotes around the redirect target break cmd's parsing (probed on
 // 0.1.6). Consequence of v1: a log path with spaces or cmd-special characters is not supported —
 // the redirect is a plain cmd line.
-fn shell_line(command str, log_abs str) -> str => "${command} > ${log_abs} 2>&1"
+// This adapter is for the legacy trusted shell-line contract only.
+// The standard Process party takes an executable and argv separately.
+fn legacy_shell() -> str => if host_os() == "windows" { "cmd" } else { "/bin/sh" }
+fn shell_switch() -> str => if host_os() == "windows" { "/c" } else { "-c" }
+
+fn shell_line(command str, log_abs str) -> str {
+    if host_os() == "windows" { return "${command} > ${log_abs} 2>&1" }
+    ro quoted = log_abs.replace("'", "'\\''")
+    "exec > '${quoted}' 2>&1\n${command}"
+}
 
 fn fail(message str) -> Result[Value, StepFailure] => Err(StepFailure { message })
 
@@ -184,7 +193,7 @@ fn proc_index(h BattleThinHost, pid int) Proc -> int {
 // Nothing is added = the process did not start; the caller turns it into a StepFailure.
 fn spawn_child(consume procs []HeldProc, command str, dir_abs str, log_abs str) Proc -> []HeldProc {
     ro line = if log_abs == "" { command } else { shell_line(command, log_abs) }
-    match Command.new("cmd").arg("/c").arg(line).dir(Path.posix(dir_abs)).tree(Tree.Group).start() {
+    match Command.new(legacy_shell()).arg(shell_switch()).arg(line).dir(Path.posix(dir_abs)).tree(Tree.Group).start() {
         Err(_) => return procs
         Ok(consume c) => {
             ro pid = c.pid()
@@ -244,7 +253,7 @@ fn battle_process_running(mut h BattleThinHost, pid int) Proc -> Result[Value, S
     }
 }
 
-fn battle_run_command(h BattleThinHost, command str, dir str) Fs -> Result[Value, StepFailure] {
+fn battle_run_command(h BattleThinHost, command str, dir str) Fs Os -> Result[Value, StepFailure] {
     // the REAL run to completion over `Os` (std/os/os.nv — D453: spawn + wait + exit code; the
     // stdout capture is deferred in that wave, so ExecResult.stdout carries "" in the v1).
     // The working dir is resolved INSIDE the tree (the tree is the world — REQ-5) and made absolute:
@@ -253,8 +262,8 @@ fn battle_run_command(h BattleThinHost, command str, dir str) Fs -> Result[Value
         Ok(f) => f
         Err(e) => return Err(e)
     }
-    mut cmd = Command.new("cmd")
-    cmd.arg("/c")
+    mut cmd = Command.new(legacy_shell())
+    cmd.arg(shell_switch())
     cmd.arg(command)
     cmd.dir(Path.posix(dir_abs))
     match cmd.run() {
@@ -312,7 +321,7 @@ fn battle_parse_agent(h BattleThinHost, args []Value) -> Result[Value, StepFailu
     answer_key(h, "agent:${instruction}:${input}")
 }
 
-fn execute_acting_battle(mut h BattleThinHost, name str, args []Value) Fs Proc -> Result[Value, StepFailure] {
+fn execute_acting_battle(mut h BattleThinHost, name str, args []Value) Fs Proc Os -> Result[Value, StepFailure] {
     if name == "write_file" {
         ro path = match arg_text(args, 0) { Ok(s) => s, Err(e) => return Err(e) }
         ro content = match arg_text(args, 1) { Ok(s) => s, Err(e) => return Err(e) }
@@ -365,7 +374,7 @@ fn execute_acting_battle(mut h BattleThinHost, name str, args []Value) Fs Proc -
 ///   - acting: write_file, move_file, delete_file, start_process, stop_process, run_command,
 ///     acquire_lock — the rights are checked, the execution is real, the intent+receipt are fixed
 ///     together with a unique identity `b:<name>:<counter>`.
-export fn run_battle_tool(mut h BattleThinHost, name str, args []Value) Fs Proc -> Result[Value, StepFailure] {
+export fn run_battle_tool(mut h BattleThinHost, name str, args []Value) Fs Proc Os -> Result[Value, StepFailure] {
     if name == "new_id" { return fail("new_id is a tool of the language, not of the thin host") }
     // volatile/pure — direct
     if name == "read_file" { return h.tree.read_file(arg_text(args, 0)?) }

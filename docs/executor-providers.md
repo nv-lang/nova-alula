@@ -17,7 +17,7 @@ Approved by the owner on 26 December 2026 (edition 2 of the plan of transition).
 | 7 | `start_process` | an action | Process | start → a stable identifier | the same |
 | 8 | `stop_process` | an action | Process | stop (a process of another — a refusal) | the same |
 | 9 | `process_running` | a volatile read | Process | state | the same |
-| 10 | `run_command` | an action | Process | run to the end → the outcome (code, output, errors, the cause: not started / signal / timeout) | the form of the operation is shown by the stand (two operations of one party); the provider is not moved; the former implementation depends on `cmd /c`, returns no output and fails on Linux |
+| 10 | `run_command` | an action | Process | run to the end → the outcome (code, output, errors, the cause: not started / signal / timeout) | the form of the operation is shown by the stand (two operations of one party); the provider is not moved; the legacy trusted shell adapter uses `cmd /c` on Windows and `/bin/sh -c` on Linux. It returns only the exit code and does not implement the argv contract |
 | 11 | `acquire_lock` | an action | Reservation | take / check the ownership / release (the application reservation of a shared resource between instances; the lock of the instance is a device of the executor) | the contract is described; the provider is not moved |
 | 12 | `parse_agent` | a volatile (paid) read | Agent | a call → a checked answer; a lost answer forbids a blind repeat | the contract is described; now an imitation in `src/battle_host/battle.nv` |
 | 13 | `sha256` | pure | not a party | the common deterministic library of pure functions (with `sort_by` and the extraction of JSONL records) | it is computed for real (`std.crypto`); not carried into the library |
