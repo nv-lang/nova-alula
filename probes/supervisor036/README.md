@@ -65,3 +65,21 @@ be members and both must exit. The test binary starts only copies of itself.
 This is a platform test, not a Windows implementation of alula supervise.
 The ordinary process path of Nova 0.1.19 assigns a job after spawn. This
 is insufficient to guarantee containment of the first descendant.
+
+## Windows owner crash
+
+Use Windows CPython and Nova with the D492 atomic group assignment fix
+(tested with 528aeac98). From win_owner in PowerShell run
+
+    nova build main.nv -o "$PWD/owner.exe" --toolchain clang
+    python -I proof.py owner.exe
+
+Each of five runs starts two independent Nova hosts. Each host launches a
+child which immediately launches a grandchild. The test opens wait handles
+to all four live processes before terminating only the first host. Its
+two descendants must exit within the wait bounds while the second pair
+remains live. Then the second host is terminated and both exits verified.
+The helpers also have bounded lifetimes. No global process scan is used.
+
+This exercises Command.start(Tree.Group) on host death. It does not test
+Alula admission, CLI recovery or the durability of an external result.
