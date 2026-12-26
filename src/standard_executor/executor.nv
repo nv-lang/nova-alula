@@ -1,0 +1,228 @@
+// Initial Linux profile: one typed service call at a time, explicit resume.
+module alula.standard_executor
+
+import std.fs.{Path, create_dir_all, create_dir, read, symlink_metadata}
+import std.io.{stdout, stderr}
+import std.os.{args, Os}
+import std.os.proc.{real_proc}
+import std.encoding.json.{Json}
+import std.crypto.sha256.{Sha256}
+import std.time.duration
+import std.text
+import alula.machine.{load_host, NamedText, spec_text}
+import alula.machine_table.{ServiceParty}
+import alula.machine_text.{translate_checked_with, error_text}
+import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
+import alula.engine.{Pins, Journal, Store, Link, EventKind, Incoming, start_engine_pinned, resume_engine_pinned}
+import alula.durable.{take, release, write_whole, sync_folder, file_journal, file_store, owner_index}
+import http.transport.{real_http}
+
+fn report(line str) Io -> () {
+    mut o = stdout()
+    ro _ = o.write("${line}\n".bytes()).unwrap()
+}
+
+fn error(message str) Io -> int {
+    mut o = stderr()
+    ro _ = o.write("alula: ${message}\n".bytes()).unwrap()
+    1
+}
+
+fn text_file(path str) Fs -> Result[str, str] {
+    match read(Path.posix(path)) {
+        Err(_) => Err("cannot read ${path}")
+        Ok(data) => match data.to_str() {
+            Ok(text) => Ok(text)
+            Err(_) => Err("invalid UTF-8 in ${path}")
+        }
+    }
+}
+
+fn save(path str, data str) Fs -> Result[(), str] {
+    match write_whole(path, data.bytes(), "pin") {
+        Ok(Durable) => Ok(())
+        _ => Err("cannot persist ${path}")
+    }
+}
+
+fn word(s str) -> bool {
+    if s == "" || s.byte_len() > 128 { return false }
+    for c in s.chars() {
+        if !c.is_ascii_lowercase() && !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+type Bundle { tree str, registry str, config str, input str }
+type Settings { port int, route str, lookup str, timer bool }
+
+fn settings(text str) -> Result[Settings, str] {
+    // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
+    // constructor. Accept only the four documented scalar assignments.
+    mut seen = []str.new()
+    mut port = 0
+    mut route = ""
+    mut lookup = ""
+    mut timer = false
+    for raw in text.split("\n") {
+        ro line = raw.trim_ascii()
+        if line == "" || line.starts_with("#") { continue }
+        ro at = match line.find("=") { Some(i) => i, None => return Err("expected key = value") }
+        ro key = line[..at].trim_ascii()
+        if seen.contains(key) { return Err("duplicate setting ${key}") }
+        seen.push(key)
+        ro value = line[at + 1..].trim_ascii()
+        if key == "timer" {
+            if value != "true" && value != "false" { return Err("invalid timer permission") }
+            timer = value == "true"
+        } else if key == "loopback_port" {
+            port = value.to_int() ?? 0
+            if port < 1 || port > 65535 || "${port}" != value { return Err("invalid port") }
+        } else if key == "get" || key == "lookup" {
+            ro route_name = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
+            if !word(route_name) { return Err("expected a single route name") }
+            if key == "get" { route = route_name } else { lookup = route_name }
+        } else { return Err("unknown setting ${key}") }
+    }
+    if (port == 0) != (route == "") || (lookup != "" && port == 0) { return Err("incomplete HTTP binding") }
+    Ok(Settings { port, route, lookup, timer })
+}
+
+fn digest(text str) -> str => Sha256.hash_str(text.bytes())
+
+fn prepare(source str, registry str, config str, input str) Fs -> Result[Bundle, str] {
+    ro contents = text_file(source)?
+    ro declarations = text_file(registry)?
+    ro host = match load_host(declarations, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
+    ro report = translate_checked_with(contents.replace("\r\n", "\n"), host, []NamedText.new())
+    if report.errors.len() > 0 { return Err(error_text(report.errors[0], source)) }
+    ro bindings = text_file(config)?
+    ro start = text_file(input)?
+    Ok(Bundle { tree: report.json, registry: declarations, config: bindings, input: start })
+}
+
+fn restore(dir str) Fs -> Result[Bundle, str] {
+    ro tree = text_file("${dir}/machine.alula.json")?
+    ro registry = text_file("${dir}/registry.md")?
+    ro config = text_file("${dir}/executor.toml")?
+    ro input = text_file("${dir}/input.json")?
+    Ok(Bundle { tree, registry, config, input })
+}
+
+fn http_result(m AlulaMachine, name str) -> bool {
+    for record in m.def.types.records {
+        if record.name != name || record.fields.len() != 2 { continue }
+        mut status = false
+        mut body = false
+        for f in record.fields {
+            if f.name == "status" && spec_text(f.spec) == "int" { status = true }
+            if f.name == "body" && spec_text(f.spec) == "str" { body = true }
+        }
+        return status && body
+    }
+    false
+}
+
+fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Io Time -> Result[int, str] {
+    ro host = match load_host(b.registry, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
+    ro machine = match load_alula_machine(b.tree, host) { Ok(m) => m, Err(_) => return Err("invalid machine tree") }
+    ro cfg = settings(b.config)?
+    if machine.def.alula_version != "0.36" { return Err("expected a 0.36 tree") }
+    for p in machine.def.parties {
+        if p.kind != ServiceParty || p.parse.len() != 0 { return Err("unsupported binding ${p.id}") }
+        if p.input_fields.len() != 1 || p.result_spec.len() != 1 { return Err("unsupported service signature ${p.id}") }
+        ro field = p.input_fields[0]
+        ro result = spec_text(p.result_spec[0])
+        if p.id == "timer" && cfg.timer && field.name == "interval_ms" && spec_text(field.spec) == "int" && result == "str" { continue }
+        if p.id == "http" && cfg.port > 0 && field.name == "resource" && spec_text(field.spec) == "str" && http_result(machine, result) { continue }
+        return Err("no authorized binding for ${p.id}")
+    }
+    ro contract = digest("${digest(b.tree)}${digest(b.registry)}")
+    ro artifact = digest("local-v1:${id}:${contract}:${digest(b.config)}:${digest(b.input)}")
+    ro pins = Pins { contract_id: contract, artifact_id: artifact }
+    if fresh {
+        save("${dir}/machine.alula.json", b.tree)?
+        save("${dir}/registry.md", b.registry)?
+        save("${dir}/executor.toml", b.config)?
+        save("${dir}/input.json", b.input)?
+        save("${dir}/artifact", artifact)?
+    } else {
+        ro saved = text_file("${dir}/artifact")?
+        if artifact != saved { return Err("instance artifacts changed") }
+    }
+    mut run = Session { index: owner_index(), dir, id, cfg, answers: []Incoming.new(), done: []str.new(), stop: "", fresh }
+    with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
+        mut e = if fresh {
+            start_engine_pinned[AlulaState, AlulaMachine](machine, id, pins)
+        } else {
+            match resume_engine_pinned[AlulaState, AlulaMachine](machine, id, pins) {
+                Ok(engine) => engine
+                Err(reason) => return Err(reason)
+            }
+        }
+        report("instance ${id}")
+        if !e.state().started && !e.is_finished() {
+            e.feed(Incoming.incoming(EventKind.Input, "start", None, b.input))
+            if !e.state().started && !e.is_finished() { return Err("input was not accepted") }
+        }
+        e.dispatch()
+        for request in e.open_requests() {
+            if run.stop == "" && !run.done.contains(request.id) && !e.is_suspended() {
+                perform(run, request.id, request.party, request.input)
+            }
+        }
+        mut steps = 0
+        while run.stop == "" && !e.is_finished() && !e.is_suspended() && steps < 128 {
+            if e.pump() == 0 { break }
+            steps += 1
+        }
+        if run.stop != "" { report(run.stop); return Ok(3) }
+        if !e.is_finished() { report("pending ${e.state().name}"); return Ok(3) }
+        report("finished ${e.state().name}")
+        match e.outcome() {
+            Some(Answer(reply)) => { report(reply.result); return Ok(0) }
+            Some(Refusal(reason)) => return Err(reason.text)
+            None => return Err("no outcome")
+        }
+    }
+}
+
+fn locked(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> int {
+    match take(dir, "inst", id) {
+        Ok(Taken(consume l)) => {
+            ro outcome = execute_bundle(dir, id, b, fresh)
+            if release(l).is_err() { return error("cannot release instance") }
+            match outcome { Ok(code) => code, Err(reason) => error(reason) }
+        }
+        _ => error("instance unavailable or already owned")
+    }
+}
+
+export fn execute_instance() Fs Os Io Time -> int {
+    ro a = args().collect()
+    if a.len() == 3 && a[2] == "--help" {
+        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID")
+        return 0
+    }
+    ro root = ".alula"
+    if a[1] == "resume" {
+        if a.len() != 3 || !word(a[2]) { return 2 }
+        ro dir = "${root}/${a[2]}"
+        match symlink_metadata(Path.posix(dir)) {
+            Ok(m) => { if !m.is_dir() { return error("not an instance directory") } }
+            Err(_) => return error("no such instance")
+        }
+        ro b = match restore(dir) { Ok(x) => x, Err(e) => return error(e) }
+        return locked(dir, a[2], b, false)
+    }
+    if a.len() != 9 || a[3] != "--registry" || a[5] != "--config" || a[7] != "--input" {
+        ro _ = error("expected start FILE --registry FILE --config FILE --input FILE")
+        return 2
+    }
+    ro b = match prepare(a[2], a[4], a[6], a[8]) { Ok(x) => x, Err(e) => return error(e) }
+    ro id = "i-${Time.now().unix_millis()}-${Os.pid()}"
+    ro dir = "${root}/${id}"
+    if create_dir_all(Path.posix(root)).is_err() || create_dir(Path.posix(dir)).is_err() { return error("cannot create instance directory") }
+    if sync_folder(root).is_err() || sync_folder(dir).is_err() { return error("cannot sync instance directory") }
+    locked(dir, id, b, true)
+}
