@@ -81,6 +81,6 @@ Pilot собран с локальной зависимостью alula и Host.
 
 В стенд очереди контрольный build.sh использовал Nova 0.1.18 и Алулу 674e907c. В копии с Nova 0.1.19 заменили конструкторы на Host.new() и Registry.new(), привели лимит времени и oldest к i64, указали владение File и явное закрытие при ошибке чтения. Собраны queue-runner и source-store. Запускали только python3 -B tests/test_batch_plan.py с локальными replay и replay-policy. stable_order пока реализует приложение. Рабочая очередь и серверы не использовались.
 
-Oracle 15481829b собран на Windows из git archive командой cargo build --offline --locked --release --manifest-path nova-cli/Cargo.toml. Проверка stdout_hello.nv с --jobs 1 --toolchain clang остановилась до компиляции из-за отсутствия clang в PATH. Запуск сборки стороной «Процесс» ещё не подтверждён.
+Oracle 15481829b собран на Windows из git archive командой cargo build --offline --locked --release --manifest-path nova-cli/Cargo.toml. После добавления локальных исходников libuv, gc и libatomic_ops по закреплённым SHA и указания Clang 22.1.5 через NOVA_CLANG тест stdout_hello.nv с --jobs 1 --toolchain clang прошёл (1 PASS, проверены stdout и stderr). Запуск сборки стороной «Процесс» ещё не подтверждён.
 
 Эти результаты показывают совместимость потребителей. Они не увеличивают число перенесённых на стандартные стороны процессов.
