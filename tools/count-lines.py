@@ -4,7 +4,7 @@
     python3 tools/count-lines.py <before-ref> <after-ref>
 
 Languages: Alula (`.alula.md`, `.alula.txt`, `.alula.json` is not counted: it is a product of the compiler), Nova
-(`.nv`), Bash (`.sh`, `.ps1`), Python (`.py`). Every file is either the product or the build and the tests: the latter are
+(`.nv`), Bash (`.sh`, `.bash`), PowerShell (`.ps1`), Python (`.py`). Every file is either the product or the build and the tests: the latter are
 the files under `probes/`, `scripts/`, `tools/`, `spikes/`, `tests/`, and the files whose name says test, proof, accept,
 sample or fixture. A physical line is a line of the file as it is, empty lines and comments included. The files are read
 from git (`git ls-tree`, `git show`), so a ref names the tree exactly. Markdown that is not Alula (README, docs, the
@@ -16,7 +16,8 @@ import sys
 LANGUAGES = (
     ("Alula", (".alula.md", ".alula.txt")),
     ("Nova", (".nv",)),
-    ("Bash", (".sh", ".ps1", ".bash")),
+    ("Bash", (".sh", ".bash")),
+    ("PowerShell", (".ps1",)),
     ("Python", (".py",)),
 )
 BUILD_TEST_PREFIXES = ("probes/", "scripts/", "tools/", "spikes/", "tests/", "examples/tests/")
