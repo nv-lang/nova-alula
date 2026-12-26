@@ -1,0 +1,66 @@
+module right_probe
+
+import std.os.{args}
+import std.io.{stdout}
+import alula.durable.{take, release, write_whole, read_opt}
+
+extern "C" fn raise(sig int) -> int
+
+fn say(text str) Io -> () {
+    mut o = stdout()
+    ro _ = o.write("${text}\n".bytes()).unwrap()
+}
+
+fn granted(path str, generation str) Fs -> bool {
+    if generation == "" { return false }
+    match read_opt(path) {
+        Ok(Some(data)) => {
+            ro expected = "grant ${generation}\n".bytes()
+            if data.len() != expected.len() { return false }
+            mut i = 0
+            while i < data.len() {
+                if data[i] != expected[i] { return false }
+                i += 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+// One inherited, already connected nonblocking socket. The first accepted byte
+// starts an operation. Neither a partial send nor an error authorizes a retry.
+fn issue(path str, generation str, fd int, instance str, point str) Fs -> str {
+    if !granted(path, generation) { return "denied" }
+    if point == "inside" { ro _ = raise(19) }
+    ro wire = "GET /${instance} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes()
+    ro n = Fs.write(fd, wire)
+    if n == wire.len() { "issued" } else { "unknown" }
+}
+
+fn main() Fs Os Io -> () {
+    ro a = args().collect()
+    if a.len() != 7 { panic("issue|revoke owner-directory generation socket-fd instance barrier") }
+    ro dir = a[2]
+    ro path = "${dir}/right"
+    if a[1] == "issue" && a[6] == "before" { ro _ = raise(19) }
+    match take(dir, "authority", a[5]).unwrap() {
+        Taken(consume l) => {
+            mut outcome = "denied"
+            if a[1] == "revoke" {
+                if granted(path, a[3]) {
+                    outcome = match write_whole(path, "revoked\n".bytes(), "owner") {
+                        Ok(Durable) => "revoked"
+                        _ => "unknown"
+                    }
+                }
+            } else if a[1] == "issue" {
+                outcome = issue(path, a[3], a[4].to_int().unwrap(), a[5], a[6])
+            }
+            ro _ = release(l).unwrap()
+            if outcome == "issued" && a[6] == "after" { ro _ = raise(19) }
+            say(outcome)
+        }
+        NotTaken(_, _) => say("busy")
+    }
+}
