@@ -1,45 +1,35 @@
-# The providers of the executor: rights and tests
+# The matrix of transition: the 13 names of the registry → the six standard parties
 
 [Design](alula-036.md) · [Русский](executor-providers.ru.md)
 
-The table of section 3 of the design: for each of the 13 declarations of the [host registry](../src/thin_host/registry.md) — what the provider touches, what right it needs and what check stands before its admission. The column "State" is honest: the real behaviour is not proven for all of them.
+Approved by the owner on 26 December 2026 (edition 2 of the plan of transition). The contracts of the parties are in [the design, 3.1](alula-036.md#31-the-contracts-of-the-standard-parties). The form of a party is shown by the stand [probes/parties036](../probes/parties036/README.md).
 
-## How a provider enters the executor
+## Where every name goes
 
-| Class | Declaration | The way in the executor |
-|---|---|---|
-| pure | `sha256` | arguments and result, no rights; recomputed on replay |
-| volatile read | `read_file`, `file_exists`, `list_dir`, `process_running`, `parse_agent` | the right to read the given root; on replay the answer is taken from the journal, the read is not repeated |
-| acting | `write_file`, `move_file`, `delete_file`, `start_process`, `stop_process`, `run_command`, `acquire_lock` | the right to write in the root, or the right for a program; through the conditional admission (`src/durable/admit.nv`): the intention and the admission are on the disk before the effect, the result after it |
+| # | The name in the [registry of 0.35](../src/thin_host/registry.md) | Its class before | Where | The operation | The state |
+|---|---|---|---|---|---|
+| 1 | `read_file` | a volatile read | Files | read (with an offset, the identity of the file and the bytes) | the contract is described; the provider is not moved |
+| 2 | `write_file` | an action | Files | write | the same |
+| 3 | `move_file` | an action | Files | move (an atomic replacement) | the same |
+| 4 | `delete_file` | an action | Files | delete | the same |
+| 5 | `file_exists` | a volatile read | Files | exists | the same |
+| 6 | `list_dir` | a volatile read | Files | list | the same |
+| 7 | `start_process` | an action | Process | start → a stable identifier | the same |
+| 8 | `stop_process` | an action | Process | stop (a process of another — a refusal) | the same |
+| 9 | `process_running` | a volatile read | Process | state | the same |
+| 10 | `run_command` | an action | Process | run to the end → the outcome (code, output, errors, the cause: not started / signal / timeout) | the form of the operation is shown by the stand (two operations of one party); the provider is not moved; the former implementation depends on `cmd /c`, returns no output and fails on Linux |
+| 11 | `acquire_lock` | an action | Reservation | take / check the ownership / release (the application reservation of a shared resource between instances; the lock of the instance is a device of the executor) | the contract is described; the provider is not moved |
+| 12 | `parse_agent` | a volatile (paid) read | Agent | a call → a checked answer; a lost answer forbids a blind repeat | the contract is described; now an imitation in `src/battle_host/battle.nv` |
+| 13 | `sha256` | pure | not a party | the common deterministic library of pure functions (with `sort_by` and the extraction of JSONL records) | it is computed for real (`std.crypto`); not carried into the library |
 
-`parse_agent` is a call to a party-service (the cheap agent), not a read of a file: its answer goes through Request, reply and failure, and is taken from the journal on replay too.
+The network part of the probe of CI (`probes/executor_probe`: `ci` over HTTP, `timer`) goes to the parties HTTP and Timer; the special branches of `ci`, the revision, the statuses of the build and the field `pending` are removed from the standard executor after the comparison with the control machine of 0.35 (step 2 of the plan).
 
-## The table
+## What is left to check before the executor is admitted
 
-| # | Provider | Touches | The right in the configuration | Through `admit` | The repeat after a stop | State |
-|---|---|---|---|---|---|---|
-| 1 | `read_file` | a file in the root | the root, for reading | no (a read) | from the journal | the tree is tested (`src/thin_host/thin_host_test.nv`); not by the executor |
-| 2 | `write_file` | a file in the root | the root, for writing | yes | by the key of the intention: applied — not repeated | by the tree tests; not by the executor |
-| 3 | `move_file` | two paths of one root | the root, for writing | yes | as #2; between mounting points refused | by the tree tests; not by the executor |
-| 4 | `delete_file` | a file in the root | the root, for writing | yes | reconciled: the file is gone — applied | by the tree tests; not by the executor |
-| 5 | `file_exists` | a file in the root | the root, for reading | no | from the journal | by the tree tests; not by the executor |
-| 6 | `list_dir` | a folder in the root | the root, for reading | no | from the journal | by the tree tests; not by the executor |
-| 7 | `start_process` | a process and its log | an allowed program, the log in the root | yes | by the pid of the result; without a confirmation — wait for the reconciliation | by the scripted answers; a real start without a shell and with a timeout — not |
-| 8 | `stop_process` | a process | the same as #7 | yes | reconciled: the process is gone — applied | by the scripted answers; by a real signal — not |
-| 9 | `process_running` | a process | reading about processes | no | from the journal | by the scripted answers; by a real pid — not |
-| 10 | `run_command` | a process, stdout, stderr | an allowed program and argv | yes | as #7 | known: the dependency on `cmd /c` and the missing output (`src/battle_host/battle.nv`); not checked on Linux |
-| 11 | `acquire_lock` | a lock file | the root, for writing | yes (the lock of the instance is its own: `src/durable/lock.nv`) | by the token | `try_exists` then write — not atomic; for the executor it is replaced by the `flock` of `lock.nv`. Not checked |
-| 12 | `parse_agent` | the party-service "the cheap agent" | the access to the service | a call through Request/reply/failure | the answer from the journal; a lost reply — `Unknown`, a reconciliation | by the scripted answers; by a real service — not |
-| 13 | `sha256` | nothing | none | no | recomputed (a pure operation needs its arguments only) | really computed (`std.crypto`); checked |
+1. `run_command` → Process: argv without a shell, cwd, environment, stdin, the terms of the queue, of the work and of the stop, separate caps of stdout and stderr with the reading kept up after the cap, the code of the exit, the refusal of the launch, a signal, the timeout and `Unknown` told apart; a stable identifier of the launch and the registry of the launcher for the reconciliation.
+2. `start/stop_process`, `process_running` on a real pid: the stop before and after the record of the result, a repeat after a kill gives no second process, the stop of a process of another is a refusal.
+3. `parse_agent` → Agent: a lost answer gives `Unknown`; a repeat does not call the service a second time.
+4. The revocation of a right between the admission and the effect — a managed revocation serialized with the last handover (step 1 of the plan).
+5. Files: a substituted path, links, limits, rotation; Reservation: two instances for one key of a series, a stale owner does not release a new reservation.
 
-The column "State" is taken from the head of the module (`src/thin_host/thin_host.nv`: the tree is covered by tests, the scenario tools by scripted answers) and from the design; the author of the table did not run those tests in this step and did not count them.
-
-## What must be proven before the executor admits them
-
-1. `run_command` on Linux: an allowed program and argv without a shell, `cwd`, `stdin`, a timeout, separate limits of stdout and stderr, the exit code, the signs of truncation. In a truncated text the absence of a marker proves nothing.
-2. `start_process` / `stop_process` / `process_running` on a real pid: a stop before and after the result is recorded; the repeat after a kill gives no second process.
-3. `parse_agent`: a lost reply gives `Unknown`, not a refusal and not a success; the repeat does not call the service a second time.
-4. The withdrawal of a right between the admission and the effect: the effect does not run, the intention is taken off, independent signals are kept.
-5. `acquire_lock` of the registry: take it out of the way of the executor, or show that it is not used beside `lock.nv`.
-
-Items 1–5 are not done: the table describes the rights and plans the checks; it does not replace them.
+The items 1–5 are not made: the matrix says where a name goes and by which contract, but it does not replace the checks. The real behaviour of the outside services is checked on a dedicated test environment only; an imitation is not counted.
