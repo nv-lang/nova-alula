@@ -316,9 +316,9 @@ check "13 the server of the proof is up" bash -c "exec 3<>/dev/tcp/127.0.0.1/$po
 # http <name> <answers...>: a folder of an instance configured for the ci provider over HTTP
 http() { # http <name> <answers as one string with \n>
     new "$1" 200
-    printf '[ci]\norigin = "http://127.0.0.1:%s"\nroute = "/build/{revision}"\nstatus_route = "/status/{call}"\ntoken_file = "%s"\n' "$port" "$root/token" > "$d/executor.toml"
+    printf '[ci]\norigin = "http://127.0.0.1:%s"\nroute = "/build/{revision}?key={key}"\nstatus_route = "/status/{key}"\ntoken_file = "%s"\n' "$port" "$root/token" > "$d/executor.toml"
     printf "$2" > "$root/answers"
-    : > "$root/hits"
+    : > "$root/hits"; : > "$root/hits.keys"; rm -f "$root/hits.status"
 }
 builds() { echo "$(grep -c 'GET /build/' "$root/hits" 2>/dev/null)"; }   # the checks the server got (exported: used inside bash -c)
 export -f builds
@@ -358,7 +358,7 @@ done ci-1 lost closed
 "
 check "15 ... and the run stopped" has "$d/r1.out" "stopped: the outcome of a request is unknown"
 run r2
-check "15 the lookup asks the status of that call by its number" bash -c "grep -q 'ci http lookup ci-1: /status/1' '$d/r2.out' && grep -q 'ci http lookup ci-1: status=200' '$d/r2.out'"
+check "15 the lookup asks the status by the key of that call" bash -c "grep -q 'ci http lookup ci-1: /status/' '$d/r2.out' && grep -q 'ci http lookup ci-1: status=200' '$d/r2.out'"
 check "15 ... and the resolution is written with the status as its evidence" journal "$d" "intend ci-1
 admit ci-1
 done ci-1 lost closed
@@ -369,7 +369,7 @@ resolved ci-1 applied passed status=200
 check "15 ... to the end, and the lost check was not asked again" bash -c "grep -q 'finished Done' '$d/r2.out' && test \"\$(builds)\" -eq 1"
 check "15 ... the same end as the direct run: Done, the answer of the check, the intention closed" ends_done "$root/direct" && check "15 ... (the resumed run)" ends_done "$d"
 
-check "16 the secret went to the server and is in no file of the instance" bash -c "grep -q 'GET /build/abc auth=yes' '$root/hits' && test \"\$(grep -l s3cr3t-token $d/* 2>/dev/null | grep -vc executor.toml)\" -eq 0"
+check "16 the secret went to the server and is in no file of the instance" bash -c "grep -q 'GET /build/abc?key=.* auth=yes' '$root/hits' && test \"\$(grep -l s3cr3t-token $d/* 2>/dev/null | grep -vc executor.toml)\" -eq 0"
 check "16 ... not in the journal of the admission, of the engine, nor in the snapshot" bash -c "! grep -q s3cr3t '$d/inst.journal' '$d/inst.events' '$d/inst.snapshot'"
 http httpwords 'pending with a note\npassed\n'
 run r1
@@ -402,6 +402,208 @@ for x in a b; do
     check "21 ... with its own journal: ten lines, its own term" bash -c "test \"\$(grep -c '' '$d/inst.journal')\" -eq 10 && grep -q '^due timer-1 ' '$d/inst.journal'"
 done
 check "21 ... and the two terms are two waits" bash -c "test \"\$(gen '$root/two-a')\" != \"\$(gen '$root/two-b')\""
+
+# ---- 25. the reconciliation over HTTP against the direct run (step 0; the condition of closing E1) -----------------
+# A deterministic stand-in: the answer of a check is bound to the KEY of the request — the identifier of the instance
+# and the id of the intention — and the status under that key is the same answer. The reply of the first check is lost
+# on the way. The resumed run asks the status under the same key, is answered what the check said, and goes on.
+# THE DIFFERENCES THAT ARE ALLOWED, named before any comparison (and each is checked apart, below):
+#   1. technical marks: the trace, the times, the numbers of the steps (normalised by `norm_file`);
+#   2. the resume: one `engine_resumed` line in each file of the engine, and nothing else taken out;
+#   3. the loss and the reconciliation: in the journal of the admission `lost closed` and `resolved … applied pending`
+#      stand where the direct run has `done … applied pending`;
+#   4. one request of the status — the lookup — among the external effects.
+# Everything else must be the same: the events of the engine in order, the snapshot, the two requests of the check,
+# the key. The comparison is shown to fall on a substituted key, on a duplicated effect, on a changed answer — and a
+# substituted key is shown to stop the resume itself, before anything is asked.
+server4=$(cd "$(dirname "$0")/../http_probe" && pwd)/server.py
+printf 'pending\npassed\n' > "$root/answers4"
+# stand4 <tag> [<the number of the check on this stand whose reply is lost>]: a stand-in of its own on a free port, with
+# its own hits and keys; the previous one is stopped. The direct run's stand loses nothing; a stand that is to lose
+# starts fresh, so its first check is the one lost.
+stand4() {
+    [ -n "${ps4:-}" ] && kill "$ps4" 2>/dev/null
+    local tag=$1 lost=${2:-}
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])' > "$root/port-$tag"
+    port4=$(cat "$root/port-$tag")
+    hits4f="$root/hits-$tag"
+    : > "$hits4f"
+    : > "$hits4f.keys"
+    rm -f "$hits4f.status"
+    python3 "$server4" "$port4" "$hits4f" "$root/answers4" $lost > "$root/server-$tag.log" 2>&1 &
+    ps4=$!
+    local i=0
+    while [ "$i" -lt 50 ] && ! (exec 3<>/dev/tcp/127.0.0.1/$port4) 2>/dev/null; do i=$((i + 1)); sleep 0.1; done
+}
+export port4 hits4f
+builds4() { grep -c 'GET /build/' "$hits4f"; }
+lookups4() { grep -c 'GET /status/' "$hits4f"; }
+hits4() { grep -c '' "$hits4f"; }
+# keycheck <folder>: the key the first check went out with is the one on the disk, and it is the instance and the intention
+keycheck() {
+    local k
+    k=$(sed -n 's/^ci key ci-1 \(.*\) fixed$/\1/p' "$1/r1.out")
+    [ -n "$k" ] && [ "$k" = "$(cat "$1/ci-call-ci-1")" ] && [ "$k" = "$(cat "$1/inst.id")-ci-1" ]
+}
+# effects4: two checks, the one request of the status of the lookup, and nothing else
+effects4() { [ "$(builds4)" -eq 2 ] && [ "$(lookups4)" -eq 1 ] && [ "$(hits4)" -eq 3 ]; }
+# expect_fail <name> <condition...>: the comparison MUST fall here; a comparison that passes is the failure
+expect_fail() { local name=$1; shift; if "$@"; then say "FAIL $name"; fails=$((fails + 1)); else say "PASS $name"; fi; }
+export -f builds4 lookups4 hits4 keycheck effects4
+# http25 <name>: an instance over the stand-in that is up; the key travels in the route and in the status route
+http25() { new "$1" 200; printf '[ci]\norigin = "http://127.0.0.1:%s"\nroute = "/build/{revision}?key={key}"\nstatus_route = "/status/{key}"\n' "$port4" > "$d/executor.toml"; }
+oldtrap=$(trap -p EXIT); trap 'kill $ps ${ps4:-} 2>/dev/null' EXIT
+
+stand4 direct
+http25 rec-httpdirect
+run r1
+iid=$(cat "$d/inst.id")
+check "25 the direct run over HTTP: pending, the timer, passed, Done" has "$d/r1.out" "finished Done"
+nkeys=$(cut -f1 "$hits4f.keys" | sort -u | wc -l)
+check "25 ... two checks, each under its own key: the instance and the intention" test "$(builds4)" -eq 2 -a "$nkeys" -eq 2
+check "25 ... the key of the first check is the instance and ci-1" keycheck "$d"
+check "25 ... a new poll is a new key, even for the same revision" has "$d/r1.out" "ci http call 2 ci-2 /build/abc?key=${iid}-ci-2 key ${iid}-ci-2"
+check "25 ... and no request of a status" bash -c "test \"$(lookups4)\" -eq 0"
+
+stand4 lost 1
+http25 rec-httplost
+run r1
+check "25 the reply of the first check is lost: recorded as lost, the run stops" journal "$d" "intend ci-1
+admit ci-1
+done ci-1 lost closed
+"
+check "25 ... the key of the lost check is on the disk, and is the instance and ci-1" keycheck "$d"
+k1=$(cat "$d/ci-call-ci-1")
+check "25 ... the provider holds the check under that same key" bash -c "grep -q '^${k1}	pending$' \"\$hits4f.keys\""
+check "25 ... one request of the check went out in all so far" bash -c "test \"$(builds4)\" -eq 1"
+
+# THE SUBSTITUTED KEY, BY THE RESUME ITSELF: another's key under the intention, then the resume — it must stop before
+# anything is asked. (The review of step 0 reproduced the opposite: the foreign key was looked up and its answer fed.)
+rm -rf "$root/rec-swapped"; cp -r "$d" "$root/rec-swapped"
+printf '99999-12345-ci-1' > "$root/rec-swapped/ci-call-ci-1"
+d=$root/rec-swapped; export d
+: > "$d/reconcile"
+run r2
+check "25 a key of another instance under the intention: the resume stops BEFORE any request" bash -c "grep -q 'ci lookup ci-1: the key on the disk (99999-12345-ci-1) is not this instance' '$d/r2.out' && grep -q 'stopped: the outcome of a request is unknown' '$d/r2.out'"
+check "25 ... nothing was asked of the stand-in for it" bash -c "test \"$(lookups4)\" -eq 0 && test \"$(builds4)\" -eq 1"
+check "25 ... and the journal is not touched" journal "$d" "intend ci-1
+admit ci-1
+done ci-1 lost closed
+"
+d=$root/rec-httplost; export d
+
+: > "$d/reconcile"
+run r2
+check "25 the lookup asks the status under the SAME key — not a number, not another instance's" has "$d/r2.out" "ci http lookup ci-1: /status/${k1}"
+check "25 ... and is answered what the check said: pending, then the timer, then the second check, passed" journal "$d" "intend ci-1
+admit ci-1
+done ci-1 lost closed
+resolved ci-1 applied pending status=200
+intend timer-1
+admit timer-1
+due timer-1 AT GEN
+done timer-1 applied elapsed
+intend ci-2
+admit ci-2
+done ci-2 applied passed
+"
+check "25 ... the machine ends as the direct run does" has "$d/r2.out" "finished Done"
+# THE COMPARISON: the snapshot, the journal of the engine, the external effects — apart from the allowed differences
+check "25 the snapshot and the events of the engine are those of the direct run (differences 1–2 normalised, and only they)" same_run "$root/rec-httpdirect" "$d" "$(n_calls "$d")"
+check "25 the external effects: two checks as in the direct run, and ONE request of the status (difference 4), nothing else" effects4
+re=$(grep -c engine_resumed "$d/inst.events"); rd=$(grep -c engine_resumed "$root/rec-httpdirect/inst.events")
+check "25 ... the events of the engine hold exactly one line of the resume (difference 2)" test "$re" -eq 1 -a "$rd" -eq 0
+check "25 ... the journal of the admission differs by the loss and the reconciliation alone (difference 3)" bash -c "diff <(sed -e '/^due /d' '$root/rec-httpdirect/inst.journal') <(sed -e '/^due /d' -e '/^resolved ci-1/d' -e 's/^done ci-1 lost closed\$/done ci-1 applied pending/' '$d/inst.journal') > /dev/null"
+
+# THE NEGATIVE CONTROLS: the comparison must fall on each of these
+rm -rf "$root/rec-neg1" "$root/rec-neg2" "$root/rec-neg3"
+cp -r "$d" "$root/rec-neg1"; cp -r "$d" "$root/rec-neg3"
+printf 'someone-else-ci-1' > "$root/rec-neg1/ci-call-ci-1"
+expect_fail "25 negative control: a SUBSTITUTED key on the disk does not pass the comparison" keycheck "$root/rec-neg1"
+cp "$hits4f" "$root/hits-kept"
+echo "GET /build/abc?key=once-more auth=yes" >> "$hits4f"
+expect_fail "25 negative control: a DUPLICATED effect does not pass the comparison" effects4
+cp "$root/hits-kept" "$hits4f"
+sed -i 's/\\"final_text\\":\\"passed\\"/\\"final_text\\":\\"failed\\"/' "$root/rec-neg3/inst.snapshot"
+expect_fail "25 negative control: a CHANGED answer does not pass the comparison" same_run "$root/rec-httpdirect" "$root/rec-neg3" 2
+check "25 ... and the same snapshot, untouched, does pass (the controls are not vacuous)" same_run "$root/rec-httpdirect" "$d" "$(n_calls "$d")"
+
+# ---- 25b. a failure of the LOOKUP is not a refusal of the request ----------------------------------------------------
+stand4 lookupfail 1
+http25 rec-lookupfail
+run r1
+k=$(cat "$d/ci-call-ci-1")
+for forced in 503 401 403 EMPTY; do
+    printf '%s\t%s\n' "$k" "$forced" > "$hits4f.status"
+    : > "$d/reconcile"
+    run "r2-$forced"
+    check "25b a $forced of the status settles nothing: the run stays stopped" bash -c "grep -q 'a failure of the lookup (status=$forced)' '$d/r2-$forced.out' || grep -q 'an empty answer (status=200)' '$d/r2-$forced.out'"
+    check "25b ... the run did not go on" has "$d/r2-$forced.out" "stopped: the outcome of a request is unknown"
+    check "25b ... and the journal keeps the loss alone — no resolution by a failed lookup" journal "$d" "intend ci-1
+admit ci-1
+done ci-1 lost closed
+"
+done
+rm -f "$hits4f.status"
+run r3
+check "25b ... the status that answers settles the wait at last" bash -c "grep -q 'resolved ci-1 by status=200' '$d/r3.out' && grep -q 'finished Done' '$d/r3.out'"
+
+# ---- 25c. a crash between the key and the counter: a lost count, never a lost key ---------------------------------
+stand4 afterkey
+http25 rec-afterkey
+echo ci-1 > "$d/kill-after-key"
+run r1
+check "25c the process was killed after the key was fixed, before the counter and the request" bash -c "grep -q 'killed after-key ci-1' '$d/r1.out' && test ! -s '$d/ci-calls'"
+check "25c ... nothing was asked of the provider" bash -c "test \"$(builds4)\" -eq 0"
+: > "$d/reconcile"
+run r2
+check "25c ... the lookup by that key finds the provider holding nothing: it settles nothing, the run stays stopped" bash -c "grep -q 'a failure of the lookup (status=404)' '$d/r2.out' && grep -q 'stopped: the outcome of a request is unknown' '$d/r2.out'"
+check "25c ... the journal is not touched by it" journal "$d" "intend ci-1
+admit ci-1
+"
+check "25c ... and the key survived, with the counter never written" keycheck "$d"
+
+# ---- 25d. two instances with one local id `ci-1`: two keys, two checks ------------------------------------------
+stand4 two 1
+for x in a b; do http25 "rec-two-$x"; done
+d=$root/rec-two-a; export d; run r1
+d=$root/rec-two-b; export d; run r1
+ia=$(cat "$root/rec-two-a/inst.id"); ib=$(cat "$root/rec-two-b/inst.id")
+ka=$(cat "$root/rec-two-a/ci-call-ci-1"); kb=$(cat "$root/rec-two-b/ci-call-ci-1")
+check "25d the two instances have two identifiers" test "$ia" != "$ib"
+check "25d ... and so two keys under one local id" test "$ka" != "$kb"
+d=$root/rec-two-a; export d
+: > "$d/reconcile"
+run r2
+check "25d the first instance looks ITS key up — with the identifier of the first instance in it" has "$d/r2.out" "ci http lookup ci-1: /status/${ia}-ci-1"
+check "25d ... and never the key of the second" lacks "$d/r2.out" "$kb"
+check "25d ... the provider holds the two checks apart: the first is answered what ITS check said" journal "$d" "intend ci-1
+admit ci-1
+done ci-1 lost closed
+resolved ci-1 applied pending status=200
+intend timer-1
+admit timer-1
+due timer-1 AT GEN
+done timer-1 applied elapsed
+intend ci-2
+admit ci-2
+done ci-2 applied passed
+"
+d=$root/rec-two-b; export d
+check "25d ... and the second instance ran to its end by its own first answer" has "$d/r1.out" "finished Done"
+
+# ---- 25e. the identity of the instance is not confirmed: nothing is asked ----------------------------------------
+stand4 noidentity
+http25 rec-noidentity
+mkdir "$d/inst.id.instance.tmp"        # the temporary of the whole write cannot be a file: the identity is not written
+run r1
+check "25e the identity of the instance is not confirmed: the run says so and stops" bash -c "grep -q 'the identifier of the instance is not confirmed' '$d/r1.out' && test ! -e '$d/inst.id'"
+check "25e ... nothing is asked of the provider" bash -c "test \"$(builds4)\" -eq 0"
+check "25e ... and the journal keeps the admission without a result: the next resume reads Unknown" journal "$d" "intend ci-1
+admit ci-1
+"
+kill "$ps4" 2>/dev/null
+trap 'kill $ps 2>/dev/null' EXIT
 
 # ---- 18–20. the real timer: another process, the term in the journal ------------------------------------------------
 # The timer is the same program in the role `alarm`: the executor writes the term (the absolute due moment and the
@@ -545,14 +747,14 @@ printf 's3cr3t-token-of-the-proof\n' > "$root/token"
 http httponway 'SLOW\npassed\n'
 "$P" run "$d" "$kit/poll.alula.md" "$kit/registry.md" "$d/input.json" r1 > "$d/r1.out" 2>&1 &
 kp=$!
-i=0; while [ "$i" -lt 100 ] && ! grep -q 'ci http call 1 /build/abc' "$d/r1.out" 2>/dev/null; do i=$((i + 1)); sleep 0.02; done
+i=0; while [ "$i" -lt 100 ] && ! grep -q 'ci http call 1 ci-1 /build/abc' "$d/r1.out" 2>/dev/null; do i=$((i + 1)); sleep 0.02; done
 kill -9 $kp 2>/dev/null; wait $kp 2>/dev/null
 check "24 the executor was killed with the request on the way: no reply, no record" journal "$d" "intend ci-1
 admit ci-1
 "
 : > "$d/reconcile"
 run r2
-check "24 ... the resume asks the status of that call, not the check" bash -c "grep -q 'ci http lookup ci-1: /status/1' '$d/r2.out' && grep -q 'resolved ci-1 by status=200' '$d/r2.out' && grep -q 'finished Done' '$d/r2.out'"
+check "24 ... the resume asks the status of that call, not the check" bash -c "grep -q 'ci http lookup ci-1: /status/' '$d/r2.out' && grep -q 'resolved ci-1 by status=200' '$d/r2.out' && grep -q 'finished Done' '$d/r2.out'"
 check "24 ... the check was asked once in all" bash -c "test \"\$(builds)\" -eq 1"
 check "24 ... and nothing was sent with the withdrawn secret after the kill" lacks "$d/r2.out" "the right is withdrawn"
 

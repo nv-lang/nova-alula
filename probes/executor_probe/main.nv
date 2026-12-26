@@ -63,7 +63,45 @@ const SIGKILL = 9
 //   kill-before-provider   after the admission, before the provider is called;
 //   kill-after-provider    after the provider answered, before the result is recorded;
 //   kill-after-settle      after the result is recorded, before it is fed to the engine;
-//   kill-after-arm         (the timer) after the term is on the disk and the alarm is started, before the answer.
+//   kill-after-arm         (the timer) after the term is on the disk and the alarm is started, before the answer;
+//   kill-after-key         (ci over HTTP) after the key of the request is on the disk, before the counter and the request.
+// THE STABLE KEY of a request and of its lookup: the identifier of the instance and the id of the intention
+// (`<instance>-<id>`). The identifier of the instance is made once, `<dir>/inst.id`, written whole; it survives every
+// restart, and two instances never share it — so two instances may both have a `ci-1`, and the provider tells them
+// apart. The link of the intention to its key is written whole BEFORE the request (`<dir>/ci-call-<id>`), and the same
+// key asks the status later. A new poll is a new intention, so it has a new key even for the same revision. The counter
+// `<dir>/ci-calls` is a measurement of the stand (how many requests went out), nothing more: a crash between the key
+// and the counter loses a count, never a key.
+// `Err`: the identity is not confirmed — the file cannot be written and synced, or it is there and is not one plain
+// word (empty, damaged). Nothing is asked of any provider then: a request without a confirmed identity has no key,
+// and a request without a key cannot be looked up. A damaged file is not overwritten: a person looks.
+fn instance_id(dir str) Fs Io -> Result[str, str] {
+    ro path = "${dir}/inst.id"
+    if has(path) {
+        ro held = read_file(path).trim_ascii()
+        if held == "" || held.contains(" ") || held.contains("\n") || held.contains("\t") {
+            return Err("the identifier of the instance is damaged (${path}): nothing is asked until a person looks")
+        }
+        return Ok(held)
+    }
+    ro made = "${Time.now().unix_millis()}-${Os.pid()}"
+    match write_whole(path, made.bytes(), "instance") {
+        Ok(Durable) => ()
+        _ => return Err("the identifier of the instance is not confirmed on the disk (${path}): nothing is asked")
+    }
+    // read back: the identity is what the disk holds, not what was meant
+    if !has(path) || read_file(path).trim_ascii() != made {
+        return Err("the identifier of the instance does not read back (${path}): nothing is asked")
+    }
+    Ok(made)
+}
+
+// The stable key of a request and of its lookup, or the reason there is none.
+fn key_of(dir str, id str) Fs Io -> Result[str, str] => match instance_id(dir) {
+    Ok(i) => Ok("${i}-${id}")
+    Err(e) => Err(e)
+}
+
 fn kill_point(dir str, id str, point str) -> () {
     if !has("${dir}/kill-${point}") { return }
     if read_file("${dir}/kill-${point}").trim_ascii() != id { return }
@@ -302,22 +340,30 @@ fn ci_calls(dir str) -> int {
 // The answer of ci to the n-th call. The number of the call is recorded under the key of the intention BEFORE the call
 // (`<dir>/ci-call-<id>` = n, written whole): that file is the mapping of the key of the intention to the key of the
 // provider — a lookup for an intention reads only its own file.
-fn ci_answer(dir str, id str, input str) Fs Io Http Time -> SendResult {
+fn ci_answer(dir str, id str, input str, key Option[str]) Fs Io Http Time -> SendResult {
     match ci_config(dir) {
         Some(c) => {
+            ro key = match key {
+                Some(k) => k
+                // the caller confirms the identity before anything is asked; there is no key without it
+                None => return Refused("identity-not-confirmed")
+            }
             if c.credentialed && c.token == "" {
                 say("ci ${id}: the right is withdrawn (no secret), nothing is asked")
                 return Refused("right-withdrawn")
             }
             // over HTTP: the call is counted, the route is named by the revision asked, the evidence is the status
+            // the key is on the disk before anything is asked; the counter is written after it, and is a measurement only
             ro n = ci_calls(dir) + 1
-            match write_whole("${dir}/ci-call-${id}", "${n}".bytes(), "call") {
+            match write_whole("${dir}/ci-call-${id}", key.bytes(), "key") {
                 Ok(Durable) => ()
                 _ => return Refused("key-not-recorded")
             }
+            say("ci key ${id} ${key} fixed")
+            kill_point(dir, id, "after-key")
             ro _ = write_text(Path.posix("${dir}/ci-calls"), "${n}")
-            ro path = c.route.replace("{revision}", input).replace("{call}", "${n}")
-            say("ci http call ${n} ${path}")
+            ro path = c.route.replace("{revision}", input).replace("{call}", key).replace("{key}", key)
+            say("ci http call ${n} ${id} ${path} key ${key}")
             ro (outcome, evidence) = http_get(c, path)
             match write_whole("${dir}/ci-http-${id}", evidence.bytes(), "evidence") {
                 Ok(Durable) => ()
@@ -391,19 +437,33 @@ fn lookup(dir str, party str, id str) Http Time -> Option[SendResult] {
             }
             None => ()
         }
-        ro n = match file_int("${dir}/ci-call-${id}") {
-            None => return None
-            Some(k) => k
-        }
+        // the key of the intention: the number of the call for the provider of files, the stable key over HTTP
+        ro held = if has("${dir}/ci-call-${id}") { read_file("${dir}/ci-call-${id}").trim_ascii() } else { return None }
+        ro n = held.to_int() ?? 0
         match ci_config(dir) {
             Some(c) => {
-                // over HTTP the lookup is a request of its own: the named route of the status of that call
-                ro path = c.status_route.replace("{call}", "${n}").replace("{revision}", "")
+                // The key on the disk is trusted only as far as it is THIS instance's key: it must equal the identifier
+                // of the instance that is already on the disk and the id of the intention. The identifier is read, never
+                // made here — a resume makes no identity. A key that is not there, or is another's (the review of step 0:
+                // a substituted key was looked up and its answer fed), stops the run before anything is asked.
+                ro iid = if has("${dir}/inst.id") { read_file("${dir}/inst.id").trim_ascii() } else { "" }
+                if iid == "" || held != "${iid}-${id}" {
+                    say("ci lookup ${id}: the key on the disk (${held}) is not this instance's key for ${id}: nothing is asked, a person looks")
+                    return None
+                }
+                ro key = held
+                ro path = c.status_route.replace("{call}", key).replace("{key}", key).replace("{revision}", "")
                 say("ci http lookup ${id}: ${path}")
                 ro (outcome, evidence) = http_get(c, path)
+                // A FAILURE OF THE LOOKUP IS NOT A REFUSAL OF THE REQUEST (the review of step 0: a 503 of the status
+                // was written as `resolved ci-1 refused status=503`). The unknown is closed only by a status that is an
+                // answer: a 2xx with a body. A 404 — the provider holds nothing under this key —, a 401 or 403 — the
+                // right is gone —, any other status, an empty body, a lost reply: no answer, the wait stays.
                 match outcome {
-                    Lost(k) => None
-                    _ => {
+                    Applied(text) => if text == "" {
+                        say("ci http lookup ${id}: an empty answer (${evidence}), it settles nothing")
+                        None
+                    } else {
                         match write_whole("${dir}/ci-http-${id}", evidence.bytes(), "evidence") {
                             Ok(Durable) => ()
                             _ => return None
@@ -411,6 +471,11 @@ fn lookup(dir str, party str, id str) Http Time -> Option[SendResult] {
                         say("ci http lookup ${id}: ${evidence}")
                         Some(outcome)
                     }
+                    Refused(w) => {
+                        say("ci http lookup ${id}: a failure of the lookup (${w}) settles nothing")
+                        None
+                    }
+                    Lost(k) => None
                 }
             }
             None => {
@@ -539,7 +604,17 @@ fn perform(mut run Run, id str, party str, input str) Fs Io Http Time -> bool {
                     }
                 }
             } else {
-                settle_and_feed(run, id, ci_answer(dir, id, input), p)
+                // the identity of the instance is confirmed before anything is asked: without it there is no key,
+                // and without a key nothing can be looked up after a crash — the permission is given back, nothing is sent
+                ro key = match key_of(dir, id) {
+                    Ok(k) => Some(k)
+                    Err(e) => {
+                        say("ci ${id}: ${e}")
+                        ro _ = p.abandon()
+                        return false
+                    }
+                }
+                settle_and_feed(run, id, ci_answer(dir, id, input, key), p)
             }
         }
         Ok(AlreadyDone(Applied(w))) => {
