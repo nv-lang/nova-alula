@@ -107,3 +107,19 @@ Finally the unmodified historical runtime must fail to link the real CLI
 at nova_proc_group_job_list_v1. An unrelated compilation failure does not
 pass this test. Use this matrix when changing the SDK. Ordinary Windows
 -Test and -Release builds run the shorter end-to-end CLI crash proof.
+
+## Windows managed profile
+
+Run the dispatcher separately with `alula supervise cfg`. The process
+authority directory must be private and reside on local NTFS. Use Oracle
+with the D492 atomic group launcher and the additional observer and boot
+identity ABI. A dispatcher detached from the CLI launches one observer
+per admitted job. The observer retains the Job Object. Windows can still
+terminate descendants if the enclosing administrative job is terminated.
+The dispatcher rejects unavailable boot identity. The Windows boot API
+is optional and dynamically loaded. On unsupported systems the managed
+profile fails closed. There is no PID-based fallback.
+
+Run `python -I probes/supervisor036/windows.py target/alula.exe` to check
+CLI and dispatcher death, one HTTP readiness effect, reaping after loss
+of the observer, and rejection of an envelope from a previous boot.

@@ -1,6 +1,7 @@
 module alula.standard_executor
 
 import std.fs.{Path, read_dir, canonicalize, create_dir}
+import std.encoding.utf16
 import std.text
 import std.collections.index_map.{IndexMap}
 import std.time.duration
@@ -52,6 +53,7 @@ fn serve_job(cfg Settings, key str, leaf str) Fs Os Proc Time -> bool {
     }
 }
 
+#cfg(!os.windows)
 fn supervisor_loop(cfg Settings, config str, exe str) Fs Os Proc Time -> int {
     mut seen = IndexMap[str, bool].new()
     loop {
@@ -76,8 +78,9 @@ export fn supervise_jobs(config str) Fs Os Io Time -> int {
     ro cfg = match settings(text) { Ok(c) => c, Err(e) => return error(e) }
     if cfg.queue <= 0 { return error("expected queue_ms and stop_ms") }
     ro path = match canonicalize(Path.posix(config)) { Ok(p) => p.display(), Err(_) => return error("config path") }
-    ro exe = match canonicalize(Path.posix("/proc/self/exe")) { Ok(p) => p.display(), Err(_) => return error("executable path") }
-    if boot_identity() == "" { return error("missing Linux boot identity") }
+    ro exe = self_path()
+    if exe == "" { return error("executable path") }
+    if boot_identity() == "" { return error("missing system boot identity") }
     match take(cfg.authority, "supervisor", "worker") {
         Ok(Taken(consume lock)) => {
             ro rc = with Proc = real_proc() { supervisor_loop(cfg, path, exe) }
@@ -184,6 +187,7 @@ fn dispatch_job(cfg Settings, instance str, id str, input str, lookup bool) Fs O
     }
 }
 
+#cfg(!os.windows)
 fn boot_identity() Fs -> str {
     match text_file("/proc/sys/kernel/random/boot_id") {
         Ok(v) => v.trim_ascii()
@@ -198,6 +202,7 @@ fn observer_unit(cfg Settings, key str) -> str {
 
 // A transient user unit owns the observer, not the submitting CLI or
 // dispatcher. A deterministic unit name excludes a competing observer.
+#cfg(!os.windows)
 fn schedule_observer(cfg Settings, config str, exe str, key str) Fs Proc -> bool {
     ro base = "${cfg.authority}/${key}"
     if job_admitted("${base}.journal", "run") { return true }
@@ -221,6 +226,7 @@ fn schedule_observer(cfg Settings, config str, exe str, key str) Fs Proc -> bool
     }
 }
 
+#cfg(!os.windows)
 export fn observe_job(config str, key str) Fs Os Io Time -> int {
     if !word(key) || !key.starts_with("job_") || key.byte_len() > 64 { return 2 }
     ro text = match text_file(config) { Ok(s) => s, Err(e) => return error(e) }
@@ -233,5 +239,82 @@ export fn observe_job(config str, key str) Fs Os Io Time -> int {
     ro parent = leaf[..leaf.byte_len()-8]
     if create_dir(Path.posix("${parent}/observer")).is_err() { return error("cannot create observer cgroup") }
     ro ok = with Proc = real_proc() { serve_job(cfg, key, leaf) }
+    if ok { 0 } else { 1 }
+}
+
+#cfg(!os.windows)
+fn self_path() Fs -> str {
+    match canonicalize(Path.posix("/proc/self/exe")) { Ok(p) => p.display(), Err(_) => "" }
+}
+
+#cfg(os.windows)
+extern "C" fn nova_proc_boot_id_v1(buf *mut u8, size int) -> int
+#cfg(os.windows)
+fn boot_identity() Fs -> str {
+    mut buf = []u8.new()
+    buf.resize(16, 0 as u8)
+    ro n = unsafe { nova_proc_boot_id_v1(buf.ptr(), buf.len()) }
+    if n != 16 { return "" }
+    mut id = ""
+    for byte in buf { id = "${id}-${byte}" }
+    id
+}
+
+#cfg(os.windows)
+extern "C" fn GetModuleFileNameW(module_handle int, buf *mut u16, size u32) -> u32
+#cfg(os.windows)
+fn self_path() Fs -> str {
+    mut buf = []u16.new()
+    buf.resize(32768, 0 as u16)
+    ro n = unsafe { GetModuleFileNameW(0, buf.ptr(), 32768 as u32) } as int
+    if n <= 0 || n >= 32768 { return "" }
+    str.from_utf16(buf[..n]) ?? ""
+}
+
+// The observer is a separate process. Only it owns the payload Job Object.
+// A restarted dispatcher relies on the durable admission and the job lock.
+#cfg(os.windows)
+extern "C" fn nova_proc_observe_v1(exe *u8, config *u8, key *u8) -> int
+
+#cfg(os.windows)
+fn supervisor_loop(cfg Settings, config str, exe str) Fs Os Proc Time -> int {
+    mut retry = IndexMap[str, int].new()
+    mut exe_bytes = exe.bytes().clone()
+    mut config_bytes = config.bytes().clone()
+    exe_bytes.push(0 as u8)
+    config_bytes.push(0 as u8)
+    loop {
+        ro entries = match read_dir(Path.posix(cfg.authority)) { Ok(v) => v, Err(_) => return 1 }
+        mut launched = 0
+        for entry in entries {
+            if launched >= 32 { break }
+            ro name = entry.name_str() ?? ""
+            if !name.starts_with("job_") || !name.ends_with(".job") { continue }
+            ro key = name[..name.byte_len()-4]
+            if !word(key) || key.byte_len() > 64 { continue }
+            ro next = retry.get(key) ?? 0
+            if next < 0 || clock_ms() < next { continue }
+            ro base = "${cfg.authority}/${key}"
+            if job_admitted("${base}.journal", "run") { retry.insert(key, -1); continue }
+            ro body = match text_file("${base}.job") { Ok(s) => s, Err(_) => continue }
+            if !body.starts_with("${cfg.profile}\n") { continue }
+            mut key_bytes = key.bytes().clone()
+            key_bytes.push(0 as u8)
+            ro rc = unsafe { nova_proc_observe_v1(exe_bytes.ptr(), config_bytes.ptr(), key_bytes.ptr()) }
+            if rc != 0 { return 1 }
+            retry.insert(key, clock_ms() + 1500)
+            launched += 1
+        }
+        Time.sleep(40.to_millis())
+    }
+}
+
+#cfg(os.windows)
+export fn observe_job(config str, key str) Fs Os Io Time -> int {
+    if !word(key) || !key.starts_with("job_") || key.byte_len() > 64 { return 2 }
+    ro text = match text_file(config) { Ok(s) => s, Err(e) => return error(e) }
+    ro cfg = match settings(text) { Ok(c) => c, Err(e) => return error(e) }
+    if cfg.queue == 0 || boot_identity() == "" { return 2 }
+    ro ok = with Proc = real_proc() { serve_job(cfg, key, "") }
     if ok { 0 } else { 1 }
 }

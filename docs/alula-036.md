@@ -2,7 +2,7 @@
 
 [Русский](alula-036.ru.md) · Baseline v0.35.3, 4a8960f. Working design. Commands and new APIs are provisional.
 
-**Acceptance** requires one clean installation of `alula` running the Carina Pilot, Oracle and queue workflows below. Users supply machines, libraries, a registry, input and access configuration. External programs such as bb, git and the Oracle compiler are installed prerequisites. No application-specific Nova, Bash or Python orchestration remains, including startup, monitoring, recovery and cleanup. Changing a table rule must change the outcome without rebuilding the executor. Moving the workflow into a command line or a `release_all` handler fails acceptance.
+**Acceptance** requires one clean installation of `alula` running the Carina Pilot, Oracle and the queue fixture workflows below. Users supply machines, libraries, a registry, input and access configuration. External programs such as bb, git and the Oracle compiler are installed prerequisites. No application-specific Nova, Bash or Python orchestration remains, including startup, monitoring, recovery and cleanup. Changing a table rule must change the outcome without rebuilding the executor. Moving the workflow into a command line or a `release_all` handler fails acceptance.
 
 ## 1. Integration
 
@@ -14,7 +14,7 @@ This plan combines input visibility revision 2 and executor proposal 34a1389. Se
 | C–D | Implementation branch | Scope checks, library isolation, report, tests, bilingual specification and changelog |
 | E1 | Implementation branch | Installation, start, durable step, recovery, real timer and HTTP polling |
 | E2 | Implementation branch | Scoped files, processes, locking, reconciliation and end-to-end Pilot |
-| E3 | Implementation branch | Oracle and queue, compatibility of other consumers and end-to-end results |
+| E3 | Implementation branch | Oracle and the queue fixture, compatibility of other consumers and end-to-end results |
 | Review and acceptance | Lead | Independent code review at each stage, consumer retests and final verdict on the integrated SHA |
 
 A–B have local implementation work. Version guards, C–D and E1–E3 need separate evidence. E1 can exercise calls available in 0.35. Integrate and verify on one SHA. New application machines target 0.36. Keep the [probe](../probes/standard-executor/README.md) at 0.35 for compatibility. Test constructors, IndexMap and StringBuilder separately, including external imports and byte equality of canonical JSON, hashes and tool signatures.
@@ -68,7 +68,7 @@ Approved by the owner on 26 December 2026 by edition 2 of the plan of transition
 | Reservation | take (the key of a resource, the owner) → taken / taken by another; check the ownership; release by a proof of the ownership | the named resources; the lock of the instance is a device of the executor, not this party | an effect | the key of the resource, the owner, the term; the record of the owner in the store of the resource | a receipt with the token of the owner and the term | by reading the owner of the key: one's own token — applied; another's or none while the term lasts proves nothing; busyness is told from a failure; a stale owner does not release a new reservation |
 | Agent | a call (instruction, input) → a checked answer | the configured agent and the budget | a paid effect: never repeated blindly | the instruction, the input, the model; the prompt handed to the provider | a receipt with the identifier of the provider's answer and the fact of the issue | by the identifier of the call at the provider, when the provider gives one; else `Unknown`; a heartbeat does not prove the absence of the effect |
 
-**Process lifetime.** The operator sets `lifetime` in grant.json for the exact command. It is absent from the machine request. Use `foreground` only with RunIt without a queue for trusted invocations known not to leave background work. Services and invocations with uncertain behavior require `managed`, a queue and StartIt. Direct calls cannot substitute for managed launch. Missing, unknown and mismatched lifetimes prevent launch. Reissue older grants and recompute their hashes. Windows rejects managed launch until an observer is available.
+**Process lifetime.** The operator sets `lifetime` in grant.json for the exact command. It is absent from the machine request. Use `foreground` only with RunIt without a queue for trusted invocations known not to leave background work. Services and invocations with uncertain behavior require `managed`, a queue and StartIt. Direct calls cannot substitute for managed launch. Missing, unknown and mismatched lifetimes prevent launch. Reissue older grants and recompute their hashes. On Windows, the managed profile requires a separately started dispatcher and an observer for each admitted job.
 
 The common rules of execution (by the plan, section 4): an installation pins the versions of the machine, the registry, the executor and the bindings, a resume checks the pin and checks the acting rights anew; for an effect — a stable key, a fingerprint, a conditional admission before the handover, a repeat with another body is a conflict, an unknown outcome is reconciled by the same key, an automatic repeated handover is forbidden; the revocation of a right is serialized with the last permission to hand over through one owner of the right (the revocation first — zero handovers; the handover first — an operation that has begun); the journal of the events of the machine and the journal of the admission of the effects are different, an instance has one authoritative writer of the admission; the results with bytes are kept without loss, the text is checked for UTF-8, the secrets never enter the tree, the journals, the diagnostics and the answers of the machine. `sha256`, the stable sort and the extraction of JSONL records are not parties: they are the common deterministic library of pure functions.
 
@@ -89,7 +89,7 @@ E1 must kill the process on both sides of commit and admission, lose a reply, ra
 |---|---|
 | Carina Pilot | Series lock, RunID, bb status, Git and approval checks, exclusive successor reservation by predecessor, fixed-target spawn, review and cleanup. Lose the spawn reply and verify one launch. Consume JSONL through LF, commit cursor with hourly and daily totals. Test rotation, duplicates and partial lines. |
 | Oracle | Exact source and std, real builds and tests, archive hashes, candidate notes without placeholders before tagging, draft with assets and mirror checks. Preserve unrelated tags and reconcile a lost draft response. Publication requires a separate owner decision bound to checked hashes. |
-| queue | Compare QueueKey → BatchPlan against the previous host on identical input, including equal (rank, sub, stamp), rotation, slots and quotas. Exercise up to 1024 items, disconnection, a busy queue, unrelated branch and test GitLab. Reconcile by SHA without a second slot, branch or MR. |
+| Queue fixture | Compare QueueKey → BatchPlan against the previous host on identical input, including equal (rank, sub, stamp), rotation, slots and quotas. Exercise up to 1024 items, disconnection, a busy queue, unrelated branch and test GitLab. Reconcile by SHA without a second slot, branch or MR. |
 
 Record SHA, inputs, expectations and observed calls per workflow. Progress from simulators to isolated authorized real operations. Mutate a rule. Map each application function to a machine and its operations. Count physical Alula, Nova, Bash and Python lines, operation count and fraction of migrated workflows before and after. Separate build and test code.
 
@@ -124,7 +124,7 @@ Run a guard for simple manual copies with self-tests in the regular suite. Detec
 
 ## 6. Decisions driven by probes
 
-queue requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
+The queue fixture requires stable ordering without project-specific `stable_order` in the host. Compare a generic tool with `sort_by`. Test list accumulation without repeated copying, preservation of earlier values and `out_of_budget` diagnostics with a path at unchanged limits. Test word and line handling for Pilot.
 
 Evaluate whole typed record forwarding, direct pure decision calls and a signal codec with `Applied`, `Ignored`, `Invalid(code,path,expected)` without values. Check nested records, failing element index, zero writes on error, response guards and row ordering on false. Each proposal needs a reproducer and API decision. Section 5 establishes the required outcomes while syntax remains open.
 
