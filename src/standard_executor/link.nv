@@ -82,7 +82,7 @@ fn finish_lookup(mut run Session, id str, answer SendResult, evidence str) Fs ->
     }
 }
 
-fn reconcile(mut run Session, id str, party str) Fs Http Time -> () {
+fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> () {
     run.stop = "unknown ${id} - no confirmed result for ${run.id}-${id}"
     if party == "timer" {
         match indexed_due(run.index, run.dir, "inst", id) {
@@ -100,6 +100,15 @@ fn reconcile(mut run Session, id str, party str) Fs Http Time -> () {
             }
             _ => ()
         }
+    } else if party == "process" && run.cfg.queue > 0 {
+        match operation(input) {
+            Some((op, _)) => { if op == "RunIt" { return } }
+            None => return
+        }
+        ro result = dispatch_job(run.cfg, run.id, id, input, true)
+        match result { Lost(_) => { return }, _ => () }
+        run.stop = ""
+        finish_lookup(run, id, result, "job=${id}")
     } else if party == "http" && run.cfg.lookup != "" {
         ro key = "${run.id}-${id}"
         match fetch(run.cfg, "/${run.cfg.lookup}/${key}") {
@@ -124,10 +133,10 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
     match indexed_admit(run.index, run.dir, "inst", id, input.bytes()) {
         Err(e) => { run.stop = "admission error ${id}: ${e.detail}" }
         Ok(Conflict) => { run.stop = "conflicting request ${id}" }
-        Ok(Unknown) => reconcile(run, id, party)
+        Ok(Unknown) => reconcile(run, id, party, input)
         Ok(AlreadyDone(result)) => {
             match result {
-                Lost(_) => reconcile(run, id, party)
+                Lost(_) => reconcile(run, id, party, input)
                 _ => enqueue(run, id, result)
             }
         }
@@ -139,7 +148,7 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
                     ro armed = p.arm(at, id)
                     ro _ = p.abandon()
                     match armed {
-                        Ok(true) => reconcile(run, id, party)
+                        Ok(true) => reconcile(run, id, party, input)
                         _ => { run.stop = "unconfirmed deadline ${id}" }
                     }
                     return
@@ -147,19 +156,24 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
             }
             mut result = SendResult.Refused("NoResult")
             if party == "process" {
-                match launch_of(input, run.cfg) {
-                    Some(spec) => {
-                        ro at = (Time.now().unix_millis() as int) + spec.timeout_ms
-                        match p.arm(at, id) {
-                            Ok(true) => { result = run_granted(spec, run.cfg.authority, run.cfg.grant, run.id, at) }
-                            _ => {
-                                ro _ = p.abandon()
-                                run.stop = "unconfirmed process deadline ${id}"
-                                return
+                ro (op, _) = operation(input) ?? ("", "")
+                if op != "RunIt" {
+                    result = dispatch_job(run.cfg, run.id, id, input, false)
+                } else {
+                    match launch_of(input, run.cfg, "RunIt") {
+                        Some(spec) => {
+                            ro at = (Time.now().unix_millis() as int) + spec.timeout_ms
+                            match p.arm(at, id) {
+                                Ok(true) => { result = run_granted(spec, run.cfg.authority, run.cfg.grant, run.id, at) }
+                                _ => {
+                                    ro _ = p.abandon()
+                                    run.stop = "unconfirmed process deadline ${id}"
+                                    return
+                                }
                             }
                         }
+                        None => ()
                     }
-                    None => ()
                 }
             } else if party == "http" {
                 ro key = "${run.id}-${id}"

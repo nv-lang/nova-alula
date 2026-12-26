@@ -1,0 +1,170 @@
+module alula.standard_executor
+
+import std.fs.{Path, read_dir}
+import std.text
+import std.collections.index_map.{IndexMap}
+import std.time.duration
+import std.os.{Os, Proc}
+import std.os.proc.{real_proc}
+import alula.durable.{admit, take, release, completed_job, read_opt, SendResult}
+import alula.process_runner.{run_managed}
+
+fn clock_ms() Time -> int => Time.now().unix_millis() as int
+
+// Immutable job envelopes belong to the private authority directory. The
+// on-disk grant and instance remain independent from the lifetime of the CLI.
+fn serve_job(cfg Settings, key str) Fs Os Proc Time -> bool {
+    ro base = "${cfg.authority}/${key}"
+    ro body = match text_file("${base}.job") { Ok(s) => s, Err(_) => return false }
+    ro parts = body.split("\n").collect()
+    if parts.len() != 3 || parts[0] != cfg.profile { return false }
+    ro queued_until = parts[1].to_int() ?? 0
+    if queued_until <= 0 || queued_until > clock_ms() + cfg.queue { return false }
+    match admit(cfg.authority, key, "run", body.bytes(), key) {
+        Ok(Permitted(consume permit)) => {
+            mut outcome = SendResult.Refused("NoResult")
+            if clock_ms() >= queued_until {
+                outcome = Refused("Timeout")
+            } else {
+                match launch_of(parts[2], cfg, "StartIt") {
+                    Some(spec) => {
+                        ro at = clock_ms() + spec.timeout_ms
+                        match permit.arm(at, key) {
+                            Ok(true) => { outcome = run_managed(spec, cfg.authority, cfg.grant, key, at, base, cfg.grace) }
+                            _ => { ro _ = permit.abandon(); return false }
+                        }
+                    }
+                    None => ()
+                }
+            }
+            match permit.settle(outcome) { Ok(true) => return true, _ => return false }
+        }
+        Ok(Unknown) => return true
+        Ok(AlreadyDone(_)) => return true
+        _ => return false
+    }
+}
+
+fn supervisor_loop(cfg Settings) Fs Os Proc Time -> int {
+    mut seen = IndexMap[str, bool].new()
+    loop {
+        match read_dir(Path.posix(cfg.authority)) {
+            Err(_) => return 1
+            Ok(entries) => {
+                for entry in entries {
+                    ro name = entry.name_str() ?? ""
+                    if !name.starts_with("job_") || !name.ends_with(".job") { continue }
+                    ro key = name[..name.byte_len()-4]
+                    if !word(key) || key.byte_len() > 64 || seen.contains(key) { continue }
+                    if serve_job(cfg, key) { seen.insert(key, true) }
+                }
+            }
+        }
+        Time.sleep(40.to_millis())
+    }
+}
+
+export fn supervise_jobs(config str) Fs Os Io Time -> int {
+    ro text = match text_file(config) { Ok(s) => s, Err(e) => return error(e) }
+    ro cfg = match settings(text) { Ok(c) => c, Err(e) => return error(e) }
+    if cfg.queue <= 0 { return error("expected queue_ms and stop_ms") }
+    match take(cfg.authority, "supervisor", "worker") {
+        Ok(Taken(consume lock)) => {
+            ro rc = with Proc = real_proc() { supervisor_loop(cfg) }
+            ro _ = release(lock)
+            return rc
+        }
+        _ => return error("supervisor unavailable or already owned")
+    }
+}
+
+// A result can only be read under the worker's job lock, after settlement.
+fn job_result(cfg Settings, key str, body str) Fs Os -> Option[SendResult] {
+    match take(cfg.authority, key, "observer") {
+        Ok(Taken(consume lock)) => {
+            ro result = completed_job(cfg.authority, key, "run", body.bytes())
+            if release(lock).is_err() { return None }
+            match result { Ok(answer) => return answer, Err(_) => return None }
+        }
+        _ => return None
+    }
+}
+
+fn process_reply(form str, key str, extra str) -> SendResult {
+    Applied("{\"case\":\"${form}\",\"fields\":{\"identifier\":\"${key}\"${extra}}}")
+}
+
+fn dispatch_job(cfg Settings, instance str, id str, input str, lookup bool) Fs Os Time -> SendResult {
+    ro (form, identifier) = match operation(input) { Some(pair) => pair, None => return Refused("FormNotFixed") }
+    ro prefix = "job_${instance}_"
+    ro key = if form == "StartIt" { "${prefix}${id}" } else { identifier }
+    if cfg.queue == 0 || !word(key) || key.byte_len() > 64 || !key.starts_with(prefix) { return Refused("NoResult") }
+    ro base = "${cfg.authority}/${key}"
+    ro path = "${base}.job"
+    // The instance lock excludes concurrent submitters for this key.
+    if form == "StartIt" && !lookup {
+        if launch_of(input, cfg, form).is_none() { return Refused("NoResult") }
+        match read_opt(path) {
+            Ok(None) => {
+                if save(path, "${cfg.profile}\n${clock_ms()+cfg.queue}\n${input}").is_err() { return Lost("queue") }
+            }
+            Ok(Some(_)) => ()
+            Err(_) => return Lost("queue")
+        }
+    }
+    ro body = match text_file(path) { Ok(s) => s, Err(_) => return Lost("missing-job") }
+    ro parts = body.split("\n").collect()
+    if parts.len() != 3 || parts[0] != cfg.profile { return Lost("profile") }
+    if form == "StartIt" && parts[2] != input { return Lost("conflict") }
+    if form == "StopIt" {
+        if !lookup && save("${base}.stop", id).is_err() { return Lost("stop") }
+        match text_file("${base}.stop") {
+            Ok(token) => { if token == id { return process_reply("StopRequested", key, "") } }
+            Err(_) => ()
+        }
+        return Lost("stop")
+    }
+    // Never reuse the previous challenge, even if the kernel reuses a PID
+    // and the wall clock is set back. Only this instance owns the mailbox.
+    mut challenge = "${instance}-${id}-${Os.pid()}-${clock_ms()}"
+    if form == "StateOf" {
+        match text_file("${base}.pong") {
+            Ok(previous) => { if previous == challenge { challenge = "${challenge}-next" } }
+            Err(_) => ()
+        }
+    }
+    if form == "StateOf" && save("${base}.ping", challenge).is_err() { return Lost("probe") }
+    ro until = if form == "StartIt" { (parts[1].to_int() ?? 0) + 200 } else { clock_ms() + 1500 }
+    loop {
+        if form == "StartIt" {
+            match text_file("${base}.started") {
+                Ok(token) => { if token == key { return process_reply("Started", key, "") } }
+                Err(_) => ()
+            }
+        }
+        if form == "StateOf" {
+            match text_file("${base}.pong") {
+                Ok(token) => { if token == challenge { return process_reply("Observed", key, ",\"running\":true") } }
+                Err(_) => ()
+            }
+        }
+        match job_result(cfg, key, body) {
+            Some(result) => {
+                match result { Lost(_) => return Lost("worker"), _ => () }
+                if form == "WaitFor" { return result }
+                if form == "StateOf" { return process_reply("Observed", key, ",\"running\":false") }
+                if form == "StartIt" {
+                    // A fast command can settle between the first read and lookup.
+                    match text_file("${base}.started") {
+                        Ok(token) => { if token == key { return process_reply("Started", key, "") } }
+                        Err(_) => ()
+                    }
+                    match result { Refused(_) => return result, _ => return Lost("receipt") }
+                }
+            }
+            None => ()
+        }
+        if clock_ms() >= until { return Lost("unconfirmed") }
+        Time.sleep(30.to_millis())
+    }
+}

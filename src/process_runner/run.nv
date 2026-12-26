@@ -7,7 +7,7 @@ import std.io.{Read, write_all}
 import std.fs.{Path, read}
 import std.os.{Os}
 import std.crypto.sha256.{Sha256}
-import alula.durable.{take, release}
+import alula.durable.{take, release, write_whole, on_disk, read_opt}
 import std.time.duration
 import alula.durable.{Capture, SendResult}
 
@@ -39,7 +39,7 @@ fn drain[R Read](mut reader R, limit int) -> Capture {
     Capture { data: kept, total }
 }
 
-fn collect_child(consume handle Child, spec Launch, budget int) Proc -> SendResult {
+fn collect_child(consume handle Child, spec Launch, budget int, job str, grace int) Proc Fs Time -> SendResult {
     consume child = handle
     consume so = match child.take_stdout() { Some(consume s) => s, None => return Lost("stdout") }
     consume se = match child.take_stderr() { Some(consume s) => s, None => return Lost("stderr") }
@@ -69,10 +69,36 @@ fn collect_child(consume handle Child, spec Launch, budget int) Proc -> SendResu
         }
         // A pipe read can block until exit. Keep the timer on the waiting
         // fiber and stop the process group before joining the drains.
-        match child.wait_timeout(budget.to_millis()) {
-            Ok(Some(_)) => ()
-            Ok(None) => { timed_out = true; ro _ = child.stop(100.to_millis()) }
-            Err(_) => { wait_failed = true; ro _ = child.stop(0.to_millis()) }
+        ro until = Time.now().unix_millis() + (budget as i64)
+        mut previous = ""
+        loop {
+            ro left = (until - Time.now().unix_millis()) as int
+            if left <= 0 {
+                timed_out = true
+                ro _ = child.stop(grace.to_millis())
+                break
+            }
+            ro slice = if job == "" || left < 40 { left } else { 40 }
+            match child.wait_timeout(slice.to_millis()) {
+                Ok(Some(_)) => break
+                Ok(None) => ()
+                Err(_) => { wait_failed = true; ro _ = child.stop(0.to_millis()); break }
+            }
+            if job == "" { continue }
+            match read_opt("${job}.stop") {
+                Ok(Some(_)) => {
+                    if child.stop(grace.to_millis()).is_err() { wait_failed = true }
+                    break
+                }
+                _ => ()
+            }
+            match read_opt("${job}.ping") {
+                Ok(Some(bytes)) => {
+                    ro nonce = bytes.to_str_lossy()
+                    if nonce != previous && on_disk(write_whole("${job}.pong", bytes, "reply")) { previous = nonce }
+                }
+                _ => ()
+            }
         }
     }
     if timed_out { return Refused("Timeout") }
@@ -98,11 +124,11 @@ fn command_of(spec Launch) -> Command {
     command
 }
 
-fn run_argv(spec Launch) Proc -> SendResult {
+fn run_argv(spec Launch) Proc Fs Time -> SendResult {
     if spec.timeout_ms <= 0 || spec.stdout_limit < 0 || spec.stderr_limit < 0 { return Refused("limits") }
     mut command = command_of(spec)
     match command.start() {
-        Ok(consume child) => collect_child(child, spec, spec.timeout_ms)
+        Ok(consume child) => collect_child(child, spec, spec.timeout_ms, "", 100)
         Err(_) => Refused("not-started")
     }
 }
@@ -110,6 +136,10 @@ fn run_argv(spec Launch) Proc -> SendResult {
 // A managed withdrawal and the OS handoff share one authority lock across
 // instances. Never hold it while waiting for the process or its pipes.
 export fn run_granted(spec Launch, folder str, fingerprint str, token str, deadline int) Fs Os Proc Time -> SendResult {
+    run_managed(spec, folder, fingerprint, token, deadline, "", 100)
+}
+
+export fn run_managed(spec Launch, folder str, fingerprint str, token str, deadline int, job str, grace int) Fs Os Proc Time -> SendResult {
     mut command = command_of(spec)
     match take(folder, "authority", token) {
         Ok(Taken(consume lock)) => {
@@ -127,9 +157,10 @@ export fn run_granted(spec Launch, folder str, fingerprint str, token str, deadl
                     consume child = handle
                     ro unlocked = release(lock)
                     if unlocked.is_err() { return Lost("unlock") }
+                    if job != "" && !on_disk(write_whole("${job}.started", token.bytes(), "start")) { return Lost("receipt") }
                     ro remaining = deadline - (Time.now().unix_millis() as int)
                     if remaining <= 0 { return Refused("Timeout") }
-                    return collect_child(child, spec, remaining)
+                    return collect_child(child, spec, remaining, job, grace)
                 }
             }
         }

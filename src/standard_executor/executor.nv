@@ -54,7 +54,7 @@ fn word(s str) -> bool {
 }
 
 type Bundle { tree str, registry str, config str, input str }
-type Settings { port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int }
+type Settings { port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str }
 
 fn settings(text str) -> Result[Settings, str] {
     // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
@@ -64,6 +64,8 @@ fn settings(text str) -> Result[Settings, str] {
     mut route = ""
     mut lookup = ""
     mut timer = false
+    mut queue = 0
+    mut grace = -1
     mut authority = ""
     mut grant = ""
     mut timeout = 0
@@ -77,7 +79,14 @@ fn settings(text str) -> Result[Settings, str] {
         if seen.contains(key) { return Err("duplicate setting ${key}") }
         seen.push(key)
         ro value = line[at + 1..].trim_ascii()
-        if key == "authority" || key == "grant_sha256" {
+        if key == "queue_ms" || key == "stop_ms" {
+            ro ms = value.to_int() ?? -1
+            if ms < 0 || ms > 60000 || "${ms}" != value { return Err("invalid queue or stop deadline") }
+            if key == "queue_ms" {
+                if ms == 0 { return Err("zero queue deadline") }
+                queue = ms
+            } else { grace = ms }
+        } else if key == "authority" || key == "grant_sha256" {
             ro val = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
             if key == "authority" {
                 if !val.starts_with("/") || val.bytes().contains(0) { return Err("invalid authority path") }
@@ -112,7 +121,8 @@ fn settings(text str) -> Result[Settings, str] {
     if authority != "" || grant != "" || timeout > 0 || out_limit >= 0 || err_limit >= 0 {
         if authority == "" || grant == "" || timeout == 0 || out_limit < 0 || err_limit < 0 { return Err("incomplete process binding") }
     }
-    Ok(Settings { port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit })
+    if (queue > 0) != (grace >= 0) || (queue > 0 && authority == "") { return Err("incomplete supervisor binding") }
+    Ok(Settings { port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
 }
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
@@ -160,7 +170,7 @@ fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result
         if p.input_fields.len() != 1 || p.result_spec.len() != 1 { return Err("unsupported service signature ${p.id}") }
         ro field = p.input_fields[0]
         ro result = spec_text(p.result_spec[0])
-        if p.id == "process" && cfg.authority != "" && field.name == "call" && spec_text(field.spec) == "ProcessCall" && result == "ProcessResult" && process_binding(machine) { continue }
+        if p.id == "process" && cfg.authority != "" && field.name == "call" && spec_text(field.spec) == "ProcessCall" && result == "ProcessResult" && process_binding(machine, cfg.queue > 0) { continue }
         if p.id == "timer" && cfg.timer && field.name == "interval_ms" && spec_text(field.spec) == "int" && result == "str" { continue }
         if p.id == "http" && cfg.port > 0 && field.name == "resource" && spec_text(field.spec) == "str" && http_result(machine, result) { continue }
         return Err("no authorized binding for ${p.id}")
@@ -257,22 +267,34 @@ export fn execute_instance() Fs Os Io Time -> int {
 
 // Validate the entire wire shape before an effect can escape. Matching a
 // nominal type name alone would allow an incompatible registry to run code.
-fn operation_shape(m AlulaMachine, name str, form str, expected []str) -> bool {
+fn operation_shape(m AlulaMachine, name str, form str, expected []str, count int) -> bool {
     for v in m.def.types.variants {
         if v.name != name { continue }
-        if v.cases.len() != 1 { return false }
-        ro arm = v.cases[0]
-        if arm.name != form || arm.fields.len() != expected.len() { return false }
-        for f in arm.fields {
-            if !expected.contains("${f.name}:${spec_text(f.spec)}") { return false }
+        if v.cases.len() != count { return false }
+        for arm in v.cases {
+            if arm.name != form { continue }
+            if arm.fields.len() != expected.len() { return false }
+            for f in arm.fields {
+                if !expected.contains("${f.name}:${spec_text(f.spec)}") { return false }
+            }
+            return true
         }
-        return true
     }
     false
 }
 
-fn process_binding(m AlulaMachine) -> bool {
+fn process_binding(m AlulaMachine, managed bool) -> bool {
     ro request = ["program:str", "argv:[]str", "folder:str", "stdin:str"]
     ro answer = ["code:int", "stdout_hex:str", "stderr_hex:str", "stdout_total:int", "stderr_total:int", "stdout_truncated:bool", "stderr_truncated:bool"]
-    operation_shape(m, "ProcessCall", "RunIt", request) && operation_shape(m, "ProcessResult", "Completed", answer)
+    if operation_shape(m, "ProcessCall", "RunIt", request, 1) && operation_shape(m, "ProcessResult", "Completed", answer, 1) { return true }
+    if !managed { return false }
+    if !operation_shape(m, "ProcessCall", "RunIt", request, 5) { return false }
+    if !operation_shape(m, "ProcessCall", "StartIt", request, 5) { return false }
+    for op in ["StateOf", "WaitFor", "StopIt"] {
+        if !operation_shape(m, "ProcessCall", op, ["identifier:str"], 5) { return false }
+    }
+    if !operation_shape(m, "ProcessResult", "Completed", answer, 4) { return false }
+    if !operation_shape(m, "ProcessResult", "Started", ["identifier:str"], 4) { return false }
+    if !operation_shape(m, "ProcessResult", "Observed", ["identifier:str", "running:bool"], 4) { return false }
+    operation_shape(m, "ProcessResult", "StopRequested", ["identifier:str"], 4)
 }
