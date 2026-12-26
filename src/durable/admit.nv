@@ -71,6 +71,15 @@ export type SendPermit consume { dir str, name str, id str, consume lock Lock }
 type SendJournal { ids []str, open []str, closed []str, done_ids []str, kinds []str, words []str,
     resolved_ids []str, resolved_kinds []str, resolved_words []str, due_ids []str, due_ats []int, due_gens []str }
 
+// The text of a file of the journal. Strict: bytes that are not UTF-8 are an error of the file, not a replaced
+// character — a lossy read would decide on data that is not on the disk (the review of 32256c0).
+fn strict_text(data []u8, op str, path str) -> Result[str, DiskError] {
+    match data.to_str() {
+        Ok(t) => Ok(t)
+        Err(e) => Err(fail(op, path, "the file is not UTF-8 text"))
+    }
+}
+
 /// A non-negative whole number, as a cell of a line.
 fn number(word str) -> bool {
     if word == "" { return false }
@@ -143,7 +152,7 @@ fn answer_text(dir str, name str, id str, word str) Fs -> Result[str, DiskError]
     if word != "file" { return Ok(word) }
     ro path = answer_path(dir, name, id)
     match read_opt(path) {
-        Ok(Some(data)) => Ok(data.to_str_lossy())
+        Ok(Some(data)) => strict_text(data, "journal", path)
         Ok(None) => Err(fail("journal", "${dir}/${name}.journal", "the answer of ${id} is named a file that is not there: ${path}"))
         Err(e) => Err(e)
     }
@@ -173,7 +182,12 @@ fn read_journal(text str, path str) -> Result[SendJournal, DiskError] {
         } else if n == 4 && parts[0] == "due" && safe_word(parts[1]) && number(parts[2]) && safe_word(parts[3]) && j.open.contains(parts[1]) && !j.due_ids.contains(parts[1]) {
             // the term of a wait (a timer): absolute, with the generation of the wait — once, while the id is admitted
             j.due_ids.push(parts[1])
-            j.due_ats.push(parts[2].to_int() ?? 0)
+            // a number the journal cannot hold is not a term of 0: it is no line to decide on
+            ro at = match parts[2].to_int() {
+                Ok(n) => n
+                Err(e) => return Err(fail("journal", path, "line \"${line}\": the term is not a number the journal can hold"))
+            }
+            j.due_ats.push(at)
             j.due_gens.push(parts[3])
         } else if n == 5 && parts[0] == "resolved" && safe_word(parts[1]) && known_resolution(parts[2]) && plain(parts[3]) && plain(parts[4]) && may_resolve(j, parts[1]) {
             // the resolution of an unknown outcome by the lookup of the provider (section 4, item 4): allowed once, for an
@@ -241,7 +255,10 @@ fn prepare(dir str, name str, id str, body []u8) Fs -> Result[Option[Admission],
     }
     ro text = match read_opt(journal) {
         Ok(None) => ""
-        Ok(Some(data)) => data.to_str_lossy()
+        Ok(Some(data)) => match strict_text(data, "journal", journal) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+        }
         Err(e) => return Err(e)
     }
     ro j = match read_journal(text, journal) {
@@ -428,27 +445,50 @@ export fn OwnerPermit consume @abandon() -> Result[(), DiskError] { consume @; O
 // answer of this wait. A cancelled wait is a recorded result (`refused`): nothing is written for the id after it, and
 // the answer of the cancelled wait meets `AlreadyDone`.
 
-/// Record the term of a permitted wait (see THE TERM OF A WAIT): the `due` line. The permission stays with the caller —
-/// the wait ends by `settle` like any send. Answers whether the line is on the disk — `false`: nothing is waited for, and
-/// the next resume reads `Unknown` for this id. The term is written before the line of the result, so the journal stays a
-/// protocol: `admit`, `due`, `done`.
-export fn OwnerPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
-    if !safe_word(generation) { return Err(fail("due", "${@dir}/${@name}.journal", "the generation is not a safe word: \"${generation}\"")) }
-    ro journal = "${@dir}/${@name}.journal"
-    Ok(match append_synced(journal, "due ${@id} ${at} ${generation}\n".bytes()) {
+// The term is written only where the journal allows it: the journal is recovered and read first — the id is admitted
+// without a result, and has no term yet. A wait is armed once: a second arming is refused, and so is an arming after a
+// term that did not reach the disk (the journal says whether it did; what it does not say is settled by the lookup
+// first, never by a repeat). A negative term and a generation that is not a safe word are refused before anything is
+// written.
+fn arm_core(dir str, name str, id str, at int, generation str) Fs -> Result[bool, DiskError] {
+    ro journal = "${dir}/${name}.journal"
+    if !safe_word(generation) { return Err(fail("due", journal, "the generation is not a safe word: \"${generation}\"")) }
+    if at < 0 { return Err(fail("due", journal, "the term is before the epoch: ${at}")) }
+    ro _ = match repair_tail(journal) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+    }
+    ro text = match read_opt(journal) {
+        Ok(None) => ""
+        Ok(Some(data)) => match strict_text(data, "journal", journal) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+        }
+        Err(e) => return Err(e)
+    }
+    ro j = match read_journal(text, journal) {
+        Ok(j) => j
+        Err(e) => return Err(e)
+    }
+    if !j.open.contains(id) { return Err(fail("due", journal, "the id ${id} is not admitted without a result here: a term may not be armed for it")) }
+    if j.due_ids.contains(id) { return Err(fail("due", journal, "the wait ${id} is armed already: one term for one wait")) }
+    Ok(match append_synced(journal, "due ${id} ${at} ${generation}\n".bytes()) {
         Ok(Durable) => true
         _ => false
     })
 }
 
+/// Record the term of a permitted wait (see THE TERM OF A WAIT): the `due` line. The permission stays with the caller —
+/// the wait ends by `settle` like any send. `Err`: the term is refused by `arm_core`, nothing is written. `Ok(false)`:
+/// the line is not on the disk — nothing is waited for, the next resume reads `Unknown` for this id; a repeat `arm`
+/// is refused, by the journal.
+export fn OwnerPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
+    arm_core(@dir, @name, @id, at, generation)
+}
+
 /// The same under the lock of the standalone `admit`: the permission keeps the lock until `settle` or `abandon`.
 export fn SendPermit mut @arm(at int, generation str) Fs -> Result[bool, DiskError] {
-    if !safe_word(generation) { return Err(fail("due", "${@dir}/${@name}.journal", "the generation is not a safe word: \"${generation}\"")) }
-    ro journal = "${@dir}/${@name}.journal"
-    Ok(match append_synced(journal, "due ${@id} ${at} ${generation}\n".bytes()) {
-        Ok(Durable) => true
-        _ => false
-    })
+    arm_core(@dir, @name, @id, at, generation)
 }
 
 /// The term recorded for the id: `None` when the id has no `due` line. The journal is recovered and read first.
@@ -460,7 +500,10 @@ export fn due_of(dir str, name str, id str) Fs -> Result[Option[(int, str)], Dis
     }
     ro text = match read_opt(journal) {
         Ok(None) => ""
-        Ok(Some(data)) => data.to_str_lossy()
+        Ok(Some(data)) => match strict_text(data, "journal", journal) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+        }
         Err(e) => return Err(e)
     }
     ro j = match read_journal(text, journal) {
@@ -496,7 +539,10 @@ fn resolve_core(dir str, name str, id str, result SendResult, evidence str) Fs -
     }
     ro text = match read_opt(journal) {
         Ok(None) => ""
-        Ok(Some(data)) => data.to_str_lossy()
+        Ok(Some(data)) => match strict_text(data, "journal", journal) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+        }
         Err(e) => return Err(e)
     }
     ro j = match read_journal(text, journal) {
@@ -548,7 +594,7 @@ export fn resolve(dir str, name str, id str, result SendResult, evidence str, to
 export fn journal_text(dir str, name str) Fs -> Result[str, DiskError] {
     match read_opt("${dir}/${name}.journal") {
         Ok(None) => Ok("")
-        Ok(Some(data)) => Ok(data.to_str_lossy())
+        Ok(Some(data)) => strict_text(data, "journal", "${dir}/${name}.journal")
         Err(e) => Err(e)
     }
 }

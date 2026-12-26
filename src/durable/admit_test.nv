@@ -591,3 +591,96 @@ fn admit_proof_21() Fs Os -> () {
 
 test "durable admit: the term of a wait — the due moment and the generation — is a line of the journal, once, and is read back" { admit_proof_20() }
 test "durable admit: a term out of order, not a number, not a safe generation, or twice decides nothing" { admit_proof_21() }
+
+// The regressions of the review of 32256c0, for both forms of the permission. A wait is armed once: a second `arm` is
+// refused and the bytes of the journal do not change; a negative term and a generation that is not a safe word are
+// refused before anything is written; a term the journal cannot hold, and bytes that are not UTF-8, are an error of the
+// journal on reading — never a term of 0 and never a replaced character.
+fn admit_proof_22() Fs Os -> () {
+    ro dir = admit_scratch("t")
+    // the owner: the second arming is refused, then the send ends as usual
+    match admit_as_owner(dir, "inst", "t1", "{\"interval_ms\":200}".bytes()).unwrap() {
+        OwnerPermitted(mut p) => {
+            assert(p.arm(1767000000123, "3").unwrap())
+            ro armed = journal(dir)
+            assert(p.arm(1767000000200, "4").is_err())
+            assert(journal(dir) == armed)
+            assert(p.arm(1767000000123, "3").is_err())
+            assert(journal(dir) == armed)
+            assert(p.settle(Applied("elapsed")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    // the owner: a negative term is refused, the bytes do not change, and the wait is still not armed
+    match admit_as_owner(dir, "inst", "t2", "{\"interval_ms\":300}".bytes()).unwrap() {
+        OwnerPermitted(mut p) => {
+            ro before = journal(dir)
+            assert(p.arm(-1, "3").is_err())
+            assert(journal(dir) == before)
+            assert(due_of(dir, "inst", "t2").unwrap() == None)
+            assert(p.arm(1767000000500, "4").unwrap())
+            assert(p.settle(Applied("elapsed")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    // the standalone way: the same two refusals under the lock
+    match admit(dir, "inst", "t3", "{\"interval_ms\":100}".bytes(), "A").unwrap() {
+        Permitted(mut p) => {
+            assert(p.arm(1767000000600, "5").unwrap())
+            ro armed = journal(dir)
+            assert(p.arm(1767000000700, "6").is_err())
+            assert(p.arm(1767000000600, "5").is_err())
+            assert(journal(dir) == armed)
+            assert(p.settle(Applied("elapsed")).unwrap())
+        }
+        _ => panic("not permitted")
+    }
+    match admit(dir, "inst", "t4", "{\"interval_ms\":100}".bytes(), "B").unwrap() {
+        Permitted(mut p) => {
+            ro before = journal(dir)
+            assert(p.arm(-5, "7").is_err())
+            assert(journal(dir) == before)
+            ro _ = p.abandon()
+        }
+        _ => panic("not permitted")
+    }
+    // an id that is not admitted without a result (the result is recorded) takes no term
+    match admit_as_owner(dir, "inst", "t1", "{\"interval_ms\":200}".bytes()).unwrap() {
+        AlreadyDone(r) => assert(r == Applied("elapsed"))
+        _ => panic("not already done")
+    }
+    gone(dir)
+}
+
+// A term the journal cannot hold, and bytes that are not UTF-8, are an error of the journal on reading: for a number,
+// the reading of the journal and the reading of the term; for the text, the reading of the term, of a decision by the
+// journal, and of the answer a line names by a file.
+fn admit_proof_23() Fs Os -> () {
+    ro dir = admit_scratch("u")
+    ro huge = "intend i1\nadmit i1\ndue i1 99999999999999999999999 1\n"
+    setup(dir, huge, "the send")
+    assert(due_of(dir, "inst", "i1").is_err())
+    assert(admit(dir, "inst", "i1", "the send".bytes(), "A").is_err())
+    assert(journal(dir) == huge)
+    // bytes that are not UTF-8 in the journal
+    setup(dir, "", "")
+    match append_synced("${dir}/inst.journal", [0x66, 0x66, 0xfe, 0x0a]) {
+        Ok(Durable) => ()
+        _ => panic("the journal is not written")
+    }
+    ro raw = journal(dir)
+    assert(due_of(dir, "inst", "i1").is_err())
+    assert(resolve_as_owner(dir, "inst", "i1", Applied("ok"), "call=1").is_err())
+    assert(journal(dir) == raw)
+    // bytes that are not UTF-8 in the file of an answer the journal names
+    setup(dir, "intend i1\nadmit i1\nresolved i1 applied file call=1\n", "the send")
+    match append_synced("${dir}/inst.i1.answer", [0x61, 0xc3, 0x28, 0x0a]) {
+        Ok(Durable) => ()
+        _ => panic("the answer is not written")
+    }
+    assert(admit_as_owner(dir, "inst", "i1", "the send".bytes()).is_err())
+    gone(dir)
+}
+
+test "durable admit: a wait is armed once; a second arming and a negative term are refused, the bytes do not change (both forms)" { admit_proof_22() }
+test "durable admit: a term the journal cannot hold and bytes that are not UTF-8 are an error of the journal on reading" { admit_proof_23() }
