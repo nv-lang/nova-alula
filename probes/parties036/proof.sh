@@ -13,7 +13,8 @@
 #         without a dot — such a stand compiled too);
 #      L4 a condition on a row of an answer: "a row of an appeal has no condition" — the branch is a fork after it;
 #      L5 the types of the fields of the REQUEST (fixed): a provable mismatch is refused at the place of the field, in the text and in a loaded tree,
-#         on the English stand, the Russian one and a machine of 0.35; what is not proven is not an error;
+#         on the English stand, the Russian one and a machine of 0.35; the payload has exactly the fields of the form; an id and a set of texts
+#         are texts on the wire; what is not proven is not an error;
 #      L6 a form that the type of the result does not have; L7 a field of the input that is not there.
 #   3. what the engine does with an answer that is not the answer of the request (the tests x-*): a variant of another
 #      operation or a wrong payload closes the request and gives the machine nothing — the appeal stays without an open
@@ -159,6 +160,48 @@ sed 's/| интервал | вход.интервал |/| интервал | 5 |
 check "L5 a machine of 0.35: a literal 5 in a field int>=1 is a correct request (the bound is checked by the engine, AL-47)" bash -c "test \"\$('$A' check '$work/l5p/poll.alula.md' --registry '$work/l5p/registry.md' --journal '$journal' 2>&1)\" = ok"
 sed 's/| интервал | вход.интервал |/| интервал | вход.ревизия |/' "$poll/poll.alula.md" > "$work/l5p/poll.alula.md"
 refused "L5 a machine of 0.35: a str datum in a field int" "$work/l5p/poll.alula.md" "$work/l5p/registry.md" '$.states[2].inputs[0].value: the expression is of the type str, the field wants int'
+# the payload has exactly the fields of the form (the rules of the engine: every declared field, no other), and one wrong field does not hide another
+mut l5g 's/program: input.program/extra: "x", program: 5/'
+refused "L5 a field the form does not have AND a field of another type: both are said" "$work/l5g/process.alula.md" "$work/l5g/registry.md" '$.states[0].inputs[0].value.extra: the field extra is not in ProcessCall.RunIt'
+out5g=$("$A" check "$work/l5g/process.alula.md" --registry "$work/l5g/registry.md" --journal "$journal" 2>&1)
+check "L5 ... the second one is said too (the unknown field does not hide it)" bash -c "printf '%s' \"\$0\" | grep -qF '\$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str'" "$out5g"
+mut l5h 's/, folder: input.folder }/ }/'
+refused "L5 a declared field that the payload does not give" "$work/l5h/process.alula.md" "$work/l5h/registry.md" '$.states[0].inputs[0].value.folder: the field folder of ProcessCall.RunIt is missing'
+# the same two in a loaded tree
+"$A" compile "$work/l5g/process.alula.md" --registry "$work/l5g/registry.md" --journal "$journal" --lenient -o "$work/l5g.alula.json" > /dev/null 2>&1
+refused "L5 ... both in a loaded tree" "$work/l5g.alula.json" "$work/l5g/registry.md" 'the field extra is not in ProcessCall.RunIt'
+"$A" compile "$work/l5h/process.alula.md" --registry "$work/l5h/registry.md" --journal "$journal" --lenient -o "$work/l5h.alula.json" > /dev/null 2>&1
+refused "L5 ... the missing field in a loaded tree" "$work/l5h.alula.json" "$work/l5h/registry.md" 'the field folder of ProcessCall.RunIt is missing'
+# an id is a text on the wire. The field of the input is an id, the field of the form is str (the registry says str): a correct request
+uuid=5f2c9d1e-3b7a-4c8e-9f10-2a6b8d4e7c91
+mkdir -p "$work/l5i"
+sed "s/| program | str | the program to run |/| program | id | the program to run |/" "$here/process.alula.md" > "$work/l5i/process.alula.md"
+cp "$here/registry.md" "$work/l5i/registry.md"
+check "L5 an id datum (a field of the input of the type id) in a field str: a correct request" bash -c "test \"\$('$A' check '$work/l5i/process.alula.md' --registry '$work/l5i/registry.md' --journal '$journal' 2>&1)\" = ok"
+# typed <the type of the field program in Types and in the registry> <the expression of the field program in the request> <the registry of the stand>
+typed() {
+    python3 - "$here/process.alula.md" "$here/registry.md" "$work/l5i/process.alula.md" "$work/l5i/registry.md" "$1" "$2" <<'PY'
+import sys
+machine, registry, out_m, out_r, field_type, expr = sys.argv[1:7]
+m = open(machine).read(); r = open(registry).read()
+old = "RunIt { program str,"
+assert old in m and old in r
+head = "RunIt { program " + field_type + ","
+m = m.replace(old, head, 1).replace("program: input.program,", "program: " + expr + ",", 1)
+r = r.replace(old, head, 1)
+open(out_m, "w").write(m); open(out_r, "w").write(r)
+PY
+}
+typed id "\"$uuid\"" "$here/registry.md"
+check "L5 a live UUID as a text in a field id: a correct request" bash -c "test \"\$('$A' check '$work/l5i/process.alula.md' --registry '$work/l5i/registry.md' --journal '$journal' 2>&1)\" = ok"
+typed id '"no"' "$here/registry.md"
+refused "L5 a text that is not an id in a field id" "$work/l5i/process.alula.md" "$work/l5i/registry.md" '$.states[0].inputs[0].value.program: "no" is not an id'
+typed id code "$here/registry.md"
+refused "L5 an int datum in a field id" "$work/l5i/process.alula.md" "$work/l5i/registry.md" '$.states[0].inputs[0].value.program: the expression is of the type int, the field wants id'
+typed '"sh" | "bash"' input.program "$here/registry.md"
+check "L5 a str datum in a field of a set of texts: not proven, not an error of this check" bash -c "test \"\$('$A' check '$work/l5i/process.alula.md' --registry '$work/l5i/registry.md' --journal '$journal' 2>&1)\" = ok"
+typed '"sh" | "bash"' '"no"' "$here/registry.md"
+refused "L5 a text outside the set in a field of the set" "$work/l5i/process.alula.md" "$work/l5i/registry.md" 'is not in "sh" | "bash"'
 # what is not proven: a variant of a type the machine does not declare is said by another check, an expression of an unknown type is not an error of this check
 mut l5f 's/program: input.program/program: input.program + 1/'
 out5f=$("$A" check "$work/l5f/process.alula.md" --registry "$work/l5f/registry.md" --journal "$journal" 2>&1)

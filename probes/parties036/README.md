@@ -5,7 +5,7 @@
 From the repository root with the SDK of Oracle 0.1.19 on `PATH`:
 
     nova build src/alula.nv -o "$PWD/target/alula"
-    bash probes/parties036/proof.sh target/alula        # 35 checks: the stand, the limits of the language, what is not applied
+    bash probes/parties036/proof.sh target/alula        # 46 checks: the stand, the limits of the language, what is not applied
 
 The stand is the first task of the contract (the plan of the parties, edition 2): a minimal machine, `process.alula.md`, and the registry of the host, `registry.md`, for ONE party `process` with TWO operations — run to the end and ask the state. Nothing is run: the tests feed the answers. The compiler is not changed.
 
@@ -48,14 +48,21 @@ What is a proof and what is not:
 
 - a literal of another family (a number where a string is wanted, a text where a number is wanted); a datum, a constant, a parameter or a field of the input of another
   type; a variant or a record of another declared type; the same under `?`, `[]`, a dict, a tuple;
+- **the payload of a variant or of a record has exactly the fields of its declaration**, with the rules of the engine for a value of the machine (`check_fields` of
+  `src/machine/types.nv`): a field the form does not have (`the field extra is not in ProcessCall.RunIt`) and a declared field that the payload does not give
+  (`the field folder of ProcessCall.RunIt is missing`; a field of an optional type too — the absence is written as `none`). Every wrong field is named; one does not
+  hide the next. Nothing is proven when the machine does not declare the type or the form (another check says it);
+- an **id and a value of a set of texts are texts on the wire**: an `id` fits a field `str` (the wire form is `Text`), a text of an unknown content fits neither an
+  `id` nor a set — nothing is proven then; a literal is judged by its text (a live UUID is an id, `"no"` is not; `"sh"` is in `"sh" | "bash"`, `"no"` is not);
+  two different sets are not a proof either; a datum of a set does not fit a field `int`;
 - `int` and `int>=n` fit each other both ways (AL-47, as `specs_fit`): the bound is checked by the engine when the input is taken — a literal `0` in a field `int>=1`
   is not an error of this check;
 - **not a proof**: a type the machine does not declare (another check names it), an expression whose type the check does not derive (a call of a tool, of a function of
   the catalog, arithmetic), a bare value given to an optional field (it fits), an optional given to a bare field (left as it was), a list or a dict literal (its type is
   not derived here).
 
-What remains outside this check: a field of the payload that the form does not have, and a field of the form that the payload does not give, pass the check (the names
-of the fields of the request itself are checked by AL-161); an expression like `input.program + 1` (arithmetic on a string) is not typed by any check today.
+What remains outside this check: an expression like `input.program + 1` (arithmetic on a string) is not typed by any check today; a payload built with `WithFields`
+(a record with changed fields) is not unfolded here.
 
 ## The limits met on the way (each is a check of the proof)
 

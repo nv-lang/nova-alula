@@ -7,6 +7,7 @@ import alula.examples.{example_journal_text}
 
 // Two pieces of the fixture as texts: a field of the payload and a literal of another type.
 const PROGRAM_FIELD = "\"program\":{\"op\":\"field\",\"of\":{\"op\":\"name\",\"name\":\"input\"},\"name\":\"program\"}"
+const Q = "\""
 const PROGRAM_FIVE = "\"program\":{\"op\":\"lit\",\"value\":5}"
 
 // The stand of the parties in one appeal: the party `process` of the kind service, the request is the form RunIt of the variant ProcessCall with three fields of the input.
@@ -30,7 +31,7 @@ fn rt_issues(text str) -> []str {
     out
 }
 
-// Does some issue of the tree say the needle? 
+// Does some issue of the tree say the needle?
 fn rt_says(text str, needle str) -> bool {
     for line in rt_issues(text) {
         if line.contains(needle) { return true }
@@ -57,13 +58,13 @@ test "request types: a literal of another type in the payload of the variant is 
     // a datum of another type
     ro datum = rt_tree().replace(`"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"}`, `"argument":{"op":"name","name":"code"}`)
     assert(rt_says(datum, "$.states[0].inputs[0].value.argument: the expression is of the type int, the field wants str"))
-    // one issue says one field: the others are still named when they are wrong too
+    // every wrong field is named: the wrong ones are not hidden by the first
     ro two = rt_tree().replace(`"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"}`, `"program":{"op":"lit","value":5}`).replace(`"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}`, `"folder":{"op":"lit","value":1}`)
     mut n = 0
     for line in rt_issues(two) {
         if line.contains(rt_wants()) { n += 1 }
     }
-    assert(n == 1)
+    assert(n == 2)
 }
 
 test "request types: the field of the request itself against the type of the field of the input" {
@@ -86,11 +87,103 @@ test "request types: what is not proven is not an error of the check" {
     // a field of the payload that the form does not have: the type of the field is unknown here
     ro unknown_field = rt_tree().replace(`"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}`, `"folder":{"op":"lit","value":5},"extra":{"op":"lit","value":1}`)
     assert(rt_says(unknown_field, "$.states[0].inputs[0].value.folder: the expression 5 is of the type int, the field wants str"))
-    assert(!rt_says(unknown_field, ".extra:"))
+    // ... and the field the form does not have is said as such (since the payload has exactly the fields of the form)
+    assert(rt_says(unknown_field, "$.states[0].inputs[0].value.extra: the field extra is not in ProcessCall.RunIt"))
 }
 
 test "request types: the tree of 0.35 is checked the same way" {
     ro old = rt_tree().replace(`"alula_version":"0.36"`, `"alula_version":"0.35"`)
     assert(rt_ok(old))
     assert(rt_says(old.replace(PROGRAM_FIELD, PROGRAM_FIVE), "$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str"))
+}
+
+// Pieces of the payload of the fixture as texts: the three fields of the form RunIt.
+const ARGUMENT_FIELD = "\"argument\":{\"op\":\"field\",\"of\":{\"op\":\"name\",\"name\":\"input\"},\"name\":\"argument\"}"
+const FOLDER_FIELD = "\"folder\":{\"op\":\"field\",\"of\":{\"op\":\"name\",\"name\":\"input\"},\"name\":\"folder\"}"
+
+// The issues of the types of the request: those that name a field of the request under `value`.
+fn rt_request_issues(text str) -> []str {
+    mut out = []str.new()
+    for line in rt_issues(text) {
+        if line.contains(".value") { out.push(line) }
+    }
+    out
+}
+
+test "request types: the payload of the variant has exactly the fields of the form (the rules of the engine: every field, no other)" {
+    // a field the form does not have AND a field of another type: both are said, one does not hide the other
+    ro with_extra = rt_tree().replace(PROGRAM_FIELD, "\"extra\":{\"op\":\"lit\",\"value\":\"x\"},${PROGRAM_FIVE}")
+    ro all = rt_request_issues(with_extra)
+    assert(all.len() == 2)
+    assert(all[0] == "$.states[0].inputs[0].value.extra: the field extra is not in ProcessCall.RunIt")
+    assert(all[1] == "$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str")
+    // a declared field that the payload does not give
+    ro missing = rt_tree().replace(",${FOLDER_FIELD}", "")
+    ro one = rt_request_issues(missing)
+    assert(one.len() == 1 && one[0] == "$.states[0].inputs[0].value.folder: the field folder of ProcessCall.RunIt is missing")
+    // two fields of another type are both said
+    ro two_wrong = rt_tree().replace(PROGRAM_FIELD, PROGRAM_FIVE).replace(ARGUMENT_FIELD, "\"argument\":{\"op\":\"lit\",\"value\":1}")
+    assert(rt_request_issues(two_wrong).len() == 2)
+}
+
+test "request types: an id and a set of texts are texts on the wire" {
+    // the field program of the form is an id (the registry says so too); the input keeps a str
+    ro id_tree = rt_tree().replace("\"name\":\"program\",\"type\":\"str\"", "\"name\":\"program\",\"type\":\"id\"")
+    ro id_reg = rt_registry().replace("RunIt { program str,", "RunIt { program id,")
+    assert(id_tree != rt_tree() && id_reg != rt_registry())
+    mut issues = []str.new()
+    match load_machine(id_tree, load_host(id_reg, example_journal_text()).unwrap()) {
+        Ok(_) => ()
+        Err(list) => { for e in list { issues.push(issue_text(e)) } }
+    }
+    assert(issues.len() == 0)
+    // a str datum (the field program of the input) given to the field id: nothing is proven (the tree id_tree above is ok)
+    // a literal that is not an id given to the field id: refused by its text
+    ro not_id = id_tree.replace(PROGRAM_FIELD, "\"program\":{\"op\":\"lit\",\"value\":\"no\"}")
+    ro id_issues = rt_issues_with(not_id, id_reg)
+    assert(id_issues.len() == 1 && id_issues[0].contains("$.states[0].inputs[0].value.program: \"no\" is not an id"))
+    // a literal that is an id given to the field id: ok
+    ro is_id = id_tree.replace(PROGRAM_FIELD, "\"program\":{\"op\":\"lit\",\"value\":\"5f2c9d1e-3b7a-4c8e-9f10-2a6b8d4e7c91\"}")
+    assert(rt_issues_with(is_id, id_reg).len() == 0)
+    // an int datum given to the field id: refused
+    ro int_to_id = id_tree.replace(PROGRAM_FIELD, "\"program\":{\"op\":\"name\",\"name\":\"code\"}")
+    assert(rt_issues_with(int_to_id, id_reg).len() == 1)
+    // an id datum (the field program of the input is an id) given to a field str: fits
+    ro id_input2 = rt_tree().replace("\"input\":{\"fields\":[{\"name\":\"program\",\"type\":\"str\"}", "\"input\":{\"fields\":[{\"name\":\"program\",\"type\":\"id\"}")
+    assert(id_input2 != rt_tree())
+    assert(rt_issues(id_input2).len() == 0)
+    // a text literal outside the set given to a field of the set: refused by its text
+    // a field of the type — a set of texts ("sh" | "bash") in the tree and in the registry
+    ro set_type = jstr("${Q}sh${Q} | ${Q}bash${Q}")
+    ro set_tree = rt_tree().replace("\"name\":\"program\",\"type\":\"str\"", "\"name\":\"program\",\"type\":${set_type}")
+    ro set_reg = rt_registry().replace("RunIt { program str,", "RunIt { program ${Q}sh${Q} | ${Q}bash${Q},")
+    // a text literal outside the set given to the field: refused by its text
+    ro outside = set_tree.replace(PROGRAM_FIELD, "\"program\":{\"op\":\"lit\",\"value\":\"no\"}")
+    ro set_issues = rt_issues_with(outside, set_reg)
+    assert(set_issues.len() == 1 && set_issues[0].contains("$.states[0].inputs[0].value.program: \"no\" is not in \"sh\" | \"bash\""))
+    // a text literal of the set given to the field: ok
+    ro inside = set_tree.replace(PROGRAM_FIELD, "\"program\":{\"op\":\"lit\",\"value\":\"sh\"}")
+    assert(rt_issues_with(inside, set_reg).len() == 0)
+    // a datum of a set of texts given to a field str: fits (a value of the set is a text)
+    ro set_datum = rt_tree().replace("\"data\":[", "\"data\":[{\"name\":\"shell\",\"type\":${set_type},\"initial\":{\"expr\":{\"op\":\"lit\",\"value\":\"sh\"}}},")
+    assert(set_datum != rt_tree())
+    ro datum_to_str = set_datum.replace(PROGRAM_FIELD, "\"program\":{\"op\":\"name\",\"name\":\"shell\"}")
+    assert(rt_issues(datum_to_str).len() == 0)
+    // the same datum given to a field int: refused
+    ro datum_to_int = datum_to_str.replace("\"name\":\"program\",\"type\":\"str\"", "\"name\":\"program\",\"type\":\"int\"")
+    ro int_issues = rt_issues_with(datum_to_int, rt_registry().replace("RunIt { program str,", "RunIt { program int,"))
+    assert(int_issues.len() == 1 && int_issues[0].contains("$.states[0].inputs[0].value.program: the expression is of the type ${Q}sh${Q} | ${Q}bash${Q}, the field wants int"))
+}
+
+fn rt_issues_with(text str, registry_text str) -> []str {
+    mut out = []str.new()
+    ro reg = match load_host(registry_text, example_journal_text()) {
+        Ok(r) => r
+        Err(errors) => panic("the registry of the fixture is wrong: ${errors.join(" | ")}")
+    }
+    match load_machine(text, reg) {
+        Ok(_) => ()
+        Err(list) => { for e in list { out.push(issue_text(e)) } }
+    }
+    out
 }

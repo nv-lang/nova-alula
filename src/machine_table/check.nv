@@ -3507,10 +3507,10 @@ fn check_services(mut cx Checker) -> () {
 
 // ---- the types of the fields of the request (0.36) --------------------------------------------------------------------------------------------------
 
-/// RequestProblem: a field of the request whose expression is provably not of the type of the field: the place in the tree and the reason.
+/// RequestProblem: a field of the request that is provably wrong: the place in the tree and the reason (the type of the expression, a field of the payload that is missing or that the form does not have).
 type RequestProblem { place str, message str }
 
-// Is a record or a variant with this name declared in the machine? A name that is not declared is not a proof of a mismatch: another check says it.
+// Is a record or a variant with this name declared in the machine? A name that is not declared is not a proof: another check says it.
 fn named_type_known(def MachineDef, name str) -> bool {
     for r in def.types.records { if r.name == name { return true } }
     for v in def.types.variants { if v.name == name { return true } }
@@ -3556,8 +3556,6 @@ fn field_spec_of(fields []FieldDef, name str) -> Option[TypeSpec] {
     None
 }
 
-fn request_mismatch(def MachineDef, place str, e Expr, want TypeSpec) -> RequestProblem => { place, message: "the expression ${expr_shown(e)} is of the type ${expr_shown_type(def, e)}, the field wants ${spec_text(want)}" }
-
 // A short name of an expression for a message.
 fn expr_shown(e Expr) -> str {
     match e {
@@ -3569,14 +3567,6 @@ fn expr_shown(e Expr) -> str {
         RecordLit { type_name, fields: _ } => "${type_name} { … }"
         SomeExpr(_) => "some(…)"
         _ => "…"
-    }
-}
-
-// The type of an expression as a text, when it is known.
-fn expr_shown_type(def MachineDef, e Expr) -> str {
-    match request_expr_spec(def, e) {
-        Some(t) => spec_text(t)
-        None => "an unknown type"
     }
 }
 
@@ -3601,23 +3591,55 @@ fn request_expr_spec(def MachineDef, e Expr) -> Option[TypeSpec] {
     expr_spec(def, []FieldDef.new(), e)
 }
 
-// The provable mismatch of an expression given to a field against the type of the field; none when it fits or when nothing is proven (an unknown type, an expression
-// of an unknown type). `place` is the place of the field in the tree; a nested field gets `.<name>`.
-fn request_problem(def MachineDef, want TypeSpec, e Expr, place str) -> Option[RequestProblem] {
+// The type of an expression as a text for a message.
+fn expr_type_text(def MachineDef, e Expr) -> str {
+    match request_expr_spec(def, e) {
+        Some(t) => spec_text(t)
+        None => "an unknown type"
+    }
+}
+
+// The payload of a variant or of a record against the fields of its declaration, with the rules of the engine for a value of the machine (`check_fields` of
+// `src/machine/types.nv`): every declared field is given (a field of an optional type too: the absence is written as `none`), no other field, each of its type. Nothing is
+// proven when the machine does not declare the type or the form (another check says it). Every problem is collected, one does not hide the next.
+fn payload_problems(def MachineDef, declared []FieldDef, fields []FieldExpr, owner str, place str, mut out []RequestProblem) -> () {
+    for f in fields {
+        match field_spec_of(declared, f.name) {
+            Some(fspec) => {
+                request_problems(def, fspec, f.value, "${place}.${f.name}", out)
+            }
+            None => out.push(RequestProblem { place: "${place}.${f.name}", message: "the field ${f.name} is not in ${owner}" })
+        }
+    }
+    for d in declared {
+        if !field_expr_has(fields, d.name) { out.push(RequestProblem { place: "${place}.${d.name}", message: "the field ${d.name} of ${owner} is missing" }) }
+    }
+}
+
+fn field_expr_has(fields []FieldExpr, name str) -> bool {
+    for f in fields {
+        if f.name == name { return true }
+    }
+    false
+}
+
+// The provable mismatches of an expression given to a field against the type of the field; empty when it fits or when nothing is proven (a type the machine does not declare,
+// an expression of an unknown type). `place` is the place of the field in the tree; a field of a payload gets `.<name>`.
+fn request_problems(def MachineDef, want TypeSpec, e Expr, place str, mut out []RequestProblem) -> () {
     match e {
         Lit(v) => {
             match v {
                 Int(_) => {
                     match want {
-                        IntType | IntMin(_) => return None
-                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        IntType | IntMin(_) => return
+                        OptionalType(inner) => { request_problems(def, inner, e, place, out); return }
                         _ => ()
                     }
                 }
                 Float(_) => {
                     match want {
-                        FloatType => return None
-                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        FloatType => return
+                        OptionalType(inner) => { request_problems(def, inner, e, place, out); return }
                         _ => ()
                     }
                 }
@@ -3625,23 +3647,23 @@ fn request_problem(def MachineDef, want TypeSpec, e Expr, place str) -> Option[R
                     match want {
                         TextType | TextSet(_) | IdType => {
                             ro problem = text_problem(want, s)
-                            if problem == "" { return None }
-                            return Some(RequestProblem { place, message: problem })
+                            if problem != "" { out.push(RequestProblem { place, message: problem }) }
+                            return
                         }
-                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        OptionalType(inner) => { request_problems(def, inner, e, place, out); return }
                         _ => ()
                     }
                 }
                 Bool(_) => {
                     match want {
-                        BoolType => return None
-                        OptionalType(inner) => return request_problem(def, inner, e, place)
+                        BoolType => return
+                        OptionalType(inner) => { request_problems(def, inner, e, place, out); return }
                         _ => ()
                     }
                 }
-                _ => return None
+                _ => return
             }
-            return Some(request_mismatch(def, place, e, want))
+            out.push(RequestProblem { place, message: "the expression ${expr_shown(e)} is of the type ${expr_type_text(def, e)}, the field wants ${spec_text(want)}" })
         }
         VariantLit { type_name, name, fields } => {
             ro inner = match want {
@@ -3651,30 +3673,20 @@ fn request_problem(def MachineDef, want TypeSpec, e Expr, place str) -> Option[R
             match inner {
                 VariantType(want_type) => {
                     if want_type != type_name {
-                        if named_type_known(def, want_type) && named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
-                        return None
+                        if named_type_known(def, want_type) && named_type_known(def, type_name) { out.push(RequestProblem { place, message: "the expression ${expr_shown(e)} is of the type ${type_name}, the field wants ${spec_text(want)}" }) }
+                        return
                     }
                 }
                 _ => {
-                    if named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
-                    return None
+                    if named_type_known(def, type_name) { out.push(RequestProblem { place, message: "the expression ${expr_shown(e)} is of the type ${type_name}, the field wants ${spec_text(want)}" }) }
+                    return
                 }
             }
             ro case_fields = match case_fields_of(def, type_name, name) {
                 Some(f) => f
-                None => return None
+                None => return
             }
-            for f in fields {
-                ro fspec = match field_spec_of(case_fields, f.name) {
-                    Some(t) => t
-                    None => return None
-                }
-                match request_problem(def, fspec, f.value, "${place}.${f.name}") {
-                    Some(problem) => return Some(problem)
-                    None => ()
-                }
-            }
-            None
+            payload_problems(def, case_fields, fields, "${type_name}.${name}", place, out)
         }
         RecordLit { type_name, fields } => {
             ro inner = match want {
@@ -3684,45 +3696,35 @@ fn request_problem(def MachineDef, want TypeSpec, e Expr, place str) -> Option[R
             match inner {
                 RecordType(want_type) => {
                     if want_type != type_name {
-                        if named_type_known(def, want_type) && named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
-                        return None
+                        if named_type_known(def, want_type) && named_type_known(def, type_name) { out.push(RequestProblem { place, message: "the expression ${expr_shown(e)} is of the type ${type_name}, the field wants ${spec_text(want)}" }) }
+                        return
                     }
                 }
                 _ => {
-                    if named_type_known(def, type_name) { return Some(request_mismatch(def, place, e, want)) }
-                    return None
+                    if named_type_known(def, type_name) { out.push(RequestProblem { place, message: "the expression ${expr_shown(e)} is of the type ${type_name}, the field wants ${spec_text(want)}" }) }
+                    return
                 }
             }
             ro record_fields = match record_fields_named(def, type_name) {
                 Some(f) => f
-                None => return None
+                None => return
             }
-            for f in fields {
-                ro fspec = match field_spec_of(record_fields, f.name) {
-                    Some(t) => t
-                    None => return None
-                }
-                match request_problem(def, fspec, f.value, "${place}.${f.name}") {
-                    Some(problem) => return Some(problem)
-                    None => ()
-                }
-            }
-            None
+            payload_problems(def, record_fields, fields, type_name, place, out)
         }
         SomeExpr(x) => {
             match want {
-                OptionalType(inner) => return request_problem(def, inner, x, place)
-                _ => return Some(RequestProblem { place, message: "the expression some(…) is of the type ?${expr_shown_type(def, x)}, the field wants ${spec_text(want)} without `?`" })
+                OptionalType(inner) => request_problems(def, inner, x, place, out)
+                _ => out.push(RequestProblem { place, message: "the expression some(…) is of the type ?${expr_type_text(def, x)}, the field wants ${spec_text(want)} without `?`" })
             }
         }
         _ => {
             ro got = match request_expr_spec(def, e) {
                 Some(t) => t
-                None => return None
+                None => return
             }
             match spec_problem(def, got, want, place) {
-                Some(problem) => Some(problem)
-                None => None
+                Some(problem) => out.push(problem)
+                None => ()
             }
         }
     }
@@ -3731,6 +3733,8 @@ fn request_problem(def MachineDef, want TypeSpec, e Expr, place str) -> Option[R
 // The provable mismatch of a value of a known type against the type of a field: the built-in types by their family, `int` and `int>=n` fit each other (AL-47), a record
 // or a variant by its name; under `?`, `[]`, a dict, a tuple the same at any depth. A bare type given to an optional field fits; an optional given to a bare field is
 // left to the engine (not a proof here); a name that the machine does not declare is not a proof.
+// An id and a value of a set of texts are texts on the wire (`check_at` reads them as `Text`): an id fits a field `str`; a `str` of an unknown text fits neither an id
+// nor a set — nothing is proven then, a literal is judged by its text (`text_problem`); two different sets are not a proof either.
 fn spec_problem(def MachineDef, got TypeSpec, want TypeSpec, place str) -> Option[RequestProblem] {
     match want {
         OptionalType(inner) => {
@@ -3753,10 +3757,25 @@ fn spec_problem(def MachineDef, got TypeSpec, want TypeSpec, place str) -> Optio
             }
         }
         FloatType => { if want == FloatType { return None } }
-        TextType => { if want == TextType { return None } }
         BoolType => { if want == BoolType { return None } }
-        IdType => { if want == IdType { return None } }
-        TextSet(_) => { if spec_text(got) == spec_text(want) { return None } }
+        TextType => {
+            match want {
+                TextType => return None
+                IdType | TextSet(_) => return None
+                _ => ()
+            }
+        }
+        IdType | TextSet(_) => {
+            match want {
+                TextType => return None
+                _ => ()
+            }
+            if spec_text(got) == spec_text(want) { return None }
+            match want {
+                IdType | TextSet(_) => return None
+                _ => ()
+            }
+        }
         ListType(g) => {
             match want {
                 ListType(w) => return spec_problem(def, g, w, place)
@@ -3841,10 +3860,9 @@ fn check_request_types(mut cx Checker) -> () {
                 Some(t) => t
                 None => continue
             }
-            match request_problem(def, want, f.value, place) {
-                Some(problem) => cx_issue(cx, problem.place, problem.message)
-                None => ()
-            }
+            mut problems = []RequestProblem.new()
+            request_problems(def, want, f.value, place, problems)
+            for problem in problems { cx_issue(cx, problem.place, problem.message) }
         }
     }
 }
