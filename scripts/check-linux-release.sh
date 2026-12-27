@@ -25,6 +25,8 @@ logs=$(mktemp -d -- "$output/alula-linux-release.XXXXXXXX")
     fi
     sha256sum -- "$cli" "$old_cli" "$identity" "$js/src/index.mjs"
 } > "$logs/inputs.log"
+sha256sum -- nova.lock.toml probes/file_identity/nova.lock.toml \
+    probes/service_bridge_probe/nova.lock.toml > "$logs/dependency-locks.sha256"
 printf 'step\texit\n' > "$logs/results.tsv"
 printf 'logs: %s\n' "$logs"
 
@@ -78,5 +80,6 @@ check service-store-tools env ALULA_STORE_TEST_PROBE="$logs/service-bridge" \
     python3 tools/test_service_call_store.py
 check service-store-native test_live_store
 check service-store-native-strict test_live_store --strict-effects
+check dependency-locks sha256sum --check "$logs/dependency-locks.sha256"
 
 exit "$failed"
