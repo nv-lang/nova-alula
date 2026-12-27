@@ -4,12 +4,13 @@
 Формат 2.16 (AL-61, AL-62) закрепляет словарь ХЕШЕМ нормативной части: пары «русское -> английское» таблиц разделов
 2.1-2.9, 2.11, 2.12, 2.16 (первые два столбца, в обратных кавычках) и записей раздела 2.10 (`русское` -> `английское`)
 в порядке файла; хеш - первые 12 знаков SHA-256 строк `русское -> английское`, соединённых LF (UTF-8, без LF в конце).
-Переводчик читает файл `src/machine_text/glossary_names.tsv` (строки `русское<TAB>английское`, в том же порядке) и пересчитывает
+Переводчик соединяет `src/machine_text/glossary_names_1.tsv` и `glossary_names_2.tsv` (строки `русское<TAB>английское`, в том же порядке) и пересчитывает
 хеш при каждом переводе; другой хеш - ошибка «словарь изменён без смены формата». Формат и хеш меняются только вместе.
 
 Использование (из корня репозитория), только стандартная библиотека:
-  python scripts/glossary-names.py <state-machine-glossary.md>            пишет src/machine_text/glossary_names.tsv и печатает хеш
+  python scripts/glossary-names.py <state-machine-glossary.md>            пишет обе части словаря и печатает хеш
   python scripts/glossary-names.py <state-machine-glossary.md> --check    сверяет файл пакета с глоссарием (код возврата 1 при расхождении)
+  python scripts/glossary-names.py --tsv                                  выдаёт полный TSV по исходному порядку
   python scripts/glossary-names.py --hash                                 печатает хеш файла пакета и сверяет его с закреплённым форматом
 
 Глоссарий методики - чужой репозиторий, он только читается; путь к нему передаёт запускающий.
@@ -23,7 +24,12 @@ import sys
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TARGET = os.path.join(HERE, '..', 'src', 'machine_text', 'glossary_names.tsv')
+TARGETS = [
+    os.path.join(HERE, '..', 'src', 'machine_text', f'glossary_names_{part}.tsv')
+    for part in (1, 2)
+]
+FIRST_PART_LINES = 700
+MAX_PART_LINES = 1000
 PINNED = '35c571ccda17'  # формат 2.24 закрепляет хеш словаря версии 13 (спецификация, 1а, AL-62, AL-131); формат 2.23 закреплял 60383c370415 (версия 11; с подъёмом формата до 2.24 файл версии 11 удалён)
 NORMATIVE_TABLES = ['2.%d' % i for i in (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 16)]  # разделы-таблицы; 2.10 - записи
 HEADER = ('# Normative part of the dictionary of the names of the methodology (glossary version 13, sections 2.1-2.9, 2.11, 2.12, 2.16 and the records of 2.10), '
@@ -55,17 +61,27 @@ def table_text(pairs):
     return HEADER + '\n' + ''.join('%s\t%s\n' % p for p in pairs)
 
 
+def table_bytes():
+    parts = []
+    for path in TARGETS:
+        with open(path, 'rb') as source:
+            parts.append(source.read())
+    return b''.join(parts)
+
+
 def read_table():
     pairs = []
-    with io.open(TARGET, encoding='utf-8') as f:
-        for line in f.read().split('\n'):
-            if line and not line.startswith('#'):
-                a, b = line.split('\t')[:2]
-                pairs.append((a, b))
+    for line in table_bytes().decode('utf-8').splitlines():
+        if line and not line.startswith('#'):
+            a, b = line.split('\t')[:2]
+            pairs.append((a, b))
     return pairs
 
 
 def main(argv):
+    if '--tsv' in argv:
+        sys.stdout.buffer.write(table_bytes())
+        return 0
     if '--hash' in argv:
         h = hash_of(read_table())
         print(h)
@@ -81,8 +97,14 @@ def main(argv):
         same = read_table() == pairs
         print('пар %d, хеш %s, файл пакета %s' % (len(pairs), h, 'совпадает' if same else 'ОТЛИЧАЕТСЯ'))
         return 0 if same and h == PINNED else 1
-    with io.open(TARGET, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(table_text(pairs))
+    lines = table_text(pairs).splitlines(keepends=True)
+    parts = (lines[:FIRST_PART_LINES], lines[FIRST_PART_LINES:])
+    if len(parts[1]) > MAX_PART_LINES:
+        print('вторая часть словаря превышает предел строк', file=sys.stderr)
+        return 1
+    for target, part in zip(TARGETS, parts):
+        with io.open(target, 'w', encoding='utf-8', newline='\n') as f:
+            f.writelines(part)
     print('пар %d, хеш %s%s' % (len(pairs), h, '' if h == PINNED else ' (формат закрепил %s: словарь изменён без смены формата)' % PINNED))
     return 0 if h == PINNED else 1
 
