@@ -96,6 +96,13 @@ def interrupt_prepare(root, cmd, lib, phase, published):
         assert p.returncode == -9
 
 
+def fault(root, command, lib, mode, evidence):
+    env = dict(os.environ, LD_PRELOAD=str(lib), ALULA_TEST_PREPARE_FAULT=mode)
+    p = sp.run(command, cwd=root, env=env, capture_output=True, timeout=12)
+    assert p.returncode != 0 and not p.stdout, (p.returncode, p.stdout, p.stderr)
+    assert evidence in p.stderr, p.stderr
+
+
 def read_requests(root):
     path = root / "requests"
     return path.read_text().splitlines() if path.exists() else []
@@ -110,6 +117,31 @@ with tempfile.TemporaryDirectory() as tmp:
     successor = configure(root, "previous-run", NEXT, 1)
     first = root / ".alula" / "first"
     next_instance = root / ".alula" / "previous-run"
+
+    for mode, evidence in [
+        ("snapshot-rename", b"the snapshot is not on the disk"),
+        ("snapshot-fsync", b"the snapshot is visible but not on the disk"),
+        ("legacy-pins", b"initial snapshot pins do not match"),
+    ]:
+        fault(root, start, lib, mode, evidence)
+        assert not first.exists()
+        assert not read_requests(root)
+
+    # The first publication creates .alula. A failure syncing its parent
+    # must block both confirmation and later dispatch until it succeeds.
+    fresh = root / "fresh-root"
+    fresh.mkdir()
+    cwd_test = configure(fresh, "first", START, 0)
+    cwd_instance = fresh / ".alula" / "first"
+    fault(fresh, cwd_test, lib, "cwd-fsync", b"cannot sync instance publication")
+    assert cwd_instance.is_dir()
+    fault(fresh, cwd_test, lib, "cwd-fsync", b"cannot sync instance publication")
+    fault(fresh, [CLI, "resume", "first"], lib, "cwd-fsync",
+          b"cannot confirm instance publication")
+    assert not read_requests(fresh)
+    assert not call(fresh, cwd_test).stdout
+    call(fresh, [CLI, "resume", "first"])
+    assert read_requests(fresh) == ["first"]
 
     interrupt_prepare(root, start, lib, "before", first)
     assert not call(root, start).stdout
@@ -166,4 +198,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert journal.splitlines().count("admit process-1") == 1
     assert "done process-1" not in journal
     assert read_requests(root) == ["first", "previous-run", "crash"]
-    print("PASS publication crashes, contention, input conflict, exact argv/stdin, and one effect per reservation")
+    print("PASS publication crashes, snapshot and cwd failures, contention, input conflict, exact argv/stdin, and one effect per reservation")

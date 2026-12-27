@@ -141,8 +141,10 @@ alula resume "$instance"
 The ID has 1–128 ASCII letters, digits, underscores or hyphens. The
 `i-` prefix belongs to the existing `start` allocator. Preparation
 publishes the pinned machine, registry, config, input and initial engine
-snapshot as one directory entry. Exit 0 with empty stdout confirms durable
-preparation. Retry the same command after interruption or contention. The
+snapshot as one directory entry. Before the rename, the executor reloads
+the initial snapshot and checks both pins. After the rename it syncs
+`.alula` and the working directory. Exit 0 with empty stdout confirms
+durable preparation. Retry the same command after interruption or contention. The
 command paths and file contents must match the published instance. Conflicting
 preparation fails and leaves the published instance intact.
 
@@ -158,4 +160,6 @@ outcome reports unknown on resume without relaunching the command.
 Run the Linux crash and contention proof with
 `python3 -I probes/pilot_handoff/prepare_proof.py path/to/alula`. It builds a
 test-only rename interposer with `cc` and uses a local command double that
-checks the seven arguments and exact stdin bytes.
+checks the seven arguments and exact stdin bytes. The proof injects a
+snapshot publication error, a snapshot directory sync error, an unpinned
+snapshot and a working-directory sync failure.
