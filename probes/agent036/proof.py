@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import socket
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -11,13 +12,17 @@ from threading import Thread
 
 cli = Path(sys.argv[1]).resolve(strict=True)
 fixture = Path(__file__).resolve().parent
+gate = runpy.run_path(str(fixture / "broker_gate.py"))
 receipts = {}
+effects = []
 posts = []
 lookups = []
 available = False
 wrong_key = True
 wrong_digest = True
 immediate = False
+revoke_at_handoff = False
+lose_denial_reply = False
 
 
 class Broker(BaseHTTPRequestHandler):
@@ -36,9 +41,25 @@ class Broker(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert req["request"] == dict(instruction="echo", input="sample")
         posts.append(req["key"])
-        receipts[req["key"]] = dict(key=req["key"], digest=req["digest"], answer="verified")
+        key, digest = req["key"], req["digest"]
+        def launch():
+            effects.append(key)
+            return "launched"
+        def revoke_if_requested():
+            if revoke_at_handoff:
+                gate["change_right"](broker_db, False)
+        result, answer = gate["dispatch"](broker_db, key, digest, launch, lambda _: "verified", revoke_if_requested)
+        if result == "refused":
+            receipts[key] = dict(key=key, digest=digest, refusal="right-withdrawn")
+            if lose_denial_reply:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            else:
+                self.send_json(403, receipts[key])
+            return
+        assert result == "applied"
+        receipts[key] = dict(key=key, digest=digest, answer=answer)
         if immediate:
-            self.send_json(200, receipts[req["key"]])
+            self.send_json(200, receipts[key])
         else:
             self.connection.shutdown(socket.SHUT_RDWR)
 
@@ -52,7 +73,7 @@ class Broker(BaseHTTPRequestHandler):
         elif wrong_digest:
             self.send_json(200, dict(receipts[key], digest="another-body"))
         else:
-            self.send_json(200, receipts[key])
+            self.send_json(403 if "refusal" in receipts[key] else 200, receipts[key])
 
 
 with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Broker) as broker:
@@ -60,6 +81,8 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Broker) 
     thread.start()
     try:
         root = Path(tmp)
+        broker_db = root / "broker.sqlite"
+        gate["initialize"](broker_db)
         grant = json.dumps(dict(instruction="echo", input="sample"))
         (root / "agent.json").write_text(grant, encoding="utf-8")
         (root / "cfg").write_text(f'agent_port = {broker.server_port}\n'
@@ -94,10 +117,18 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Broker) 
         resume = ["resume", out.splitlines()[0].split()[1].decode()]
         assert out.endswith(b"verified\n") and call(resume, 0) == out
         assert len(posts) == 2 and len(lookups) == 4
+        revoke_at_handoff = True
+        lose_denial_reply = True
+        denied = call(start, 3)
+        assert len(posts) == 3 and len(effects) == 2
+        resume = ["resume", denied.splitlines()[0].split()[1].decode()]
+        call(resume, 1)
+        call(resume, 1)
+        assert len(posts) == 3 and len(effects) == 2 and len(lookups) == 5
         (root / "agent.json").write_text(grant + "\n")
         call(start, 1)
-        assert len(posts) == 2 and len(lookups) == 4
-        print("PASS lost reply, mismatched key and digest, direct response replay, revoked grant")
+        assert len(posts) == 3 and len(lookups) == 5
+        print("PASS lost reply, mismatched key and digest, direct replay, revoked grant and lost refusal")
     finally:
         broker.shutdown()
         thread.join(timeout=5)

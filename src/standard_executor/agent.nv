@@ -35,10 +35,19 @@ fn agent_answer(body []u8, key str, fingerprint str) -> Option[str] {
     Some("{\"case\":\"Answered\",\"fields\":{\"answer\":${value_json(Text(answer))}}}")
 }
 
+fn agent_denied(body []u8, key str, fingerprint str) -> Option[bool] {
+    ro json = Json.parse(body.to_str().ok()?).ok()?.object()?
+    if json.len() != 3 || string_field(json, "key")? != key || string_field(json, "digest")? != fingerprint { return None }
+    Some(string_field(json, "refusal")? == "right-withdrawn")
+}
+
 // The broker is an explicit, trusted loopback binding. Its status route
 // must query receipts without invoking the provider or incurring a charge.
 fn agent_request(cfg Settings, key str, input str, lookup bool) Fs Http Time -> SendResult {
-    ro accepted = agent_grant(cfg, input) ?? return Refused("NoResult")
+    ro accepted = match agent_grant(cfg, input) {
+        Some(grant) => grant
+        None => return if lookup { Lost("agent-authorization") } else { Refused("NoResult") }
+    }
     ro fingerprint = digest(accepted)
     ro request = "{\"key\":\"${key}\",\"digest\":\"${fingerprint}\",\"request\":${accepted}}"
     ro result = if lookup { http_send(cfg.agent_port, "/agent/result/${key}", None) }
@@ -49,6 +58,10 @@ fn agent_request(cfg Settings, key str, input str, lookup bool) Fs Http Time -> 
                 Some(answer) => Applied(answer)
                 None => Lost("agent-receipt")
             }
+        }
+        HttpV1(403, capture) => {
+            if agent_denied(capture.data, key, fingerprint) ?? false { Refused("NoResult") }
+            else { Lost("agent-receipt") }
         }
         _ => Lost("agent-transport")
     }
