@@ -4,6 +4,8 @@
 a host shared with other jobs, load 45–60: the smallest of 3–5 runs, a resolution of about a microsecond). They compare, they do
 not time the product.
 
+The original figures and compiler results below describe the release baseline. See the [indexed candidate](../../docs/section-5.2-candidate.md) for the value-record key, current results, and snapshot write costs.
+
 ## The dict on `IndexMap`: not built
 
 The plan asks to compare `IndexMap[DictKey, Value]` with `IndexMap[Value, Value]` before replacing the dict on `[]DictEntry`.

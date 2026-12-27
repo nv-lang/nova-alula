@@ -88,7 +88,8 @@ test "eq variant" {
 test "dc order" {
     ro d = make_dict([ve(Text("b"), Int(1)), ve(Text("a"), Int(2)), ve(Text("b"), Int(3))])
     match d {
-        Dict(entries) => {
+        Dict(dict) => {
+            ro entries = dict.entries()
             assert(entries.len() == 2)
             assert(value_equal(entries[0].key, Text("b")))
             assert(value_equal(entries[0].value, Int(3)))
@@ -445,6 +446,26 @@ test "js nonfinite" {
     }
 }
 
+test "NaN sorts after all floats and only equals NaN" {
+    ro nan = Float(f64.from_bits(0x7ff8000000000001 as u64))
+    ro other_nan = Float(f64.from_bits(0xfff8000000000002 as u64))
+    ro negative_zero = Float(f64.from_bits(0x8000000000000000 as u64))
+    assert(value_equal(nan, other_nan))
+    assert(value_equal(Float(0.0), negative_zero))
+    assert(!value_equal(Int(0), negative_zero))
+    ro inf = 1.0 / 0.0
+    for ordinary in [Float(-inf), Float(1.0), Float(2.0), Float(inf)] {
+        assert(value_compare(ordinary, nan) < 0)
+        assert(value_compare(nan, ordinary) > 0)
+    }
+    match parse_value("{\"$float\":\"NaN\"}") {
+        Ok(v) => assert(value_equal(v, nan))
+        Err(_) => assert(false)
+    }
+    assert(value_equal(make_tuple([nan]), make_tuple([other_nan])))
+    assert(!value_equal(make_tuple([Float(1.0)]), make_tuple([nan])))
+}
+
 test "js bad text" {
     assert(vbad(""))
     assert(vbad("{"))
@@ -686,4 +707,83 @@ fn fields_text(r Value) -> str {
         _ => ()
     }
     out.trim_ascii()
+}
+
+test "dict candidate preserves the first key representation and insertion order" {
+    ro negative_zero = Float(f64.from_bits(0x8000000000000000 as u64))
+    ro positive_zero = Float(0.0)
+    ro orig = make_dict([ve(negative_zero, Int(1)), ve(Int(-2), Null), ve(positive_zero, Int(3))])
+    assert(value_json(orig) == "{\"$dict\":[[-0.0,3],[-2,null]]}")
+    match orig {
+        Dict(store) => {
+            ro snapshot = orig.clone()
+            ro updated = Dict(store.updated(positive_zero, Int(4)))
+            assert(value_json(snapshot) == value_json(orig))
+            assert(value_json(updated) == "{\"$dict\":[[-0.0,4],[-2,null]]}")
+            assert(value_equal(store.get(Int(-2)) ?? Int(5), Null))
+            assert(store.get(Int(-3)) == None)
+            match parse_value(value_json(updated)) {
+                Ok(recovered) => assert(value_json(recovered) == value_json(updated))
+                Err(_) => assert(false)
+            }
+        }
+        _ => assert(false)
+    }
+}
+
+test "dict candidate resolves a collision in the production hash" {
+    // The tags and payloads of these two keys yield the same input to the
+    // last mix. The positive integer is a valid i64, not a coerced float.
+    ro a = Int(4607183518311645911)
+    ro b = Float(1.0)
+    assert(dict_key(a).hash() == dict_key(b).hash())
+    assert(!value_equal(a, b))
+    mut store = DictStorage.new()
+    store.put(a, Text("int"))
+    store.put(b, Text("float"))
+    for i in 0..96 { store.put(Int(i), Int(i)) }
+    assert(store.len() == 98)
+    assert(value_equal(store.get(a) ?? Null, Text("int")))
+    assert(value_equal(store.get(b) ?? Null, Text("float")))
+    assert(value_equal(store.put(a, Text("updated")) ?? Null, Text("int")))
+    assert(value_equal(store.get(a) ?? Null, Text("updated")))
+    assert(value_equal(store.get(b) ?? Null, Text("float")))
+    ro ordered = store.entries()
+    assert(value_equal(ordered[0].key, a))
+    assert(value_equal(ordered[1].key, b))
+    assert(dict_key(Int(1)).hash() != dict_key(b).hash())
+}
+
+test "dict candidate hashes nested equal keys consistently" {
+    ro nan = Float(f64.from_bits(0x7ff8000000000123 as u64))
+    ro other_nan = Float(f64.from_bits(0xfff8000000000456 as u64))
+    ro signed_zero = Float(f64.from_bits(0x8000000000000000 as u64))
+    ro a = make_record("Key", [vf("case", enum_value("Kind", "One")), vf("pair", make_tuple([nan, signed_zero]))])
+    ro b = make_record("Key", [vf("pair", make_tuple([other_nan, Float(0.0)])), vf("case", enum_value("Kind", "One"))])
+    ro d1 = make_dict([ve(Text("a"), a), ve(Int(7), b)])
+    ro d2 = make_dict([ve(Int(7), a), ve(Text("a"), b)])
+    assert(value_equal(d1, d2))
+    assert(dict_key(d1).hash() == dict_key(d2).hash())
+    mut store = DictStorage.new()
+    store.put(d1, Int(7))
+    assert(value_equal(store.get(d2) ?? Null, Int(7)))
+}
+
+test "hash and comparison leave a dictionary key's serialization intact" {
+    ro negative_zero = Float(f64.from_bits(0x8000000000000000 as u64))
+    ro first = make_dict([ve(Text("b"), Int(1)), ve(negative_zero, Int(2))])
+    ro equivalent = make_dict([ve(Float(0.0), Int(2)), ve(Text("b"), Int(1))])
+    ro first_wire = "{\"$dict\":[[\"b\",1],[-0.0,2]]}"
+    ro equivalent_wire = "{\"$dict\":[[0.0,2],[\"b\",1]]}"
+    assert(value_json(first) == first_wire)
+    assert(value_json(equivalent) == equivalent_wire)
+    assert(value_equal(first, equivalent))
+    assert(dict_key(first).hash() == dict_key(equivalent).hash())
+    mut outer = DictStorage.new()
+    outer.put(first, Int(1))
+    outer.put(equivalent, Int(2))
+    assert(outer.len() == 1)
+    assert(value_json(Dict(outer)) == "{\"$dict\":[[${first_wire},2]]}")
+    assert(value_json(first) == first_wire)
+    assert(value_json(equivalent) == equivalent_wire)
 }

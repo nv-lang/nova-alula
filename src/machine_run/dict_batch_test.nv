@@ -1,0 +1,148 @@
+module alula.machine_run
+
+import alula.machine.{NamedText, Expr, value_json}
+import alula.engine.{EventKind, Order, StepEnvironment}
+import alula.machine_text.{translate_checked_with}
+import alula.examples.{sample_registry}
+
+type DictBatchOutcome { state AlulaState, work DictWriteWork, orders []Order }
+
+fn dict_batch_outcome(m AlulaMachine, before AlulaState) -> DictBatchOutcome {
+    ro event = stop()
+    mut ctx = new_ctx(m, before, event)
+    mut work = DictWriteWork { copied_pairs: 0, normalizations: 0 }
+    ctx.dict_work = Some(work)
+    mut environment = StepEnvironment.new()
+    mut host = ScriptedHost { at: event.at, replies: m.replies, ids: 0 }
+    match read_event(ctx, event) {
+        ReadReady(ev) => run_ready(ctx, before, ev, environment, host, false)
+        _ => panic("the stop signal was not ready")
+    }
+    ro state = match result_of(ctx, before) {
+        Go(next) => next
+        Stay => before
+    }
+    { state, work, orders: environment.orders }
+}
+
+fn batch_fixture(data str, actions str) -> AlulaMachine {
+    ro source = PUSH_RUN_MACHINE.replace("VERSION", "0.36")
+        .replace("| число | число | 0 | — |", "| число | число | 0 | — |\n${data}")
+        .replace("@@ACTIONS@@", actions)
+    ro report = translate_checked_with(source, sample_registry(), []NamedText.new())
+    for e in report.errors { panic(e.message) }
+    build_from(report.json)
+}
+
+fn batch_started(m AlulaMachine) -> AlulaState => run1(m, m.initial(), stamped(EventKind.Input, "start", None, "")).state
+
+test "dictionary batch transfers the original pairs once for 64 to 512 growing writes" {
+    for n in [64, 128, 256, 512] {
+        ro m = batch_fixture("| counts | словарь[число, число] | [0: 0] | — |",
+            "для и из 1..=${n} { counts[и] = и }")
+        ro before = batch_started(m)
+        ro r = dict_batch_outcome(m, before)
+        assert(r.state.name == "Done")
+        assert(r.work.copied_pairs == 1)
+        assert(r.work.normalizations == n)
+        assert(before.datum_json_probe("counts") == "{\"$dict\":[[0,0]]}")
+        ro serialized = r.state.datum_json_probe("counts")
+        assert(serialized.starts_with("{\"$dict\":[[0,0],[1,1],"))
+        assert(serialized.ends_with("[${n},${n}]]}"))
+        assert(serialized.split("],").collect().len() == n + 1)
+        match m.decode_state(m.encode_state(before)) {
+            Some(restarted) => {
+                ro replayed = dict_batch_outcome(m, restarted)
+                assert(m.encode_state(replayed.state) == m.encode_state(r.state))
+                assert(summary(replayed.orders) == summary(r.orders))
+                assert(replayed.work.copied_pairs == 1)
+                assert(replayed.work.normalizations == n)
+            }
+            None => assert(false)
+        }
+        ro wire = m.encode_state(r.state)
+        match m.decode_state(wire) {
+            Some(restored) => {
+                assert(m.encode_state(restored) == wire)
+                assert(restored.datum_json_probe("counts") == serialized)
+            }
+            None => assert(false)
+        }
+    }
+}
+
+test "dictionary observation inside a loop takes the isolated ordinary path" {
+    ro m = ordered_dict_machine("для и из 1..=4 { saved = counts<br>counts[\"b\"] = и }")
+    ro before = batch_started(m)
+    ro r = dict_batch_outcome(m, before)
+    assert(r.state.name == "Done")
+    assert(r.work.copied_pairs == 8)
+    assert(r.work.normalizations == 8)
+    assert(before.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("saved") == "{\"b\":3,\"a\":2}")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":4,\"a\":2}")
+}
+
+test "dictionary batches seal each value kept in a nested alias" {
+    ro m = batch_fixture("| counts | словарь[строка, число] | [\"b\": 1, \"a\": 2] | — |\n| history | []словарь[строка, число] | [] | — |",
+        "history.добавить(counts)<br>counts[\"b\"] = 3<br>counts[\"c\"] = 4<br>history.добавить(counts)<br>counts[\"b\"] = 5<br>counts[\"d\"] = 6")
+    ro before = batch_started(m)
+    ro r = dict_batch_outcome(m, before)
+    assert(r.state.name == "Done")
+    assert(r.work.copied_pairs == 5)
+    assert(r.work.normalizations == 4)
+    assert(before.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("history") == "[{\"b\":1,\"a\":2},{\"b\":3,\"a\":2,\"c\":4}]")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":5,\"a\":2,\"c\":4,\"d\":6}")
+}
+
+test "dictionary batch leaves a previously bound dictionary unchanged" {
+    ro m = ordered_dict_machine("counts[\"b\"] = 3<br>counts[\"c\"] = 4<br>пусть seen = counts<br>counts[\"b\"] = 5<br>counts[\"d\"] = 6<br>saved = seen")
+    ro r = dict_batch_outcome(m, batch_started(m))
+    assert(r.state.name == "Done")
+    assert(r.work.copied_pairs == 5)
+    assert(r.work.normalizations == 4)
+    assert(r.state.datum_json_probe("saved") == "{\"b\":3,\"a\":2,\"c\":4}")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":5,\"a\":2,\"c\":4,\"d\":6}")
+}
+
+test "dictionary batch publishes accepted writes before a machine refusal" {
+    ro m = batch_fixture("| counts | словарь[строка, число>=0] | [\"b\": 1, \"a\": 2] | — |",
+        "counts[\"b\"] = 3<br>counts[\"c\"] = -1<br>counts[\"d\"] = 4")
+    ro before = batch_started(m)
+    ro r = dict_batch_outcome(m, before)
+    assert(summary(r.orders).contains("bound_violation"))
+    assert(r.work.copied_pairs == 2)
+    assert(r.work.normalizations == 1)
+    assert(before.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":3,\"a\":2}")
+}
+
+test "dictionary batch on defect discards the draft with the step" {
+    ro m = batch_fixture("| counts | словарь[число, число] | [0: 0] | — |",
+        "для и из 1..=64 { counts[и] = и }<br>число.добавить(1)")
+    ro before = batch_started(m)
+    ro wire = m.encode_state(before)
+    ro r = dict_batch_outcome(m, before)
+    assert(summary(r.orders).contains("machine_defect"))
+    assert(r.work.copied_pairs == 1)
+    assert(r.work.normalizations == 64)
+    assert(m.encode_state(r.state) == wire)
+    assert(m.encode_state(before) == wire)
+}
+
+test "cancel of an open set requeues its parties and advances to the following action" {
+    ro m = fan()
+    ro before = fan_started().state
+    ro event = signal_in("cancel_request", "")
+    mut ctx = new_ctx(m, before, event)
+    mut host = ScriptedHost { at: event.at, replies: m.replies, ids: 0 }
+    ro result = run_actions(ctx, [CancelOpenAct { party: "", except: []Expr.new() }, JournalAllAct], host)
+    assert(result.is_ok())
+    assert(value_json(data_get(ctx.data, "to_send")) == "[\"a\",\"b\",\"c\"]")
+    assert(value_json(data_get(ctx.data, "open_requests")) == "[]")
+    assert(before.datum_json_probe("to_send") == "[\"c\"]")
+    mut environment = StepEnvironment.new()
+    flush(ctx, environment)
+    assert(summary(environment.orders).starts_with("cancel:a,cancel:b,log:machine_data("))
+}

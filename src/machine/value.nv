@@ -31,6 +31,7 @@
 //   {"$some": value}                                           a present optional (a task of 146): {"$some": null} is a present none, not none
 module alula.machine
 
+import std.collections.index_map.{IndexMap}
 import std.encoding.json.{Json, JsonValue, JsonObject}
 import std.runtime.fmt_buf.{f64_shortest_decimal}
 import std.runtime.string_builder.{StringBuilder}
@@ -44,6 +45,71 @@ export type RecordField { name str, value Value }
 /// DictEntry: a key and a value of a dict; the key is any value.
 #impl(Clone)
 export type DictEntry { key Value, value Value }
+
+// A value record is required for custom map keys on Oracle 0.1.19 (Nova #1885).
+type DictKey value { data Value, hash_code u64 }
+
+fn DictKey @equal(other DictKey) -> bool => value_equal(@data, other.data)
+fn DictKey @hash() -> u64 => @hash_code
+
+fn dict_key(v Value) -> DictKey {
+    // The SDK masks off the low bits for its bucket index. Spread the high
+    // bits as well, especially for exactly integral float keys.
+    ro h = hash_value(v)
+    ro a = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9 as u64)
+    ro b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb as u64)
+    { data: v, hash_code: b ^ (b >> 31) }
+}
+
+// The value stores the first representative of an equal key. IndexMap.insert
+// retains its position but replaces the key object (observable for signed zero).
+export type DictStorage priv { index IndexMap[DictKey, DictEntry] }
+
+export fn DictStorage.new(cap int = 0) -> DictStorage => { index: IndexMap[DictKey, DictEntry].new(cap) }
+
+export fn DictStorage @len() -> int => @index.len()
+
+export fn DictStorage @get(key Value) -> Option[Value] {
+    match @index.get(dict_key(key)) {
+        Some(entry) => Some(entry.value)
+        None => None
+    }
+}
+
+export fn DictStorage mut @put(key Value, value Value) -> Option[Value] {
+    ro k = dict_key(key)
+    ro first = match @index.get(k) { Some(entry) => entry.key, None => key.clone() }
+    ro stored = DictKey { data: first, hash_code: k.hash_code }
+    match @index.insert(stored, DictEntry { key: first, value }) {
+        Some(entry) => Some(entry.value)
+        None => None
+    }
+}
+
+export fn DictStorage @entries() -> []DictEntry {
+    mut out = []DictEntry.new()
+    for (_, entry) in @index { out.push(entry) }
+    out
+}
+
+export fn DictStorage @clone() -> DictStorage {
+    mut out = DictStorage.new(@len())
+    for (_, entry) in @index { out.put(entry.key.clone(), entry.value.clone()) }
+    out
+}
+
+// A shallow structural copy for path updates. Nested updates copy their own path.
+export fn DictStorage @copied() -> DictStorage {
+    mut out = IndexMap[DictKey, DictEntry].new(@len())
+    for (key, entry) in @index { out.insert(key, entry) }
+    { index: out }
+}
+
+export fn DictStorage @updated(key Value, value Value) -> DictStorage {
+    mut out = @copied()
+    out.put(key, value)
+    out
+}
 
 /// Value: the dynamic value of a machine.
 ///  - Dict keeps its entries in the order of insertion, without a repeated key (the order of a dict is the order of the record:
@@ -65,7 +131,7 @@ export type Value enum
     | Float(f64)
     | Text(str)
     | List([]Value)
-    | Dict([]DictEntry)
+    | Dict(DictStorage)
     | Record { name str, fields []RecordField }
     | Variant { type_name str, name str, fields []RecordField }
     | indirect SomeV(Value)
@@ -89,6 +155,8 @@ fn cmp_int(a int, b int) -> int {
 }
 
 fn cmp_float(a f64, b f64) -> int {
+    if a.is_nan() { return if b.is_nan() { 0 } else { 1 } }
+    if b.is_nan() { return -1 }
     if a < b { return -1 }
     if a > b { return 1 }
     0
@@ -138,26 +206,10 @@ fn sorted_fields(fields []RecordField) -> []RecordField {
 /// A record with the fields put in the canonical order (a repeated name: the last one wins).
 export fn make_record(name str, fields []RecordField) -> Value => Record { name, fields: sorted_fields(fields) }
 
-fn dict_find(entries []DictEntry, key Value) -> int {
-    mut i = 0
-    while i < entries.len() {
-        if value_compare(entries[i].key, key) == 0 { return i }
-        i += 1
-    }
-    -1
-}
-
-/// A dict with the entries in the given order; a repeated key keeps the place of the first record and takes the last value.
+/// A dict with the entries in the given order; a repeated key keeps the first key and takes the last value.
 export fn make_dict(entries []DictEntry) -> Value {
-    mut out = []DictEntry.new()
-    for e in entries {
-        ro at = dict_find(out, e.key)
-        if at >= 0 {
-            out[at] = DictEntry { key: out[at].key, value: e.value }
-        } else {
-            out.push(e)
-        }
-    }
+    mut out = DictStorage.new(entries.len())
+    for e in entries { out.put(e.key, e.value) }
     Dict(out)
 }
 
@@ -221,11 +273,49 @@ fn rank(v Value) -> int {
 }
 
 // The entries by the order of the keys: the view that makes the order of two dicts independent of the order of insertion.
-fn sorted_entries(entries []DictEntry) -> []DictEntry {
-    // the stable merge sort of the standard library: before 0.36 every entry was bubbled to its place, quadratic in the number of keys
-    mut out = entries.clone()
+fn sorted_entries(dict DictStorage) -> []DictEntry {
+    // Sort a fresh array so the original insertion order stays observable.
+    mut out = dict.entries()
     out.sort_by(fn(a DictEntry, b DictEntry) -> int => value_compare(a.key, b.key))
     out
+}
+
+// Hash the same structure as value_compare, with a distinct tag for each kind.
+fn mix_hash(h u64, part u64) -> u64 => (h ^ part).wrapping_mul(0x100000001b3 as u64)
+
+fn hash_fields(h u64, fields []RecordField) -> u64 {
+    mut acc = mix_hash(h, fields.len() as u64)
+    for f in fields { acc = mix_hash(mix_hash(acc, f.name.hash()), hash_value(f.value)) }
+    acc
+}
+
+fn hash_value(v Value) -> u64 {
+    ro h = mix_hash(0xcbf29ce484222325 as u64, rank(v) as u64)
+    match v {
+        Null => h
+        Bool(b) => mix_hash(h, (if b { 1 } else { 0 }) as u64)
+        Int(n) => mix_hash(h, n as u64)
+        Float(x) => {
+            ro bits = if x.is_nan() { 0x7ff8000000000000 as u64 } else if x == 0.0 { 0 as u64 } else { x.to_bits() }
+            mix_hash(h, bits)
+        }
+        Text(s) => mix_hash(h, s.hash())
+        List(items) => {
+            mut acc = mix_hash(h, items.len() as u64)
+            for item in items { acc = mix_hash(acc, hash_value(item)) }
+            acc
+        }
+        Dict(dict) => {
+            mut acc = mix_hash(h, dict.len() as u64)
+            for e in sorted_entries(dict) {
+                acc = mix_hash(mix_hash(acc, hash_value(e.key)), hash_value(e.value))
+            }
+            acc
+        }
+        Record { name, fields } => hash_fields(mix_hash(h, name.hash()), fields)
+        Variant { type_name, name, fields } => hash_fields(mix_hash(mix_hash(h, type_name.hash()), name.hash()), fields)
+        SomeV(item) => mix_hash(h, hash_value(item))
+    }
 }
 
 fn compare_lists(xs []Value, ys []Value) -> int {
@@ -238,7 +328,7 @@ fn compare_lists(xs []Value, ys []Value) -> int {
     cmp_int(xs.len(), ys.len())
 }
 
-fn compare_entries(xs []DictEntry, ys []DictEntry) -> int {
+fn compare_entries(xs DictStorage, ys DictStorage) -> int {
     ro sa = sorted_entries(xs)
     ro sb = sorted_entries(ys)
     mut i = 0
@@ -324,11 +414,7 @@ export fn value_compare(a Value, b Value) -> int {
 export fn value_equal(a Value, b Value) -> bool => value_compare(a, b) == 0
 
 /// The value of a key in a dict; None when the key is absent.
-export fn dict_get(entries []DictEntry, key Value) -> Option[Value] {
-    ro at = dict_find(entries, key)
-    if at < 0 { return None }
-    Some(entries[at].value)
-}
+export fn dict_get(entries DictStorage, key Value) -> Option[Value] => entries.get(key)
 
 /// The value of a field in a record (or a case) by name; None when there is no such field.
 export fn record_get(fields []RecordField, name str) -> Option[Value] {
@@ -471,7 +557,8 @@ export fn value_to_json(v Value) -> JsonValue {
             for item in items { out.push(value_to_json(item)) }
             JsonValue.array(out)
         }
-        Dict(entries) => {
+        Dict(dict) => {
+            ro entries = dict.entries()
             if text_keys_only(entries) {
                 mut o = JsonObject.new()
                 for e in entries {
@@ -553,7 +640,7 @@ fn decode_dict_tag(o JsonObject, path str, depth int) -> Result[Value, str] {
         Some(p) => p
         None => return fail(path, "$dict must be a list of entries")
     }
-    mut entries = []DictEntry.new()
+    mut entries = DictStorage.new(pairs.len())
     mut i = 0
     for pair in pairs {
         ro two = match pair.array() {
@@ -569,8 +656,10 @@ fn decode_dict_tag(o JsonObject, path str, depth int) -> Result[Value, str] {
             Ok(v) => v
             Err(e) => return Err(e)
         }
-        if dict_find(entries, key) >= 0 { return fail(path, "the key of entry ${i} is repeated") }
-        entries.push(DictEntry { key, value })
+        match entries.put(key, value) {
+            Some(_) => return fail(path, "the key of entry ${i} is repeated")
+            None => ()
+        }
         i += 1
     }
     Ok(Dict(entries))
@@ -697,7 +786,7 @@ fn decode_object(o JsonObject, path str, depth int) -> Result[Value, str] {
             None => ()
         }
     }
-    Ok(Dict(entries))
+    Ok(make_dict(entries))
 }
 
 fn decode(j JsonValue, path str, depth int) -> Result[Value, str] {

@@ -60,6 +60,7 @@ type Ctx {
     // the writes of the data of the step and the lists a `push` fills in this step: the first push copies the list (the snapshot of
     // the step and the earlier states keep what was), the next ones of the same step go to its end without a copy
     writes int, acc [][]Value, acc_meta []Value,
+    dict_work Option[DictWriteWork],
     // the answer of this step is an answer of a typed service of 0.36 that was not of the form (it did not read, or the parse refused): the machine refused it, and the
     // engine is told after the step (the request closes as a refusal, not as answered)
     form_refused bool
@@ -535,9 +536,22 @@ fn party_id_of(ctx Ctx, name str) -> str {
 }
 
 fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), Fault] {
-    for a in actions {
+    mut i = 0
+    while i < actions.len() {
+        ro at = i
+        ro a = actions[at]
+        i += 1
         match a {
             AssignAct { target, value } => {
+                match root_dict_batch(ctx, actions, at, "", 2) {
+                    Some(batch) => {
+                        if run_dict_batch(ctx, batch, "", Lit(Null), [Null], host)? {
+                            i += batch.edits.len() - 1
+                            continue
+                        }
+                    }
+                    None => ()
+                }
                 ro keys = resolve_keys(ctx, target, host)?
                 ro v = run_expr(ctx, value, host)?
                 write_resolved(ctx, target, keys, v, host)?
@@ -610,14 +624,25 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                 ro items = run_expr(ctx, list, host)?
                 match items {
                     List(xs) => {
-                        for x in xs {
-                            ro mark = ctx.locals.len()
-                            // the item is bound where the body can keep it: a compound item may hold the list the step fills
-                            keep(ctx, list, x)
-                            ctx.locals.push(Binding { name: var, value: x })
-                            ro r = run_actions(ctx, body, host)
-                            pop_to(ctx, mark)
-                            r?
+                        mut handled = false
+                        if xs.len() > 1 {
+                            match root_dict_batch(ctx, body, 0, var, body.len()) {
+                                Some(batch) => {
+                                    handled = run_dict_batch(ctx, batch, var, list, xs, host)?
+                                }
+                                None => ()
+                            }
+                        }
+                        if !handled {
+                            for x in xs {
+                                ro mark = ctx.locals.len()
+                                // The body may retain a compound item shared with the list the step fills.
+                                keep(ctx, list, x)
+                                ctx.locals.push(Binding { name: var, value: x })
+                                ro r = run_actions(ctx, body, host)
+                                pop_to(ctx, mark)
+                                r?
+                            }
                         }
                     }
                     _ => return Err(defect_fault("type_mismatch", "for each needs a list"))
@@ -756,7 +781,7 @@ fn ctx_with(ctx Ctx, left_name str, left_value Value, right_name str, right_valu
     Ctx {
         entered_wait: ctx.entered_wait, def: ctx.def, table: ctx.table, name: ctx.name, started: ctx.started, input: ctx.input, data: ctx.data, event: ctx.event, locals,
         record: ctx.record, planned: ctx.planned, fired: ctx.fired, finished: ctx.finished, defect: ctx.defect, chain: ctx.chain,
-        taken: ctx.taken, limit: ctx.limit, trace: ctx.trace, step_no: ctx.step_no, again: ctx.again, stamp: ctx.stamp, has_stamp: ctx.has_stamp, writes: 0, acc: ctx.acc, acc_meta: ctx.acc_meta, form_refused: ctx.form_refused
+        taken: ctx.taken, limit: ctx.limit, trace: ctx.trace, step_no: ctx.step_no, again: ctx.again, stamp: ctx.stamp, has_stamp: ctx.has_stamp, writes: 0, acc: ctx.acc, acc_meta: ctx.acc_meta, dict_work: ctx.dict_work, form_refused: ctx.form_refused
     }
 }
 

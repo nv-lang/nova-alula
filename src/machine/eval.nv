@@ -268,13 +268,15 @@ fn eval_with_field(base Expr, fields []FieldExpr, mut env Env, mut host ToolHost
 // A dict literal: the entries are made in the written order and that is the order of the dict (the norm "the order of a dict is the order of
 // the record", value.nv); a repeated key is not a later write but the error `DuplicateKey` at the place of the second entry.
 fn eval_dict_lit(entries []EntryExpr, mut env Env, mut host ToolHost, depth int) -> Result[Value, EvalError] {
-    mut out = []DictEntry.new()
+    mut out = DictStorage.new(entries.len())
     mut i = 0
     for en in entries {
         ro k = part(en.key, "entries[${i}].key", env, host, depth)?
         ro v = part(en.value, "entries[${i}].value", env, host, depth)?
-        if dict_find(out, k) >= 0 { return Err(at(flaw(DuplicateKey, "the key ${value_json(k)} is repeated"), "entries[${i}]")) }
-        out.push(DictEntry { key: k, value: v })
+        match out.put(k, v) {
+            Some(_) => return Err(at(flaw(DuplicateKey, "the key ${value_json(k)} is repeated"), "entries[${i}]"))
+            None => ()
+        }
         i += 1
     }
     Ok(Dict(out))
@@ -469,12 +471,14 @@ fn eval_macro(name str, args []Expr, mut env Env, mut host ToolHost, depth int) 
         // the order of the items is the order of the dict; a repeated key is the error `DuplicateKey`, not a later write (value.nv)
         ro key_lam = lambda_at(args, 1, 1)?
         ro value_lam = lambda_at(args, 2, 1)?
-        mut out = []DictEntry.new()
+        mut out = DictStorage.new(items.len())
         for x in items {
             ro k = apply1(key_lam, x, "args[1]", env, host, depth)?
             ro v = apply1(value_lam, x, "args[2]", env, host, depth)?
-            if dict_find(out, k) >= 0 { return refuse(DuplicateKey, "the key ${value_json(k)} is repeated") }
-            out.push(DictEntry { key: k, value: v })
+            match out.put(k, v) {
+                Some(_) => return refuse(DuplicateKey, "the key ${value_json(k)} is repeated")
+                None => ()
+            }
         }
         return Ok(Dict(out))
     }
@@ -593,10 +597,11 @@ fn fn_remove(items []Value, x Value) -> Value {
     List(out)
 }
 
-fn fn_without_key(entries []DictEntry, key Value) -> Value {
-    mut out = []DictEntry.new()
-    for e in entries {
-        if value_compare(e.key, key) != 0 { out.push(e) }
+fn fn_without_key(entries DictStorage, key Value) -> Value {
+    match entries.get(key) { None => return Dict(entries), Some(_) => () }
+    mut out = DictStorage.new(entries.len() - 1)
+    for e in entries.entries() {
+        if !value_equal(e.key, key) { out.put(e.key, e.value) }
     }
     Dict(out)
 }
@@ -668,7 +673,7 @@ fn eval_plain(name str, v []Value) -> Result[Value, EvalError] {
         "keys" => match v[0] {
             Dict(entries) => {
                 mut out = []Value.new()
-                for e in entries { out.push(e.key) }
+                for e in entries.entries() { out.push(e.key) }
                 Ok(List(out))
             }
             _ => wrong_at("args[0]", "dict", v[0])
@@ -676,7 +681,7 @@ fn eval_plain(name str, v []Value) -> Result[Value, EvalError] {
         "values" => match v[0] {
             Dict(entries) => {
                 mut out = []Value.new()
-                for e in entries { out.push(e.value) }
+                for e in entries.entries() { out.push(e.value) }
                 Ok(List(out))
             }
             _ => wrong_at("args[0]", "dict", v[0])

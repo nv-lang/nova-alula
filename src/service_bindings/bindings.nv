@@ -3,7 +3,7 @@ module alula.service_bindings
 
 import std.encoding.json.{Json}
 import std.runtime.string_builder.{StringBuilder}
-import alula.machine.{Value, Null, Int, Float, Text, List, Dict, DictEntry, value_from_json}
+import alula.machine.{make_dict, Value, Null, Int, Float, Text, List, Dict, DictEntry, value_from_json}
 import alula.machine_typed.{canonical_json_text, typed_json_encode, typed_sha256_hex}
 
 export type AdapterMeta {
@@ -38,7 +38,10 @@ export type BindingHost {
 
 export fn binding_field(v Value, key str) -> Result[Value, str] {
     match v {
-        Dict(es) => { for e in es { if e.key == Text(key) { return Ok(e.value) } }; Err("missing binding key") }
+        Dict(es) => match es.get(Text(key)) {
+            Some(value) => Ok(value)
+            None => Err("missing binding key")
+        }
         _ => Err("binding object required")
     }
 }
@@ -51,7 +54,7 @@ fn keys(v Value, names []str) -> Result[(), str] {
     ro es = match v { Dict(items) => items, _ => return Err("object required") }
     if es.len() != names.len() { return Err("exact binding keys required") }
     mut seen = []str.new()
-    for e in es {
+    for e in es.entries() {
         ro k = match e.key { Text(s) => s, _ => return Err("string key required") }
         mut known = false
         for n in names { if n == k { known = true } }
@@ -147,7 +150,7 @@ export fn source_json_text(v Value) -> Result[str, str] => source_json(v, 0)
 fn source_json(v Value, depth int) -> Result[str, str] {
     if depth > 64 { return Err("source too deep") }
     match v {
-        Float(_) => typed_json_encode(v, Text("f64"), Dict([]DictEntry.new()))
+        Float(_) => typed_json_encode(v, Text("f64"), make_dict([]DictEntry.new()))
         List(xs) => {
             consume out = StringBuilder.new()
             out.append("[")
@@ -167,7 +170,7 @@ fn source_json(v Value, depth int) -> Result[str, str] {
         }
         Dict(es) => {
             mut sorted = []DictEntry.new()
-            for e in es {
+            for e in es.entries() {
                 ro k = match e.key { Text(s) => s, _ => return Err("source key must be string") }
                 canonical_json_text(Text(k))?
                 for prev in sorted { if prev.key == e.key { return Err("duplicate source key") } }
@@ -243,7 +246,7 @@ fn source_size(v Value, cap int, depth int) -> Result[int, str] {
             mut size = 2
             if size > cap { return Err("source cap exceeded") }
             mut first = true
-            for e in es {
+            for e in es.entries() {
                 match e.key { Text(_) => (), _ => return Err("string key required") }
                 ro separator = if first { 0 } else { 1 }
                 if separator > cap - size { return Err("source cap exceeded") }
@@ -282,11 +285,10 @@ fn mapping(v Value, host BindingHost) -> Result[Value, str] {
 
 export fn replace_field(v Value, key str, value Value) -> Result[Value, str] {
     ro es = match v { Dict(xs) => xs, _ => return Err("object required") }
-    mut out = []DictEntry.new()
-    mut found = false
-    for e in es { if e.key == Text(key) { out.push(DictEntry { key: e.key, value }); found = true } else { out.push(e) } }
-    if !found { return Err("missing key") }
-    Ok(Dict(out))
+    match es.get(Text(key)) {
+        Some(_) => Ok(Dict(es.updated(Text(key), value)))
+        None => Err("missing key")
+    }
 }
 
 fn url(s str, origin bool, host BindingHost) -> Result[str, str] {
@@ -397,7 +399,7 @@ export fn validate_binding(v Value, host BindingHost) -> Result[Value, str] {
     Ok(out)
 }
 
-export fn bundle_value(items []Value) -> Value => Dict([
+export fn bundle_value(items []Value) -> Value => make_dict([
     DictEntry { key: Text("bindings_version"), value: Int(1) },
     DictEntry { key: Text("bindings"), value: List(items) },
 ])
