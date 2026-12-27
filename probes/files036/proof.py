@@ -18,12 +18,19 @@ with tempfile.TemporaryDirectory() as tmp:
     outside = home / "outside"
     outside.write_text("protected")
     (root / "link").symlink_to(outside)
+    (root / "three").write_text("extra")
     calls = [
         ("ReadIt", dict(name="one", offset=1, limit=3)),
         ("WriteIt", dict(name="one", text="new content")),
         ("MoveIt", dict(name="one", target="two")),
         ("DeleteIt", dict(name="two")),
         ("WriteIt", dict(name="link", text="deny")),
+        ("ExistsIt", dict(name="one")), ("ExistsIt", dict(name="missing")),
+        ("ExistsIt", dict(name="link")),
+        ("ListIt", dict(names=["three", "missing", "one"])),
+        ("ListIt", dict(names=["one", "one"])),
+        ("ListIt", dict(names=[f"file{i}" for i in range(129)])),
+
     ]
     grant = json.dumps(dict(root=str(root), calls=[dict(op=op, fields=fields) for op, fields in calls]))
     (authority / "files.json").write_text(grant)
@@ -50,13 +57,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
     read = run(*calls[0])
     assert read.splitlines()[-1] == b"313233", read
+    exists = run(*calls[5])
+    assert exists.splitlines()[-1] == b"true", exists
+    absent = run(*calls[6])
+    assert absent.splitlines()[-1] == b"false", absent
+    run(*calls[7], rc=1)
+    listing = run(*calls[8])
+    assert listing.splitlines()[-1] == b"three:one", listing
+    run(*calls[9], rc=1)
+    run(*calls[10], rc=1)
     run(*calls[1])
     assert (root / "one").read_text() == "new content"
     moved = run(*calls[2])
     assert not (root / "one").exists() and (root / "two").read_text() == "new content"
     deleted = run(*calls[3])
     (root / "two").write_text("replacement")
-    for result in (read, moved, deleted):
+    (root / "three").unlink()
+    (root / "missing").write_text("new")
+    for result in (read, moved, deleted, exists, absent, listing):
         instance = result.splitlines()[0].split()[1].decode()
         assert call(["resume", instance], 0) == result
     assert (root / "two").read_text() == "replacement"
@@ -67,4 +85,4 @@ with tempfile.TemporaryDirectory() as tmp:
     (authority / "files.json").write_text(grant + "\n")
     run(*calls[1], rc=1)
     assert not (root / "one").exists()
-    print("PASS typed Files read/write/move/delete, pinned grant and replay without effects")
+    print("PASS all six Files operations, list limit, pinned grant, and observed data replay")

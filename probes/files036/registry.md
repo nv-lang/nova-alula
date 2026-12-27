@@ -12,10 +12,14 @@ FilesCall enum
   | WriteIt { name str, text str }
   | MoveIt { name str, target str }
   | DeleteIt { name str }
+  | ExistsIt { name str }
+  | ListIt { names []str }
 FilesRequest { call FilesCall }
 FilesResult enum
   | Read { hex str }
   | Changed { operation str }
+  | Exists { present bool }
+  | Listed { names []str }
 ```
 
 ## Services

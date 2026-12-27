@@ -13,10 +13,14 @@ FilesCall enum
   | WriteIt { name str, text str }
   | MoveIt { name str, target str }
   | DeleteIt { name str }
+  | ExistsIt { name str }
+  | ListIt { names []str }
 FilesRequest { call FilesCall }
 FilesResult enum
   | Read { hex str }
   | Changed { operation str }
+  | Exists { present bool }
+  | Listed { names []str }
 ```
 
 ## Data
@@ -47,6 +51,8 @@ FilesResult enum
 |---|---|---|---|
 | response: Read { hex: out } | | output = out | Done |
 | response: Changed { operation: op } | | output = "changed" | Done |
+| response: Exists { present: exists } | | output = text(exists) | Done |
+| response: Listed { names: items } | | output = items[0] + ":" + items[1] | Done |
 | failure(reason) |  | output = text(reason) | Failed |
 
 ### Done — end

@@ -21,5 +21,10 @@ inside the root. The provider persists results before delivery.
 
 A resumed read replays its saved bytes. Replaying a completed edit does
 not mutate the directory. An incomplete admission remains unknown.
-This profile does not expose a rotated file identity, directory listing,
-or an existence query, and it rejects Files settings on Windows.
+ExistsIt tests one named regular file. Missing is false, while links and
+special entries are refused. ListIt checks a pinned list of up to 128
+distinct names, returns the existing ones in request order and does not
+enumerate names outside the grant. These observations are replayed from
+the journal on resume. This is a listing of the approved names, not an
+unfiltered scan of a directory. The profile does not expose a rotated
+file identity and rejects Files settings on Windows.

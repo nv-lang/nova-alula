@@ -3,15 +3,20 @@ module alula.standard_executor
 import std.encoding.json.{Json, JsonObject}
 import std.text
 import alula.machine_run.{AlulaMachine}
-import alula.durable.{SendResult, Capture, read_file_window, change_file, FileChange, take, release}
+import alula.machine.{Text, value_json}
+import alula.durable.{SendResult, Capture, read_file_window, file_window_exists, change_file, FileChange, take, release}
 
 fn files_binding(machine AlulaMachine) -> bool {
-    operation_shape(machine, "FilesCall", "ReadIt", ["name:str", "offset:int", "limit:int"], 4) &&
-    operation_shape(machine, "FilesCall", "WriteIt", ["name:str", "text:str"], 4) &&
-    operation_shape(machine, "FilesCall", "MoveIt", ["name:str", "target:str"], 4) &&
-    operation_shape(machine, "FilesCall", "DeleteIt", ["name:str"], 4) &&
-    operation_shape(machine, "FilesResult", "Read", ["hex:str"], 2) &&
-    operation_shape(machine, "FilesResult", "Changed", ["operation:str"], 2)
+    operation_shape(machine, "FilesCall", "ReadIt", ["name:str", "offset:int", "limit:int"], 6) &&
+    operation_shape(machine, "FilesCall", "WriteIt", ["name:str", "text:str"], 6) &&
+    operation_shape(machine, "FilesCall", "MoveIt", ["name:str", "target:str"], 6) &&
+    operation_shape(machine, "FilesCall", "DeleteIt", ["name:str"], 6) &&
+    operation_shape(machine, "FilesCall", "ExistsIt", ["name:str"], 6) &&
+    operation_shape(machine, "FilesCall", "ListIt", ["names:[]str"], 6) &&
+    operation_shape(machine, "FilesResult", "Exists", ["present:bool"], 4) &&
+    operation_shape(machine, "FilesResult", "Listed", ["names:[]str"], 4) &&
+    operation_shape(machine, "FilesResult", "Read", ["hex:str"], 4) &&
+    operation_shape(machine, "FilesResult", "Changed", ["operation:str"], 4)
 }
 
 #cfg(os.linux)
@@ -45,7 +50,28 @@ fn files_granted(cfg Settings, input str, key str) Fs Os -> Option[SendResult] {
         if equal { allowed = true; break }
     }
     if !allowed { return None }
+    if operation == "ListIt" {
+        ro candidates = fields.get("names")?.array()?
+        if candidates.len() > 128 { return None }
+        mut found = []str.new()
+        mut checked = []str.new()
+        for candidate in candidates {
+            ro name = candidate.str()?
+            if checked.contains(name) { return None }
+            checked.push(name)
+            match file_window_exists(root, name) {
+                Ok(true) => found.push(value_json(Text(name)))
+                Ok(false) => ()
+                Err(_) => return None
+            }
+        }
+        return Some(Applied("{\"case\":\"Listed\",\"fields\":{\"names\":[${found.join(",")}]}}"))
+    }
     ro name = string_field(fields, "name")?
+    if operation == "ExistsIt" {
+        ro present = file_window_exists(root, name).ok()?
+        return Some(Applied("{\"case\":\"Exists\",\"fields\":{\"present\":${present}}}"))
+    }
     if operation == "ReadIt" {
         ro offset = fields.get("offset")?.to_str().to_int().ok()?
         ro limit = fields.get("limit")?.to_str().to_int().ok()?
