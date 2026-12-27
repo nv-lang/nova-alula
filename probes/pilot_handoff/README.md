@@ -22,3 +22,18 @@ exercise a recorded lost response and twelve concurrent replays.
 
 The mock transport appends one durable record per send. The probe does
 not call bb, change Pilot or prove the behavior of an external provider.
+
+## Replay through Pilot and the bb double
+
+The frozen Pilot fixture from the integrator must contain intent.py,
+tests/handoff.sh and target/pilot. Run:
+
+    bash pilot_integration.sh /path/to/frozen /tmp/pilot-handoff-036
+
+The script copies the fixture and redirects its one delivery point
+through Alula. The launched executable is the bb double created by
+handoff.sh in the disposable test directory. Alula passes the frozen
+body bytes over the child stdin and records the delivery outcome.
+The test repeats the original Pilot recovery and additionally invokes
+the gate directly after a lost response. Exactly one Start and one Next
+reach the double. The production integration remains a separate change.

@@ -1,0 +1,69 @@
+module pilot_handoff
+
+import std.os.{Command, Stdio, Tree, Proc}
+import std.os.proc.{real_proc}
+import std.io.{write_all}
+import std.time.duration
+import std.crypto.sha256.{Sha256}
+import alula.durable.{admit, reserve, read_opt, SendResult}
+
+fn mock_delivery(transport str, thread str, body []u8) Proc -> SendResult {
+    mut command = Command.new(transport)
+    command.args(["thread", "tell", thread, "--mode", "auto", "--message-file", "-"])
+    command.tree(Tree.Group)
+    command.stdin(Stdio.Piped)
+    consume child = match command.start() {
+        Ok(consume handle) => handle
+        Err(_) => return Lost("launch")
+    }
+    consume input = match child.take_stdin() {
+        Some(consume pipe) => pipe
+        None => return Lost("stdin")
+    }
+    ro status = with Fail[TimeoutError] = |_e| { interrupt false } {
+        supervised(timeout: 10.to_seconds()) {
+            ro wrote = write_all(input, body)
+            input.close()
+            ro result = child.wait()
+            if !wrote.is_ok() || !result.is_ok() { false }
+            else {
+                ro exit = result.unwrap()
+                exit.code == 0 && exit.sig == 0
+            }
+        }
+    }
+    if status { Applied("sent") } else { Lost("no-reply") }
+}
+
+fn delivery_key(key str) -> bool {
+    if key == "first" { return true }
+    if !key.starts_with("managed.") || key.byte_len() <= 8 || key.byte_len() > 64 { return false }
+    for byte in key[8..].bytes() {
+        if !(byte >= 48 && byte <= 57 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122) { return false }
+    }
+    true
+}
+
+fn deliver(session str, key str, thread str, transport str) Fs Os Io -> int {
+    if !delivery_key(key) { return 2 }
+    ro bytes = match read_opt("${session}/send-${key}/intent/body") {
+        Ok(Some(data)) => data
+        _ => return 2
+    }
+    if bytes.len() == 0 || bytes.len() > 65536 { return 2 }
+    ro id = Sha256.hash_str("${session}\n${key}".bytes())
+    ro fingerprint = Sha256.hash_str("${thread}\n${Sha256.hash_str(bytes)}".bytes())
+    match reserve("${session}/alula-claims", id, id, 0, true) {
+        Reserved(1) => ()
+        _ => return 3
+    }
+    match admit("${session}/alula-delivery", id, id, fingerprint.bytes(), id) {
+        Ok(Permitted(consume permit)) => {
+            ro result = with Proc = real_proc() { mock_delivery(transport, thread, bytes) }
+            if !permit.settle(result).unwrap_or(false) { return 3 }
+            match result { Applied(_) => 0, _ => 3 }
+        }
+        Ok(AlreadyDone(Applied(_))) => 0
+        _ => 3
+    }
+}
