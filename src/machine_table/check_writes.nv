@@ -1,0 +1,245 @@
+module alula.machine_table
+
+import alula.machine.{Expr, find_tool, primitive_names}
+import alula.machine.{Acting, Text, TypeSpec, TextSet, IdType, OptionalType, spec_text, is_uuid}
+
+fn check_writes_in(mut cx Checker, actions []Action, path str, accept bool) -> () {
+    ro def = cx.def
+    mut i = 0
+    for a in actions {
+        ro p = "${path}[${i}]"
+        match a {
+            AssignAct { target, value } => {
+                check_target(cx, target, "${p}.target")
+                check_literal_target(cx, target, value, "${p}.value")
+            }
+            AddAct { target, value } | PushAct { target, value } => check_target(cx, target, "${p}.target")
+            ForEachAct { var, list, body } => check_writes_in(cx, body, "${p}.body", accept)
+            LetAct { name, value, body } => check_writes_in(cx, body, "${p}.body", accept)
+            IfAct { cond, then_actions, else_actions } => {
+                check_writes_in(cx, then_actions, "${p}.then", accept)
+                check_writes_in(cx, else_actions, "${p}.else", accept)
+            }
+            JournalAct { code, params } => {
+                if accept { cx_issue(cx, p, "On accept has no journal (format 4.4)") }
+            }
+            JournalValueAct(v) => {
+                if accept { cx_issue(cx, p, "On accept has no journal (format 4.4)") }
+            }
+            JournalAllAct => {
+                if accept { cx_issue(cx, p, "On accept has no journal (format 4.4)") }
+            }
+            MachineErrorAct { code, params } => {
+                if accept { cx_issue(cx, p, "On accept has no machine_error (format 4.4)") }
+            }
+            CallAct { name, args, named } => {
+                if accept { cx_issue(cx, p, "On accept has no call of an acting tool (format 4.4)") }
+            }
+            CancelOpenAct { party, except } => {
+                if party != "" && find_party(def, party) < 0 { cx_issue(cx, p, "the party ${party} is not declared") }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+}
+
+// ---- the literals against the closed sets and the type id (format 2.5, sections 2 and 10) ----------------------------------------------------
+
+// The problem of a text literal against a type: "" when it fits (a set of literals, an id; under `?` the inner type counts).
+fn text_problem(spec TypeSpec, s str) -> str {
+    match spec {
+        TextSet(words) => {
+            if words.contains(s) { return "" }
+            "\"${s}\" is not in ${spec_text(spec)}"
+        }
+        IdType => {
+            if is_uuid(s) { return "" }
+            "\"${s}\" is not an id (8-4-4-4-12 lower case hexadecimal digits)"
+        }
+        OptionalType(inner) => text_problem(inner, s)
+        _ => ""
+    }
+}
+
+// The problem of an expression that is a text literal against a type.
+fn literal_problem(spec TypeSpec, e Expr) -> str {
+    match e {
+        Lit(v) => match v {
+            Text(s) => text_problem(spec, s)
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+// An assignment of a literal to a plain datum: the literal must be in the set of the datum, an id must be an id.
+fn check_literal_target(mut cx Checker, target LValue, value Expr, path str) -> () {
+    if target.steps.len() > 0 { return }
+    ro at = find_data(cx.def, target.root)
+    if at < 0 { return }
+    ro problem = literal_problem(cx.def.data[at].spec, value)
+    if problem != "" { cx_issue(cx, path, problem) }
+}
+
+fn check_target(mut cx Checker, target LValue, path str) -> () {
+    ro def = cx.def
+    ro at = find_data(def, target.root)
+    if at < 0 {
+        cx_issue(cx, path, "${target.root} is not a datum of the machine")
+        return
+    }
+    ro d = def.data[at]
+    ro may = rows_may_write(d.writes)
+    ro who = "rows"
+    if !may {
+        if engine_only(def, d.writes) {
+            cx_issue(cx, path, "the datum ${target.root} is written by the engine only: ${engine_data_words()}")
+        } else {
+            cx_issue(cx, path, "the datum ${target.root} is written by ${write_kind_word(d.writes)}, not by ${who}")
+        }
+    }
+    // a path `name[key].field` against the marks of `name[*].field`
+    if target.steps.len() == 2 {
+        match target.steps[1] {
+            FieldStep(f) => {
+                ro meta = find_data(def, "${target.root}[*].${f}")
+                if meta >= 0 && !rows_may_write(def.data[meta].writes) {
+                    if engine_only(def, def.data[meta].writes) {
+                        cx_issue(cx, path, "the field ${f} of ${target.root} is written by the engine only: ${engine_data_words()}")
+                    } else {
+                        cx_issue(cx, path, "the field ${f} of ${target.root} is written by ${write_kind_word(def.data[meta].writes)}, not by rows")
+                    }
+                }
+            }
+            KeyStep(k) => ()
+        }
+    }
+}
+
+// ---- the data of the engine (2.26, design 5) ---------------------------------------------------------------------------------------------------
+
+// A datum of a tree of 2.26 that only the engine writes: a counter of a party (the loader declares it) or a datum of the engine of the contract (`open_requests`,
+// `call_request_id`); `to_send` is written by the rows and by the engine. A tree of 2.25 keeps the former words of the mark.
+fn engine_only(def MachineDef, kind WriteKind) -> bool {
+    if def.alula_version == "2.25" { return false }
+    match kind {
+        MechanicsWrite => true
+        _ => false
+    }
+}
+
+fn engine_data_words() -> str => "a counter of a party or a datum of the engine of the contract; the rows, On accept and the acting functions do not write it, they read it (2.26, design 5)"
+
+// The acting functions called by a machine of 2.26 (an action of a row, of On entry, of a common event, an expression of a binding) whose hidden writes (`writes` in the
+// registry of the host) name a datum of the engine: an error at the call.
+fn check_engine_writes(mut cx Checker) -> () {
+    ro def = cx.def
+    if def.alula_version == "2.25" { return }
+    mut i = 0
+    for st in def.states {
+        ro p = "$.states[${i}]"
+        mut k = 0
+        for r in st.rows {
+            engine_writes_in(cx, r.actions, "${p}.rows[${k}].actions")
+            k += 1
+        }
+        k = 0
+        for a in st.accept {
+            engine_writes_in(cx, a.actions, "${p}.accept[${k}].actions")
+            k += 1
+        }
+        engine_writes_in(cx, st.entry, "${p}.entry")
+        i += 1
+    }
+    i = 0
+    for r in def.common {
+        engine_writes_in(cx, r.actions, "$.common_events[${i}].actions")
+        i += 1
+    }
+    for s in cx.sites {
+        for name in primitive_names(s.expr) { engine_writes_of(cx, name, s.place) }
+    }
+}
+
+fn engine_writes_in(mut cx Checker, actions []Action, path str) -> () {
+    mut i = 0
+    for a in actions {
+        ro p = "${path}[${i}]"
+        match a {
+            CallAct { name, args, named } => engine_writes_of(cx, name, p)
+            ForEachAct { var, list, body } => engine_writes_in(cx, body, "${p}.body")
+            LetAct { name, value, body } => engine_writes_in(cx, body, "${p}.body")
+            IfAct { cond, then_actions, else_actions } => {
+                engine_writes_in(cx, then_actions, "${p}.then")
+                engine_writes_in(cx, else_actions, "${p}.else")
+            }
+            _ => ()
+        }
+        i += 1
+    }
+}
+
+fn engine_writes_of(mut cx Checker, name str, path str) -> () {
+    match find_tool(cx.registry, name) {
+        Some(prim) => {
+            if prim.class != Acting { return }
+            for w in prim.writes {
+                ro at = find_data(cx.def, w)
+                if at >= 0 && engine_only(cx.def, cx.def.data[at].writes) {
+                    cx_issue(cx, path, "the acting function ${name} writes ${w}: only the engine writes it, ${engine_data_words()}")
+                }
+            }
+        }
+        None => ()
+    }
+}
+
+fn check_all_writes(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for st in def.states {
+        ro p = "$.states[${i}]"
+        mut k = 0
+        for r in st.rows {
+            check_writes_in(cx, r.actions, "${p}.rows[${k}].actions", false)
+            k += 1
+        }
+        k = 0
+        for a in st.accept {
+            check_writes_in(cx, a.actions, "${p}.accept[${k}].actions", true)
+            k += 1
+        }
+        check_writes_in(cx, st.entry, "${p}.entry", false)
+        if st.kind != EndKind {
+            // the entry of an operation changes no data (rule 29): the changes are in the row
+            check_no_data_writes(cx, st.entry, "${p}.entry")
+        } else {
+            check_no_data_writes(cx, st.entry, "${p}.entry")
+        }
+        i += 1
+    }
+    i = 0
+    for r in def.common {
+        check_writes_in(cx, r.actions, "$.common_events[${i}].actions", false)
+        i += 1
+    }
+}
+
+fn check_no_data_writes(mut cx Checker, actions []Action, path str) -> () {
+    mut i = 0
+    for a in actions {
+        match a {
+            AssignAct { target, value } => cx_issue(cx, "${path}[${i}]", "the entry of a state changes no data (rule 29): put the change in the row")
+            AddAct { target, value } | PushAct { target, value } => cx_issue(cx, "${path}[${i}]", "the entry of a state changes no data (rule 29): put the change in the row")
+            ForEachAct { var, list, body } => check_no_data_writes(cx, body, "${path}[${i}].body")
+            LetAct { name, value, body } => check_no_data_writes(cx, body, "${path}[${i}].body")
+            IfAct { cond, then_actions, else_actions } => {
+                check_no_data_writes(cx, then_actions, "${path}[${i}].then")
+                check_no_data_writes(cx, else_actions, "${path}[${i}].else")
+            }
+            _ => ()
+        }
+        i += 1
+    }
+}

@@ -1,0 +1,314 @@
+module alula.machine_typed
+
+import alula.machine.{Value, Text, List, Dict}
+
+// ---- declarations and descriptors ---------------------------------------------------------------------
+
+// `typed_validate(schema, declarations)`: the whole table of declarations and the root descriptor are
+// resolved and checked before any value is read. The declarations are a dict of the qualified name to
+// `{"kind": "alias", "type": D}` / `{"kind": "record", "fields": {...}}` / `{"kind": "variant",
+// "cases": {...}}` with no other keys; a variant has at least one case; a tuple at least two types; a
+// literal_set at least two distinct sorted texts; an alias cycle is refused; the recursion of records
+// and variants by name is allowed.
+export fn typed_validate(schema Value, declarations Value) -> Result[bool, str] {
+    match v_entries(declarations) {
+        Some(entries) => {
+            mut seen = []str.new()
+            match text_keys(entries) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+            }
+            for e in entries {
+                match e.key {
+                    Text(name) => {
+                        if !is_qualified_name(name) { return Err("declared type name must be qualified ASCII identifiers") }
+                        match validate_declared(name, declarations, seen, []str.new()) {
+                            Ok(_) => ()
+                            Err(m) => return Err(m)
+                        }
+                    }
+                    _ => return Err("the keys of the declaration are texts")
+                }
+            }
+            validate_schema(schema, declarations, seen, []str.new())
+        }
+        None => Err("declarations must be a dict of text keys")
+    }
+}
+
+fn has_str(items []str, s str) -> bool {
+    for x in items { if x == s { return true } }
+    false
+}
+
+fn validate_declared(name str, declarations Value, mut seen []str, mut aliases []str) -> Result[bool, str] {
+    match entry_of_entries(declarations, name) {
+        None => return Err("missing or malformed declared type")
+        Some(decl) => match v_entries(decl) {
+            None => return Err("missing or malformed declared type")
+            Some(fields) => {
+                match entry_of(fields, "kind") {
+                    None => return Err("missing or malformed declared type")
+                    Some(k) => match v_text(k) {
+                        None => return Err("missing or malformed declared type")
+                        Some(kind) => {
+                            if kind == "alias" {
+                                if fields.len() != 2 || has_str(aliases, name) { return Err("malformed or recursive alias") }
+                                match entry_of(fields, "type") {
+                                    None => return Err("malformed or recursive alias")
+                                    Some(inner) => {
+                                        aliases.push(name)
+                                        ro r = validate_schema(inner, declarations, seen, aliases)
+                                        aliases.pop()
+                                        r
+                                    }
+                                }
+                            } else if kind == "record" {
+                                if has_str(seen, name) { return Ok(true) }
+                                seen.push(name)
+                                if fields.len() != 2 { return Err("record declaration must contain only fields") }
+                                match entry_of(fields, "fields") {
+                                    None => return Err("record declaration must contain only fields")
+                                    Some(f) => match v_entries(f) {
+                                        None => return Err("record declaration must contain only fields")
+                                        Some(fs) => {
+                                            match text_keys(fs) {
+                                                Ok(_) => ()
+                                                Err(m) => return Err(m)
+                                            }
+                                            for pair in fs {
+                                                match pair.key {
+                                                    Text(fname) => {
+                                                        if !is_scalar_text(fname) { return Err("name must be non-empty Unicode scalar text") }
+                                                        match validate_schema(pair.value, declarations, seen, []str.new()) {
+                                                            Ok(_) => ()
+                                                            Err(m) => return Err(m)
+                                                        }
+                                                    }
+                                                    _ => return Err("the keys of the declaration are texts")
+                                                }
+                                            }
+                                            Ok(true)
+                                        }
+                                    }
+                                }
+                            } else if kind == "variant" {
+                                if has_str(seen, name) { return Ok(true) }
+                                seen.push(name)
+                                if fields.len() != 2 { return Err("variant declaration must contain non-empty cases") }
+                                match entry_of(fields, "cases") {
+                                    None => return Err("variant declaration must contain non-empty cases")
+                                    Some(c) => match v_entries(c) {
+                                        None => return Err("variant declaration must contain non-empty cases")
+                                        Some(cs) => {
+                                            if cs.len() == 0 { return Err("variant declaration must contain non-empty cases") }
+                                            match text_keys(cs) {
+                                                Ok(_) => ()
+                                                Err(m) => return Err(m)
+                                            }
+                                            for pair in cs {
+                                                match pair.key {
+                                                    Text(cname) => {
+                                                        if !is_scalar_text(cname) { return Err("name must be non-empty Unicode scalar text") }
+                                                        match v_entries(pair.value) {
+                                                            None => return Err("variant case must map fields")
+                                                            Some(cfields) => {
+                                                                match text_keys(cfields) {
+                                                                    Ok(_) => ()
+                                                                    Err(m) => return Err(m)
+                                                                }
+                                                                for fp in cfields {
+                                                                    match fp.key {
+                                                                        Text(fname) => {
+                                                                            if !is_scalar_text(fname) { return Err("name must be non-empty Unicode scalar text") }
+                                                                            match validate_schema(fp.value, declarations, seen, []str.new()) {
+                                                                                Ok(_) => ()
+                                                                                Err(m) => return Err(m)
+                                                                            }
+                                                                        }
+                                                                        _ => return Err("the keys of the declaration are texts")
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => return Err("the keys of the declaration are texts")
+                                                }
+                                            }
+                                            Ok(true)
+                                        }
+                                    }
+                                }
+                            } else {
+                                return Err("declared type kind must be record, variant, or alias")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn entry_of_entries(declarations Value, name str) -> Option[Value] {
+    match v_entries(declarations) {
+        None => None
+        Some(entries) => entry_of(entries, name)
+    }
+}
+
+fn is_primitive_name(s str) -> bool =>
+    s == "null" || s == "bool" || s == "i64" || s == "f64" || s == "str" || s == "id"
+
+fn validate_schema(schema Value, declarations Value, mut seen []str, mut aliases []str) -> Result[bool, str] {
+    match schema {
+        Text(s) => {
+            if !is_primitive_name(s) { return Err("unknown tool") }
+            Ok(true)
+        }
+        Dict(entries) => {
+            if entries.len() != 1 { return Err("malformed schema descriptor") }
+            ro e = entries[0]
+            ro kind = match e.key {
+                Text(k) => k
+                _ => return Err("malformed schema descriptor")
+            }
+            if kind == "list" || kind == "optional" {
+                validate_schema(e.value, declarations, seen, aliases)
+            } else if kind == "tuple" {
+                match e.value {
+                    List(items) => {
+                        if items.len() < 2 { return Err("tuple descriptor must have at least two ordered types") }
+                        for item in items {
+                            match validate_schema(item, declarations, seen, aliases) {
+                                Ok(_) => ()
+                                Err(m) => return Err(m)
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Err("malformed schema descriptor")
+                }
+            } else if kind == "map" {
+                match e.value {
+                    List(items) => {
+                        if items.len() != 2 { return Err("map descriptor must have key and value type") }
+                        match validate_schema(items[0], declarations, seen, aliases) {
+                            Ok(_) => ()
+                            Err(m) => return Err(m)
+                        }
+                        validate_schema(items[1], declarations, seen, aliases)
+                    }
+                    _ => Err("malformed schema descriptor")
+                }
+            } else if kind == "int_min" {
+                match v_text(e.value) {
+                    None => Err("expected canonical decimal i64 string")
+                    Some(t) => match parse_i64_canonical(t) {
+                        Ok(_) => Ok(true)
+                        Err(m) => Err(m)
+                    }
+                }
+            } else if kind == "literal_set" {
+                match e.value {
+                    List(items) => {
+                        if items.len() < 2 { return Err("literal_set must contain at least two text values") }
+                        mut prev = ""
+                        mut i = 0
+                        for item in items {
+                            match v_text(item) {
+                                None => return Err("literal_set must contain at least two text values")
+                                Some(t) => {
+                                    if !is_scalar_text(t) { return Err("a text holds only Unicode scalar values") }
+                                    if i > 0 {
+                                        if prev.compare(t) >= 0 { return Err("literal_set values must be unique and sorted") }
+                                    }
+                                    prev = t
+                                    i += 1
+                                }
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Err("literal_set must contain at least two text values")
+                }
+            } else if kind == "full_map" {
+                match e.value {
+                    List(items) => {
+                        if items.len() != 2 { return Err("full_map descriptor must contain enum name and value type") }
+                        match v_text(items[0]) {
+                            None => Err("full_map descriptor must contain enum name and value type")
+                            Some(name) => {
+                                if !is_qualified_name(name) { return Err("declared type name must be qualified ASCII identifiers") }
+                                match entry_of_entries(declarations, name) {
+                                    None => return Err("full_map key type must be a non-empty fieldless variant")
+                                    Some(decl) => match v_entries(decl) {
+                                        None => return Err("full_map key type must be a non-empty fieldless variant")
+                                        Some(df) => match entry_of(df, "kind") {
+                                            None => return Err("full_map key type must be a non-empty fieldless variant")
+                                            Some(k) => match v_text(k) {
+                                                None => Err("full_map key type must be a non-empty fieldless variant")
+                                                Some(kk) => {
+                                                    if kk != "variant" { return Err("full_map key type must be a non-empty fieldless variant") }
+                                                    match entry_of(df, "cases") {
+                                                        None => return Err("full_map key type must be a non-empty fieldless variant")
+                                                        Some(c) => match v_entries(c) {
+                                                            None => return Err("full_map key type must be a non-empty fieldless variant")
+                                                            Some(cs) => {
+                                                                if cs.len() == 0 { return Err("full_map key type must be a non-empty fieldless variant") }
+                                                                for pair in cs {
+                                                                    match v_entries(pair.value) {
+                                                                        None => return Err("full_map key type must be a non-empty fieldless variant")
+                                                                        Some(cf) => { if cf.len() != 0 { return Err("full_map key type must be a non-empty fieldless variant") } }
+                                                                        _ => return Err("full_map key type must be a non-empty fieldless variant")
+                                                                    }
+                                                                }
+                                                                match validate_declared(name, declarations, seen, aliases) {
+                                                                    Ok(_) => ()
+                                                                    Err(m) => return Err(m)
+                                                                }
+                                                                validate_schema(items[1], declarations, seen, aliases)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => Err("full_map descriptor must contain enum name and value type")
+                }
+            } else if kind == "record" || kind == "variant" || kind == "named" {
+                match v_text(e.value) {
+                    None => Err("declared type name must be qualified ASCII identifiers")
+                    Some(name) => {
+                        if !is_qualified_name(name) { return Err("declared type name must be qualified ASCII identifiers") }
+                        match entry_of_entries(declarations, name) {
+                            None => return Err("unknown or mismatched declared type")
+                            Some(decl) => match v_entries(decl) {
+                                None => return Err("unknown or mismatched declared type")
+                                Some(df) => match entry_of(df, "kind") {
+                                    None => return Err("unknown or mismatched declared type")
+                                    Some(k) => match v_text(k) {
+                                        None => Err("unknown or mismatched declared type")
+                                        Some(kk) => {
+                                            ro expected = if kind == "named" { "alias" } else { kind }
+                                            if kk != expected { return Err("unknown or mismatched declared type") }
+                                            validate_declared(name, declarations, seen, aliases)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Err("unknown schema constructor")
+            }
+        }
+        _ => Err("malformed schema descriptor")
+    }
+}

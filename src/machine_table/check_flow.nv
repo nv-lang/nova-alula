@@ -1,0 +1,517 @@
+module alula.machine_table
+
+import alula.machine.{Expr, FieldDef, Registry}
+import alula.machine.{Text, TypeSpec, TextSet, OptionalType, VariantType, RecordType, IntType, FloatType, TextType, BoolType, DecodeOutcomeType, spec_text, parse_spec_version}
+
+// ---- reachability -------------------------------------------------------------------------------------------------------------
+
+fn targets_of_actions_row(r TableRow, mut out []str) -> () {
+    match r.next.target {
+        ToState(n) => push_unique(out, n)
+        _ => ()
+    }
+}
+
+fn check_reachable(mut cx Checker) -> () {
+    ro def = cx.def
+    if find_state(def, def.initial) < 0 { return }
+    mut seen = []str.new()
+    mut queue = [def.initial]
+    mut has_previous_target = false
+    while queue.len() > 0 {
+        ro name = match queue.pop() {
+            Some(n) => n
+            None => ""
+        }
+        if seen.contains(name) { continue }
+        seen.push(name)
+        ro at = find_state(def, name)
+        if at < 0 { continue }
+        mut next = []str.new()
+        for r in def.states[at].rows {
+            targets_of_actions_row(r, next)
+            match r.next.target {
+                ToPrevious => { has_previous_target = true }
+                _ => ()
+            }
+        }
+        for r in def.common {
+            targets_of_actions_row(r, next)
+            match r.next.target {
+                ToPrevious => { has_previous_target = true }
+                _ => ()
+            }
+        }
+        for n in next {
+            if !seen.contains(n) { queue.push(n) }
+        }
+        // a return to the previous state reaches every state that can be saved as previous: any state that waits for an event
+        if has_previous_target {
+            for st in def.states {
+                if st.kind == AppealKind && !seen.contains(st.name) { queue.push(st.name) }
+            }
+            has_previous_target = false
+        }
+    }
+    mut i = 0
+    for st in def.states {
+        if !seen.contains(st.name) && st.name != def.error_end {
+            cx_issue(cx, "$.states[${i}]", "the state ${st.name} cannot be reached from ${def.initial}")
+        }
+        i += 1
+    }
+}
+
+// ---- the Ends --------------------------------------------------------------------------------------------------------------------
+
+// The values of `field == "..."` that a condition covers: Some(field, values) when the condition is an or-chain of such comparisons.
+type Cover { ok bool, always bool, field str, values []str }
+
+fn cover_of(e Expr) -> Cover {
+    match e {
+        Lit(v) => {
+            match v {
+                Bool(right_cover) => return Cover { ok: right_cover, always: right_cover, field: "", values: []str.new() }
+                _ => ()
+            }
+            Cover { ok: false, always: false, field: "", values: []str.new() }
+        }
+        Binary { op, left, right } => {
+            if op == Or {
+                ro left_cover = cover_of(left)
+                ro right_cover = cover_of(right)
+                if left_cover.ok && right_cover.ok && !left_cover.always && !right_cover.always && left_cover.field == right_cover.field {
+                    return Cover { ok: true, always: false, field: left_cover.field, values: names_with_all(left_cover.values, right_cover.values) }
+                }
+                return Cover { ok: false, always: false, field: "", values: []str.new() }
+            }
+            // AL-154 (0.29): the explicit comparison of an optional — `has(d) and require(d) == <value>` — covers d = <value>
+            if op == And {
+                ro explicit = require_eq_cover(left, right)
+                if explicit.ok { return explicit }
+            }
+            if op == Eq {
+                match left {
+                    Name(n) => {
+                        match right {
+                            Lit(v) => {
+                                match v {
+                                    Text(w) => return Cover { ok: true, always: false, field: n, values: [w] }
+                                    _ => ()
+                                }
+                            }
+                            // a value of an enumeration (`Пауза.причина == ПричинаПаузы.Остановлена`, section 10): the value is `Type.Case`
+                            VariantLit { type_name, name, fields } => {
+                                if fields.len() == 0 { return Cover { ok: true, always: false, field: n, values: ["${type_name}.${name}"] } }
+                            }
+                            _ => ()
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            Cover { ok: false, always: false, field: "", values: []str.new() }
+        }
+        _ => Cover { ok: false, always: false, field: "", values: []str.new() }
+    }
+}
+
+// The values of the closed type of a datum that the rows of an end must cover: the words of a set of literals, the cases `Type.Case` of an enumeration (also optional, section 10); None for another type.
+fn closed_values(def MachineDef, spec TypeSpec) -> Option[[]str] {
+    match spec {
+        TextSet(words) => return Some(words)
+        OptionalType(inner) => return closed_values(def, inner)
+        VariantType(t) => {
+            for v in def.types.variants {
+                if v.name == t {
+                    mut out = []str.new()
+                    for c in v.cases {
+                        if c.fields.len() > 0 { return None }
+                        out.push("${t}.${c.name}")
+                    }
+                    return Some(out)
+                }
+            }
+            return None
+        }
+        _ => None
+    }
+}
+
+// The cover of `require(d) == <value>` guarded by `has(d)` (AL-154): the same values as `d == <value>` for an
+// optional datum d. The guard comes first (the norm of 0.29: first the presence, then the content).
+fn require_eq_cover(guard Expr, probe Expr) -> Cover {
+    match guard {
+        CallFn { name, args } => {
+            if name != "has" || args.len() != 1 { return Cover { ok: false, always: false, field: "", values: []str.new() } }
+            match args[0] {
+                Name(d) => {
+                    match probe {
+                        Binary { op, left, right } => {
+                            if op != Eq { return Cover { ok: false, always: false, field: "", values: []str.new() } }
+                            match left {
+                                CallFn { name: rname, args: rargs } => {
+                                    if rname != "require" || rargs.len() != 1 { return Cover { ok: false, always: false, field: "", values: []str.new() } }
+                                    match rargs[0] {
+                                        Name(rd) => {
+                                            if rd != d { return Cover { ok: false, always: false, field: "", values: []str.new() } }
+                                            match right {
+                                                Lit(v) => {
+                                                    match v {
+                                                        Text(w) => return Cover { ok: true, always: false, field: d, values: [w] }
+                                                        _ => ()
+                                                    }
+                                                }
+                                                VariantLit { type_name, name: case_name, fields } => {
+                                                    if fields.len() == 0 { return Cover { ok: true, always: false, field: d, values: ["${type_name}.${case_name}"] } }
+                                                }
+                                                _ => ()
+                                            }
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                                _ => ()
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+    Cover { ok: false, always: false, field: "", values: []str.new() }
+}
+
+// ---- the strict equality of the optionals (AL-154, 0.29) ----------------------------------------------------------------
+
+// The type of an expression where it is known without a full derivation: a literal, a variant or a record
+// literal, a datum, a constant, a parameter, an input field; `require` and `??` unwrap an optional, the
+// comparisons and `and`/`or`/`not` are a bool. None = not known (a binding of a pattern, a call of the host or
+// of the catalog): no issue is raised then. There is no shadowing (section 10), so a name resolves to at most
+// one declaration.
+fn expr_spec(def MachineDef, locals []FieldDef, e Expr) -> Option[TypeSpec] {
+    match e {
+        Lit(v) => match v {
+            Int(n) => Some(IntType)
+            Float(x) => Some(FloatType)
+            Text(s) => Some(TextType)
+            Bool(b) => Some(BoolType)
+            _ => None
+        }
+        Decode { text, spec } => match parse_spec_version(spec, def.types, if def.alula_version == ALULA_VERSION || def.alula_version == "0.35" || def.alula_version == "0.34" || def.alula_version == "0.33" { def.alula_version } else { "0.32" }) {
+            Ok(want_spec) => Some(DecodeOutcomeType(want_spec))
+            Err(m) => None
+        }
+        SomeExpr(x) => match expr_spec(def, locals, x) {
+            Some(t) => Some(OptionalType(t))
+            None => None
+        }
+        VariantLit { type_name, name, fields } => Some(VariantType(type_name))
+        RecordLit { type_name, fields } => Some(RecordType(type_name))
+        Name(n) => {
+            for f in locals { if f.name == n { return Some(f.spec) } }
+            ro at = find_data(def, n)
+            if at >= 0 { return Some(def.data[at].spec) }
+            for c in def.constants {
+                if c.name == n { return Some(c.spec) }
+            }
+            for p in def.params {
+                if p.name == n { return Some(p.spec) }
+            }
+            if def.input.present {
+                for f in def.input.fields {
+                    if f.name == n { return Some(f.spec) }
+                }
+            }
+            None
+        }
+        FieldOf { target, name } => {
+            match expr_spec(def, locals, target) {
+                Some(RecordType(record_name)) => {
+                    for r in def.types.records {
+                        if r.name == record_name {
+                            for f in r.fields {
+                                if f.name == name { return Some(f.spec) }
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None
+            }
+        }
+        CallFn { name, args } => {
+            if name == "require" && args.len() == 1 {
+                match expr_spec(def, locals, args[0]) {
+                    Some(OptionalType(inner)) => return Some(inner)
+                    _ => ()
+                }
+            }
+            for d in def.definitions { if d.name == name { return Some(d.result) } }
+            if name == "has" { return Some(BoolType) }
+            None
+        }
+        Binary { op, left, right } => match op {
+            Coalesce => match expr_spec(def, locals, left) {
+                Some(OptionalType(inner)) => {
+                    match expr_spec(def, locals, right) {
+                        Some(r) => Some(r)
+                        None => Some(inner)
+                    }
+                }
+                other => other
+            }
+            And | Or | Eq | Ne | Lt | Le | Gt | Ge => Some(BoolType)
+            _ => None
+        }
+        Not(x) => Some(BoolType)
+        _ => None
+    }
+}
+
+fn is_optional_spec(s Option[TypeSpec]) -> bool {
+    match s {
+        Some(OptionalType(inner)) => true
+        _ => false
+    }
+}
+
+// Known and NOT an optional (an unknown type raises no issue).
+fn is_bare_spec(s Option[TypeSpec]) -> bool {
+    match s {
+        Some(sp) => match sp {
+            OptionalType(inner) => false
+            _ => true
+        }
+        None => false
+    }
+}
+
+// AL-154 (0.29): an optional is compared explicitly — first `has(x)`, then `require(x) == <value>`; a
+// comparison of a `?T` with a bare `T` is an error of the check, not a silent `false`; the ordinal comparisons
+// do not unwrap the nesting. An unknown side (a binding, a call of the host) raises no issue.
+fn order_family(spec TypeSpec) -> int {
+    match spec {
+        IntType => 1
+        IntMin(n) => 1
+        FloatType => 2
+        _ => 0
+    }
+}
+
+fn check_order(mut cx Checker, path str, ls Option[TypeSpec], rs Option[TypeSpec]) -> () {
+    ro l = match ls {
+        Some(t) => t
+        None => return
+    }
+    ro r = match rs {
+        Some(t) => t
+        None => return
+    }
+    if order_family(l) == 0 || order_family(l) != order_family(r) {
+        cx_issue(cx, path, "ordered comparison requires two int or two f64 operands, got ${spec_text(l)} and ${spec_text(r)}")
+    }
+}
+
+fn check_comparison(mut cx Checker, path str, e Expr, locals []FieldDef) -> () {
+    match e {
+        Binary { op, left, right } => {
+            // Match against BinOp in context. Bare Lt in an equality can
+            // resolve to the unrelated Unicode category on Oracle 0.1.18.
+            ro ordered = match op {
+                Lt | Le | Gt | Ge => true
+                _ => false
+            }
+            if ordered || op == Eq || op == Ne {
+                ro ls = expr_spec(cx.def, locals, left)
+                ro rs = expr_spec(cx.def, locals, right)
+                if (is_optional_spec(ls) && is_bare_spec(rs)) || (is_optional_spec(rs) && is_bare_spec(ls)) {
+                    cx_issue(cx, path, "an optional (?T) is compared with a bare value; since 0.29 (AL-154) the comparison is explicit: has(x) and require(x) == <value>, the absence of a value is its own branch")
+                } else if ordered {
+                    check_order(cx, path, ls, rs)
+                }
+            }
+        }
+        _ => ()
+    }
+    for k in kids(e) {
+        check_comparison(cx, path, k, locals)
+    }
+}
+
+fn check_comparisons(mut cx Checker) -> () {
+    for s in cx.sites {
+        check_comparison(cx, s.place, s.expr, s.locals)
+    }
+}
+
+// ---- the party of a free input (spec 1, 4.2, AL-51, AL-52) -------------------------------------------------------------------------------------
+
+/// Is the party a party of a free input (0.28: the kind `free_input`; a tree of the seam of 2.25 keeps a human with no counter)?
+fn is_free_party(pt PartyDef) -> bool => pt.kind == FreeInputParty || (pt.kind == HumanParty && pt.counter == "")
+
+fn is_answer_event(ev EventPat) -> bool {
+    match ev {
+        AnswerEv { bind } => true
+        AnswerVariantEv { variant, binds } => true
+        FailureEv { reasons, bind } => true
+        _ => false
+    }
+}
+
+// An appeal to a party of a free input has no gates and no request: no table Request, no set, no idle term, no edits, no returns of the form, no On accept and no rows `answer` and `failure`.
+fn check_free_input_state(mut cx Checker, st StateDef, path str) -> () {
+    ro pi = find_party(cx.def, st.party)
+    if pi < 0 || !is_free_party(cx.def.parties[pi]) { return }
+    ro why = "the party ${st.party} has no counter: its appeal is a free input (AL-51, AL-52), the gates are not opened"
+    if st.inputs.len() > 0 { cx_issue(cx, "${path}.inputs", "a free input has no table Request: ${why}") }
+    if st.set.len() > 0 { cx_issue(cx, "${path}.set", "a free input has no set: ${why}") }
+    if st.silence.len() > 0 { cx_issue(cx, "${path}.silence", "a free input has no idle term: ${why}") }
+    if st.edits != "" { cx_issue(cx, "${path}.edits", "a free input has no edits: ${why}") }
+    if st.form_returns > 0 { cx_issue(cx, "${path}.form_returns", "a free input has no returns of the form: ${why}") }
+    if st.accept.len() > 0 { cx_issue(cx, "${path}.accept", "a free input has no On accept (no answer comes): ${why}") }
+    mut k = 0
+    for r in st.rows {
+        if is_answer_event(r.event) { cx_issue(cx, "${path}.rows[${k}].event", "a free input has no events answer and failure: ${why}") }
+        k += 1
+    }
+}
+
+// ---- the forks: `else` only where the type does not prove the exhaustion (spec 4.1, AL-57) -------------------------------------------------------
+
+/// ForkTerm: a condition `x == V` of a fork: the name `x`, the value and whether it is a case of a type (`Type.Case`) or a literal text.
+type ForkTerm { subject str, type_name str, value str, is_case bool }
+
+fn fork_value(subject str, v Expr) -> Option[ForkTerm] {
+    match v {
+        VariantLit { type_name, name, fields } => {
+            if fields.len() > 0 { return None }
+            Some(ForkTerm { subject, type_name, value: name, is_case: true })
+        }
+        Lit(val) => {
+            match val {
+                Text(s) => Some(ForkTerm { subject, type_name: "", value: s, is_case: false })
+                _ => None
+            }
+        }
+        _ => None
+    }
+}
+
+fn fork_term_of(cond Expr) -> Option[ForkTerm] {
+    match cond {
+        Binary { op, left, right } => {
+            if op != Eq { return None }
+            match left {
+                Name(x) => return fork_value(x, right)
+                _ => ()
+            }
+            match right {
+                Name(x) => return fork_value(x, left)
+                _ => ()
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+/// Do the rows of a fork prove that one of them is taken, by the type of what they compare (AL-57)? Every row but `else` is `x == V` for one name `x` and a value of its closed type, and the rows name every
+/// value of the type: the cases of an enum or of a variant whose cases have no fields (`x == Type.Case`), the literals of a set (`x == "a"`). A text, a pair of fields, an optional value, `and`, `!=`, `<` prove nothing.
+fn fork_proved(def MachineDef, st StateDef) -> bool {
+    mut subject = ""
+    mut type_name = ""
+    mut is_case = false
+    mut values = []str.new()
+    mut first = true
+    for r in st.rows {
+        if r.is_else { continue }
+        if r.cond.len() == 0 { return false }
+        match fork_term_of(r.cond[0]) {
+            None => return false
+            Some(t) => {
+                if first {
+                    subject = t.subject
+                    type_name = t.type_name
+                    is_case = t.is_case
+                    first = false
+                } else if t.subject != subject || t.is_case != is_case || t.type_name != type_name {
+                    return false
+                }
+                values.push(t.value)
+            }
+        }
+    }
+    if first { return false }
+    ro at = find_data(def, subject)
+    if is_case {
+        // the subject, when it is a datum, is of the type of the values
+        if at >= 0 {
+            match def.data[at].spec {
+                VariantType(n) => { if n != type_name { return false } }
+                _ => return false
+            }
+        }
+        for v in def.types.variants {
+            if v.name == type_name {
+                for c in v.cases {
+                    if c.fields.len() > 0 { return false }
+                    if !values.contains(c.name) { return false }
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if at < 0 { return false }
+    match def.data[at].spec {
+        TextSet(words) => {
+            for w in words {
+                if !values.contains(w) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn check_forks(mut cx Checker) -> () {
+    mut i = 0
+    for st in cx.def.states {
+        if st.kind == ForkKind && st.rows.len() > 0 {
+            mut has_else = false
+            for r in st.rows {
+                if r.is_else { has_else = true }
+            }
+            // 2.26 (AL-137, section 4.1): the row else is not required, an uncovered fork leads to the error by the engine (`fork_no_match`); AL-57 holds for a tree of 2.25
+            if !has_else && cx.def.alula_version == "2.25" && !fork_proved(cx.def, st) {
+                cx_issue(cx, "$.states[${i}].rows", "the fork ${st.name} has no row else and the type does not prove that one of the rows is taken (the rows must be `x == value` for one name and name every value of an enum, of a variant without fields or of a set of literals) (AL-57)")
+            }
+        }
+        i += 1
+    }
+}
+
+/// The warnings of a decoded machine (they are no issues): the row else of a fork whose rows already prove the exhaustion by the type can not be reached (AL-57).
+export fn machine_warnings(def MachineDef, registry Registry) -> []LoadError {
+    mut out = []LoadError.new()
+    mut i = 0
+    for st in def.states {
+        if st.kind == ForkKind {
+            mut at = -1
+            mut k = 0
+            for r in st.rows {
+                if r.is_else { at = k }
+                k += 1
+            }
+            if at >= 0 && fork_proved(def, st) {
+                out.push(LoadError { path: "$.states[${i}].rows[${at}]", message: "the row else of the fork ${st.name} can not be reached: the rows name every value of the type (AL-57)" })
+            }
+        }
+        i += 1
+    }
+    out
+}

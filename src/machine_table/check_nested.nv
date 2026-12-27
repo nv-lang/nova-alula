@@ -1,0 +1,508 @@
+module alula.machine_table
+
+import alula.machine.{Expr, TypeDefs, FieldDef, find_tool, class_word}
+import alula.machine.{Volatile, Text, TypeSpec, OptionalType, RecordType, IntType, TextType, BoolType, spec_text}
+
+// ---- nested machines (format sections 1, 4.2, 5, 10; task 119) --------------------------------------------------------------------------
+
+// The fields of a record type of the machine by the spec; None when the spec is not a record of the types.
+fn record_fields_of(types TypeDefs, spec TypeSpec) -> Option[[]FieldDef] {
+    match spec {
+        RecordType(name) => {
+            for r in types.records {
+                if r.name == name { return Some(r.fields) }
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+fn field_has(fields []FieldDef, name str) -> bool {
+    for f in fields {
+        if f.name == name { return true }
+    }
+    false
+}
+
+// Does a list of actions write the datum (an assignment or an addition whose root is the datum), at any depth?
+fn actions_write(actions []Action, datum str) -> bool {
+    for a in actions {
+        match a {
+            AssignAct { target, value } => {
+                if target.root == datum { return true }
+            }
+            AddAct { target, value } | PushAct { target, value } => {
+                if target.root == datum { return true }
+            }
+            ForEachAct { var, list, body } => {
+                if actions_write(body, datum) { return true }
+            }
+            LetAct { name, value, body } => {
+                if actions_write(body, datum) { return true }
+            }
+            IfAct { cond, then_actions, else_actions } => {
+                if actions_write(then_actions, datum) || actions_write(else_actions, datum) { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+// The names of the machines in a literal list `["agent_step", …]`; `ok` is false when the expression is not such a list (an expression that is computed is not checked here).
+type LiteralNames { ok bool, names []str }
+
+fn literal_names(e Expr) -> LiteralNames {
+    mut out = []str.new()
+    match e {
+        ListLit(items) => {
+            for it in items {
+                match it {
+                    Lit(v) => {
+                        match v {
+                            Text(t) => out.push(t)
+                            _ => return LiteralNames { ok: false, names: out }
+                        }
+                    }
+                    _ => return LiteralNames { ok: false, names: out }
+                }
+            }
+            LiteralNames { ok: true, names: out }
+        }
+        _ => LiteralNames { ok: false, names: out }
+    }
+}
+
+fn nested_names_of(def MachineDef) -> []str {
+    mut out = []str.new()
+    for p in def.parties {
+        if p.nested != "" { push_unique(out, p.nested) }
+    }
+    out
+}
+
+fn check_list_names(mut cx Checker, e Expr, path str, what str) -> () {
+    ro lit = literal_names(e)
+    if !lit.ok { return }
+    ro known = nested_names_of(cx.def)
+    for n in lit.names {
+        if !known.contains(n) { cx_issue(cx, path, "${what} names the machine ${n} that no party calls") }
+    }
+}
+
+fn check_nested_actions(mut cx Checker, actions []Action, path str) -> () {
+    mut i = 0
+    for a in actions {
+        ro p = "${path}[${i}]"
+        match a {
+            PassAct { nested, signal } => {
+                if !signal_words().contains(signal) { cx_issue(cx, "${p}.signal", "the signal must be stop, continue, halt or cancel, got ${signal}") }
+                check_list_names(cx, nested, "${p}.nested", "the pass")
+            }
+            CancelOpenAct { party, except } => {
+                mut k = 0
+                for x in except {
+                    check_list_names(cx, x, "${p}.except[${k}]", "the exception of cancel_open")
+                    k += 1
+                }
+            }
+            ForEachAct { var, list, body } => check_nested_actions(cx, body, "${p}.body")
+            LetAct { name, value, body } => check_nested_actions(cx, body, "${p}.body")
+            IfAct { cond, then_actions, else_actions } => {
+                check_nested_actions(cx, then_actions, "${p}.then")
+                check_nested_actions(cx, else_actions, "${p}.else")
+            }
+            _ => ()
+        }
+        i += 1
+    }
+}
+
+// Is the idle term of a state no term: absent, `none` or `0`?
+fn silence_is_none(st StateDef) -> bool {
+    for e in st.silence {
+        match e {
+            Lit(v) => {
+                match v {
+                    Null => ()
+                    Int(n) => {
+                        if n != 0 { return false }
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+// The call of a nested machine: no idle term (rule 35, item 5), and the fields of the request are the fields of the input type, the profile among them when the column has one.
+fn check_call_state(mut cx Checker, st StateDef, path str) -> () {
+    ro def = cx.def
+    ro pi = find_party(def, st.party)
+    if pi < 0 { return }
+    ro party = def.parties[pi]
+    for f in st.inputs {
+        if f.field == "profile" && f.to_party { cx_issue(cx, "${path}.inputs", "the field profile of the request is given by the column profile of the table of the parties, not by a row of the Input (T3)") }
+    }
+    if party.kind != MachineParty { return }
+    if !silence_is_none(st) { cx_issue(cx, "${path}.silence", "a call of a nested machine has no idle term (rule 35, item 5)") }
+    // 0.27 (AL-146): the fields of the request are exactly the fields of the input of the called machine
+    if party.input_spec.len() == 0 {
+        if party.input_fields.len() == 0 { return }
+        mut given = []str.new()
+        for f in st.inputs {
+            if !f.to_party { continue }
+            given.push(f.field)
+            if !field_has(party.input_fields, f.field) { cx_issue(cx, "${path}.inputs", "the field ${f.field} of the request is not a field of the input of the nested machine ${party.nested}") }
+        }
+        if party.profile.len() > 0 {
+            given.push("profile")
+            if !field_has(party.input_fields, "profile") { cx_issue(cx, "$.parties[${pi}].profile", "the party has a profile but the input of the nested machine ${party.nested} has no field profile") }
+        }
+        for f in party.input_fields {
+            if !given.contains(f.name) { cx_issue(cx, path, "the input of the nested machine ${party.nested} has the field ${f.name} that the request of ${st.name} does not give") }
+        }
+        return
+    }
+    match record_fields_of(def.types, party.input_spec[0]) {
+        None => cx_issue(cx, "$.parties[${pi}].input_type", "the input type of a nested machine is a record of the machine")
+        Some(fields) => {
+            mut given = []str.new()
+            for f in st.inputs {
+                if !f.to_party { continue }
+                given.push(f.field)
+                if !field_has(fields, f.field) { cx_issue(cx, "${path}.inputs", "the field ${f.field} of the request is not a field of the input type ${spec_text(party.input_spec[0])} of the nested machine") }
+            }
+            if party.profile.len() > 0 {
+                given.push("profile")
+                if !field_has(fields, "profile") { cx_issue(cx, "$.parties[${pi}].profile", "the party has a profile but the input type ${spec_text(party.input_spec[0])} has no field profile") }
+            }
+            for f in fields {
+                if !given.contains(f.name) { cx_issue(cx, path, "the input type ${spec_text(party.input_spec[0])} has the field ${f.name} that the request of ${st.name} does not give") }
+            }
+        }
+    }
+}
+
+// The property `Правит` (rule 14) and `Возвратов формы` of an appeal.
+fn check_edits_state(mut cx Checker, st StateDef, path str) -> () {
+    ro def = cx.def
+    if st.edits != "" && st.edit_check == "" { cx_issue(cx, "${path}.edit_check", "Edits needs the check: the volatile tool edit_check") }
+    if st.edits == "" && st.edit_check != "" { cx_issue(cx, "${path}.edits", "edit_check is the check of Edits: the datum that the answer edits is missing") }
+    if st.edits != "" && find_data(def, st.edits) >= 0 {
+        mut written = false
+        for a in st.accept {
+            if actions_write(a.actions, st.edits) { written = true }
+        }
+        if !written { cx_issue(cx, "${path}.edits", "the datum ${st.edits} of Edits is not written in On accept of the state ${st.name} (rule 14)") }
+    }
+    if st.edit_check != "" {
+        match find_tool(cx.registry, st.edit_check) {
+            Some(p) => {
+                match p.result {
+                    BoolType => ()
+                    _ => cx_issue(cx, "${path}.edit_check", "the check ${st.edit_check} must return bool")
+                }
+            }
+            None => ()
+        }
+    }
+    if st.form_returns > 0 {
+        ro pi = find_party(def, st.party)
+        // 0.33 (AL-161): an endpoint does not fix its answer by a remark — a service appeal has no returns of the form
+        if pi >= 0 && !party_kind_spec(def.parties[pi].kind).form_returns_allowed {
+            cx_issue(cx, "${path}.form_returns", "the kind ${party_kind_word(def.parties[pi].kind)} has no returns of the form (AL-161)")
+        } else if pi >= 0 && def.parties[pi].parse.len() == 0 {
+            cx_issue(cx, "${path}.form_returns", "Form returns above zero needs a party whose answer the parse checks (format 4.2)")
+        }
+    }
+}
+
+// The `разбор` of a party (AL-131, sections 1, 7 and 10): a volatile function of one parameter, the answer, of the type `итог` of the party; 0.28: the tree holds no type of its
+// result — the type of the value of the answer is the result of the declaration of the function (`answer_spec_of`). One function per role: there is no second parameter and no literal of a role.
+fn check_party_parse(mut cx Checker, pt PartyDef, path str) -> () {
+    if pt.parse.len() == 0 { return }
+    ro pspec = party_kind_spec(pt.kind)
+    if !pspec.parse_allowed { cx_issue(cx, "${path}.parse", "only a party of the kind machine, agent or service has a parse") }
+    ro pr = pt.parse[0]
+    match find_tool(cx.registry, pr.tool) {
+        None => cx_issue(cx, "${path}.parse.tool", "the tool ${pr.tool} is not registered")
+        Some(p) => {
+            if p.class != Volatile { cx_issue(cx, "${path}.parse.tool", "the parse ${pr.tool} must be a volatile tool, it is ${class_word(p.class)}") }
+            if p.params.len() != 1 {
+                cx_issue(cx, "${path}.parse.tool", "the parse ${pr.tool} takes ${p.params.len()} parameters: it takes the answer only (one function per role, AL-131)")
+            } else {
+                if pspec.answer == TextAnswer {
+                    // AL-153: the parse of an agent takes the original text of the answer, not the typed result; AL-161: the same for a service
+                    if spec_text(p.params[0].spec) != spec_text(TextType) {
+                        cx_issue(cx, "${path}.parse.tool", "the first parameter of the parse ${pr.tool} of an agent is ${spec_text(p.params[0].spec)}: the parse of an agent takes the text of the answer (text)")
+                    }
+                    // the value that the executor reads from the text is the result of the declaration: for a service it is the result of its record (AL-161)
+                    if pspec.contract == ContractFromService && pt.result_spec.len() > 0 && spec_text(p.result) != spec_text(pt.result_spec[0]) {
+                        cx_issue(cx, "${path}.parse.tool", "the parse ${pr.tool} gives ${spec_text(p.result)}, the result of the service ${pt.name} is ${spec_text(pt.result_spec[0])} (AL-161)")
+                    }
+                } else if pt.result_spec.len() > 0 && spec_text(p.params[0].spec) != spec_text(pt.result_spec[0]) {
+                    cx_issue(cx, "${path}.parse.tool", "the first parameter of the parse ${pr.tool} is ${spec_text(p.params[0].spec)}, the result of the party is ${spec_text(pt.result_spec[0])}")
+                }
+                // a tree of the seam of 2.25 keeps the type after `->` of the parse: it must be the result of the declaration (a tree of 0.28 holds no type)
+                match pr.result {
+                    Some(r) => {
+                        if spec_text(p.result) != spec_text(r) {
+                            cx_issue(cx, "${path}.parse.type", "the parse ${pr.tool} gives ${spec_text(p.result)}, the type after `->` of the parse is ${spec_text(r)}")
+                        }
+                    }
+                    None => ()
+                }
+            }
+        }
+    }
+}
+
+// The counter of a party of a set is a path `x[*].field` into the dict of its elements (format 1, rule 15, СГ1); a plain datum counts a single party.
+fn check_set_counter(mut cx Checker, pt PartyDef, path str) -> () {
+    if !pt.counter.contains("[*]") { return }
+    ro def = cx.def
+    if pt.id != "" { cx_issue(cx, "${path}.counter", "the counter ${pt.counter} is a path into a set: the party has no id of its own") }
+    ro cut = pt.counter.find("[*]") ?? 0
+    ro root = pt.counter[..cut]
+    ro field = pt.counter[cut + 4..]
+    ro at = find_data(def, pt.counter)
+    if at < 0 {
+        cx_issue(cx, "${path}.counter", "the datum ${pt.counter} is not declared")
+    } else {
+        ro d = def.data[at]
+        match d.writes {
+            MechanicsWrite => ()
+            _ => cx_issue(cx, "${path}.counter", "the counter ${pt.counter} is written by mechanics")
+        }
+        if !d.monotonic.on { cx_issue(cx, "${path}.counter", "the counter ${pt.counter} does not decrease") }
+        match d.spec {
+            IntMin(n) => ()
+            _ => cx_issue(cx, "${path}.counter", "the counter ${pt.counter} is an int>=0")
+        }
+    }
+    ro rt = find_data(def, root)
+    if rt < 0 {
+        cx_issue(cx, "${path}.counter", "the datum ${root} of the set is not declared")
+    } else {
+        match def.data[rt].spec {
+            DictType { key, value } => {
+                match record_fields_of(def.types, value) {
+                    Some(fields) => {
+                        if !field_has(fields, field) { cx_issue(cx, "${path}.counter", "the record of the elements of ${root} has no field ${field}") }
+                    }
+                    None => cx_issue(cx, "${path}.counter", "the elements of ${root} are records with the counter field ${field}")
+                }
+            }
+            _ => cx_issue(cx, "${path}.counter", "the datum ${root} of the set is a dict of records")
+        }
+    }
+}
+
+fn check_nested_use(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for pt in def.parties {
+        ro p = "$.parties[${i}]"
+        if pt.kind == MachineParty && pt.input_spec.len() == 0 && pt.input_fields.len() == 0 && cx.def.alula_version == "2.25" { cx_issue(cx, "${p}.input_type", "a nested machine party declares the type of its input") }
+        // 0.33 (AL-161): the input of a service comes from its record of the registry, as the input of a called machine does
+        if !party_kind_spec(pt.kind).input_allowed && (pt.input_spec.len() > 0 || pt.input_fields.len() > 0) { cx_issue(cx, "${p}.input_type", "only a machine or service party has the type of the input of a call") }
+        check_party_parse(cx, pt, p)
+        check_set_counter(cx, pt, p)
+        i += 1
+    }
+    i = 0
+    for st in def.states {
+        ro path = "$.states[${i}]"
+        if st.kind == AppealKind {
+            check_call_state(cx, st, path)
+            check_edits_state(cx, st, path)
+        }
+        check_nested_actions(cx, st.entry, "${path}.entry")
+        mut k = 0
+        for r in st.rows {
+            check_nested_actions(cx, r.actions, "${path}.rows[${k}].actions")
+            k += 1
+        }
+        k = 0
+        for a in st.accept {
+            check_nested_actions(cx, a.actions, "${path}.accept[${k}].actions")
+            k += 1
+        }
+        i += 1
+    }
+    i = 0
+    for r in def.common {
+        check_nested_actions(cx, r.actions, "$.common_events[${i}].actions")
+        i += 1
+    }
+}
+
+/// NestedProblem: why a parent machine does not fit the machine it calls: the place in the tree of the parent and the reason.
+export type NestedProblem { path str, message str }
+
+// Do two types fit each other as the types of one field of a call (format 2, 2.13, AL-47): the same text of the spec, but `int` and `int>=n` fit each other both ways (the called machine checks the bound
+// when it takes the input), at any depth: under `?`, `[]`, in a dict, in a tuple; two bounds fit only when they are equal.
+fn specs_fit(a TypeSpec, b TypeSpec) -> bool {
+    match a {
+        IntType => {
+            match b {
+                IntType => return true
+                IntMin(n) => return true
+                _ => return false
+            }
+        }
+        IntMin(n) => {
+            match b {
+                IntType => return true
+                IntMin(m) => return n == m
+                _ => return false
+            }
+        }
+        OptionalType(inner) => {
+            match b {
+                OptionalType(other) => return specs_fit(inner, other)
+                _ => return false
+            }
+        }
+        ListType(inner) => {
+            match b {
+                ListType(other) => return specs_fit(inner, other)
+                _ => return false
+            }
+        }
+        DictType { key, value } => {
+            match b {
+                DictType { key: other_key, value: other_value } => return specs_fit(key, other_key) && specs_fit(value, other_value)
+                _ => return false
+            }
+        }
+        FullDictType { key, value } => {
+            match b {
+                FullDictType { key: other_key, value: other_value } => return specs_fit(key, other_key) && specs_fit(value, other_value)
+                _ => return false
+            }
+        }
+        TupleType(items) => {
+            match b {
+                TupleType(others) => {
+                    if items.len() != others.len() { return false }
+                    mut k = 0
+                    while k < items.len() {
+                        if !specs_fit(items[k], others[k]) { return false }
+                        k += 1
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        _ => spec_text(a) == spec_text(b)
+    }
+}
+
+// The structural equality of two types of two machines: the same spec (`int` and `int>=n` fit each other, AL-47), and the same fields for the named types (a record is told by its name, as the wire form tells it).
+fn same_type(a TypeSpec, adefs TypeDefs, b TypeSpec, bdefs TypeDefs, depth int) -> bool {
+    if !specs_fit(a, b) { return false }
+    if depth > 8 { return true }
+    match a {
+        RecordType(name) => {
+            ro fa = record_fields_of(adefs, a)
+            ro fb = record_fields_of(bdefs, b)
+            match fa {
+                Some(xs) => {
+                    match fb {
+                        Some(ys) => {
+                            if xs.len() != ys.len() { return false }
+                            for x in xs {
+                                mut found = false
+                                for y in ys {
+                                    if x.name == y.name && same_type(x.spec, adefs, y.spec, bdefs, depth + 1) { found = true }
+                                }
+                                if !found { return false }
+                            }
+                            true
+                        }
+                        None => false
+                    }
+                }
+                None => false
+            }
+        }
+        OptionalType(inner) => {
+            match b {
+                OptionalType(other) => same_type(inner, adefs, other, bdefs, depth + 1)
+                _ => false
+            }
+        }
+        ListType(inner) => {
+            match b {
+                ListType(other) => same_type(inner, adefs, other, bdefs, depth + 1)
+                _ => false
+            }
+        }
+        _ => true
+    }
+}
+
+/// The check of a parent against the machine it calls under the registry name `name`: for each party of the parent that names it, the record of its input type has the fields of
+/// the `## Input` of the called machine (the same names and types) and its result is the result type of the ends of the called one. The registry of the caller gives the machine
+/// by the name (format 1, rule 35). An empty list means that the pair fits.
+export fn check_nested(def MachineDef, name str, callee MachineDef) -> []NestedProblem {
+    mut out = []NestedProblem.new()
+    mut i = 0
+    for pt in def.parties {
+        ro p = "$.parties[${i}]"
+        i += 1
+        if pt.kind != MachineParty || pt.nested != name { continue }
+        // 0.27 (AL-146): the fields of the input that the tree took from the record of the registry are those of the called machine
+        if pt.input_fields.len() > 0 {
+            for f in callee.input.fields {
+                mut found = false
+                for m in pt.input_fields {
+                    if m.name == f.name {
+                        found = true
+                        if !same_type(m.spec, def.types, f.spec, callee.types, 0) {
+                            out.push(NestedProblem { path: "${p}.input", message: "the field ${f.name} is ${spec_text(m.spec)} in the input of the party, the input of ${callee.name} takes ${spec_text(f.spec)}" })
+                        }
+                    }
+                }
+                if !found { out.push(NestedProblem { path: "${p}.input", message: "the input of ${callee.name} takes the field ${f.name} that the input of the party does not have" }) }
+            }
+            for m in pt.input_fields {
+                if !field_has(callee.input.fields, m.name) { out.push(NestedProblem { path: "${p}.input", message: "the input of the party has the field ${m.name} that the input of ${callee.name} does not take" }) }
+            }
+        }
+        if pt.input_spec.len() > 0 {
+            match record_fields_of(def.types, pt.input_spec[0]) {
+                None => out.push(NestedProblem { path: "${p}.input_type", message: "the input type of the party ${pt.name} is not a record" })
+                Some(mine) => {
+                    for f in callee.input.fields {
+                        mut found = false
+                        for m in mine {
+                            if m.name == f.name {
+                                found = true
+                                if !same_type(m.spec, def.types, f.spec, callee.types, 0) {
+                                    out.push(NestedProblem { path: "${p}.input_type", message: "the field ${f.name} is ${spec_text(m.spec)} in the input type, the input of ${callee.name} takes ${spec_text(f.spec)}" })
+                                }
+                            }
+                        }
+                        if !found { out.push(NestedProblem { path: "${p}.input_type", message: "the input of ${callee.name} takes the field ${f.name} that the input type does not have" }) }
+                    }
+                    for m in mine {
+                        if !field_has(callee.input.fields, m.name) { out.push(NestedProblem { path: "${p}.input_type", message: "the input type has the field ${m.name} that the input of ${callee.name} does not take" }) }
+                    }
+                }
+            }
+        }
+        if pt.result_spec.len() > 0 && callee.result_spec.len() > 0 {
+            if !same_type(pt.result_spec[0], def.types, callee.result_spec[0], callee.types, 0) {
+                out.push(NestedProblem { path: "${p}.result", message: "the result ${spec_text(pt.result_spec[0])} of the party ${pt.name} is not the result ${spec_text(callee.result_spec[0])} of ${callee.name}" })
+            }
+        }
+    }
+    out
+}

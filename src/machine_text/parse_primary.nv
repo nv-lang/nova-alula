@@ -1,0 +1,418 @@
+module alula.machine_text
+
+import alula.syntax
+
+// ---- primary expressions -----------------------------------------------------------------------------------------------------
+
+fn ex_primary(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro t = p_tok(p)
+    if t.kind == TK_INT || t.kind == TK_FLOAT {
+        p_adv(p)
+        return Ok(x_lit(TxRaw(t.text)))
+    }
+    if t.kind == TK_STR {
+        p_adv(p)
+        if t.interp { return ex_interp(p, cx, sc, t) }
+        return Ok(x_lit(js(t.text)))
+    }
+    if t_is(t, "(") { return ex_paren(p, cx, sc) }
+    if t_is(t, "[") { return ex_list(p, cx, sc) }
+    if t_is(t, "{") { return ex_brace(p, cx, sc) }
+    if t.kind != TK_NAME { return Err(p_fail(p, "ожидается выражение")) }
+    ro w = t.text
+    ro words = cx.words
+    if p_eat_kw(p, words, "expr", "true") { return Ok(x_lit(TxBool(true))) }
+    if p_eat_kw(p, words, "expr", "false") { return Ok(x_lit(TxBool(false))) }
+    if p_eat_kw(p, words, "expr", "none") { return Ok(x_null()) }
+    if p_eat_kw(p, words, "expr", "unreachable") { return Ok(x_call("require", [x_null()])) }
+    if p_is_kw(p, words, "expr", "if") || p_is_kw(p, words, "expr", "match") { return ex_expr(p, cx, sc) }
+    if p_is_kw(p, words, "expr", "let") { return Err(p_fail(p, "`${kw(words, "expr", "let")}` стоит в начале блока `{ ${kw(words, "expr", "let")} имя = выр; выр }` (AL-75)")) }
+    if is_keyword(words, w) { return Err(p_fail(p, "ожидается выражение")) }
+    p_adv(p)
+    // a datum or a state of a library is named with the prefix of its instance (2.26, section 9): `Пауза.предыдущее`, `Пауза.ПАУЗА`
+    if cx.env.instances.contains(w) && sc_get(sc, w) == None && p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME {
+        p_adv(p)
+        ro inner = p_tok(p)
+        p_adv(p)
+        return Ok(ex_instance_name(cx, t, inner))
+    }
+    if p_is(p, "(") { return ex_call(p, cx, sc, t) }
+    if is_bare_use(p, cx, w) && bare_clash(cx, sc, t) { return Ok(ex_name(cx, sc, t)) }
+    // a name that looks like a type is a type, unless a binding or a state of the machine has it (an English state `Pause` looks like a type, a Russian `ПАУЗА` does not)
+    if looks_like_type(w) && pair_get(sc.names, w) == None && (pair_get(cx.env.states, w) == None || pair_has(cx.env.types, w)) { return ex_typed(p, cx, sc, t) }
+    // a bare name of an element written in capitals (`ВКЛ`, `ON`) does not look like a type, and it is looked up among the elements all the same (AL-104) unless it is a name of the machine
+    if is_bare_use(p, cx, w) && sc_get(sc, w) == None && pair_get(cx.env.globals, w) == None && readable_json(cx.words, w) == None && pair_get(cx.env.states, w) == None {
+        match bare_case(cx, t) {
+            Some(j) => return Ok(j)
+            None => ()
+        }
+    }
+    Ok(ex_name(cx, sc, t))
+}
+
+/// A datum or a state of the instance of a library, `Экземпляр.имя` (2.26, section 9): the datum is a name of the tree, the state a literal of its JSON name.
+fn ex_instance_name(mut cx TxCx, inst TxTok, t TxTok) -> TxJ {
+    ro key = "${inst.text}.${t.text}"
+    match pair_get(cx.env.globals, key) {
+        Some(en) => return x_name(en)
+        None => ()
+    }
+    match pair_get(cx.env.states, key) {
+        Some(latin) => return x_lit(js(latin))
+        None => ()
+    }
+    cx_error(cx, t, "name", "у экземпляра библиотеки `${inst.text}` нет данного или состояния `${t.text}`")
+    x_name(t.text)
+}
+
+/// A bare name: a binding, a datum, a constant, a parameter, a readable name of the executor, a state.
+fn ex_name(mut cx TxCx, sc TxScope, t TxTok) -> TxJ {
+    match sc_get(sc, t.text) {
+        Some(en) => return x_name(en)
+        None => ()
+    }
+    match pair_get(cx.env.globals, t.text) {
+        Some(en) => return x_name(en)
+        None => ()
+    }
+    match readable_json(cx.words, t.text) {
+        Some(en) => {
+            // A library (and a file of definitions) does not read the input of the machine that includes it, in no section:
+            // the data of the host come through `Requires data`, the rest through the arguments of a function
+            if en == "input" && cx.env.in_defs_file {
+                cx_error(cx, t, "name", "библиотека не читает вход машины-хозяина (`${t.text}.<поле>`): передайте нужное через `Требует данные` (Requires data) или параметром функции")
+            }
+            return x_name(en)
+        }
+        None => ()
+    }
+    match pair_get(cx.env.states, t.text) {
+        Some(latin) => return x_lit(js(latin))
+        None => ()
+    }
+    if is_identifier_latin(t.text) { return x_name(t.text) }
+    if cx_foreign(cx, t, kinds_foreign_names()) { return x_name(t.text) }
+    cx_error(cx, t, "name", name_not_declared(cx, t, "имя"))
+    x_name(t.text)
+}
+
+fn ex_args_end(p TxP) -> bool => p_is(p, ")")
+
+// The arguments of a call after `(`: positional ones, then `имя: выр`; a lambda is an argument. Returns the positional and the named.
+type TxArgs { positional []TxJ, named []TxKV, named_tokens []TxTok }
+
+fn ex_args(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxArgs, TranslateError] {
+    mut positional = []TxJ.new()
+    mut named = []TxKV.new()
+    mut named_tokens = []TxTok.new()
+    p_expect(p, "(")?
+    if p_eat(p, ")") { return Ok(TxArgs { positional, named, named_tokens }) }
+    while true {
+        ro t = p_tok(p)
+        if t.kind == TK_NAME && t_is(p_ahead(p, 1), ":") && !is_keyword(cx.words, t.text) {
+            p_adv(p)
+            p_adv(p)
+            ro value = ex_expr(p, cx, sc)?
+            named.push(kv(t.text, value))
+            named_tokens.push(t)
+        } else if is_lambda_start(p, cx.words, cx.v226) {
+            positional.push(ex_lambda(p, cx, sc)?)
+        } else if cx.v226 && is_old_lambda_start(p, cx.words) {
+            return Err(lambda_nova_needed(p_tok(p)))
+        } else {
+            if named.len() > 0 { return Err(p_fail(p, "позиционный аргумент не может идти после именованного")) }
+            positional.push(ex_expr(p, cx, sc)?)
+        }
+        if p_eat(p, ",") { continue }
+        break
+    }
+    p_expect(p, ")")?
+    Ok(TxArgs { positional, named, named_tokens })
+}
+
+/// A call `имя(арг, …)` of a function of the catalog, of a definition of the file or of an external function (AL-123); `событие_журнала(код, имя: выр, …)` carries the pairs flat, an external function with a named tail
+/// takes the pairs in the field `named` of the call (AL-129).
+fn ex_call(mut p TxP, mut cx TxCx, sc TxScope, name TxTok) -> Result[TxJ, TranslateError] {
+    match macro_key(cx.words, name.text) {
+        Some(key) => return Err(tx_err(name.line, name.col, "syntax", "функция списка `${name.text}(…)` вызывается как метод списка: `список.${name.text}(…)` (AL-78); переходного периода нет"))
+        None => ()
+    }
+    match former_find(cx.words.lang, "call", name.text) {
+        Some(f) => return Err(tx_err(name.line, name.col, "syntax", former_message(f)))
+        None => ()
+    }
+    ro args = ex_args(p, cx, sc)?
+    // an external function that the machine declares in `## Инструменты` (AL-123): a call is a call of any function, the class decides where it may stand (the check)
+    match pair_get(cx.env.prims, name.text) {
+        Some(prim_en) => return Ok(ext_call_node(cx, name, prim_en, args))
+        None => ()
+    }
+    mut fn_en = ""
+    match kw_key(cx.words, "catalog", name.text) {
+        Some(en) => {
+            // `новый_ид` is declared by the language beforehand (7а): a call of the same node as a call of a declared external function
+            if en == "new_id" {
+                if cx.env.in_defs_file {
+                    cx_error(cx, name, "check", "в файле функций нет внешних функций (AL-123): `${name.text}` — стандартная внешняя функция, её зовёт машина; функция файла читает только свои аргументы")
+                }
+                named_refused(cx, name.text, args.named_tokens)
+                return Ok(x_prim(en, args.positional))
+            }
+            fn_en = en
+        }
+        None => {
+            match pair_get(cx.env.defs, name.text) {
+                Some(en) => { fn_en = en }
+                None => {
+                    if cx_foreign(cx, name, ["catalog"]) {
+                        fn_en = name.text
+                    } else if is_identifier_latin(name.text) {
+                        fn_en = name.text
+                    } else {
+                        cx_error(cx, name, "name", name_not_declared(cx, name, "функция"))
+                        fn_en = name.text
+                    }
+                }
+            }
+        }
+    }
+    mut args_all = args.positional.clone()
+    if fn_en == "journal_event" {
+        mut seen = []str.new()
+        mut at = 0
+        for n in args.named {
+            if seen.contains(n.key) { cx_error(cx, args.named_tokens[at], "check", "параметр `${n.key}` повторён в вызове `${name.text}` (AL-120)") }
+            seen.push(n.key)
+            args_all.push(x_lit(js(n.key)))
+            args_all.push(n.value)
+            at += 1
+        }
+    } else {
+        named_refused(cx, name.text, args.named_tokens)
+    }
+    Ok(x_call(fn_en, args_all))
+}
+
+/// The node of a call of an external function: the arguments, and the pairs `ключ: значение` of the named tail when the function has one (AL-129); a pair for a function without the tail is refused (AL-120), a repeated key is an error.
+fn ext_call_node(mut cx TxCx, name TxTok, prim_en str, args TxArgs) -> TxJ {
+    if args.named.len() == 0 { return x_prim(prim_en, args.positional) }
+    if !pair_has(cx.env.tails, name.text) {
+        named_refused(cx, name.text, args.named_tokens)
+        return x_prim(prim_en, args.positional)
+    }
+    mut seen = []str.new()
+    mut at = 0
+    for n in args.named {
+        if seen.contains(n.key) { cx_error(cx, args.named_tokens[at], "check", "ключ `${n.key}` повторён в вызове `${name.text}` (AL-129)") }
+        seen.push(n.key)
+        at += 1
+    }
+    x_prim_named(prim_en, args.positional, args.named)
+}
+
+/// AL-120: the pairs `имя: значение` are read by every call, but only the forms of the journal take them (`журнал`, `событие_журнала`, `ошибка_машины`); any other callee refuses a pair by an error of the check
+/// that names the callee and the argument (the tree has no place for the pair, so it is not kept).
+fn named_refused(mut cx TxCx, callee str, named_tokens []TxTok) -> () {
+    for t in named_tokens {
+        cx_error(cx, t, "check", named_refused_message(cx.words, callee, t.text))
+    }
+}
+
+fn named_refused_message(w TxWords, callee str, key str) -> str {
+    ro forms = [kw(w, "action", "journal"), kw(w, "catalog", "journal_event"), kw(w, "action", "machine_error")]
+    ro message_named = "`${callee}` не принимает именованный аргумент `${key}: …`: пары `имя: значение` бывают только у `${forms[0]}`, `${forms[1]}`, `${forms[2]}` (AL-120)"
+    message_named
+}
+
+/// The JSON name of an external function that the file declares, for `разбор:` and `проверка:` (a name of a function that the machine does not declare is an error).
+fn tr_primitive(mut cx TxCx, t TxTok) -> str {
+    match pair_get(cx.env.prims, t.text) {
+        Some(en) => return en
+        None => ()
+    }
+    cx_error(cx, t, "name", "внешней функции `${t.text}` нет в разделе `## ${kw(cx.words, "section", "Tools")}` машины")
+    t.text
+}
+
+/// `(выр)` or the tuple `(выр, выр, …)`.
+fn ex_paren(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    p_adv(p)
+    mut items = []TxJ.new()
+    while true {
+        items.push(ex_expr(p, cx, sc)?)
+        if p_eat(p, ",") { continue }
+        break
+    }
+    p_expect(p, ")")?
+    if items.len() == 1 { return Ok(items[0]) }
+    Ok(x_tuple(items))
+}
+
+/// `[]`, `[выр, …]` a list, `[ключ: значение, …]` a map (AL-85): after `[` the first expression is read, and the sign `:` after it makes a map. The empty `[]` is a list or a map by the expected type,
+/// which `elab.nv` finds; here it is a mark.
+fn ex_list(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro open = p_tok(p)
+    p_adv(p)
+    mut items = []TxJ.new()
+    if p_eat(p, "]") { return Ok(x_empty_br(open.line, open.col)) }
+    ro first = ex_expr(p, cx, sc)?
+    if p_eat(p, ":") {
+        mut entries = []TxJ.new()
+        ro v0 = ex_expr(p, cx, sc)?
+        entries.push(x_entry(first, v0))
+        while p_eat(p, ",") {
+            if p_is(p, "]") { break }
+            ro k = ex_expr(p, cx, sc)?
+            p_expect(p, ":")?
+            ro v = ex_expr(p, cx, sc)?
+            entries.push(x_entry(k, v))
+        }
+        p_expect(p, "]")?
+        return Ok(x_dict(entries))
+    }
+    items.push(first)
+    while p_eat(p, ",") {
+        if p_is(p, "]") { break }
+        items.push(ex_expr(p, cx, sc)?)
+    }
+    p_expect(p, "]")?
+    Ok(x_list(items))
+}
+
+/// `{ ...выр, поле: выр }` a copy of a record with changed fields, or a block expression `{ пусть имя = выр; выр }` (AL-75). There is no map in braces any more (AL-85).
+fn ex_brace(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    if t_is(p_ahead(p, 1), "...") {
+        p_adv(p)
+        p_adv(p)
+        ro base = ex_expr(p, cx, sc)?
+        ro fields = ex_field_pairs(p, cx, sc, true, "")?
+        p_expect(p, "}")?
+        return Ok(x_with(base, fields))
+    }
+    ex_block(p, cx, sc)
+}
+
+/// A literal with insertions (AL-80): `"a${x}b"` is `concat("a", text(x), "b")`; a single insertion `"${x}"` is `text(x)`; empty pieces are dropped. The code of an insertion is lexed again and read as an expression.
+fn ex_interp(mut p TxP, mut cx TxCx, sc TxScope, t TxTok) -> Result[TxJ, TranslateError] {
+    ro made = lx_parts_in(t.text, t.context != LEX_CODE)
+    if made.bad >= 0 { return Err(tx_err(t.line, t.col + 1 + tx_cols(t.text, 0, made.bad), "syntax", made.why)) }
+    mut items = []TxJ.new()
+    for part in made.parts {
+        if !part.code {
+            if part.text != "" { items.push(x_lit(js(part.text))) }
+            continue
+        }
+        ro code_col = t.col + 1 + tx_cols(t.text, 0, part.at)
+        if part.text.trim_ascii() == "" { return Err(tx_err(t.line, code_col, "syntax", "пустая вставка `\${}` (AL-80): внутри пишется выражение")) }
+        ro toks = tx_lex_at(part.text, t.line, code_col, if t.context == LEX_CELL { LEX_CELL } else { LEX_TEXT })?
+        mut q = p_new(toks, t.line, code_col + part.text.chars().count())
+        ro e = ex_expr(q, cx, sc)?
+        p_end(q)?
+        if tj_is_bool_lit(e) { return Err(tx_err(t.line, code_col, "type", "во вставке `\${…}` тип `${kw(cx.words, "type", "bool")}` не бывает (AL-80): строкой делается число, текст, набор литералов, ид, перечисление, состояние")) }
+        items.push(x_call("text", [e]))
+    }
+    if items.len() == 1 { return Ok(items[0]) }
+    Ok(x_call("concat", items))
+}
+
+// Is the tree a literal `true` or `false`?
+fn tj_is_bool_lit(j TxJ) -> bool {
+    match j {
+        TxObj(pairs) => {
+            mut is_lit = false
+            mut is_bool = false
+            for q in pairs {
+                if q.key == "op" {
+                    match q.value {
+                        TxStr(s) => { is_lit = s == "lit" }
+                        _ => ()
+                    }
+                }
+                if q.key == "value" {
+                    match q.value {
+                        TxBool(b) => { is_bool = true }
+                        _ => ()
+                    }
+                }
+            }
+            is_lit && is_bool
+        }
+        _ => false
+    }
+}
+
+// The fields `поле: выр, …` of a record literal; after `...выр` the list starts with a comma.
+fn ex_field_pairs(mut p TxP, mut cx TxCx, sc TxScope, after_base bool, owner str) -> Result[[]TxKV, TranslateError] {
+    mut fields = []TxKV.new()
+    if after_base {
+        if !p_eat(p, ",") { return Ok(fields) }
+    }
+    if p_is(p, "}") { return Ok(fields) }
+    while true {
+        ro f = p_tok(p)
+        if f.kind != TK_NAME { return Err(p_fail(p, "ожидается поле")) }
+        p_adv(p)
+        p_expect(p, ":")?
+        ro value = ex_expr(p, cx, sc)?
+        ro en = tr_field_in(cx, owner, f)
+        for seen in fields {
+            if seen.key == en { cx_error(cx, f, "syntax", "поле `${f.text}` повторено") }
+        }
+        fields.push(kv(en, value))
+        if p_eat(p, ",") {
+            if p_is(p, "}") { break }
+            continue
+        }
+        break
+    }
+    Ok(fields)
+}
+
+/// Is the name written alone, as a value: no `.Имя` and no `{` after it, and it is no type.
+fn ctor_open(p TxP) -> bool =>
+    p_is(p, "{") && (t_is(p_ahead(p, 1), "}") || (p_ahead(p, 1).kind == TK_NAME && t_is(p_ahead(p, 2), ":")))
+
+fn is_bare_use(p TxP, cx TxCx, w str) -> bool => !(p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME) && !ctor_open(p) && !pair_has(cx.env.types, w)
+
+/// AL-104: a bare name that an enumeration declares and that is also a binding, a datum, a constant or a parameter is an error of the check (the translator does not guess which one is meant); the element is
+/// written `Тип.Эл`.
+fn bare_clash(mut cx TxCx, sc TxScope, t TxTok) -> bool {
+    ro owners = case_owners(cx, t.text)
+    if owners.len() == 0 { return false }
+    if !(pair_has(sc.names, t.text) || pair_has(cx.env.globals, t.text)) { return false }
+    ro message_what = if pair_has(sc.names, t.text) { "привязка" } else { "данное, константа, параметр" }
+    cx_error(cx, t, "name", "имя `${t.text}` — и элемент перечисления (`${type_shown(cx, owners[0])}.${t.text}`), и ${message_what}: голое имя неоднозначно (AL-88, AL-104); элемент пишется с именем типа, как `${type_shown(cx, owners[0])}.${t.text}`")
+    true
+}
+
+/// A name that looks like a type: `Тип { поле: выр }`, `Тип.Форма`, `Тип.Форма { поле: выр }`.
+fn ex_typed(mut p TxP, mut cx TxCx, sc TxScope, t TxTok) -> Result[TxJ, TranslateError] {
+    // a bare name of an element of an enumeration or of a form without fields (AL-88): no `.` and no `{` after a name that is no type
+    if !(p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME) && !ctor_open(p) && !pair_has(cx.env.types, t.text) {
+        match bare_case(cx, t) {
+            Some(j) => return Ok(j)
+            None => ()
+        }
+    }
+    ro type_en = tr_type_name(cx, t)
+    if p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME {
+        p_adv(p)
+        ro c = p_tok(p)
+        p_adv(p)
+        ro case_en = tr_case_name(cx, c)
+        if ctor_open(p) {
+            p_adv(p)
+            ro fields = ex_field_pairs(p, cx, sc, false, c.text)?
+            p_expect(p, "}")?
+            return Ok(x_variant(type_en, case_en, fields))
+        }
+        return Ok(x_variant(type_en, case_en, []))
+    }
+    if ctor_open(p) {
+        p_adv(p)
+        ro fields = ex_field_pairs(p, cx, sc, false, t.text)?
+        p_expect(p, "}")?
+        return Ok(x_record(type_en, fields))
+    }
+    Err(tx_err(t.line, t.col, "syntax", "тип `${t.text}` использован как значение: пишется `${t.text}.Эл` (элемент или форма) или `${t.text} { поле: выр }`"))
+}

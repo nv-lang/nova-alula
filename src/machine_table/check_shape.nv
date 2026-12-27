@@ -1,0 +1,587 @@
+module alula.machine_table
+
+import alula.machine.{TypeDefs, FieldDef, Bind, Registry, find_tool}
+import alula.machine.{Volatile, TypeSpec, TextSet, VariantType}
+
+// ---- the names ------------------------------------------------------------------------------------------------------------
+
+fn data_roots(def MachineDef) -> []str {
+    mut out = []str.new()
+    for d in def.data {
+        if !d.name.contains("[") { out.push(d.name) }
+    }
+    out
+}
+
+fn check_names(mut cx Checker) -> () {
+    ro def = cx.def
+    if !is_identifier(def.name) { cx_issue(cx, "$.machine", "the name of the machine must be a latin identifier") }
+    mut seen = []str.new()
+    mut i = 0
+    for st in def.states {
+        ro p = "$.states[${i}].name"
+        if !is_identifier(st.name) { cx_issue(cx, p, "the name of a state must be a latin identifier, got ${st.name}") }
+        if seen.contains(st.name) { cx_issue(cx, p, "the state ${st.name} is declared twice") }
+        seen.push(st.name)
+        i += 1
+    }
+    // the names that leave the machine are Latin (AL-46): a type, a field, a case
+    for r in def.types.records {
+        if !is_identifier(r.name) { cx_issue(cx, "$.types", "the name of a type must be a latin identifier, got ${r.name}") }
+        for f in r.fields {
+            if !is_identifier(f.name) { cx_issue(cx, "$.types", "the name of a field of ${r.name} must be a latin identifier, got ${f.name}") }
+        }
+    }
+    for v in def.types.variants {
+        if !is_identifier(v.name) { cx_issue(cx, "$.types", "the name of a type must be a latin identifier, got ${v.name}") }
+        for c in v.cases {
+            if !is_identifier(c.name) { cx_issue(cx, "$.types", "the name of a case of ${v.name} must be a latin identifier, got ${c.name}") }
+            for f in c.fields {
+                if !is_identifier(f.name) { cx_issue(cx, "$.types", "the name of a field of ${v.name}.${c.name} must be a latin identifier, got ${f.name}") }
+                if f.name == "at" { cx_issue(cx, "$.types", "the field at of the form ${v.name}.${c.name} is taken by the readable name `event.at` (`событие.момент`, AL-134): the stamp of the event") }
+            }
+        }
+    }
+    // AL-134: the field `at` of a signal or of a part of an answer would hide the stamp of the event (`event.at`)
+    for s in def.signals {
+        for f in s.fields {
+            if f.name == "at" { cx_issue(cx, "$.signals", "the field at of the signal ${s.name} is taken by the readable name `event.at` (`событие.момент`, AL-134): the stamp of the event") }
+        }
+    }
+    for pt in def.parties {
+        for s in pt.signals {
+            for f in s.fields {
+                if f.name == "at" { cx_issue(cx, "$.parties", "the field at of the signal ${s.name} of the party ${pt.name} is taken by the readable name `event.at` (`событие.момент`, AL-134): the stamp of the event") }
+            }
+        }
+        for s in pt.progress {
+            for f in s.fields {
+                if f.name == "at" { cx_issue(cx, "$.parties", "the field at of the part ${s.name} of the party ${pt.name} is taken by the readable name `event.at` (`событие.момент`, AL-134): the stamp of the event") }
+            }
+        }
+    }
+    mut globals = builtin_names().clone()
+    i = 0
+    for c in def.constants {
+        ro p = "$.constants[${i}].name"
+        if !is_name(c.name) { cx_issue(cx, p, "the name ${c.name} is not an identifier") }
+        if globals.contains(c.name) { cx_issue(cx, p, "the name ${c.name} is taken (a constant, a parameter, a datum or a name of the executor)") }
+        globals.push(c.name)
+        i += 1
+    }
+    i = 0
+    for pr in def.params {
+        ro p = "$.params[${i}].name"
+        if !is_name(pr.name) { cx_issue(cx, p, "the name ${pr.name} is not an identifier") }
+        if globals.contains(pr.name) { cx_issue(cx, p, "the name ${pr.name} is taken (a constant, a parameter, a datum or a name of the executor)") }
+        globals.push(pr.name)
+        i += 1
+    }
+    i = 0
+    for d in def.data {
+        ro p = "$.data[${i}].name"
+        if d.name.contains("[") {
+            // a path into a dict: `name[*].field`
+            if !path_entry_ok(d.name) { cx_issue(cx, p, "a path datum must look like name[*].field, got ${d.name}") }
+            else {
+                ro root = path_root(d.name)
+                if !data_roots(def).contains(root) { cx_issue(cx, p, "the path ${d.name} names a datum that is not declared") }
+            }
+        } else {
+            if !is_identifier(d.name) { cx_issue(cx, p, "the name ${d.name} is not an identifier") }
+            if globals.contains(d.name) { cx_issue(cx, p, "the name ${d.name} is taken (a constant, a parameter, a datum or a name of the executor)") }
+            globals.push(d.name)
+        }
+        i += 1
+    }
+    mut fns = []str.new()
+    i = 0
+    for d in def.definitions {
+        ro p = "$.definitions[${i}].name"
+        if !is_name(d.name) { cx_issue(cx, p, "the name ${d.name} is not an identifier") }
+        if catalog_names().contains(d.name) || d.name == "end" { cx_issue(cx, p, "the name ${d.name} is a function of the catalog") }
+        if fns.contains(d.name) { cx_issue(cx, p, "the definition ${d.name} is declared twice") }
+        fns.push(d.name)
+        i += 1
+    }
+    mut party_names = []str.new()
+    mut ids = []str.new()
+    i = 0
+    for pt in def.parties {
+        ro p = "$.parties[${i}]"
+        if !is_name(pt.name) { cx_issue(cx, "${p}.name", "the name of a party must be an identifier, got ${pt.name}") }
+        if party_names.contains(pt.name) { cx_issue(cx, "${p}.name", "the party ${pt.name} is declared twice") }
+        party_names.push(pt.name)
+        if pt.id == "" {
+            if !used_with_set(def, pt.name) { cx_issue(cx, "${p}.id", "a party needs a latin id (the id is empty only for a party used with a set)") }
+        } else {
+            if !is_snake(pt.id) { cx_issue(cx, "${p}.id", "the id of a party must be lower case latin, got ${pt.id}") }
+            if ids.contains(pt.id) { cx_issue(cx, "${p}.id", "the id ${pt.id} is used by two parties") }
+            ids.push(pt.id)
+        }
+        i += 1
+    }
+}
+
+fn used_with_set(def MachineDef, party str) -> bool {
+    for st in def.states {
+        if st.party == party && st.set.len() > 0 { return true }
+    }
+    false
+}
+
+fn path_entry_ok(name str) -> bool {
+    match name.find("[*].") {
+        Some(at) => at > 0 && at + 4 < name.byte_len()
+        None => false
+    }
+}
+
+fn path_root(name str) -> str {
+    match name.find("[") {
+        Some(at) => name[..at]
+        None => name
+    }
+}
+
+// ---- structure ----------------------------------------------------------------------------------------------------------------
+
+fn event_label(ev EventPat) -> str {
+    match ev {
+        AnswerEv { bind } => "answer"
+        AnswerVariantEv { variant, binds } => "answer_variant"
+        FailureEv { reasons, bind } => "failure"
+        TimeoutEv => "timeout"
+        ProgressEv { name, binds } => "progress"
+        SignalEv { name, binds } => "signal"
+        NowEv => "now"
+    }
+}
+
+fn is_now(ev EventPat) -> bool {
+    match ev {
+        NowEv => true
+        _ => false
+    }
+}
+
+fn check_structure(mut cx Checker) -> () {
+    ro def = cx.def
+    if find_state(def, def.initial) < 0 { cx_issue(cx, "$.initial", "the initial state ${def.initial} is not a state of the machine") }
+    if def.states.len() == 0 { cx_issue(cx, "$.states", "a machine needs a state") }
+    if def.error_end != "" {
+        ro at = find_state(def, def.error_end)
+        if at < 0 {
+            cx_issue(cx, "$.error_end", "the end ${def.error_end} is not a state")
+        } else if def.states[at].kind != EndKind {
+            cx_issue(cx, "$.error_end", "${def.error_end} must be a state of the kind end")
+        }
+    }
+    mut i = 0
+    for st in def.states {
+        check_state_shape(cx, st, "$.states[${i}]")
+        i += 1
+    }
+    mut ci = 0
+    mut cn = []int.new()
+    for r in def.common {
+        ro p = "$.common_events[${ci}]"
+        if !is_signal(r.event) { cx_issue(cx, "${p}.event", "a common event is a signal") }
+        if cn.contains(r.n) { cx_issue(cx, "${p}.n", "the number ${r.n} is used twice among the common events") }
+        cn.push(r.n)
+        ci += 1
+    }
+    // ends
+    if def.result_spec.len() == 0 { cx_issue(cx, "$.ends.result", "the machine needs the type of its result") }
+    mut k = 0
+    mut seen = []str.new()
+    for er in def.end_rows {
+        ro p = "$.ends.rows[${k}]"
+        ro at = find_state(def, er.state)
+        if at < 0 {
+            cx_issue(cx, "${p}.state", "${er.state} is not a state")
+        } else if def.states[at].kind != EndKind {
+            cx_issue(cx, "${p}.state", "${er.state} is not an end")
+        }
+        ro key = "${er.state}/${er.n}"
+        if seen.contains(key) { cx_issue(cx, "${p}.n", "the end ${er.state} has the row ${er.n} twice") }
+        seen.push(key)
+        k += 1
+    }
+    i = 0
+    for st in def.states {
+        if st.kind == EndKind {
+            mut has = false
+            for er in def.end_rows {
+                if er.state == st.name { has = true }
+            }
+            if !has { cx_issue(cx, "$.states[${i}]", "the end ${st.name} has no row in the table Ends") }
+        }
+        i += 1
+    }
+}
+
+fn is_signal(ev EventPat) -> bool {
+    match ev {
+        SignalEv { name, binds } => true
+        _ => false
+    }
+}
+
+fn check_state_shape(mut cx Checker, st StateDef, path str) -> () {
+    ro def = cx.def
+    match st.kind {
+        AppealKind => {
+            if st.party == "" {
+                cx_issue(cx, path, "an appeal needs a party")
+            } else if find_party(def, st.party) < 0 {
+                cx_issue(cx, "${path}.party", "the party ${st.party} is not declared")
+            }
+            if st.rows.len() == 0 { cx_issue(cx, "${path}.rows", "an appeal needs a row") }
+            check_free_input_state(cx, st, path)
+            mut k = 0
+            for r in st.rows {
+                if is_now(r.event) { cx_issue(cx, "${path}.rows[${k}].event", "an appeal does not have the event now (only an operation does)") }
+                if r.cond.len() > 0 && !is_signal(r.event) {
+                    cx_issue(cx, "${path}.rows[${k}].cond", "a row of an appeal has no condition (only the signals have)")
+                }
+                if r.is_else && !is_signal(r.event) { cx_issue(cx, "${path}.rows[${k}].else", "else is for the rows of a signal") }
+                k += 1
+            }
+            if st.edits != "" && find_data(def, st.edits) < 0 { cx_issue(cx, "${path}.edits", "the datum ${st.edits} is not declared") }
+            if st.edit_check != "" {
+                match find_tool(cx.registry, st.edit_check) {
+                    Some(p) => {
+                        if p.class != Volatile || p.params.len() != 0 { cx_issue(cx, "${path}.edit_check", "the check must be a volatile tool without parameters") }
+                    }
+                    None => cx_issue(cx, "${path}.edit_check", "the tool ${st.edit_check} is not registered")
+                }
+            }
+        }
+        OperationKind => {
+            if st.rows.len() == 0 { cx_issue(cx, "${path}.rows", "an operation needs the row now") }
+            mut k = 0
+            for r in st.rows {
+                if !is_now(r.event) { cx_issue(cx, "${path}.rows[${k}].event", "the only event of an operation is now") }
+                if r.cond.len() > 0 { cx_issue(cx, "${path}.rows[${k}].cond", "a row of an operation has no condition") }
+                k += 1
+            }
+            if st.rows.len() > 1 { cx_issue(cx, "${path}.rows", "an operation has one row") }
+        }
+        ForkKind => {
+            mut k = 0
+            for r in st.rows {
+                if !is_now(r.event) { cx_issue(cx, "${path}.rows[${k}].event", "a row of a fork has the event now") }
+                if r.is_else && k != st.rows.len() - 1 { cx_issue(cx, "${path}.rows[${k}].else", "the row else is the last one") }
+                k += 1
+            }
+            if st.rows.len() == 0 { cx_issue(cx, "${path}.rows", "a fork needs a row") }
+            for a in st.entry {
+                match a {
+                    BindAct { name, value } => ()
+                    _ => cx_issue(cx, "${path}.entry", "the entry of a fork has only bindings")
+                }
+            }
+        }
+        EndKind => {
+            if st.rows.len() > 0 { cx_issue(cx, "${path}.rows", "an end has no rows") }
+            if st.inputs.len() > 0 || st.accept.len() > 0 { cx_issue(cx, path, "an end has no table Input and no On accept") }
+        }
+    }
+    mut seen = []int.new()
+    mut k = 0
+    for r in st.rows {
+        if r.n < 1 { cx_issue(cx, "${path}.rows[${k}].n", "the number of a row starts with 1") }
+        if seen.contains(r.n) { cx_issue(cx, "${path}.rows[${k}].n", "the number ${r.n} is used twice in ${st.name}") }
+        seen.push(r.n)
+        k += 1
+    }
+    if st.kind != EndKind {
+        if st.except_field != "" { cx_issue(cx, "${path}.except", "only an end has except") }
+    } else if st.except_field != "" {
+        ro at = find_data(def, st.except_field)
+        if at < 0 {
+            cx_issue(cx, "${path}.except.field", "the datum ${st.except_field} is not declared")
+        } else {
+            match def.data[at].spec {
+                TextSet(words) => {
+                    for v in st.except_values {
+                        if !words.contains(v) { cx_issue(cx, "${path}.except.values", "\"${v}\" is not in the set of ${st.except_field}") }
+                    }
+                }
+                _ => cx_issue(cx, "${path}.except.field", "${st.except_field} must be a text from a closed set")
+            }
+        }
+    }
+}
+
+// ---- events, signals, targets ---------------------------------------------------------------------------------------------
+
+fn signal_decl(signals []SignalDef, name str) -> int {
+    mut i = 0
+    while i < signals.len() {
+        if signals[i].name == name { return i }
+        i += 1
+    }
+    -1
+}
+
+fn variant_case_fields(types TypeDefs, variant str, case_name str) -> int {
+    // the number of fields of the case, -1 when there is no such case
+    for v in types.variants {
+        if v.name == variant {
+            for c in v.cases {
+                if c.name == case_name { return c.fields.len() }
+            }
+        }
+    }
+    -1
+}
+
+fn check_binds(mut cx Checker, binds []Bind, fields []FieldDef, path str) -> () {
+    mut used = []str.new()
+    for b in binds {
+        // the bind of the empty field is the whole value (`часть(имя)` of 2.26)
+        mut known = b.field == ""
+        for f in fields {
+            if f.name == b.field { known = true }
+        }
+        if !known { cx_issue(cx, path, "the event has no field ${b.field}") }
+        if used.contains(b.name) { cx_issue(cx, path, "the name ${b.name} is bound twice") }
+        used.push(b.name)
+    }
+}
+
+fn check_bind_shadow(mut cx Checker, ev EventPat, path str) -> () {
+    ro globals = data_roots(cx.def)
+    // the data of a library are read by the prefix of the instance (`Пауза.причина`, section 9): a binding with the JSON name of one of them (`сбой(причина)`) shadows nothing in the text
+    mut lib_data = []str.new()
+    for inc in cx.def.includes {
+        lib_data.append(inc.data)
+    }
+    for n in bind_names_of(ev) {
+        if globals.contains(n) && !lib_data.contains(n) { cx_issue(cx, path, "the binding ${n} has the name of a datum (no shadowing)") }
+        for c in cx.def.constants {
+            if c.name == n { cx_issue(cx, path, "the binding ${n} has the name of a constant") }
+        }
+        for p in cx.def.params {
+            if p.name == n { cx_issue(cx, path, "the binding ${n} has the name of a parameter") }
+        }
+    }
+}
+
+fn sends_requests(kind PartyKind) -> bool => party_kind_spec(kind).sends
+
+fn check_event_for(mut cx Checker, ev EventPat, party_ix int, path str, mut used_signals []str) -> () {
+    ro def = cx.def
+    check_bind_shadow(cx, ev, path)
+    match ev {
+        SignalEv { name, binds } => {
+            // a signal of the party of the appeal (AL-38), else a signal of the machine (a common event, the call protocol of a library)
+            if party_ix >= 0 {
+                ro party = def.parties[party_ix]
+                ro at = signal_decl(party.signals, name)
+                if at >= 0 {
+                    check_binds(cx, binds, party.signals[at].fields, path)
+                    used_signals.push("${party.name}/${name}")
+                    return
+                }
+            }
+            // the word of a free input (a human with no counter, spec 1, 4.3) carries no gate: a row of the current state takes it by the name of the signal, whatever party it appeals to
+            for fp in def.parties {
+                if is_free_party(fp) {
+                    ro fat = signal_decl(fp.signals, name)
+                    if fat >= 0 {
+                        check_binds(cx, binds, fp.signals[fat].fields, path)
+                        used_signals.push("${fp.name}/${name}")
+                        return
+                    }
+                }
+            }
+            ro at = signal_decl(def.signals, name)
+            if at < 0 {
+                if party_ix >= 0 {
+                    cx_issue(cx, path, "the signal ${name} is not a signal of the party ${def.parties[party_ix].name} and is not declared in signals")
+                } else {
+                    cx_issue(cx, path, "the signal ${name} is not declared in signals")
+                }
+            } else {
+                check_binds(cx, binds, def.signals[at].fields, path)
+            }
+        }
+        ProgressEv { name, binds } => {
+            if party_ix < 0 || !sends_requests(def.parties[party_ix].kind) {
+                cx_issue(cx, path, "a part of an answer comes from a party that gets requests")
+                return
+            }
+            ro party = def.parties[party_ix]
+            ro at = signal_decl(party.progress, name)
+            if at < 0 { cx_issue(cx, path, "${name} is not a progress event of the party ${party.name}") } else { check_binds(cx, binds, party.progress[at].fields, path) }
+        }
+        AnswerEv { bind } => check_answer_party(cx, party_ix, path)
+        AnswerVariantEv { variant, binds } => {
+            check_answer_party(cx, party_ix, path)
+            if party_ix >= 0 {
+                ro party = def.parties[party_ix]
+                ro answer_spec = answer_spec_of(cx.registry, party)
+                if answer_spec.len() == 0 {
+                    cx_issue(cx, path, "the party ${party.name} has no result type, answer_variant needs a variant")
+                } else {
+                    match answer_spec[0] {
+                        VariantType(vname) => {
+                            if variant_case_fields(def.types, vname, variant) < 0 {
+                                cx_issue(cx, path, "${vname} has no case ${variant}")
+                            } else {
+                                for v in def.types.variants {
+                                    if v.name == vname {
+                                        for c in v.cases {
+                                            if c.name == variant { check_binds(cx, binds, c.fields, path) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => cx_issue(cx, path, "the result of the party ${party.name} must be a variant")
+                    }
+                }
+            }
+        }
+        FailureEv { reasons, bind } => {
+            check_answer_party(cx, party_ix, path)
+            for r in reasons {
+                if !fail_code_names().contains(r) { cx_issue(cx, path, "${r} is not a failure code") }
+            }
+        }
+        TimeoutEv => check_answer_party(cx, party_ix, path)
+        NowEv => ()
+    }
+}
+
+// The type of the value of the answer of a party: of a tree of the seam of 2.25 — the type after `->` of its parse; of a tree of 0.28 — the result of the function of its parse in
+// the registry of the host (the tree holds the type not), else its result.
+fn answer_spec_of(registry Registry, party PartyDef) -> []TypeSpec {
+    if party.parse.len() > 0 {
+        match party.parse[0].result {
+            Some(r) => { return [r] }
+            None => ()
+        }
+        match find_tool(registry, party.parse[0].tool) {
+            Some(p) => { return [p.result] }
+            None => { return []TypeSpec.new() }
+        }
+    }
+    party.result_spec
+}
+
+fn check_answer_party(mut cx Checker, party_ix int, path str) -> () {
+    if party_ix < 0 || !sends_requests(cx.def.parties[party_ix].kind) {
+        cx_issue(cx, path, "an answer, a failure and a timeout come from a party whose kind sends requests (the table of the kinds)")
+    }
+}
+
+fn check_events(mut cx Checker) -> () {
+    ro def = cx.def
+    mut used_signals = []str.new()
+    mut i = 0
+    for st in def.states {
+        ro p = "$.states[${i}]"
+        ro party_ix = if st.kind == AppealKind { find_party(def, st.party) } else { -1 }
+        if st.kind == AppealKind {
+            mut k = 0
+            for r in st.rows {
+                check_event_for(cx, r.event, party_ix, "${p}.rows[${k}].event", used_signals)
+                check_targets_of_row(cx, r, "${p}.rows[${k}]", true)
+                k += 1
+            }
+            k = 0
+            for a in st.accept {
+                check_event_for(cx, a.event, party_ix, "${p}.accept[${k}].event", used_signals)
+                match a.event {
+                    AnswerEv { bind } => ()
+                    AnswerVariantEv { variant, binds } => ()
+                    FailureEv { reasons, bind } => ()
+                    TimeoutEv => ()
+                    _ => cx_issue(cx, "${p}.accept[${k}].event", "On accept takes an answer, a failure or a timeout")
+                }
+                k += 1
+            }
+        } else {
+            mut k = 0
+            for r in st.rows {
+                check_targets_of_row(cx, r, "${p}.rows[${k}]", false)
+                k += 1
+            }
+        }
+        i += 1
+    }
+    mut ci = 0
+    for r in def.common {
+        check_event_for(cx, r.event, -1, "$.common_events[${ci}].event", used_signals)
+        check_targets_of_row(cx, r, "$.common_events[${ci}]", true)
+        ci += 1
+    }
+    // every signal of a party is used by a row (format 4.3)
+    mut pi = 0
+    for pt in def.parties {
+        for w in pt.signals {
+            if !used_signals.contains("${pt.name}/${w.name}") && !signal_used_in_rows(def, w.name) {
+                cx_issue(cx, "$.parties[${pi}].signals", "the signal ${w.name} of the party ${pt.name} is used by no row")
+            }
+        }
+        pi += 1
+    }
+}
+
+// A signal that stands in the rows of a state of another party is used.
+fn signal_used_in_rows(def MachineDef, signal str) -> bool {
+    for st in def.states {
+        for r in st.rows {
+            match r.event {
+                SignalEv { name, binds } => {
+                    if name == signal { return true }
+                }
+                _ => ()
+            }
+        }
+    }
+    for r in def.common {
+        match r.event {
+            SignalEv { name, binds } => {
+                if name == signal { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+fn check_targets_of_row(mut cx Checker, r TableRow, path str, may_stay bool) -> () {
+    ro def = cx.def
+    match r.next.target {
+        ToState(n) => {
+            if find_state(def, n) < 0 { cx_issue(cx, "${path}.to", "${n} is not a state") }
+        }
+        ToPrevious => {
+            ro at = find_data(def, "previous")
+            if at < 0 { cx_issue(cx, "${path}.to", "@previous needs the datum previous (the library Pause brings it)") }
+        }
+        ToPrepareReturn => {
+            ro at = find_data(def, "preparation_return")
+            if at < 0 { cx_issue(cx, "${path}.to", "@prepare_return needs the datum preparation_return (the preparation of the executor writes it, rule 24)") }
+        }
+        ToSame => {
+            if !may_stay { cx_issue(cx, "${path}.to", "@same is for the rows of an appeal and the common events") }
+        }
+        ToNothing => {
+            if !ends_in_machine_error(r.actions) { cx_issue(cx, "${path}.to", "a row without a target ends in machine_error") }
+        }
+    }
+}
+
+fn ends_in_machine_error(actions []Action) -> bool {
+    if actions.len() == 0 { return false }
+    match actions[actions.len() - 1] {
+        MachineErrorAct { code, params } => true
+        _ => false
+    }
+}
