@@ -531,3 +531,43 @@ Pilot f8378f4ca пересобран из закреплённого архив�
 штатная поверхность start/resume не совпадает с текущим крючком Pilot.
 Реальный писатель Codex не участвовал в проверке. Воспроизведение
 закреплено в probes/pilot_handoff/README.md.
+
+### Canopus с HTTP D524 и кандидатной Oracle на Selectel
+
+Nova CLI собран из архива `5ae7c79a3ef6c051d9df2217cf639048af106a59`
+с libuv `1cfa32ff59c076ffb6ed735bbc8c18361558661f`. Команда
+`cargo build --offline --locked --release --manifest-path nova-cli/Cargo.toml`
+завершилась с `rc=0`.
+
+Свежая копия воспроизведения использовала Canopus `bd9b527d`,
+Cluster SDK `b80f996`, Alula `11b76be`, postgres `dd358faf` и Polaris
+`ca88ef923f6817ef42345b1348406a83913f83f2`. Архив HTTP
+`9d71eee1f59ed1f21bfcdb20d56c5ada2ac03b1a` проверен по SHA256
+`249b0f8c65997e659348b3ceed6357d7380b833001498009cf14daa4c058b449`.
+Compress `7936199c42ebfc1ba60eff6b6c181a82defc2cb7` и TLS
+`b3049d3f2dbee05616231356ee04068f7086cc32` сверены по идентификаторам
+в переданных git-архивах. Все рёбра активного графа HTTP, compress и
+TLS сведены к единственным локальным копиям этих архивов. Файлы машин
+`outgoing` и `inbox_v4` перенесены из исходного воспроизведения как
+входы SDK, вместе с манифестами и пинами. Сборка приложения началась
+с пустого `target`, в отдельном сетевом пространстве имён без маршрутов,
+с изолированными `HOME`, `TMPDIR` и `GIT_ALLOW_PROTOCOL=file`.
+
+| Команда | rc | Диагностика |
+| --- | ---: | --- |
+| `nova build src/canopus_hub.nv --toolchain clang --timeout 600 -o target/canopus-hub` | 1 | 3 × `E_ATTR_ARGUMENT_EQUALS` (D524) |
+| `nova build src/canopus.nv --toolchain clang --timeout 600 -o target/canopus` | 1 | 12 × `E_ATTR_ARGUMENT_EQUALS` (D524) |
+
+Обе сборки отклоняют старое написание аргументов атрибутов в
+`sdk/src/runtime/prepare.nv:9:19`, `src/server/cluster_mail.nv:83:32`
+и `src/config/agent_source.nv:16:20`. В CLI также указаны
+`src/server/front/front.nv:365:32`, `src/daemon/cli_transport.nv:38:32`
+и `src/acp/checkpoint.nv:18:20`. Сборки остановились при обработке импортов.
+D446 оставлен включённым, проверка до него не дошла. У интеграторов
+запрошены согласованные D524-пины Canopus и Cluster для отдельного прогона.
+Интегратор `thr_wu78b7zkri` сообщил, что таких пинов и архивов у него нет.
+
+На Selectel в `/home/karkas/work/canopus-d524.nBAGujd8` сохранены
+`prepare.sh`, `build-oracle.sh`, `build-app.sh`, полные журналы
+`prepare.log`, `oracle.log`, `app-build.log`, `hub.log` и `cli.log`,
+коды возврата, `pins.txt`, два совпавших lock-файла и `sdk.sha256`.
