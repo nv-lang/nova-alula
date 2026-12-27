@@ -1,0 +1,84 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject}
+import std.text
+import alula.machine_run.{AlulaMachine}
+import alula.durable.{SendResult, Capture, read_file_window, change_file, FileChange, take, release}
+
+fn files_binding(machine AlulaMachine) -> bool {
+    operation_shape(machine, "FilesCall", "ReadIt", ["name:str", "offset:int", "limit:int"], 4) &&
+    operation_shape(machine, "FilesCall", "WriteIt", ["name:str", "text:str"], 4) &&
+    operation_shape(machine, "FilesCall", "MoveIt", ["name:str", "target:str"], 4) &&
+    operation_shape(machine, "FilesCall", "DeleteIt", ["name:str"], 4) &&
+    operation_shape(machine, "FilesResult", "Read", ["hex:str"], 2) &&
+    operation_shape(machine, "FilesResult", "Changed", ["operation:str"], 2)
+}
+
+#cfg(os.linux)
+fn files_supported() -> bool => true
+#cfg(!os.linux)
+fn files_supported() -> bool => false
+
+#cfg(os.linux)
+fn files_granted(cfg Settings, input str, key str) Fs Os -> Option[SendResult] {
+    ro raw = text_file("${cfg.files_authority}/files.json").ok()?
+    if digest(raw) != cfg.files_hash { return None }
+    ro grant = Json.parse(raw).ok()?.object()?
+    if grant.len() != 2 { return None }
+    ro root = string_field(grant, "root")?
+    if !absolute_location(root) || root.bytes().contains(0) { return None }
+    ro request = Json.parse(input).ok()?.object()?
+    ro call = request.get("fields")?.object()?.get("call")?.object()?
+    if string_field(call, "$variant")? != "FilesCall" { return None }
+    ro operation = string_field(call, "name")?
+    ro fields = call.get("fields")?.object()?
+    mut allowed = false
+    for permit in grant.get("calls")?.array()? {
+        ro entry = permit.object()?
+        if entry.len() != 2 || string_field(entry, "op")? != operation { continue }
+        ro exact = entry.get("fields")?.object()?
+        if exact.len() != fields.len() { continue }
+        mut equal = true
+        for field in fields.keys() {
+            if exact.get(field)?.to_str() != fields.get(field)?.to_str() { equal = false; break }
+        }
+        if equal { allowed = true; break }
+    }
+    if !allowed { return None }
+    ro name = string_field(fields, "name")?
+    if operation == "ReadIt" {
+        ro offset = fields.get("offset")?.to_str().to_int().ok()?
+        ro limit = fields.get("limit")?.to_str().to_int().ok()?
+        match read_file_window(root, name, offset, limit) {
+            Ok(data) => {
+                ro hex = hex_stream(Capture { data, total: data.len() as int })
+                return Some(Applied("{\"case\":\"Read\",\"fields\":{\"hex\":\"${hex}\"}}"))
+            }
+            Err(_) => return None
+        }
+    }
+    ro edit = if operation == "WriteIt" { FileChange.ReplaceFile(name, string_field(fields, "text")?.bytes()) }
+              else if operation == "MoveIt" { FileChange.MoveFile(name, string_field(fields, "target")?) }
+              else if operation == "DeleteIt" { FileChange.DeleteFile(name) }
+              else { return None }
+    match change_file(root, cfg.files_authority, key, edit) {
+        ChangeDone => Some(Applied("{\"case\":\"Changed\",\"fields\":{\"operation\":\"${operation}\"}}"))
+        ChangeRefused => Some(Refused("NoResult"))
+        _ => Some(Lost("file-change"))
+    }
+}
+
+#cfg(os.linux)
+fn files_request(cfg Settings, instance str, id str, input str) Fs Os -> SendResult {
+    match take(cfg.files_authority, "file-right", id) {
+        Ok(Taken(consume lock)) => {
+            ro outcome = files_granted(cfg, input, digest("${instance}:${id}")) ?? Refused("NoResult")
+            if release(lock).is_err() { return Lost("file-right-release") }
+            outcome
+        }
+        _ => Refused("NoResult")
+    }
+}
+
+#cfg(!os.linux)
+fn files_request(cfg Settings, instance str, id str, input str) Fs Os -> SendResult => Refused("NoResult")
