@@ -498,3 +498,20 @@ Canopus пока не обновлён. На том же компиляторе 
 с повторным разбором строки URL внутри detach даёт D446, а подготовка
 до detach и синхронный вариант проходят. Интегратор Oracle ведёт
 кандидат 5ae7c79a3; совместимый официальный пин пока отсутствует.
+
+На Linux Selectel архивы Canopus `bd9b527d` и postgres `dd358faf`
+проверены по идентификаторам коммитов. SHA256 postgres —
+`cd41639239517a69a6343a10df1c34247bc1959c720899e7f441eb5f9989e7f9`.
+В изолированной копии использованы SDK из архива Cluster `b80f996`,
+Alula `11b76be` и Oracle 0.1.19. Кандидат postgres подключён локальным
+путём. Штатный `nova.lock.toml` Canopus пока не изменён.
+
+Команда `nova build src/canopus_hub.nv --toolchain clang --timeout 600 -o target/canopus-hub`
+собрала хаб (`hub.rc=0`). Сборка CLI из `src/canopus.nv` теми же
+параметрами завершилась с `cli.rc=1` и двумя D446 (`E_FIBER_UNSAFE_CALL`).
+Диагностики указали на `src/server/front/front.nv:1217:14` (`stt_prober`)
+и `src/server/front/sttproc.nv:259:14` (`stt_poll_ready`).
+У обеих диагностик общая цепочка после точки входа:
+`stt_alive → stt_probe → RequestBuilder.send → apply_query → Url.encode_query →
+StringBuilder.into_str → []u8.into_str_unchecked`.
+Собранный хаб не запускался. Прогон с демоном остаётся открытым.
