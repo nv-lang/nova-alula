@@ -48,3 +48,10 @@ directory sync. The consumer rejects an archive replacement even when
 its bytes and timestamp match. Once a receipt exists, a notice reusing
 the archive name with a different sealed length is rejected. The checks
 compare the saved cursor, usage and acknowledgement as applicable.
+
+The producer fixture checks both the acknowledgement and the sealed
+file identity before cleanup. It keeps an unacknowledged archive and
+rejects an incorrect acknowledgement and a replaced archive even with
+a correct acknowledgement. This models serialized ownership of a
+private directory. The identity captured by this fixture stays in the
+producer process.

@@ -75,6 +75,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
     publish_notice(manifest)
     ack = log.with_name(archive.name + ".drained")
+
+    def archive_identity():
+        info = archive.stat()
+        return info.st_dev, info.st_ino, info.st_size
+
+    sealed_identity = archive_identity()
+
+    def cleanup_archive():
+        # The fixture producer owns the private directory and serializes rotation.
+        try:
+            acknowledged = json.loads(ack.read_bytes())
+        except FileNotFoundError:
+            return False
+        if acknowledged != manifest or archive_identity() != sealed_identity:
+            return False
+        archive.unlink()
+        return True
+
     retained = archive.with_suffix(".retained")
     archive.rename(retained)
     stamp = retained.stat()
@@ -111,6 +129,8 @@ with tempfile.TemporaryDirectory() as tmp:
     if ack.exists() or not archive.exists() or db.execute("SELECT sum(total) FROM usage").fetchone() != (65,):
         raise RuntimeError("crash must leave the archive and committed accounting without acknowledgement")
     after_crash = snapshot()
+    if cleanup_archive() or not archive.exists():
+        raise RuntimeError("the producer deleted an unacknowledged archive")
 
     ack.mkdir()
     try:
@@ -129,7 +149,19 @@ with tempfile.TemporaryDirectory() as tmp:
     tokens.account_codex(db, log)
     if json.loads(ack.read_text()) != manifest:
         raise RuntimeError("missing acknowledgement")
-    archive.unlink()
+    valid_ack = ack.read_bytes()
+    ack.write_text(json.dumps({"archive": archive.name, "bytes": size + 1}))
+    if cleanup_archive() or not archive.exists():
+        raise RuntimeError("the producer deleted an archive after a mismatched acknowledgement")
+    ack.write_bytes(valid_ack)
+    archive.rename(retained)
+    archive.write_bytes(retained.read_bytes())
+    if cleanup_archive() or not archive.exists():
+        raise RuntimeError("the producer used a valid receipt to delete a replacement archive")
+    retained.replace(archive)
+    if not cleanup_archive() or archive.exists():
+        raise RuntimeError("the producer did not delete the correctly acknowledged archive")
+    print("PASS producer deletes only the original archive with a matching acknowledgement")
     db.close()
     db = sqlite3.connect(db_path)
     tokens.account_codex(db, log)
