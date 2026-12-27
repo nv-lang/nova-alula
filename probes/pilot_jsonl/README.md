@@ -57,3 +57,51 @@ private directory. The fixture syncs the closed archive before publishing
 its seal. It persists the original file identity before the notice. Each
 cleanup check starts a separate producer process, which reads that identity
 from disk. Successful deletion is followed by directory sync.
+
+## Two consecutive rotations
+
+The same logical stream is handed off twice. For each handoff, the
+test kills the reader after the SQLite commit and before acknowledgement
+publication. Both sealed archives have equal byte lengths and distinct
+names. A restarted fixture producer rejects the first acknowledgement
+placed at the second acknowledgement's path, then removes the original
+second archive once the correct acknowledgement is present. The reader
+regenerates that last acknowledgement byte for byte from the reopened
+database after both the acknowledgement and archive are gone.
+
+The test checks the live file identity, byte offset and cumulative
+baseline after both crashes and recoveries. A CRLF record advances the
+cursor by its wire length, and an incomplete record advances it only
+after its newline arrives. The final hourly and daily reports contain
+132 tokens for the test stream. The database total is 142, including
+the 10 tokens from the independent worker fixture in Pilot's pinned test.
+
+This exercises the actual pinned Pilot accounting reducer and models
+the writer with a synthetic producer in a private directory. As
+confirmed by integrator `thr_385zkvxwpb`, the real writer is not connected.
+The end-to-end handoff with that writer remains unverified.
+
+### Repeat on Linux
+
+With Nova Oracle 0.1.19 loaded, run from the Alula checkout containing
+this test. Set `pilot_repo` to a local Git checkout containing the pinned
+Pilot commit. The build uses a Git checkout because the probe's Nova
+manifest uses a repository-relative Alula dependency.
+
+```sh
+set -eu
+pilot_repo=/absolute/path/to/pilot-repository
+pin=cccf39e817027656a2bb367ad529d8cc9e172228
+probe="$PWD/probes/pilot_jsonl"
+scratch=$(mktemp -d)
+mkdir "$scratch/tests"
+git clone --shared --no-checkout . "$scratch/alula"
+git -C "$scratch/alula" checkout --detach 25f768f
+(cd "$scratch/alula/probes/pilot_jsonl" && nova build main.nv -o "$scratch/frame")
+
+git -C "$pilot_repo" show "$pin:scripts/tools/carina_pilot/tests/tokens.py" > "$scratch/tests/tokens.py"
+git -C "$pilot_repo" show "$pin:scripts/tools/carina_pilot/tokens.py" > "$scratch/upstream.py"
+python3 -I "$probe/pilot_candidate.py" "$scratch/upstream.py" "$scratch/tokens.py"
+python3 -I "$probe/proof.py" "$scratch/frame"
+ALULA_JSONL_FRAME="$scratch/frame" timeout 30s python3 -I "$probe/pilot_rotation.py" "$scratch/tests/tokens.py"
+```
