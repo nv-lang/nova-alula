@@ -1,0 +1,55 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json}
+import std.text
+import alula.machine.{Text, value_json}
+import alula.machine_run.{AlulaMachine}
+import alula.durable.{SendResult}
+import http.{Http}
+
+fn agent_binding(machine AlulaMachine) -> bool {
+    operation_shape(machine, "AgentCall", "Ask", ["instruction:str", "input:str"], 1) &&
+    operation_shape(machine, "AgentResult", "Answered", ["answer:str"], 1)
+}
+
+fn agent_grant(cfg Settings, input str) Fs -> Option[str] {
+    ro raw = text_file("${cfg.agent_authority}/agent.json").ok()?
+    if digest(raw) != cfg.agent_hash { return None }
+    ro grant = Json.parse(raw).ok()?.object()?
+    ro request = Json.parse(input).ok()?.object()?
+    ro call = request.get("fields")?.object()?.get("call")?.object()?
+    if string_field(call, "$variant")? != "AgentCall" || string_field(call, "name")? != "Ask" { return None }
+    ro fields = call.get("fields")?.object()?
+    if grant.len() != 2 || fields.len() != 2 { return None }
+    ro instruction = string_field(fields, "instruction")?
+    ro text = string_field(fields, "input")?
+    if instruction != string_field(grant, "instruction")? || text != string_field(grant, "input")? { return None }
+    if raw.byte_len() > 32768 { return None }
+    Some("{\"instruction\":${value_json(Text(instruction))},\"input\":${value_json(Text(text))}}")
+}
+
+fn agent_answer(body []u8, key str, fingerprint str) -> Option[str] {
+    ro json = Json.parse(body.to_str().ok()?).ok()?.object()?
+    if json.len() != 3 || string_field(json, "key")? != key || string_field(json, "digest")? != fingerprint { return None }
+    ro answer = string_field(json, "answer")?
+    Some("{\"case\":\"Answered\",\"fields\":{\"answer\":${value_json(Text(answer))}}}")
+}
+
+// The broker is an explicit, trusted loopback binding. Its status route
+// must query receipts without invoking the provider or incurring a charge.
+fn agent_request(cfg Settings, key str, input str, lookup bool) Fs Http Time -> SendResult {
+    ro accepted = agent_grant(cfg, input) ?? return Refused("NoResult")
+    ro fingerprint = digest(accepted)
+    ro request = "{\"key\":\"${key}\",\"digest\":\"${fingerprint}\",\"request\":${accepted}}"
+    ro result = if lookup { http_send(cfg.agent_port, "/agent/result/${key}", None) }
+                else { http_send(cfg.agent_port, "/agent/run", Some(request)) }
+    match result {
+        HttpV1(200, capture) => {
+            match agent_answer(capture.data, key, fingerprint) {
+                Some(answer) => Applied(answer)
+                None => Lost("agent-receipt")
+            }
+        }
+        _ => Lost("agent-transport")
+    }
+}

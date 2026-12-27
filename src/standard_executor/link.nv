@@ -29,8 +29,10 @@ fn service_link(mut run Session) -> Effect[Link] {
     }
 }
 
-fn fetch(cfg Settings, path str) Http Time -> SendResult {
-    ro origin = "http://127.0.0.1:${cfg.port}"
+fn fetch(cfg Settings, path str) Http Time -> SendResult => http_send(cfg.port, path, None)
+
+fn http_send(port int, path str, body Option[str]) Http Time -> SendResult {
+    ro origin = "http://127.0.0.1:${port}"
     mut config = HttpConfig.new()
     config.connect_timeout = 3.to_seconds()
     config.total_timeout = 5.to_seconds()
@@ -44,7 +46,14 @@ fn fetch(cfg Settings, path str) Http Time -> SendResult {
         Ok(c) => c
         Err(_) => return Refused("NoResult")
     }
-    mut request = client.get("${origin}${path}")
+    mut request = if body.is_some() { client.post("${origin}${path}") } else { client.get("${origin}${path}") }
+    match body {
+        Some(json) => {
+            ro _ = request.header("Content-Type", "application/json")
+            ro _ = request.body(json.bytes())
+        }
+        None => ()
+    }
     match request.send() {
         Ok(consume response) => {
             ro code = response.status().code()
@@ -97,6 +106,15 @@ fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> (
                 if (Time.now().unix_millis() as int) < at { return }
                 run.stop = ""
                 finish_lookup(run, id, Applied("elapsed"), "due=${at}")
+            }
+            _ => ()
+        }
+    } else if party == "agent" {
+        ro key = digest("${run.id}:${id}")
+        match agent_request(run.cfg, key, input, true) {
+            Applied(answer) => {
+                run.stop = ""
+                finish_lookup(run, id, Applied(answer), "agent=${key}")
             }
             _ => ()
         }
@@ -175,6 +193,8 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
                         None => ()
                     }
                 }
+            } else if party == "agent" {
+                result = agent_request(run.cfg, digest("${run.id}:${id}"), input, false)
             } else if party == "files" {
                 result = files_request(run.cfg, run.id, id, input)
             } else if party == "http" {
