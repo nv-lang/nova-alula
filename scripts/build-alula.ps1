@@ -51,6 +51,8 @@ if ($Test -or $Release) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & python -I probes/supervisor036/windows.py $exe
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & python -I probes/files036/proof.py $exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     & $exe test (Join-Path $root 'examples')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

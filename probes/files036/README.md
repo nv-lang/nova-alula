@@ -1,4 +1,4 @@
-# Linux Files executor profile
+# Native Files executor profile
 
 Build the native CLI with the pinned SDK and run:
 
@@ -27,4 +27,14 @@ distinct names, returns the existing ones in request order and does not
 enumerate names outside the grant. These observations are replayed from
 the journal on resume. This is a listing of the approved names, not an
 unfiltered scan of a directory. The profile does not expose a rotated
-file identity and rejects Files settings on Windows.
+file identity. On Windows use drive-absolute paths with forward slashes,
+a private local NTFS root and lower-case file names. DOS device names
+are refused. This implementation opens without following reparse points,
+checks the opened handle, and reads only from that handle. Windows
+deletion publishes a write-through rename to a private tombstone. Its
+cleanup is best effort after settlement. An uncertain edit keeps the
+tombstone for reconciliation.
+
+Windows -Test and -Release also run this proof. The disposable test host
+needs permission to create a symbolic link. The executor does not require
+that permission at runtime.

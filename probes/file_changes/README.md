@@ -1,4 +1,4 @@
-# Durable file changes on Linux
+# Durable file changes on Linux and Windows
 
 With the pinned Nova SDK, run from this directory:
 
@@ -16,8 +16,10 @@ file identity API.
 
 The admission binds the root, operation, names and the bytes digest before
 writing. Replace is a same-directory atomic publication. Move is a
-same-directory rename, followed by directory sync. Delete syncs the
-directory entry. A result recorded as durable is replayed. A missing
+same-directory rename, followed by directory sync. On Linux delete syncs the
+directory entry. On Windows move and delete publish a write-through
+rename. Delete hides the old file under a private tombstone until its
+receipt is durable. Cleanup after a durable receipt is best effort. A result recorded as durable is replayed. A missing
 receipt remains unknown even if the current names and bytes seem to match.
 The test injects loss before recording the receipt and verifies that a
 new file at the same name survives a retry. The injectable entry point

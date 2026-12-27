@@ -1,4 +1,5 @@
-"""Check Linux file mutations under durable admission in a disposable root."""
+"""Check native file mutations under durable admission in a disposable root."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +16,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def edit(key, op, name, arg="", lose=False):
         return subprocess.check_output(
-            [binary, root, ledger, key, op, name, arg, "lose" if lose else "normal"],
+            [binary, root.as_posix(), ledger.as_posix(), key, op, name, arg, "lose" if lose else "normal"],
             timeout=5, text=True,
         ).strip()
 
@@ -44,4 +45,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert edit("write4", "write", "two", "replacement") == "done"
     assert edit("delete1", "delete", "two") == "unknown"
     assert (root / "two").read_bytes() == b"replacement"
+    if os.name == "nt":
+        for invalid in ("nul", "com1", "lpt9", "UPPER"):
+            assert edit("invalid-win", "write", invalid, "bad") == "refused"
+        assert (root / ".deleted-delete1").read_bytes() == b"second"
+    assert edit("delete2", "delete", "two") == "done"
+    assert not (root / "two").exists()
+    assert not (root / ".deleted-delete2").exists()
     print("PASS confined mutation, durable replay, lost move/delete receipts, no repeated effect")

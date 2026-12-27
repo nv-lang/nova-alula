@@ -1,6 +1,6 @@
 module alula.durable
 
-import std.fs.{Path, symlink_metadata, rename}
+import std.fs.{Path, symlink_metadata, rename, remove_file}
 import std.io.{ErrorKind}
 import std.crypto.sha256.{Sha256}
 
@@ -18,9 +18,9 @@ export type FileChangeResult enum
 
 fn allowed_change(change FileChange) -> bool {
     match change {
-        ReplaceFile(name, bytes) => safe_word(name) && bytes.len() <= 65536
-        MoveFile(from, to) => safe_word(from) && safe_word(to) && from != to
-        DeleteFile(name) => safe_word(name)
+        ReplaceFile(name, bytes) => file_name(name) && bytes.len() <= 65536
+        MoveFile(from, to) => file_name(from) && file_name(to) && from != to
+        DeleteFile(name) => file_name(name)
     }
 }
 
@@ -39,7 +39,7 @@ fn regular_entry(path str, absent bool) Fs -> bool {
     }
 }
 
-fn perform_file_change(root str, change FileChange) Fs -> SendResult {
+fn perform_file_change(root str, id str, change FileChange) Fs -> SendResult {
     match change {
         ReplaceFile(name, bytes) => {
             ro path = "${root}/${name}"
@@ -50,13 +50,12 @@ fn perform_file_change(root str, change FileChange) Fs -> SendResult {
             ro src = "${root}/${from}"
             ro dst = "${root}/${to}"
             if !regular_entry(src, false) || !regular_entry(dst, true) { return Refused("not-regular") }
-            if rename(Path.posix(src), Path.posix(dst)).is_err() { return Lost("move") }
-            if sync_folder(dst).is_err() { return Lost("move-sync") }
+            if !publish_move(src, dst) { return Lost("move") }
         }
         DeleteFile(name) => {
             ro path = "${root}/${name}"
             if !regular_entry(path, false) { return Refused("not-regular") }
-            if remove_synced(path).is_err() { return Lost("delete") }
+            if !publish_delete(path, root, id) { return Lost("delete") }
         }
     }
     Applied("changed")
@@ -73,34 +72,72 @@ fn file_outcome(result SendResult) -> FileChangeResult {
 /// One private ledger serializes edits to a trusted directory. The caller
 /// authorizes the operation before invoking this function. Do not share the
 /// directory with an uncoordinated writer or let callers replace ancestors.
-#cfg(os.linux)
+#cfg(os.linux || os.windows)
 export fn change_file(root str, ledger str, id str, change FileChange) Fs Os -> FileChangeResult =>
     change_file_impl(root, ledger, id, change, false)
 
 /// Fault injection for the local proof. An edit may be durable while its receipt is absent.
-#cfg(os.linux)
+#cfg(os.linux || os.windows)
 export fn change_file_without_receipt(root str, ledger str, id str, change FileChange) Fs Os -> FileChangeResult =>
     change_file_impl(root, ledger, id, change, true)
 
-#cfg(os.linux)
+#cfg(os.linux || os.windows)
 fn change_file_impl(root str, ledger str, id str, change FileChange, lose_receipt bool) Fs Os -> FileChangeResult {
-    if !allowed_change(change) { return ChangeRefused }
+    if !allowed_change(change) || !safe_word(id) { return ChangeRefused }
     ro body = "${Sha256.hash_str(root.bytes())} ${describe_change(change)}"
     match admit(ledger, "files", id, body.bytes(), id) {
         Ok(Permitted(consume permit)) => {
-            ro outcome = perform_file_change(root, change)
+            ro outcome = perform_file_change(root, id, change)
             if lose_receipt {
                 ro _ = permit.abandon()
                 return ChangeUnknown
             }
             match permit.settle(outcome) {
-                Ok(true) => file_outcome(outcome)
+                Ok(true) => {
+                    cleanup_receipt(root, id, change, outcome)
+                    file_outcome(outcome)
+                }
                 _ => ChangeUnknown
             }
         }
-        Ok(AlreadyDone(result)) => file_outcome(result)
+        Ok(AlreadyDone(result)) => {
+            cleanup_receipt(root, id, change, result)
+            file_outcome(result)
+        }
         Ok(Unknown) => ChangeUnknown
         Ok(Conflict) => ChangeConflict
         _ => ChangeUnavailable
+    }
+}
+
+
+#cfg(!os.windows)
+fn publish_move(src str, dst str) Fs -> bool {
+    if rename(Path.posix(src), Path.posix(dst)).is_err() { return false }
+    sync_folder(dst).is_ok()
+}
+
+#cfg(os.windows)
+fn publish_move(src str, dst str) Fs -> bool => publish_windows(src, dst, true)
+
+#cfg(!os.windows)
+fn publish_delete(path str, root str, id str) Fs -> bool => remove_synced(path).is_ok()
+
+// Publish removal of the user-visible name with the same write-through
+// move as an edit. Remove the private tombstone after durable settlement.
+#cfg(os.windows)
+fn publish_delete(path str, root str, id str) Fs -> bool =>
+    publish_windows(path, "${root}/.deleted-${id}", false)
+
+#cfg(!os.windows)
+fn cleanup_receipt(root str, id str, change FileChange, outcome SendResult) Fs -> () => ()
+
+#cfg(os.windows)
+fn cleanup_receipt(root str, id str, change FileChange, outcome SendResult) Fs -> () {
+    match (change, outcome) {
+        (DeleteFile(_), Applied("changed")) => {
+            ro _ = remove_file(Path.posix("${root}/.deleted-${id}"))
+        }
+        _ => ()
     }
 }

@@ -30,12 +30,13 @@ with tempfile.TemporaryDirectory() as tmp:
         ("ListIt", dict(names=["three", "missing", "one"])),
         ("ListIt", dict(names=["one", "one"])),
         ("ListIt", dict(names=[f"file{i}" for i in range(129)])),
+        ("ReadIt", dict(name="one", offset=4294967295, limit=1)),
 
     ]
-    grant = json.dumps(dict(root=str(root), calls=[dict(op=op, fields=fields) for op, fields in calls]))
+    grant = json.dumps(dict(root=root.as_posix(), calls=[dict(op=op, fields=fields) for op, fields in calls]))
     (authority / "files.json").write_text(grant)
     (home / "cfg").write_text(
-        f'files_authority = "{authority}"\n'
+        f'files_authority = "{authority.as_posix()}"\n'
         f'files_grant_sha256 = "{hashlib.sha256(grant.encode()).hexdigest()}"\n'
     )
 
@@ -66,6 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert listing.splitlines()[-1] == b"three:one", listing
     run(*calls[9], rc=1)
     run(*calls[10], rc=1)
+    assert run(*calls[11]).splitlines()[-1] == b""
     run(*calls[1])
     assert (root / "one").read_text() == "new content"
     moved = run(*calls[2])
