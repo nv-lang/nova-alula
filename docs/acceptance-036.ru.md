@@ -531,3 +531,394 @@ Pilot f8378f4ca пересобран из закреплённого архив�
 штатная поверхность start/resume не совпадает с текущим крючком Pilot.
 Реальный писатель Codex не участвовал в проверке. Воспроизведение
 закреплено в probes/pilot_handoff/README.md.
+
+### Canopus с согласованным preview Polaris на Linux Selectel
+
+Диагностическая сборка в отдельной копии на Selectel (Faraday).
+**Hub и CLI завершились с кодом 1 до генерации C.** Первая ошибка обеих
+сборок — `E_GENERIC_CTOR_UNTYPED` в
+`src/server/ask_mcp_server.nv:221:18`. Вызов `Router.new()` не определяет
+параметр эффектов `E` нового `Router[E]`. Hub выдал одну такую
+диагностику, CLI — 12 для `Router.new` и `MethodRouter.new`.
+Первый блокер совпадает с отдельным сравнением CLI на Oracle `5ae7c79a3`
+и Polaris `f666880` (`/home/karkas/work/stt491.v7L7EaNz/cli.log`).
+В этом прогоне D446 не появился в логах. Его статус остаётся открытым:
+проверка остановилась на типизации, эффекты и проверки Oracle не менялись.
+Бинарники не созданы и не запускались. Статус штатной приёмки открыт.
+
+#### Проверенные входы и способ сборки
+
+| Компонент | Точный коммит |
+|---|---|
+| Canopus | `bd9b527d950911160a5abd48cd064dd9d161defd` |
+| Cluster SDK | `b80f996acdefa38a7fbb39c529ad831fcfb0ba32` |
+| postgres | `dd358fafe85c91263b34fe9d082e739443b138a6` |
+| Alula | `11b76beae7cc8c122f5cdc596853744b01c7739f` |
+| Oracle | `45c8e9da7478a73b00406658cacf99c9a6677742` |
+| Polaris | `f6668805d54cddd1aa28c7651e6a7f8c2d0251f8` |
+| HTTP | `9d71eee1f59ed1f21bfcdb20d56c5ada2ac03b1a` |
+| Compress | `7936199c42ebfc1ba60eff6b6c181a82defc2cb7` |
+| TLS | `2563f30157ccafd1cfe153c3caf99683253199e3` |
+
+SHA256 `preview.zip` —
+`e07982742cad32bb911c9ae280298ddcf08fb2ebf6edbdf72bf14994f3f4157f`.
+Проверены все записи `SHA256SUMS`, включая README, bundle и ZIP.
+Оба bundle проверены командой `git bundle verify`, полученные головы
+сверены с README, коммиты HTTP, Compress и TLS сверены с комментариями ZIP.
+Canopus, Cluster и postgres сверены по SHA256 архивов и идентификаторам
+`git get-tar-commit-id`. SDK с файлами машин подготовлен по скриптам из
+`/home/karkas/work/canopus-d524.nBAGujd8`. Alula взята через
+`git archive` указанного коммита в текущем репозитории. Адаптированные
+скрипты и сырые трассы лежат рядом с отдельной копией
+`/home/karkas/work/canopus-preview.opeTPRkh`.
+
+Oracle собран в свежий target командой `cargo build --offline --locked --release`
+с `oracle/nova-cli/Cargo.toml`. Runtime-подмодули извлечены из локальных
+Git-объектов по gitlinks Oracle. Это GC `ee59af3722e56de8404de6cd0c21c2493cc4d855`,
+libatomic_ops `4c00f978cbafe4eb76929dace4ba8f456e800fec` и
+libuv `1cfa32ff59c076ffb6ed735bbc8c18361558661f`. CLI сообщил
+`nova 0.1.19`, SHA256 бинарника
+`012c3ad933bad5dc141c10d02f56fad568fbebc70929c1c374e09276157b0b3e`.
+Для обеих программ использованы Clang 18.1.3, свежие каталоги вывода и
+`NOVA_DAEMON=0`. Компиляция Oracle и приложения шла в отдельных
+сетевых пространствах имён с единственным выключенным `lo` и без
+маршрутов. Git разрешал только транспорт `file`.
+
+Корневой `nova.override.toml` с `[replace]` испытан первым на обеих
+командах. Оба кода выхода — 1. `nova build` начал разрешать объявленные
+Git-зависимости для `nova.lock.toml` до чтения импортов с подстановками.
+Первая попытка клонирования, `nova-compress`, вернула
+`fatal: transport 'https' not allowed`. После этого в отдельных
+манифестах сборочной копии использованы относительные `path` к тем же
+проверенным снимкам. D524 остался единственной правкой исходников.
+Исходный lock Canopus восстановлен побайтно.
+
+#### Фактический граф
+
+Прямые рёбра Canopus ведут в SDK, Alula, postgres, Polaris, HTTP,
+Compress и TLS. Транзитивные рёбра: SDK → Alula, Alula → HTTP,
+Polaris → HTTP, Compress и TLS, HTTP → Compress и TLS. Оба временных
+lock совпали побайтно, содержат семь записей `path` и имеют SHA256
+`e4d976616d43972f3a9fd5c66c3fe2b293ea8c33b0c29b9b98c24af87c966cab`.
+Сверка с успешными `open/openat/openat2` в `strace` подтвердила
+открытые файлы во всех семи деревьях. Ни один исходник или манифест
+не был открыт из Git-кэша в изолированном домашнем каталоге.
+Ниже приведены пути и хеши отсортированных списков SHA256 открытых
+файлов пакетов. Число `.nv` отражает чтение файлов, включая
+индексацию. Стадия нативной линковки осталась непроверенной.
+
+```text
+hub
+alula          lock=../vendor/alula    actual=vendor/alula     .nv=331 sha256=6beacae0a16cee841062582c8bb92ae3b3472b72e679b7f4125a3ff69947f932
+  vendor/alula/src/alula.nv
+alula_cluster  lock=sdk                actual=sdk              .nv= 12 sha256=894d60b6b1c2ad2f9f5ed1fddb8eb2f8e58331034096e91aa048f7a693e03507
+  sdk/src/mail/mail.nv
+compress       lock=../compress        actual=vendor/compress  .nv= 20 sha256=83bb710c3e3694a0e2ee96c4c91fa23e141b863f9ebeb20578e8d7c824987f2e
+  vendor/compress/src/brotli.nv
+http           lock=../http            actual=vendor/http      .nv= 15 sha256=2702dc07bb6405d0459575db0dd81873225d7bec23bcf7219616d5c2d47a7b78
+  vendor/http/src/body.nv
+polaris        lock=vendor/polaris     actual=vendor/polaris   .nv= 46 sha256=f2edaaf15999dccd2fd16020b7e8cb8da72661361805d58529e26712aa437fc7
+  vendor/polaris/src/auth.nv
+postgres       lock=vendor/postgres    actual=vendor/postgres  .nv= 27 sha256=df4d723b3d2affbde3c03acfea76629891373cd5dda6cbdc7c81eb4f3b804ddb
+  vendor/postgres/src/decode.nv
+tls            lock=../tls             actual=vendor/tls       .nv= 25 sha256=7def7f56d7b0dc86d77e141d0588eaa9ca123f7eac77393eabe2e3822f355c94
+  vendor/tls/src/accept_until_test.nv
+cli
+alula          lock=../vendor/alula    actual=vendor/alula     .nv=331 sha256=6beacae0a16cee841062582c8bb92ae3b3472b72e679b7f4125a3ff69947f932
+  vendor/alula/src/alula.nv
+alula_cluster  lock=sdk                actual=sdk              .nv= 12 sha256=894d60b6b1c2ad2f9f5ed1fddb8eb2f8e58331034096e91aa048f7a693e03507
+  sdk/src/mail/mail.nv
+compress       lock=../compress        actual=vendor/compress  .nv= 20 sha256=83bb710c3e3694a0e2ee96c4c91fa23e141b863f9ebeb20578e8d7c824987f2e
+  vendor/compress/src/brotli.nv
+http           lock=../http            actual=vendor/http      .nv= 33 sha256=edaded673e74a1b966297cd8e93db8222c96d192d6565c57dc4b3218e549f1a2
+  vendor/http/src/body.nv
+polaris        lock=vendor/polaris     actual=vendor/polaris   .nv= 49 sha256=7f78e9ae67c31c67a69151140a4a917392360fafc2a3ea7d04c341edfd308957
+  vendor/polaris/src/auth.nv
+postgres       lock=vendor/postgres    actual=vendor/postgres  .nv= 27 sha256=df4d723b3d2affbde3c03acfea76629891373cd5dda6cbdc7c81eb4f3b804ddb
+  vendor/postgres/src/decode.nv
+tls            lock=../tls             actual=vendor/tls       .nv= 25 sha256=7def7f56d7b0dc86d77e141d0588eaa9ca123f7eac77393eabe2e3822f355c94
+  vendor/tls/src/accept_until_test.nv
+```
+
+#### Блокеры штатного комплекта
+
+| Штатная точка | Зафиксированное расхождение |
+|---|---|
+| Oracle | `oracle.pin` указывает `0.1.19`. Для приёмки требуется подтвердить опубликованный артефакт Oracle с нужными изменениями и его SHA. Bundle `45c8e9da` подтверждает только ревизию preview. |
+| Canopus `nova.lock.toml` | Polaris `0.3.2@ca88ef923f6817ef42345b1348406a83913f83f2` и postgres `0.1.1@fb02fbeeb9e668a3fd179bbe8226608469e97a62`. Нужны подтверждённые опубликованные совместимые прямые пины, в том числе postgres с исправлением D133. |
+| Canopus, Polaris, Alula и HTTP `nova.lock.toml`; 12 примеров Polaris | Транзитивный набор в совокупности закрепляет HTTP `0.4.1@ccc480a454bd7a875d7cd332daef9fe72838fe00`, Compress `0.3.0@c68b9be340450d385cfc5c53146e719f30c66d51` и TLS `0.4.0@a7a4e01752be33308d691c5318fd48ae44a01536`. У HTTP lock фиксирует только Compress и TLS. Для приёмки нужны согласованные опубликованные пины и обновлённые lock на каждом уровне. |
+| Cluster `sdk/nova.lock.toml` | Alula `0.35.0@674e907c3923e6b4d1fd387d31b3cd33d48ca5dc` и предыдущие ветки HTTP 0.3.7, Compress 0.2.4 и TLS 0.3.8. |
+| Cluster `nova.lock.toml` | Предыдущие ветки HTTP 0.3.5, Compress 0.2.3 и TLS 0.3.7. |
+
+Актуальность публикаций и совместимость штатного графа требуют отдельной
+сверки версий и SHA у источников и прогона из чистой копии со штатными
+lock приложения, SDK и примеров. Этот офлайн-прогон устанавливает
+расхождения с проверенными lock и результат только согласованного preview.
+
+#### Лог hub
+
+```text
+$ /home/karkas/work/canopus-preview.opeTPRkh/oracle-target/release/nova build src/canopus_hub.nv --toolchain clang --timeout 600 -o target/preview-hub/canopus-hub
+error: /home/karkas/work/canopus-preview.opeTPRkh/app/src/server/ask_mcp_server.nv:221:18: error: [E_GENERIC_CTOR_UNTYPED] `Router.new` has no type to take here: nothing fixes `E` of `Router[E]` -- `router` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `router Router[...] = Router.new` or `Router[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+221 |     mut router = Router.new()
+  |                  ^^^^^^^^^^^^
+
+exit=1
+```
+
+#### Лог CLI
+
+```text
+$ /home/karkas/work/canopus-preview.opeTPRkh/oracle-target/release/nova build src/canopus.nv --toolchain clang --timeout 600 -o target/preview-cli/canopus
+error: /home/karkas/work/canopus-preview.opeTPRkh/app/src/server/ask_mcp_server.nv:221:18: error: [E_GENERIC_CTOR_UNTYPED] `Router.new` has no type to take here: nothing fixes `E` of `Router[E]` -- `router` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `router Router[...] = Router.new` or `Router[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+221 |     mut router = Router.new()
+  |                  ^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/daemon_ingress.nv:54:18: error: [E_GENERIC_CTOR_UNTYPED] `Router.new` has no type to take here: nothing fixes `E` of `Router[E]` -- `router` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `router Router[...] = Router.new` or `Router[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+54 |     mut router = Router.new()
+  |                  ^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1069:18: error: [E_GENERIC_CTOR_UNTYPED] `Router.new` has no type to take here: nothing fixes `E` of `Router[E]` -- `router` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `router Router[...] = Router.new` or `Router[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1069 |     mut router = Router.new()
+  |                  ^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1081:23: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `model_route` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `model_route MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1081 |     mut model_route = MethodRouter.new()
+  |                       ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1090:24: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `all_projects` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `all_projects MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1090 |     mut all_projects = MethodRouter.new()
+  |                        ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1094:24: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `result_repos` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `result_repos MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1094 |     mut result_repos = MethodRouter.new()
+  |                        ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1099:23: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `one_project` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `one_project MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1099 |     mut one_project = MethodRouter.new()
+  |                       ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1104:18: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `skills` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `skills MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1104 |     mut skills = MethodRouter.new()
+  |                  ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1105:5: error: [E_NO_MATCHING_OVERLOAD] no overload of `skills.get` matches the given argument types
+1105 |     skills.get(strict_query([]str.new(), project_skills_route(layout, port, false)))
+  |     ^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1106:5: error: [E_NO_MATCHING_OVERLOAD] no overload of `skills.put` matches the given argument types
+1106 |     skills.put(strict_query([]str.new(), project_skills_route(layout, port, true)))
+  |     ^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1110:19: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `profile` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `profile MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1110 |     mut profile = MethodRouter.new()
+  |                   ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1114:20: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `checkout` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `checkout MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1114 |     mut checkout = MethodRouter.new()
+  |                    ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/server/front/front.nv:1128:20: error: [E_GENERIC_CTOR_UNTYPED] `MethodRouter.new` has no type to take here: nothing fixes `E` of `MethodRouter[E]` -- `settings` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `settings MethodRouter[...] = MethodRouter.new` or `MethodRouter[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+1128 |     mut settings = MethodRouter.new()
+  |                    ^^^^^^^^^^^^^^^^^^
+/home/karkas/work/canopus-preview.opeTPRkh/app/src/daemon_cli_http.nv:114:18: error: [E_GENERIC_CTOR_UNTYPED] `Router.new` has no type to take here: nothing fixes `E` of `Router[E]` -- `router` has no declared type, the call gives no type arguments and its arguments carry none of them. Write them in the annotation or in the call: `router Router[...] = Router.new` or `Router[...].new` (a binding's type comes from its value, never from a later use: D55, D72, D88). Without them the value has no type and every use of it goes unchecked.
+114 |     mut router = Router.new()
+  |                  ^^^^^^^^^^^^
+
+exit=1
+```
+
+#### Отдельный diff D524 для Canopus и Cluster SDK
+
+Приложенный и повторно снятый после сборки исходный diff побайтно
+совпал с `/home/karkas/work/canopus-d524-attrs.7QgqYj6X/d524-attributes.patch`.
+SHA256 исходного патча —
+`8f5dc03aa0e2b0595ce48f7dc731ff4e2adc94993bb83605ad281a51c2fcb52b`.
+В отображении ниже опущен пробел-маркер на пустых контекстных строках.
+
+```diff
+diff --git a/sdk/src/mail/mail.nv b/sdk/src/mail/mail.nv
+index c803c93..0a5ed06 100644
+--- a/sdk/src/mail/mail.nv
++++ b/sdk/src/mail/mail.nv
+@@ -23,7 +23,7 @@ type MailPhase { phase str }
+ type AgentObservation { replied bool, reason str }
+ #impl(Deserialize)
+ type MailDecision {
+-    #serde(rename = "$variant")
++    #serde(rename: "$variant")
+     family str, name str
+ }
+
+diff --git a/sdk/src/mail/review.nv b/sdk/src/mail/review.nv
+index 7c10050..01d5ca7 100644
+--- a/sdk/src/mail/review.nv
++++ b/sdk/src/mail/review.nv
+@@ -28,7 +28,7 @@ export fn LocalMailbox @inspection(m LetterRecord, at int) Fs -> Result[WakePlan
+ type ReadFields { value str }
+ #impl(Serialize)
+ type ReadAnswer {
+-    #serde(rename = "case")
++    #serde(rename: "case")
+     tag str, fields ReadFields
+ }
+
+diff --git a/sdk/src/runtime/prepare.nv b/sdk/src/runtime/prepare.nv
+index 0110447..894981c 100644
+--- a/sdk/src/runtime/prepare.nv
++++ b/sdk/src/runtime/prepare.nv
+@@ -6,7 +6,7 @@ import std.encoding.serde.{Deserialize, json_decode}
+
+ #impl(Deserialize)
+ type ActionTag {
+-    #serde(rename = "$variant")
++    #serde(rename: "$variant")
+     family str, name str
+ }
+
+diff --git a/src/acp/checkpoint.nv b/src/acp/checkpoint.nv
+index 45c38d2..c771e96 100644
+--- a/src/acp/checkpoint.nv
++++ b/src/acp/checkpoint.nv
+@@ -15,7 +15,7 @@ export type DaemonResume { ticket DaemonTicket, after int, prompt_rpc int, ready
+ #serde(allow_unknown)
+ #impl(Deserialize)
+ type DaemonResumeState {
+-    #serde(default = "legacy_daemon_id")
++    #serde(default: "legacy_daemon_id")
+     daemon_id str,
+     daemon_session str,
+     instance str,
+diff --git a/src/acp/remote_turn_receipt.nv b/src/acp/remote_turn_receipt.nv
+index 32b4292..26b379e 100644
+--- a/src/acp/remote_turn_receipt.nv
++++ b/src/acp/remote_turn_receipt.nv
+@@ -11,7 +11,7 @@ export type RemoteTurnReceipt {
+     instance str,
+     prompt_rpc int,
+     request str,
+-    #serde(default = "legacy_request_step")
++    #serde(default: "legacy_request_step")
+     request_step int,
+     outcome str,
+     stop_reason str,
+diff --git a/src/config/agent_source.nv b/src/config/agent_source.nv
+index 7831a29..c0e8fa2 100644
+--- a/src/config/agent_source.nv
++++ b/src/config/agent_source.nv
+@@ -13,7 +13,7 @@ export type PoolEntry {
+     model str,
+     #serde(default)
+     effort str,
+-    #serde(default = "pool_active_default")
++    #serde(default: "pool_active_default")
+     active bool
+ }
+ export type PoolLevel { level str, entries []PoolEntry }
+diff --git a/src/daemon/cli_transport.nv b/src/daemon/cli_transport.nv
+index 699fbee..b5b4711 100644
+--- a/src/daemon/cli_transport.nv
++++ b/src/daemon/cli_transport.nv
+@@ -35,11 +35,11 @@ export fn daemon_user_registry() Os -> Path =>
+ #impl(Serialize + Deserialize)
+ type StoredDaemonCliInstance {
+     id str, port int, started_at int, generation str
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     pid Option[int]
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     birth Option[int]
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     managed Option[bool]
+ }
+
+diff --git a/src/server/cluster_mail.nv b/src/server/cluster_mail.nv
+index 9a80f14..e2c965a 100644
+--- a/src/server/cluster_mail.nv
++++ b/src/server/cluster_mail.nv
+@@ -80,9 +80,9 @@ fn Hub mut @restore_mail(box LocalMailbox) Fs Time -> bool {
+ type ClusterMessage {
+     message_id int, to_thread_id str, from_thread_id str, delivery_status str,
+     receipt_id str, turn_id Option[str],
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     wake_state Option[str],
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     revision Option[int]
+ }
+
+diff --git a/src/server/front/front.nv b/src/server/front/front.nv
+index 9486d30..e82c501 100644
+--- a/src/server/front/front.nv
++++ b/src/server/front/front.nv
+@@ -362,7 +362,7 @@ type AgentChoiceReply { id str, label str }
+ #impl(Serialize)
+ type AgentsReply {
+     agents []AgentChoiceReply
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     default_agent Option[str]
+ }
+
+diff --git a/src/server/front/projects_api.nv b/src/server/front/projects_api.nv
+index e3d61e8..f9498a2 100644
+--- a/src/server/front/projects_api.nv
++++ b/src/server/front/projects_api.nv
+@@ -346,7 +346,7 @@ type FolderListingReply {
+     truncated bool
+     recent []str
+     // Only the roots response omits last. An empty path still has a value.
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     last Option[str]
+ }
+
+diff --git a/src/server/front/sttproc.nv b/src/server/front/sttproc.nv
+index 8889c35..b74f2d3 100644
+--- a/src/server/front/sttproc.nv
++++ b/src/server/front/sttproc.nv
+@@ -203,9 +203,9 @@ type SttStateReply {
+     available bool
+     provider str
+     model str
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     reason Option[str]
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     hint Option[str]
+ }
+
+diff --git a/src/server/thread_ownership.nv b/src/server/thread_ownership.nv
+index 1462bf0..f733827 100644
+--- a/src/server/thread_ownership.nv
++++ b/src/server/thread_ownership.nv
+@@ -10,7 +10,7 @@ type SessionParentChanged { parent str }
+ #impl(Serialize + Deserialize)
+ type SessionArchiveState {
+     archived bool
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     archived_ids Option[[]str]
+ }
+
+diff --git a/src/skills/catalog.nv b/src/skills/catalog.nv
+index 4f717c1..5f2d2bc 100644
+--- a/src/skills/catalog.nv
++++ b/src/skills/catalog.nv
+@@ -105,9 +105,9 @@ export fn skill_file_component(part str) -> bool {
+ #impl(Serialize + Deserialize)
+ type SkillBundleEntry {
+     path str
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     executable Option[bool]
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     data Option[str]
+ }
+
+@@ -164,9 +164,9 @@ type SkillCatalogEntry {
+     name str
+     description str
+     source str
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     enabled Option[bool]
+-    #serde(skip_serializing_if = "is_none")
++    #serde(skip_serializing_if: "is_none")
+     path Option[str]
+ }
+
+```
