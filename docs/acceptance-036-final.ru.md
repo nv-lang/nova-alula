@@ -342,3 +342,13 @@ Windows -Release: rc=0, примеры 113/113, Admission 6/6 с ожидаем�
 отказом Alula.js для 0.36. Отдельно проверены отказ Linux-only prepare
 и один эффект через start и два resume. Логи и SHA:
 /home/karkas/work/alula036-fab4965-win-evidence.
+
+Обычный и строгий полные Linux-наборы на fab4965 дали 35/0/1,
+оба rc=0. Статусы модулей совпали с 5bbad39. Единственный пропуск —
+src/examples/data. Логи: /home/karkas/work/alula036-fab4965-test.IQyeDQHV
+и /home/karkas/work/alula036-fab4965-strict.vKerp46G.
+
+Аннотированный тег v0.36.0 опубликован на проверенном исходнике
+fab496522904a921c4832e84219dc58cf84787a1. GitHub подтвердил объект тега
+5fb127ea680d266de092bc7356da0391cd038000 и точный коммит.
+Ограничения выпуска зафиксированы в сообщении тега.
