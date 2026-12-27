@@ -1,0 +1,46 @@
+module pilot_handoff
+
+import std.os.{args}
+import std.io.{stdout, write_all}
+import alula.durable.{reserve, admit, append_synced, SendResult}
+
+extern "C" fn raise(sig int) -> int
+
+fn say(text str) Io -> () {
+    mut out = stdout()
+    write_all(out, "${text}\n".bytes()).unwrap()
+}
+
+fn handoff(session str, predecessor str, intent str, body str, point str) Fs Os Io -> () {
+    // One claim per predecessor in a private directory for this session.
+    // The pinned intent owns the claim, even after the caller exits.
+    match reserve("${session}/claims", predecessor, intent, 0, true) {
+        Reserved(1) => ()
+        _ => { say("blocked"); return }
+    }
+    if point == "after-claim" { ro _ = raise(19) }
+    // A replay of the claim is not permission to send. Only this permit is.
+    match admit("${session}/delivery", predecessor, intent, body.bytes(), intent) {
+        Ok(Permitted(consume permit)) => {
+            if point == "after-admit" { ro _ = raise(19) }
+            match append_synced("${session}/transport", "${predecessor}\n".bytes()) {
+                Ok(Durable) => ()
+                _ => { permit.abandon().unwrap(); say("unknown"); return }
+            }
+            if point == "after-send" { ro _ = raise(19) }
+            ro result = if point == "lost" { SendResult.Lost("no-reply") } else { SendResult.Applied("sent") }
+            if !permit.settle(result).unwrap() { say("unknown"); return }
+            say(if point == "lost" { "unknown" } else { "sent" })
+        }
+        Ok(AlreadyDone(Applied(_))) => say("sent")
+        Ok(Unknown) | Ok(AlreadyDone(Lost(_))) => say("unknown")
+        Ok(Conflict) => say("conflict")
+        _ => say("blocked")
+    }
+}
+
+fn main() Fs Os Io -> () {
+    ro a = args()
+    if a.len() != 6 { panic("expected session, predecessor, intent, body, checkpoint") }
+    handoff(a[1], a[2], a[3], a[4], a[5])
+}
