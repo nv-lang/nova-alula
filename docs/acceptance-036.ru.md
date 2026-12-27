@@ -605,3 +605,90 @@ D446. Бинарники Canopus не запускались.
 контрольные суммы SDK и оба патча сохранены в
 `/home/karkas/work/canopus-d524-polaris.OcV8C8wU`. Lock-файлы
 совпадают с исходным прогоном. Polaris `f6668805` в проверку не входил.
+
+### Canopus с согласованным preview Polaris на Linux Selectel
+
+Диагностическая сборка в отдельной копии на Selectel (Faraday).
+**Hub и CLI завершились с кодом 1 до генерации C.** Первая ошибка обеих
+сборок — `E_GENERIC_CTOR_UNTYPED` в
+`src/server/ask_mcp_server.nv:221:18`. Вызов `Router.new()` не определяет
+параметр эффектов `E` нового `Router[E]`. Hub выдал одну такую
+диагностику, CLI — 12 для `Router.new` и `MethodRouter.new`.
+Первый блокер совпадает с отдельным сравнением CLI на Oracle `5ae7c79a3`
+и Polaris `f666880` (`/home/karkas/work/stt491.v7L7EaNz/cli.log`).
+В этом прогоне D446 не появился в логах. Его статус остаётся открытым:
+проверка остановилась на типизации, эффекты и проверки Oracle не менялись.
+Бинарники не созданы и не запускались. Статус штатной приёмки открыт.
+
+#### Проверенные входы и способ сборки
+
+| Компонент | Точный коммит |
+|---|---|
+| Canopus | `bd9b527d950911160a5abd48cd064dd9d161defd` |
+| Cluster SDK | `b80f996acdefa38a7fbb39c529ad831fcfb0ba32` |
+| postgres | `dd358fafe85c91263b34fe9d082e739443b138a6` |
+| Alula | `11b76beae7cc8c122f5cdc596853744b01c7739f` |
+| Oracle | `45c8e9da7478a73b00406658cacf99c9a6677742` |
+| Polaris | `f6668805d54cddd1aa28c7651e6a7f8c2d0251f8` |
+| HTTP | `9d71eee1f59ed1f21bfcdb20d56c5ada2ac03b1a` |
+| Compress | `7936199c42ebfc1ba60eff6b6c181a82defc2cb7` |
+| TLS | `2563f30157ccafd1cfe153c3caf99683253199e3` |
+
+SHA256 `preview.zip` —
+`e07982742cad32bb911c9ae280298ddcf08fb2ebf6edbdf72bf14994f3f4157f`.
+Проверены все записи `SHA256SUMS`, включая README, bundle и ZIP.
+Оба bundle проверены командой `git bundle verify`, полученные головы
+сверены с README, коммиты HTTP, Compress и TLS сверены с комментариями ZIP.
+Canopus, Cluster и postgres сверены по SHA256 архивов и идентификаторам
+`git get-tar-commit-id`. SDK с файлами машин подготовлен по скриптам из
+`/home/karkas/work/canopus-d524.nBAGujd8`. Alula взята через
+`git archive` указанного коммита в текущем репозитории. Адаптированные
+скрипты и сырые трассы лежат рядом с отдельной копией
+`/home/karkas/work/canopus-preview.opeTPRkh`.
+
+Oracle собран в свежий target командой `cargo build --offline --locked --release`
+с `oracle/nova-cli/Cargo.toml`. Runtime-подмодули извлечены из локальных
+Git-объектов по gitlinks Oracle. Это GC `ee59af3722e56de8404de6cd0c21c2493cc4d855`,
+libatomic_ops `4c00f978cbafe4eb76929dace4ba8f456e800fec` и
+libuv `1cfa32ff59c076ffb6ed735bbc8c18361558661f`. CLI сообщил
+`nova 0.1.19`, SHA256 бинарника
+`012c3ad933bad5dc141c10d02f56fad568fbebc70929c1c374e09276157b0b3e`.
+Для обеих программ использованы Clang 18.1.3, свежие каталоги вывода и
+`NOVA_DAEMON=0`. Компиляция Oracle и приложения шла в отдельных
+сетевых пространствах имён с единственным выключенным `lo` и без
+маршрутов. Git разрешал только транспорт `file`.
+
+Корневой `nova.override.toml` с `[replace]` испытан первым на обеих
+командах. Оба кода выхода — 1. `nova build` начал разрешать объявленные
+Git-зависимости для `nova.lock.toml` до чтения импортов с подстановками.
+Первая попытка клонирования, `nova-compress`, вернула
+`fatal: transport 'https' not allowed`. После этого в отдельных
+манифестах сборочной копии использованы относительные `path` к тем же
+проверенным снимкам. D524 остался единственной правкой исходников.
+Исходный lock Canopus восстановлен побайтно.
+
+#### Блокеры штатного комплекта
+
+| Штатная точка | Зафиксированное расхождение |
+|---|---|
+| Oracle | `oracle.pin` указывает `0.1.19`. Для приёмки требуется подтвердить опубликованный артефакт Oracle с нужными изменениями и его SHA. Bundle `45c8e9da` подтверждает только ревизию preview. |
+| Canopus `nova.lock.toml` | Polaris `0.3.2@ca88ef923f6817ef42345b1348406a83913f83f2` и postgres `0.1.1@fb02fbeeb9e668a3fd179bbe8226608469e97a62`. Нужны подтверждённые опубликованные совместимые прямые пины, в том числе postgres с исправлением D133. |
+| Canopus, Polaris, Alula и HTTP `nova.lock.toml`; 12 примеров Polaris | Транзитивный набор в совокупности закрепляет HTTP `0.4.1@ccc480a454bd7a875d7cd332daef9fe72838fe00`, Compress `0.3.0@c68b9be340450d385cfc5c53146e719f30c66d51` и TLS `0.4.0@a7a4e01752be33308d691c5318fd48ae44a01536`. У HTTP lock фиксирует только Compress и TLS. Для приёмки нужны согласованные опубликованные пины и обновлённые lock на каждом уровне. |
+| Cluster `sdk/nova.lock.toml` | Alula `0.35.0@674e907c3923e6b4d1fd387d31b3cd33d48ca5dc` и предыдущие ветки HTTP 0.3.7, Compress 0.2.4 и TLS 0.3.8. |
+| Cluster `nova.lock.toml` | Предыдущие ветки HTTP 0.3.5, Compress 0.2.3 и TLS 0.3.7. |
+
+Актуальность публикаций и совместимость штатного графа требуют отдельной
+сверки версий и SHA у источников и прогона из чистой копии со штатными
+lock приложения, SDK и примеров. Этот офлайн-прогон устанавливает
+расхождения с проверенными lock и результат только согласованного preview.
+
+Фактический граф, трассы, lock, полные журналы и D524 diff сохранены в
+/home/karkas/work/canopus-preview.opeTPRkh. Независимый повтор дал
+hub=1 и CLI=1 с тем же первым отказом. Журналы — parent-review-hub.log
+и parent-review-cli.log.
+
+Интеграторы Cluster и Oracle подтвердили конфликт опубликованных версий.
+На Cluster 089d2b9e чистый nova update не разрешает совместно Alula v0.35.3
+(HTTP >=0.3.0,<0.4.0) и HTTP v0.4.1. Кандидат Alula 0.36 уже требует HTTP
+0.4. После публикации нужен чистый nova update и штатная сборка Canopus
+и Cluster по актуальным опубликованным зависимостям.
