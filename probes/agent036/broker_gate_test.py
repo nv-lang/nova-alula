@@ -1,5 +1,6 @@
 """Prove both orders of revocation, then restart across lost provider result."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -26,13 +27,47 @@ def wait(proc):
     return "verified"
 
 
+def provider_child(marker, receipt_path):
+    # This fixture stands in for storage owned by the provider. The
+    # effect marker is kept separately from the result served by lookup.
+    return subprocess.Popen([sys.executable, "-I", "-c", """
+import json, os, sys
+
+with open(sys.argv[1], "ab") as effects:
+    effects.write(b"x")
+    effects.flush()
+    os.fsync(effects.fileno())
+with open(sys.argv[2], "x", encoding="utf-8") as receipt:
+    json.dump(dict(key="crash", digest="body", model="fixture",
+                   response_id="response-1", charge_id="charge-1",
+                   answer="verified"), receipt)
+    receipt.flush()
+    os.fsync(receipt.fileno())
+""", marker, receipt_path])
+
+
+def provider_lookup(path, key, digest, model):
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    if (row.get("key"), row.get("digest"), row.get("model")) != (key, digest, model):
+        return None
+    if not all(isinstance(row.get(field), str) and row[field]
+               for field in ("response_id", "charge_id")):
+        return None
+    return row if isinstance(row.get("answer"), str) else None
+
+
 if len(sys.argv) > 1:
-    db, marker = sys.argv[1:]
+    db, marker, receipt_path = sys.argv[1:]
     def lost(proc):
         wait(proc)
         import os
         os._exit(90)
-    dispatch(db, "crash", "body", lambda: child(marker), lost)
+    dispatch(db, "crash", "body", lambda: provider_child(marker, receipt_path), lost)
     raise AssertionError("test process should have terminated")
 
 
@@ -84,10 +119,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert marker.read_bytes() == b"x"
 
     change_right(db, True)
-    p = subprocess.run([sys.executable, __file__, db, marker], timeout=10)
+    receipt_path = Path(tmp) / "provider-receipt.json"
+    assert provider_lookup(receipt_path, "crash", "body", "fixture") is None
+    p = subprocess.run([sys.executable, "-B", __file__, db, marker, receipt_path], timeout=10)
     assert p.returncode == 90
     initialize(db)
     assert receipt(db, "crash", "body") == ("pending", None)
     assert dispatch(db, "crash", "body", forbidden, forbidden) == ("pending", None)
     assert marker.read_bytes() == b"xx"
     print("PASS revoke-first, launch-first, epoch change, durable broker crash, zero repeats")
+
+    assert provider_lookup(receipt_path, "other", "body", "fixture") is None
+    assert provider_lookup(receipt_path, "crash", "other", "fixture") is None
+    assert provider_lookup(receipt_path, "crash", "body", "other") is None
+    expected = dict(key="crash", digest="body", model="fixture",
+                    response_id="response-1", charge_id="charge-1", answer="verified")
+    incomplete = Path(tmp) / "incomplete-receipt.json"
+    for field in ("response_id", "charge_id"):
+        incomplete.write_text(json.dumps({k: v for k, v in expected.items() if k != field}),
+                              encoding="utf-8")
+        assert provider_lookup(incomplete, "crash", "body", "fixture") is None
+    for _ in range(2):
+        assert provider_lookup(receipt_path, "crash", "body", "fixture") == expected
+    assert marker.read_bytes() == b"xx"
+    print("PASS provider fixture receipt after broker exit, identity and billing binding, read-only replay")

@@ -48,3 +48,36 @@ retrieves it without another POST or provider invocation.
 For an actual provider, the integrator must supply a trusted launch
 boundary and a verifier for its durable receipts. The reference gate
 and test child do not contact an external agent.
+
+The same offline test gives the crash child a provider-owned receipt
+fixture. The child flushes the effect marker and receipt before the
+broker exits. After reopening the broker database, the test still sees
+pending and forbids another launch. A separate read-only lookup checks
+the fixture receipt for the original key, digest and model, with a
+response ID and a charge ID. It rejects missing or mismatched evidence
+and reads the matching receipt twice while the effect count stays fixed.
+The fixture uses local files and tests process exit. Its IDs model
+provider evidence and carry no authority outside the test.
+
+## Minimum provider evidence for paid acceptance
+
+- Identify the provider and model, the authorized account and budget,
+  and the last authorization check serialized with provider handoff.
+  Bind the stable operation key and exact instruction, input and model
+  fingerprint to the provider request ID across broker restart.
+- Provide durable evidence of handoff and a verified result tied to
+  that request ID, including the provider response ID. Provide a
+  billing record that can be correlated with the same operation.
+- Provide a lookup by the original operation's provider identity
+  that neither executes nor charges. After a lost reply and broker
+  restart, demonstrate one handoff, the matching durable result, and
+  one billing record, with no additional handoff or charge on lookup
+  or replay. Missing or unverifiable evidence leaves the operation
+  unknown and bars resubmission. Demonstrate that withdrawal before
+  handoff leaves the provider call and charge counts at zero.
+
+The trusted broker checks this evidence before projecting it into the
+CLI's key, digest and answer receipt. The Canopus integrator
+(`thr_wu78b7zkri`) has yet to confirm a provider with both lookup and
+a correlated billing record. Paid acceptance remains blocked on that
+confirmation and a separately authorized run.
