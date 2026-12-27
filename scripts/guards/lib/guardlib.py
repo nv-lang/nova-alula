@@ -119,6 +119,9 @@ class _Batch(object):
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+            self.proc.wait()
+        finally:
+            self.proc.stdout.close()
 
 
 class Source(object):
@@ -144,7 +147,7 @@ class Source(object):
                         continue
                     meta, _, path = rec.partition(b"\t")
                     parts = meta.split()
-                    items.append(Entry(path.decode("utf-8", "replace"), parts[0].decode(),
+                    items.append(Entry(os.fsdecode(path), parts[0].decode(),
                                        parts[2].decode()))
             else:
                 raw = git(self.root, "ls-files", "-s", "-z")
@@ -154,7 +157,7 @@ class Source(object):
                         continue
                     meta, _, path = rec.partition(b"\t")
                     parts = meta.split()
-                    name = path.decode("utf-8", "replace")
+                    name = os.fsdecode(path)
                     if name in seen:
                         continue
                     seen.add(name)
@@ -177,7 +180,7 @@ class Source(object):
             i = 0
             while i < len(toks):
                 if toks[i].startswith(b":") and i + 1 < len(toks):
-                    wanted.add(toks[i + 1].decode("utf-8", "replace"))
+                    wanted.add(os.fsdecode(toks[i + 1]))
                     i += 2
                 else:
                     i += 1
