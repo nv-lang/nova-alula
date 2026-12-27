@@ -1,0 +1,157 @@
+module alula.machine_table
+
+import alula.machine.{TypeDefs, FieldDef, Registry, service_type_place, service_contract_types}
+import alula.machine.{TypeSpec, OptionalType, VariantType, RecordType, DecodeOutcomeType, spec_text}
+
+// ---- services of the host (0.33, AL-161) -------------------------------------------------------------------------------
+
+// The names of the record and variant types that a spec uses (into `out`, in the order of their first appearance).
+fn spec_type_names(spec TypeSpec, mut out []str) -> () {
+    match spec {
+        OptionalType(s) => spec_type_names(s, out)
+        ListType(s) => spec_type_names(s, out)
+        DictType { key, value } => {
+            spec_type_names(key, out)
+            spec_type_names(value, out)
+        }
+        FullDictType { key, value } => {
+            spec_type_names(key, out)
+            spec_type_names(value, out)
+        }
+        TupleType(items) => {
+            for i in items { spec_type_names(i, out) }
+        }
+        RecordType(n) => out.push(n)
+        VariantType(n) => out.push(n)
+        DecodeOutcomeType(s) => spec_type_names(s, out)
+        _ => ()
+    }
+}
+
+fn service_entry(registry Registry, id str) -> Option[ServiceEntry] {
+    for s in registry.services {
+        if s.id == id { return Some(s) }
+    }
+    None
+}
+
+// The parties of the kind service (0.33): the contract (input, result) comes from the record of the registry of the host found by the id of the party; the types of the record
+// come into the machine. A service in a tree of another version, a party without an id, a missing record are errors of the load.
+fn service_frozen_types(defs TypeDefs, entry ServiceEntry, path str, mut issues []LoadError) -> () {
+    mut want = []str.new()
+    spec_type_names(entry.input, want)
+    spec_type_names(entry.result, want)
+    mut seen = []str.new()
+    mut at = 0
+    while at < want.len() {
+        ro name = want[at]
+        at += 1
+        if seen.contains(name) { continue }
+        seen.push(name)
+        mut equal = false
+        for r in entry.types.records {
+            if r.name == name {
+                for f in r.fields { spec_type_names(f.spec, want) }
+                for actual in defs.records { if actual == r { equal = true } }
+            }
+        }
+        for v in entry.types.variants {
+            if v.name == name {
+                for c in v.cases { for f in c.fields { spec_type_names(f.spec, want) } }
+                for actual in defs.variants { if actual == v { equal = true } }
+            }
+        }
+        if !equal {
+            issues.push(LoadError { path: "$.types", message: "frozen named type ${name} differs or is absent: ${path} versus ${service_type_place(entry, name)} of the service ${entry.id}" })
+        }
+    }
+}
+
+fn with_services(def MachineDef, registry Registry) -> Result[MachineDef, []LoadError] {
+    mut issues = []LoadError.new()
+    mut parties = []PartyDef.new()
+    mut i = 0
+    for pt in def.parties {
+        ro p = "$.parties[${i}]"
+        mut party = pt
+        if party_kind_spec(pt.kind).contract != ContractFromService && pt.contract_types.len() > 0 {
+            issues.push(LoadError { path: "${p}.contract_types", message: "only a party of the kind service freezes the contract types of its record (AL-161)" })
+        }
+        if party_kind_spec(pt.kind).contract == ContractFromService {
+            if def.alula_version != ALULA_VERSION && def.alula_version != "0.35" && def.alula_version != "0.34" && def.alula_version != "0.33" { issues.push(LoadError { path: "${p}.kind", message: "the kind service needs alula_version 0.33 (AL-161), the tree is ${def.alula_version}" }) }
+            if pt.id == "" {
+                issues.push(LoadError { path: "${p}.id", message: "a party of the kind service names its id: the record of the registry of the host is found by it (AL-161)" })
+            } else {
+                match service_entry(registry, pt.id) {
+                    None => issues.push(LoadError { path: "${p}.id", message: "the registry of the host has no record of the service ${pt.id} (AL-161)" })
+                    Some(e) => {
+                        mut fields = []FieldDef.new()
+                        match e.input {
+                            RecordType(name) => {
+                                for r in e.types.records {
+                                    if r.name == name { fields = r.fields }
+                                }
+                            }
+                            _ => ()
+                        }
+                        if pt.input_spec != [e.input] {
+                            issues.push(LoadError { path: "${p}.input_type", message: "frozen input differs from host registry service ${pt.id}, or is absent" })
+                        }
+                        if pt.input_fields != fields {
+                            issues.push(LoadError { path: "${p}.input", message: "frozen input fields differ from host registry service ${pt.id}" })
+                        }
+                        if pt.result_spec != [e.result] {
+                            issues.push(LoadError { path: "${p}.result", message: "frozen result differs from host registry service ${pt.id}, or is absent" })
+                        }
+                        service_frozen_types(def.types, e, p, issues)
+                        // the nominal identity of the contract types (the set of the winning declaration) is frozen too: a
+                        // byte-identical replacement of a type by another set changes the tree and the contract_id
+                        if pt.contract_types != service_contract_types(e) {
+                            issues.push(LoadError { path: "${p}.contract_types", message: "frozen contract types differ from host registry service ${pt.id} (the identity of a type includes its set), or are absent" })
+                        }
+                    }
+                }
+            }
+        }
+        parties.push(party)
+        i += 1
+    }
+    if issues.len() > 0 { return Err(issues) }
+    mut filled = MachineDef {
+        name: def.name, version: def.version, alula_version: def.alula_version, types: def.types,
+        constants: def.constants, params: def.params, input: def.input, data: def.data, parties,
+        request_limit: def.request_limit, signals: def.signals, definitions: def.definitions, includes: def.includes,
+        initial: def.initial, error_end: def.error_end, common: def.common, states: def.states,
+        result_spec: def.result_spec, end_rows: def.end_rows, tools: def.tools,
+    }
+    Ok(filled)
+}
+
+// The fields of the request of every appeal to a service are exactly the fields of the input of its record (AL-161); the request of a service has no field `profile`.
+fn check_services(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for st in def.states {
+        ro path = "$.states[${i}].inputs"
+        i += 1
+        if st.party == "" { continue }
+        ro pi = find_party(def, st.party)
+        if pi < 0 { continue }
+        ro party = def.parties[pi]
+        if party_kind_spec(party.kind).contract != ContractFromService { continue }
+        mut want = []str.new()
+        for f in party.input_fields { want.push(f.name) }
+        mut given = []str.new()
+        for f in st.inputs {
+            if !f.to_party { continue }
+            given.push(f.field)
+            if !field_has(party.input_fields, f.field) {
+                cx_issue(cx, path, "the field ${f.field} of the request is not a field of the input ${spec_text(party.input_spec[0])} of the service ${party.name} (AL-161)")
+            }
+        }
+        if party.profile.len() > 0 { cx_issue(cx, "$.parties[${pi}].profile", "a service takes no profile override (AL-161)") }
+        for w in want {
+            if !given.contains(w) { cx_issue(cx, path, "the input ${spec_text(party.input_spec[0])} of the service ${party.name} has the field ${w} that the request of ${st.name} does not give (AL-161)") }
+        }
+    }
+}

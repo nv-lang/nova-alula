@@ -1,0 +1,555 @@
+module alula.machine_text
+
+// ---- the expressions (format section 3) --------------------------------------------------------------------------------------
+
+fn tx_arrow(t TxTok) -> bool => t.kind == TK_SYM && t.text == "->"
+
+/// The sign `=>`: the body of a function of one expression, a `match` branch, a lambda (AL-67 ... AL-69).
+fn tx_fat(t TxTok) -> bool => t.kind == TK_SYM && t.text == "=>"
+
+/// The error about a former sign `->` where `=>` stands now (a lambda, a `match` branch): what to write instead; there is no transition period.
+fn former_arrow_error(t TxTok, where_ str, label str) -> TranslateError => tx_err(t.line, t.col, "syntax", "знак `->` ${where_} в формате 2.22 не бывает: пишется `=>` (${label}); `->` стоит только перед типом результата; переходного периода нет")
+
+fn is_lambda_start(p TxP, w TxWords, v226 bool) -> bool {
+    if v226 { return t_is(p_tok(p), "|") }
+    is_old_lambda_start(p, w)
+}
+
+// The lambda of 0.30 and of the 2.25 seam: `x => выр`, `(a, b) => выр`.
+fn is_old_lambda_start(p TxP, w TxWords) -> bool {
+    ro t0 = p_tok(p)
+    if t0.kind == TK_NAME && !is_keyword(w, t0.text) && (tx_fat(p_ahead(p, 1)) || tx_arrow(p_ahead(p, 1))) { return true }
+    t_is(t0, "(") && p_ahead(p, 1).kind == TK_NAME && t_is(p_ahead(p, 2), ",") && p_ahead(p, 3).kind == TK_NAME && t_is(p_ahead(p, 4), ")") && (tx_fat(p_ahead(p, 5)) || tx_arrow(p_ahead(p, 5)))
+}
+
+// A lambda in a file of 0.31: the form of Nova, `|x| выр` / `|a, b| выр`; the body may be a block
+// expression as before (AL-84). The 2.25 seam and the 0.30 files keep the old form: the seam reads
+// and writes it (the texts of the tests), a 0.30 file is refused with the hint of the migrator.
+fn ex_lambda(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    if cx.v226 { return ex_lambda_nova(p, cx, sc) }
+    ex_lambda_old(p, cx, sc)
+}
+
+fn lambda_nova_needed(t TxTok) -> TranslateError =>
+    tx_err(t.line, t.col, "syntax", "лямбда 0.30 `x => выр` в 0.31 не пишется: `|x| выр` (двухместная — `|a, b| выр`); файл 0.30 переносит tools/migrate-alula-231.py")
+
+fn ex_lambda_nova(mut p TxP, mut cx TxCx, sc TxScope, braced bool = false) -> Result[TxJ, TranslateError] {
+    p_expect(p, "|")?
+    mut names = []TxTok.new()
+    if p_tok(p).kind != TK_NAME { return Err(p_fail(p, "expected a lambda parameter")) }
+    names.push(p_tok(p))
+    p_adv(p)
+    if p_eat(p, ",") {
+        names.push(p_tok(p))
+        p_adv(p)
+        if t_is(p_tok(p), ",") { return Err(p_fail(p, "лямбда Алулы — одноместная или двухместная")) }
+    }
+    if !t_is(p_tok(p), "|") { return Err(p_fail(p, "ожидается закрывающий знак `|` лямбды")) }
+    p_adv(p)
+    mut inner = sc_clone(sc)
+    mut params = []str.new()
+    for n in names {
+        ro en = tr_binder(cx, n)
+        if params.contains(en) && en != "_" { cx_error(cx, n, "name", "параметр `${n.text}` повторён") }
+        params.push(en)
+        inner = sc_with(inner, n.text, en)
+    }
+    // the body is an expression, a block expression `|x| { пусть у = x * 2; у + 1 }` too (AL-84)
+    if braced && params.len() != 1 { return Err(p_fail(p, "expected one lambda parameter")) }
+    ro body = if braced { ex_block_items(p, cx, inner)? } else { ex_expr(p, cx, inner)? }
+    Ok(x_lambda(params, body))
+}
+
+fn ex_lambda_old(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    mut names = []TxTok.new()
+    if p_eat(p, "(") {
+        names.push(p_tok(p))
+        p_adv(p)
+        p_expect(p, ",")?
+        names.push(p_tok(p))
+        p_adv(p)
+        p_expect(p, ")")?
+    } else {
+        names.push(p_tok(p))
+        p_adv(p)
+    }
+    if tx_arrow(p_tok(p)) { return Err(former_arrow_error(p_tok(p), "в лямбде", "AL-69")) }
+    if !tx_fat(p_tok(p)) { return Err(p_fail(p, "ожидается стрелка `=>`")) }
+    p_adv(p)
+    mut inner = sc_clone(sc)
+    mut params = []str.new()
+    for n in names {
+        ro en = tr_binder(cx, n)
+        if params.contains(en) && en != "_" { cx_error(cx, n, "name", "параметр `${n.text}` повторён") }
+        params.push(en)
+        inner = sc_with(inner, n.text, en)
+    }
+    // the body is an expression, a block expression `x => { let y = x * 2; y + 1 }` too (AL-84)
+    ro body = ex_expr(p, cx, inner)?
+    Ok(x_lambda(params, body))
+}
+
+/// An expression. `если` and `выбор` take everything to their right; the range `a..b` is the lowest operator (AL-76).
+fn ex_expr(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    if p_is_kw(p, cx.words, "expr", "if") { return ex_if(p, cx, sc) }
+    if p_is_kw(p, cx.words, "expr", "match") { return ex_match(p, cx, sc) }
+    ex_range(p, cx, sc)
+}
+
+/// `a..b` (half-open, the call `range(a, b)`) and `a..=b` (inclusive, `range(a, b + 1)`): the lowest operators, not chained (AL-76, AL-86).
+fn ex_range(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro left = ex_or(p, cx, sc)?
+    if p_is(p, "..") || p_is(p, "..=") {
+        ro inclusive = p_is(p, "..=")
+        p_adv(p)
+        ro right = ex_or(p, cx, sc)?
+        if p_is(p, "..") || p_is(p, "..=") { return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "диапазоны не цепляются: `a..b..c` не бывает (AL-76); второй диапазон пишется в скобках")) }
+        if inclusive { return Ok(x_call("range", [left, x_bin("+", right, x_lit(TxRaw("1")))])) }
+        return Ok(x_call("range", [left, right]))
+    }
+    Ok(left)
+}
+
+/// A block expression `{ пусть имя = выр; …; выр }` (AL-75): zero or more bindings and lastly one expression, the value of the block. The block is not empty; it ends at the closing brace.
+fn ex_block(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro open = p_tok(p)
+    p_expect(p, "{")?
+    if p_is(p, "}") { return Err(tx_err(open.line, open.col, "syntax", "пустой блок `{ }` и пустой словарь `{}` в формате 2.22 не бывают (AL-71, AL-85): в блоке есть выражение, пустой словарь — `[]` по ожидаемому типу")) }
+    ro made = ex_block_items(p, cx, sc)?
+    if p_is(p, ":") { return Err(tx_err(open.line, open.col, "syntax", "словарь в фигурных скобках `{ключ: значение}` в формате 2.22 не бывает: пишется `[ключ: значение]` (AL-85); фигурные скобки — только блок, запись и образец")) }
+    p_expect(p, "}")?
+    Ok(made)
+}
+
+// The bindings of a block expression and its last expression.
+fn ex_block_items(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    if p_is_kw(p, cx.words, "expr", "let") {
+        p_adv(p)
+        ro n = p_tok(p)
+        if n.kind != TK_NAME { return Err(p_fail(p, "после `${kw(cx.words, "expr", "let")}` ожидается имя")) }
+        p_adv(p)
+        p_expect(p, "=")?
+        ro value = ex_expr(p, cx, sc)?
+        if p_is_kw(p, cx.words, "operator", "in") || p_is_kw(p, cx.words, "action", "in") {
+            return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "`${kw(cx.words, "expr", "let")} … ${p_tok(p).text} …` в формате 2.22 не бывает: локальное имя — блок `{ ${kw(cx.words, "expr", "let")} имя = выр; выр }` (AL-73, AL-75); переходного периода нет"))
+        }
+        p_expect(p, ";")?
+        ro en = tr_binder(cx, n)
+        ro body = ex_block_items(p, cx, sc_with(sc, n.text, en))?
+        return Ok(x_let(en, value, body))
+    }
+    ex_expr(p, cx, sc)
+}
+
+fn ex_if(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    p_adv(p)
+    ro cond = ex_expr(p, cx, sc)?
+    if !cx.v226 { p_expect_kw(p, cx.words, "expr", "then")? }
+    if !p_is(p, "{") { return Err(p_fail(p, "после условия ожидается блок `{ … }`")) }
+    ro a = ex_block(p, cx, sc)?
+    if !p_is_kw(p, cx.words, "expr", "else") { return Err(p_fail(p, "ожидается `${kw(cx.words, "expr", "else")}`: у условного выражения ветка `${kw(cx.words, "expr", "else")}` обязательна (AL-71)")) }
+    p_adv(p)
+    // AL-157: `иначе если …` is the shorthand of the nested `иначе { если … }` - exactly the same tree, the
+    // order of the checks and the laziness of the unselected branches are not changed; the innermost `если`
+    // keeps its own mandatory `иначе`, so the chain always ends with a final else branch
+    if p_is_kw(p, cx.words, "expr", "if") {
+        ro nested = ex_if(p, cx, sc)?
+        return Ok(x_if(cond, a, nested))
+    }
+    if !p_is(p, "{") { return Err(p_fail(p, "после `${kw(cx.words, "expr", "else")}` ожидается блок `{ … }` (AL-71)")) }
+    ro b = ex_block(p, cx, sc)?
+    Ok(x_if(cond, a, b))
+}
+
+// ---- `выбор` ------------------------------------------------------------------------------------------------------------------
+
+// The binds of a pattern `Форма(поле, поле: имя)`: the object {field: local} and the scope with the locals.
+type TxBinds { pairs []TxKV, scope TxScope }
+
+// The binds of a pattern `Форма { поле, поле: имя }` (AL-77, AL-82): the object {field: local} and the scope with the locals. A pattern without braces binds nothing; the former record
+// `Форма(поле)` is an error.
+fn ex_pattern_binds(mut p TxP, mut cx TxCx, sc TxScope, owner str) -> Result[TxBinds, TranslateError] {
+    mut pairs = []TxKV.new()
+    mut inner = sc_clone(sc)
+    if p_is(p, "(") {
+        return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "образец `${owner}(…)` в формате 2.22 не бывает: поля формы пишутся в фигурных скобках `${owner} { поле, поле: имя }` (AL-77, AL-82); круглые скобки — только у функций; переходного периода нет"))
+    }
+    if !p_eat(p, "{") { return Ok(TxBinds { pairs, scope: inner }) }
+    if p_eat(p, "}") { return Ok(TxBinds { pairs, scope: inner }) }
+    while true {
+        ro f = p_tok(p)
+        if f.kind != TK_NAME { return Err(p_fail(p, "в образце ожидается поле")) }
+        p_adv(p)
+        ro field_en = tr_field_in(cx, owner, f)
+        mut local_ru = f.text
+        mut local_en = binder_of_field(cx, f)
+        if p_eat(p, ":") {
+            ro l = p_tok(p)
+            if l.kind != TK_NAME { return Err(p_fail(p, "после `:` в образце ожидается имя")) }
+            p_adv(p)
+            local_ru = l.text
+            local_en = tr_binder(cx, l)
+            // no shadowing: a name that binds a field is not the name of a datum, a constant or a parameter of the machine
+            if pair_has(cx.env.globals, local_ru) {
+                cx_error(cx, l, "name", "имя `${local_ru}` уже занято данным, константой или параметром машины: затенения нет (no shadowing)")
+            }
+        } else if pair_has(cx.env.globals, local_ru) {
+            cx_error(cx, f, "name", "имя `${local_ru}` уже занято данным, константой или параметром машины: затенения нет (no shadowing)")
+        }
+        pairs.push(kv(field_en, js(local_en)))
+        inner = sc_with(inner, local_ru, local_en)
+        if p_eat(p, ",") {
+            if p_is(p, "}") { break }
+            continue
+        }
+        break
+    }
+    p_expect(p, "}")?
+    Ok(TxBinds { pairs, scope: inner })
+}
+
+fn ex_literal_pattern(t TxTok, w TxWords) -> Option[TxJ] {
+    if t.kind == TK_INT || t.kind == TK_FLOAT { return Some(pat_lit(TxRaw(t.text))) }
+    if t.kind == TK_STR { return Some(pat_lit(js(t.text))) }
+    if t_is_kw(t, w, "expr", "true") { return Some(pat_lit(TxBool(true))) }
+    if t_is_kw(t, w, "expr", "false") { return Some(pat_lit(TxBool(false))) }
+    None
+}
+
+// One alternative of an arm: a literal, `Тип.Значение`, `Форма`, `Форма(поле, поле: имя)`. Returns the pattern and the scope for the guard and the body.
+fn ex_pattern(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxBinds, TranslateError] {
+    ro t = p_tok(p)
+    match ex_literal_pattern(t, cx.words) {
+        Some(pat) => {
+            p_adv(p)
+            return Ok(TxBinds { pairs: [kv("pattern", pat)], scope: sc })
+        }
+        None => ()
+    }
+    if t.kind != TK_NAME { return Err(p_fail(p, "ожидается образец")) }
+    p_adv(p)
+    if p_is(p, ".") && p_ahead(p, 1).kind == TK_NAME {
+        p_adv(p)
+        ro c = p_tok(p)
+        p_adv(p)
+        ro type_en = tr_type_name(cx, t)
+        ro case_en = tr_case_name(cx, c)
+        return Ok(TxBinds { pairs: [kv("pattern", pat_case(type_en, case_en, []))], scope: sc })
+    }
+    ro case_en = tr_case_name(cx, t)
+    ro binds = ex_pattern_binds(p, cx, sc, t.text)?
+    Ok(TxBinds { pairs: [kv("pattern", pat_case("", case_en, binds.pairs))], scope: binds.scope })
+}
+
+/// `выбор выр { альт | альт если выр => выр, … , иначе => выр }` (AL-68, AL-87): on one line the branches are separated by `,` (none after the last one); in the multi-line form (the first branch is on a line
+/// after the `{`) every branch stands on its own line, with no `,` or `;` at the end, and the `}` on a line of its own.
+fn ex_match(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    p_adv(p)
+    ro subject = ex_expr(p, cx, sc)?
+    ro open = p_tok(p)
+    p_expect(p, "{")?
+    ro multi = !p_done(p) && p_tok(p).line > open.line
+    mut arms = []TxJ.new()
+    mut prev_end = open.line
+    while !p_is(p, "}") {
+        if p_done(p) { return Err(p_fail(p, "в конце `${kw(cx.words, "expr", "match")}` ожидается `}`")) }
+        ro first = p_tok(p)
+        if multi && first.line == prev_end {
+            return Err(tx_err(first.line, first.col, "syntax", "в многострочном `${kw(cx.words, "expr", "match")}` каждая ветка стоит на своей строке (AL-87): две ветки на одной строке и ветка на строке `{` не бывают"))
+        }
+        mut patterns = []TxJ.new()
+        mut arm_scope = sc_clone(sc)
+        if p_eat_kw(p, cx.words, "expr", "else") {
+            patterns.push(pat_any())
+        } else {
+            while true {
+                ro one = ex_pattern(p, cx, sc)?
+                patterns.push(one.pairs[0].value)
+                arm_scope = one.scope
+                if p_eat(p, "|") { continue }
+                break
+            }
+        }
+        mut guards = []TxJ.new()
+        if p_eat_kw(p, cx.words, "expr", "if") { guards.push(ex_expr(p, cx, arm_scope)?) }
+        if tx_arrow(p_tok(p)) { return Err(former_arrow_error(p_tok(p), "в ветке `${kw(cx.words, "expr", "match")}`", "AL-68")) }
+        if !tx_fat(p_tok(p)) { return Err(p_fail(p, "в ветке `${kw(cx.words, "expr", "match")}` ожидается стрелка `=>`")) }
+        p_adv(p)
+        ro body = ex_expr(p, cx, arm_scope)?
+        arms.push(x_arm(patterns, guards, body))
+        ro last = p.toks[p.pos - 1]
+        prev_end = last.line
+        if p_is(p, ";") {
+            return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "знак `;` между ветками `${kw(cx.words, "expr", "match")}` в формате 2.22 не бывает (AL-87): ветки — альтернативы, на одной строке они разделены `,`, в многострочной записи — переводом строки; переходного периода нет"))
+        }
+        if p_is(p, ",") {
+            if multi { return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "запятая в конце ветки многострочного `${kw(cx.words, "expr", "match")}` не бывает (AL-87): ветки разделяет перевод строки")) }
+            p_adv(p)
+            if p_is(p, "}") { return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "запятая после последней ветки `${kw(cx.words, "expr", "match")}` не бывает (AL-87)")) }
+            continue
+        }
+        if p_is(p, "}") {
+            if multi && p_tok(p).line == prev_end { return Err(tx_err(p_tok(p).line, p_tok(p).col, "syntax", "в многострочном `${kw(cx.words, "expr", "match")}` закрывающая `}` стоит на своей строке (AL-87)")) }
+            break
+        }
+        if !multi { return Err(p_fail(p, "после ветки `${kw(cx.words, "expr", "match")}` ожидается `,` или `}` (AL-87)")) }
+    }
+    p_expect(p, "}")?
+    if arms.len() == 0 { return Err(p_fail(p, "`${kw(cx.words, "expr", "match")}` needs an arm")) }
+    Ok(x_match(subject, arms))
+}
+
+// ---- the operators -----------------------------------------------------------------------------------------------------------
+
+// The priorities of the operators follow Nova (D49), from the weakest to the strongest: the range `..`/`..=` (not chained); `||`; `&&`; the comparisons and the equalities (`==`, `!=`, `<`, `<=`, `>`, `>=`, the membership
+// `в […]`) one level that does not chain; `??` (right to left); `+ -`; `* / %`; the prefix `-` and `!` (strong, like `!` of Nova); the postfix forms. AL-132: two comparisons in a row without brackets and `!` over
+// a comparison without brackets are errors.
+fn ex_or(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    mut left = ex_and(p, cx, sc)?
+    while p_eat(p, "||") {
+        ro right = ex_and(p, cx, sc)?
+        left = x_bin("or", left, right)
+    }
+    Ok(left)
+}
+
+fn ex_and(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    mut left = ex_cmp(p, cx, sc)?
+    while p_eat(p, "&&") {
+        ro right = ex_cmp(p, cx, sc)?
+        left = x_bin("and", left, right)
+    }
+    Ok(left)
+}
+
+fn cmp_op(t TxTok) -> str {
+    if t.kind != TK_SYM { return "" }
+    if t.text == "==" || t.text == "!=" || t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=" { return t.text }
+    ""
+}
+
+/// A comparison: one at a time (AL-132). A second comparison or a membership `в […]` after a comparison (`a < b < c`, `a == b != c`, `a == b < c`, `a < b == c`) is an error: the chain is bracketed. The left operand
+/// `!x` that is not bracketed is an error too: `!a == b` would be `(!a) == b`, and the brackets say which one is meant.
+fn ex_cmp(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro from = p.pos
+    mut left = ex_coalesce(p, cx, sc)?
+    mut seen = 0
+    while true {
+        ro t = p_tok(p)
+        if is_member_sign(p, cx.words) {
+            if seen > 0 { return Err(cmp_chain_error(t)) }
+            not_over_cmp_check(p, from, left, t)?
+            p_adv(p)
+            left = ex_member(p, cx, sc, left)?
+            seen += 1
+            continue
+        }
+        match member_former(p, cx.words) {
+            Some(e) => return Err(e)
+            None => ()
+        }
+        ro op = cmp_op(t)
+        if op == "" { break }
+        if seen > 0 { return Err(cmp_chain_error(t)) }
+        not_over_cmp_check(p, from, left, t)?
+        p_adv(p)
+        ro right = ex_coalesce(p, cx, sc)?
+        left = x_bin(op, left, right)
+        seen += 1
+    }
+    Ok(left)
+}
+
+fn cmp_chain_error(t TxTok) -> TranslateError => tx_err(t.line, t.col, "syntax", "цепочка сравнений без скобок: поставьте скобки (AL-132)")
+
+/// The first operand of a comparison is `!x` written without brackets: an error (AL-132).
+fn not_over_cmp_check(p TxP, from int, left TxJ, sign TxTok) -> Result[(), TranslateError] {
+    if el_str(left, "op") != "not" || from >= p.toks.len() { return Ok(()) }
+    if !t_is(p.toks[from], "!") { return Ok(()) }
+    Err(tx_err(sign.line, sign.col, "syntax", "`!` над сравнением без скобок: поставьте скобки (AL-132)"))
+}
+
+/// `a ?? b`: right to left, stronger than the comparisons and weaker than `+ -`, so `a ?? b + 1` is `a ?? (b + 1)` and `a + 1 ?? b` is `(a + 1) ?? b`.
+fn ex_coalesce(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro left = ex_add(p, cx, sc)?
+    if p_eat(p, "??") {
+        ro right = ex_coalesce(p, cx, sc)?
+        return Ok(x_bin("??", left, right))
+    }
+    Ok(left)
+}
+
+// The sign of a membership (AL-79, AL-100): the word `в` of a Russian file, `in` of an English one, before a bracket `[` of the list.
+fn is_member_sign(p TxP, w TxWords) -> bool {
+    ro t = p_tok(p)
+    t.kind == TK_NAME && t.text == kw(w, "operator", "in") && t_is(p_ahead(p, 1), "[")
+}
+
+// The former writing of a membership: the word of the other language (`in` in a Russian file, `в` in an English one, AL-100) or the set in braces `in {…}` (AL-79).
+fn member_former(p TxP, w TxWords) -> Option[TranslateError] {
+    ro t = p_tok(p)
+    if t.kind != TK_NAME { return None }
+    ro after = p_ahead(p, 1)
+    if !(t_is(after, "[") || t_is(after, "{")) { return None }
+    ro right = kw(w, "operator", "in")
+    mut other = ""
+    match kw_foreign(w, "operator", t.text) {
+        Some(k) => { other = t.text }
+        None => ()
+    }
+    if t.text == right && t_is(after, "{") {
+        return Some(tx_err(t.line, t.col, "syntax", "множество в фигурных скобках `${t.text} {…}` в формате 2.22 не бывает: пишется `${right} […]` — список (AL-79); переходного периода нет"))
+    }
+    if other != "" {
+        return Some(tx_err(t.line, t.col, "syntax", "знак принадлежности в этом файле — `${right}`, а не `${other}` (AL-100); множество — список `[…]` (AL-79); переходного периода нет"))
+    }
+    None
+}
+
+// `x в [a, b]` is `x == a || x == b` (AL-79); the elements are values of a closed type, bare names of the elements too (AL-88).
+fn ex_member(mut p TxP, mut cx TxCx, sc TxScope, left TxJ) -> Result[TxJ, TranslateError] {
+    p_expect(p, "[")?
+    mut result = x_lit(TxBool(false))
+    mut first = true
+    if !p_is(p, "]") {
+        while true {
+            ro item = ex_add(p, cx, sc)?
+            ro same = x_bin("==", left, item)
+            result = if first { same } else { x_bin("or", result, same) }
+            first = false
+            if p_eat(p, ",") { continue }
+            break
+        }
+    }
+    p_expect(p, "]")?
+    Ok(result)
+}
+
+fn ex_add(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    mut left = ex_mul(p, cx, sc)?
+    while p_is(p, "+") || p_is(p, "-") {
+        ro op = p_tok(p).text
+        p_adv(p)
+        ro right = ex_mul(p, cx, sc)?
+        left = x_bin(op, left, right)
+    }
+    Ok(left)
+}
+
+fn ex_mul(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    mut left = ex_unary(p, cx, sc)?
+    while p_is(p, "*") || p_is(p, "/") || p_is(p, "%") {
+        ro op = p_tok(p).text
+        p_adv(p)
+        ro right = ex_unary(p, cx, sc)?
+        left = x_bin(op, left, right)
+    }
+    Ok(left)
+}
+
+fn ex_unary(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    if p_eat(p, "!") {
+        ro inner = ex_unary(p, cx, sc)?
+        return Ok(x_un("not", inner))
+    }
+    // AL-156: `?x` is the explicit constructor of exactly one optional layer - it wraps without unwrapping
+    // (`?a` where a is already an optional gives `? ?a`, the former layers are kept); `?x.field` is `?(x.field)`
+    // (the prefix binds tighter than the postfix); the token `??` is the coalesce and is not touched.
+    if p_is(p, "?") && !t_is(p_ahead(p, 1), "?") {
+        p_adv(p)
+        ro inner = ex_unary(p, cx, sc)?
+        return Ok(x_un("some", inner))
+    }
+    if p_is(p, "-") {
+        p_adv(p)
+        ro t = p_tok(p)
+        if t.kind == TK_INT || t.kind == TK_FLOAT {
+            p_adv(p)
+            return ex_postfix(p, cx, sc, x_lit(TxRaw("-${t.text}")))
+        }
+        ro inner = ex_unary(p, cx, sc)?
+        return Ok(x_un("neg", inner))
+    }
+    ex_postfix_start(p, cx, sc)
+}
+
+fn ex_postfix_start(mut p TxP, mut cx TxCx, sc TxScope) -> Result[TxJ, TranslateError] {
+    ro base = ex_primary(p, cx, sc)?
+    ex_postfix(p, cx, sc, base)
+}
+
+// `.поле`, `.0`, `[ключ]`, the method of a list function `.фильтр(х => выр)` after an operand (AL-78).
+fn ex_postfix(mut p TxP, mut cx TxCx, sc TxScope, e TxJ) -> Result[TxJ, TranslateError] {
+    if p_is(p, ".") {
+        p_adv(p)
+        ro t = p_tok(p)
+        if t.kind == TK_INT {
+            p_adv(p)
+            return ex_postfix(p, cx, sc, x_field(e, t.text))
+        }
+        if t.kind == TK_FLOAT {
+            // `к.0.1` is read by the lexer as `к`, `.`, `0.1`
+            p_adv(p)
+            ro at = t.text.find(".") ?? 0
+            return ex_postfix(p, cx, sc, x_field(x_field(e, t.text[..at]), t.text[at + 1..]))
+        }
+        if t.kind == TK_NAME {
+            if cx.v226 && t_is(p_ahead(p, 1), "{") && t_is(p_ahead(p, 2), "|") {
+                if t.line != p_ahead(p, 1).line { return Err(p_fail(p, "lambda must start on method line")) }
+                match macro_key(cx.words, t.text) {
+                    Some(key) => {
+                        if key == "dict" || key == "fold" { return Err(p_fail(p, "multiple arguments require parentheses")) }
+                        p_adv(p)
+                        p_adv(p)
+                        ro lam = ex_lambda_nova(p, cx, sc, braced: true)?
+                        p_expect(p, "}")?
+                        return ex_postfix(p, cx, sc, x_call(key, [e, lam]))
+                    }
+                    None => return Err(p_fail(p, "unknown method"))
+                }
+            }
+            if t_is(p_ahead(p, 1), "(") {
+                // a name with a bracket after a dot is a method; only the eight list functions are methods
+                match macro_key(cx.words, t.text) {
+                    Some(key) => {
+                        p_adv(p)
+                        if cx.v226 && key != "dict" && key != "fold" { return Err(p_fail(p, "use a braced lambda .method{|x| …} (tools/migrate-alula-235.py)")) }
+                        ro args = ex_args(p, cx, sc)?
+                        if args.named.len() > 0 { return Err(tx_err(args.named_tokens[0].line, args.named_tokens[0].col, "syntax", "у метода `${t.text}` именованных аргументов нет")) }
+                        mut all = [e]
+                        all.append(args.positional)
+                        return ex_postfix(p, cx, sc, x_call(key, all))
+                    }
+                    None => ()
+                }
+                match foreign_find(cx, t, ["catalog"]) {
+                    Some(err) => return Err(err)
+                    None => ()
+                }
+                return Err(tx_err(t.line, t.col, "syntax", "метод `.${t.text}(…)` бывает только у функций списка (${list_function_words(cx.words)}); остальные функции вызываются как `имя(…)` (AL-78)"))
+            }
+            p_adv(p)
+            // AL-134: after `событие` / `event` the readable names (`момент` / `at`, `идентификатор`, `сторона`) come first: a field of a record that is named alike must not hide the stamp of the event
+            if tx_text(e) == tx_text(x_name("event")) {
+                match kw_key(cx.words, "readable", "${kw(cx.words, "readable", "event")}.${t.text}") {
+                    Some(k) => {
+                        ro dot = k.find(".") ?? -1
+                        if dot >= 0 { return ex_postfix(p, cx, sc, x_field(e, k[dot + 1..])) }
+                    }
+                    None => ()
+                }
+            }
+            return ex_postfix(p, cx, sc, x_field(e, tr_field_name(cx, t)))
+        }
+        return Err(p_fail(p, "после `.` ожидается поле"))
+    }
+    if p_is(p, "[") {
+        p_adv(p)
+        ro index = ex_expr(p, cx, sc)?
+        p_expect(p, "]")?
+        return ex_postfix(p, cx, sc, x_index(e, index))
+    }
+    Ok(e)
+}
+
+/// The eight list functions of the catalog (section 12), by their English key: they are called as methods of a list (AL-78).

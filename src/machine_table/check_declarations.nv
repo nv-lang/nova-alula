@@ -1,0 +1,254 @@
+module alula.machine_table
+
+import alula.machine.{DefFn, journal_find}
+import alula.machine.{IntType, FloatType}
+
+// ---- data, definitions, journal codes, includes ------------------------------------------------------------------------------------
+
+fn check_data(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for d in def.data {
+        ro p = "$.data[${i}]"
+        if d.name.contains("[") {
+            match d.initial {
+                NoInitial => ()
+                _ => cx_issue(cx, "${p}.initial", "a path datum has no initial value (the datum of the dict gives it)")
+            }
+            if d.monotonic.on && false { cx_issue(cx, p, "unreachable") }
+        } else {
+            match d.initial {
+                NoInitial => cx_issue(cx, "${p}.initial", "a datum needs an initial value")
+                InitialExpr(e) => {
+                    ro problem = literal_problem(d.spec, e)
+                    if problem != "" { cx_issue(cx, "${p}.initial", problem) }
+                }
+                InitialFromInput(f) => {
+                    if !def.input.present {
+                        cx_issue(cx, "${p}.initial", "from_input needs the section input")
+                    } else {
+                        mut known = false
+                        for field in def.input.fields {
+                            if field.name == f { known = true }
+                        }
+                        if !known { cx_issue(cx, "${p}.initial", "the input has no field ${f}") }
+                    }
+                }
+            }
+        }
+        if d.monotonic.on {
+            match d.spec {
+                IntType => ()
+                IntMin(n) => ()
+                FloatType => ()
+                _ => cx_issue(cx, "${p}.monotonic", "only a number does not decrease")
+            }
+        }
+        i += 1
+    }
+}
+
+fn definition_calls(def MachineDef, d DefFn) -> []str {
+    mut out = []str.new()
+    called_names(d.body, out)
+    mut defs = []str.new()
+    for x in def.definitions { defs.push(x.name) }
+    mut only = []str.new()
+    for c in out {
+        if defs.contains(c) { only.push(c) }
+    }
+    only
+}
+
+fn reaches(def MachineDef, from str, target str, mut seen []str) -> bool {
+    if seen.contains(from) { return false }
+    seen.push(from)
+    for d in def.definitions {
+        if d.name == from {
+            for c in definition_calls(def, d) {
+                if c == target { return true }
+                if reaches(def, c, target, seen) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn check_definitions(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for d in def.definitions {
+        mut seen = []str.new()
+        if reaches(def, d.name, d.name, seen) { cx_issue(cx, "$.definitions[${i}]", "the definition ${d.name} calls itself (no recursion)") }
+        i += 1
+    }
+}
+
+fn journal_codes_in(actions []Action, path str, mut out []CodeSeen) -> () {
+    mut i = 0
+    for a in actions {
+        ro p = "${path}[${i}]"
+        match a {
+            JournalAct { code, params } => {
+                out.push(CodeSeen { place: p, code, names: param_names(params) })
+            }
+            MachineErrorAct { code, params } => {
+                out.push(CodeSeen { place: p, code, names: param_names(params) })
+            }
+            ForEachAct { var, list, body } => journal_codes_in(body, "${p}.body", out)
+            LetAct { name, value, body } => journal_codes_in(body, "${p}.body", out)
+            IfAct { cond, then_actions, else_actions } => {
+                journal_codes_in(then_actions, "${p}.then", out)
+                journal_codes_in(else_actions, "${p}.else", out)
+            }
+            _ => ()
+        }
+        i += 1
+    }
+}
+
+type CodeSeen { place str, code str, names []str }
+
+fn param_names(params []NamedExpr) -> []str {
+    mut out = []str.new()
+    for q in params { out.push(q.name) }
+    out
+}
+
+fn check_journal(mut cx Checker) -> () {
+    ro def = cx.def
+    mut seen = []CodeSeen.new()
+    mut i = 0
+    for st in def.states {
+        mut k = 0
+        for r in st.rows {
+            journal_codes_in(r.actions, "$.states[${i}].rows[${k}].actions", seen)
+            k += 1
+        }
+        journal_codes_in(st.entry, "$.states[${i}].entry", seen)
+        k = 0
+        for a in st.accept {
+            journal_codes_in(a.actions, "$.states[${i}].accept[${k}].actions", seen)
+            k += 1
+        }
+        i += 1
+    }
+    i = 0
+    for r in def.common {
+        journal_codes_in(r.actions, "$.common_events[${i}].actions", seen)
+        i += 1
+    }
+    for c in seen {
+        if !is_snake(c.code) { cx_issue(cx, c.place, "the code ${c.code} must be lower case latin with underscores") }
+        for n in c.names {
+            if !is_snake(n) { cx_issue(cx, c.place, "the parameter ${n} of the code ${c.code} must be lower case latin with underscores") }
+        }
+    }
+    // the codes against the union of the table of the language and the table of the host (format 2.12, AL-31, spec section 7a); a registry that names no table has no codes to compare with
+    if cx.registry.journal.len() > 0 {
+        for c in seen {
+            match journal_find(cx.registry.journal, c.code) {
+                None => cx_issue(cx, c.place, "the code ${c.code} is in neither of the journal tables (the table of the language, the table of the host)")
+                Some(row) => {
+                    for n in row.params {
+                        if !c.names.contains(n) { cx_issue(cx, c.place, "the code ${c.code} lacks the parameter ${n} of the journal tables") }
+                    }
+                    for n in c.names {
+                        if !row.params.contains(n) && !row.optional.contains(n) { cx_issue(cx, c.place, "the parameter ${n} of the code ${c.code} is not in the journal tables") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_hex12(s str) -> bool {
+    if s.byte_len() != 12 { return false }
+    for c in s.chars() {
+        ro one = "${c}"
+        ro hex = (one >= "0" && one <= "9") || (one >= "a" && one <= "f")
+        if !hex { return false }
+    }
+    true
+}
+
+// The name of a file of definitions in the registry of the host (format section 8): a word of letters of any alphabet, digits and underscores; not a path.
+fn is_registry_name(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    for c in s.chars() {
+        ro one = "${c}"
+        if one == "/" || one == "\\" || one == ":" || one == "." || one == " " || one == "\"" { return false }
+    }
+    true
+}
+
+fn check_includes(mut cx Checker) -> () {
+    mut seen = []str.new()
+    mut i = 0
+    for inc in cx.def.includes {
+        ro p = "$.includes[${i}]"
+        if !is_registry_name(inc.name) { cx_issue(cx, "${p}.name", "the name of a definitions file is a name of the registry (letters, digits, underscore; not a path)") }
+        // a library of 2.26 (it has the file) may be connected twice under two names of instance, and it has no version (section 9)
+        if inc.file == "" && seen.contains(inc.name) { cx_issue(cx, "${p}.name", "the file ${inc.name} is included twice") }
+        seen.push(inc.name)
+        if inc.version == "" && inc.file == "" { cx_issue(cx, "${p}.version", "the version is missing") }
+        if !is_hex12(inc.hash) { cx_issue(cx, "${p}.hash", "the hash is the first 12 hex digits (lower case) of SHA-256") }
+        i += 1
+    }
+}
+
+fn check_parties(mut cx Checker) -> () {
+    ro def = cx.def
+    mut i = 0
+    for pt in def.parties {
+        ro p = "$.parties[${i}]"
+        ro spec = party_kind_spec(pt.kind)
+        if spec.setting_allowed && pt.setting == "" { cx_issue(cx, "${p}.setting", "a gatekeeper names the setting of the project") }
+        if !spec.setting_allowed && pt.setting != "" { cx_issue(cx, "${p}.setting", "only a gatekeeper names the setting of the project") }
+        if spec.nested_allowed && pt.nested == "" { cx_issue(cx, "${p}.nested", "a nested machine party names the machine") }
+        if !spec.nested_allowed && pt.nested != "" { cx_issue(cx, "${p}.nested", "only a machine party names a nested machine") }
+        // the result is declared in the file for the kinds whose contract is in the kind cell or in the called machine; the service takes it from its record of the host registry (AL-161)
+        if (spec.contract == ContractInKindCell || spec.contract == ContractFromCallee) && pt.result_spec.len() == 0 { cx_issue(cx, "${p}.result", "an agent or a machine party declares the type of its result (format 2.2, the column kind: result)") }
+        if pt.counter == "" {
+            // only a party of a free input has no counter: of the kind free_input (0.28, spec 1), in a tree of the seam of 2.25 — a human without a counter (AL-52);
+            // the other parties name the datum of their attempt counter (rule 15)
+            ro free_ok = if def.alula_version != "2.25" { spec.counter == CounterForbidden } else { pt.kind == HumanParty || pt.kind == FreeInputParty }
+            if !free_ok { cx_issue(cx, "${p}.counter", "a party names the datum of its attempt counter (rule 15); only a party of a free input has none (0.28: the kind free_input; 2.25: a human, AL-52)") }
+        } else if def.alula_version != "2.25" && spec.counter == CounterForbidden {
+            cx_issue(cx, "${p}.counter", "a party of the kind free_input has no counter (0.28, spec 1)")
+        } else if pt.id != "" {
+            ro at = find_data(def, pt.counter)
+            if at < 0 {
+                cx_issue(cx, "${p}.counter", "the datum ${pt.counter} is not declared")
+            } else {
+                ro d = def.data[at]
+                match d.writes {
+                    MechanicsWrite => ()
+                    _ => cx_issue(cx, "${p}.counter", "the counter ${pt.counter} is written by mechanics")
+                }
+                if !d.monotonic.on { cx_issue(cx, "${p}.counter", "the counter ${pt.counter} does not decrease") }
+                match d.spec {
+                    IntMin(n) => ()
+                    _ => cx_issue(cx, "${p}.counter", "the counter ${pt.counter} is an int>=0")
+                }
+            }
+        }
+        if !spec.progress_allowed && pt.progress.len() > 0 {
+            if spec.sends {
+                cx_issue(cx, "${p}.progress", "the kind ${party_kind_word(pt.kind)} takes no progress parts (the model of its profile forbids them)")
+            } else {
+                cx_issue(cx, "${p}.progress", "only a party that gets requests has progress events")
+            }
+        }
+        if !spec.profile_allowed && pt.profile.len() > 0 { cx_issue(cx, "${p}.profile", "the kind ${party_kind_word(pt.kind)} takes no profile override (the model of its kind forbids it)") }
+        if !spec.signals_allowed && pt.signals.len() > 0 { cx_issue(cx, "${p}.signals", "signals of a party are for the gates (human, enhanced, gatekeeper)") }
+        i += 1
+    }
+    // a state with a set of parties needs a party without an id
+    for st in def.states {
+        if st.set.len() > 0 {
+            ro pi = find_party(def, st.party)
+            if pi >= 0 && def.parties[pi].id != "" { cx_issue(cx, "$.states", "the state ${st.name} has a set: its party ${st.party} has the id of the element of the set instead") }
+        }
+    }
+}

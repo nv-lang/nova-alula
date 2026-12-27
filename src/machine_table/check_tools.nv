@@ -1,0 +1,297 @@
+module alula.machine_table
+
+import std.runtime.string_builder.{StringBuilder}
+import alula.machine.{Expr, Position, check_expr_positions, check_call_position, find_tool, primitive_names, has_tail, class_word}
+import alula.machine.{ForkEntryPos, ActionPos}
+import alula.machine.{Pure, Volatile, spec_text}
+
+// ---- the classes of the tools ---------------------------------------------------------------------------------------------
+
+fn check_positions(mut cx Checker) -> () {
+    for s in cx.sites {
+        match check_expr_positions(cx.registry, s.expr, s.pos) {
+            Ok(u) => ()
+            Err(x) => cx_issue(cx, "${s.place}${x.path[1..]}", x.message)
+        }
+    }
+    // the tool calls that stand as actions
+    ro def = cx.def
+    mut i = 0
+    for st in def.states {
+        mut k = 0
+        for r in st.rows {
+            check_call_actions(cx, r.actions, "$.states[${i}].rows[${k}].actions", ActionPos)
+            k += 1
+        }
+        check_call_actions(cx, st.entry, "$.states[${i}].entry", entry_position(st.kind))
+        i += 1
+    }
+    i = 0
+    for r in def.common {
+        check_call_actions(cx, r.actions, "$.common_events[${i}].actions", ActionPos)
+        i += 1
+    }
+    check_declared_primitives(cx)
+}
+
+// ---- the external functions declared in the file against the registry of the host (AL-123) ---------------------------------------------------------
+
+// The standard external functions of the language (spec 7a): the machine does not declare them, they are not in `tools`.
+fn standard_externals() -> []str => ["new_id"]
+
+// The base words of a type in the language of the messages: `int` is `число`, `text` is `строка`; the rest of the text is as the tree writes it.
+export fn type_words(text str) -> str {
+    consume out = StringBuilder.new(text.byte_len())
+    consume word = StringBuilder.new()
+    mut quoted = false
+    for c in text.chars() {
+        ro one = "${c}"
+        ro in_word = !quoted && ((one >= "a" && one <= "z") || (one >= "A" && one <= "Z") || (one >= "0" && one <= "9") || one == "_")
+        if in_word {
+            word.append(one)
+            continue
+        }
+        if !word.is_empty() {
+            out.append(type_word(word.clone().into_str()))
+            word.truncate(0)
+        }
+        if one == "\"" { quoted = !quoted }
+        out.append(one)
+    }
+    out.append(type_word(word.into_str()))
+    out.into_str()
+}
+
+fn type_word(word str) -> str {
+    if word == "int" { return "число" }
+    if word == "text" || word == "str" { return "строка" }
+    if word == "float" || word == "f64" { return "вещественное" }
+    if word == "bool" { return "булево" }
+    if word == "id" { return "ид" }
+    if word == "nothing" { return "ничего" }
+    word
+}
+
+fn no_spaces(text str) -> str {
+    consume out = StringBuilder.new(text.byte_len())
+    for c in text.chars() {
+        ro one = "${c}"
+        if one != " " { out.append(one) }
+    }
+    out.into_str()
+}
+
+fn class_in_words(class str) -> str {
+    if class == "pure" { return "чистая" }
+    if class == "volatile" { return "изменчивая" }
+    "действующая"
+}
+
+// Every external function that the file declares is looked up in the registry of the host by its JSON name: the number and the types of the parameters, the tail, the type of the result and the class must be the registry's;
+// the names of the parameters need not agree. A function that the registry lacks is an error, a function of the registry that the file does not declare is allowed. The hidden reads and writes are the registry's.
+// The tree type words of a tool signature compared to the registry of the host: the words of Nova
+// (`str`, `f64`) and the former words of the tree (`text`, `float`) are the same type (0.32).
+fn canon_type_text(text str) -> str {
+    consume out = StringBuilder.new(text.byte_len())
+    consume word = StringBuilder.new()
+    for c in text.chars() {
+        ro one = "${c}"
+        ro in_word = (one >= "a" && one <= "z") || (one >= "A" && one <= "Z") || (one >= "0" && one <= "9") || one == "_"
+        if in_word { word.append(one) } else {
+            out.append(canon_word(word.clone().into_str()))
+            word.truncate(0)
+            out.append(one)
+        }
+    }
+    out.append(canon_word(word.into_str()))
+    out.into_str()
+}
+
+fn canon_word(word str) -> str {
+    if word == "text" { return "str" }
+    if word == "float" { return "f64" }
+    word
+}
+
+fn check_declared_primitives(mut cx Checker) -> () {
+    ro def = cx.def
+    mut at = 0
+    for d in def.tools {
+        ro place = "$.primitives[${at}]"
+        at += 1
+        if standard_externals().contains(d.name) {
+            cx_issue(cx, place, "функция ${d.name}: стандартная внешняя функция языка (7а) заранее объявлена, в файле её не объявляют")
+            continue
+        }
+        match find_tool(cx.registry, d.name) {
+            None => cx_issue(cx, place, "функция ${d.name}: нет в реестре хозяина")
+            Some(p) => {
+                if p.params.len() != d.params.len() {
+                    cx_issue(cx, place, "функция ${d.name}: число параметров в файле ${d.params.len()}, в реестре ${p.params.len()}")
+                } else {
+                    mut k = 0
+                    for q in d.params {
+                        ro r = p.params[k]
+                        if q.tail != r.tail {
+                            cx_issue(cx, place, "функция ${d.name}: параметр ${k + 1} в файле ${if q.tail { "именованный хвост" } else { "обычный" }}, в реестре ${if r.tail { "именованный хвост" } else { "обычный" }}")
+                        } else if canon_type_text(no_spaces(q.type_text)) != canon_type_text(no_spaces(spec_text(r.spec))) {
+                            cx_issue(cx, place, "функция ${d.name}: параметр ${k + 1} в файле ${type_words(q.type_text)}, в реестре ${type_words(spec_text(r.spec))}")
+                        }
+                        k += 1
+                    }
+                }
+                ro in_file = if d.result == "" { "nothing" } else { d.result }
+                if canon_type_text(no_spaces(in_file)) != canon_type_text(no_spaces(spec_text(p.result))) {
+                    cx_issue(cx, place, "функция ${d.name}: результат в файле ${type_words(in_file)}, в реестре ${type_words(spec_text(p.result))}")
+                }
+                if d.class != class_word(p.class) {
+                    cx_issue(cx, place, "функция ${d.name}: класс в файле ${class_in_words(d.class)}, в реестре ${class_in_words(class_word(p.class))}")
+                }
+            }
+        }
+    }
+    mut declared = []str.new()
+    for d in def.tools { declared.push(d.name) }
+    mut used = []str.new()
+    for s in cx.sites {
+        for pn in primitive_names(s.expr) { push_unique(used, pn) }
+    }
+    collect_call_names(def, used)
+    for pn in used {
+        if pn == "time_now" {
+            // AL-134: the stamp of the event replaced the standard function of the time
+            cx_issue(cx, "$.primitives", "функция time_now убрана в формате 2.25 (AL-134): с 2.25 время — `event.at` (в Алуле `событие.момент`), штамп события; переходного периода нет")
+            continue
+        }
+        if !declared.contains(pn) && !standard_externals().contains(pn) { cx_issue(cx, "$.primitives", "функция ${pn}: вызывается, но не объявлена в разделе внешних функций") }
+    }
+}
+
+// ---- the tool new_id (format 2.5, sections 7 and 10) -------------------------------------------------------------------------------------
+//
+// It may stand only in a binding of the entry of an operation (`let fresh = call(new_id)`), and the binding must be written to the data by the
+// row `now` of that state: the value is fixed in the step, a repeated step takes it from the saved event (rules 12 and 13).
+
+fn reads_name_in_actions(actions []Action, name str) -> bool {
+    for a in actions {
+        match a {
+            AssignAct { target, value } => {
+                if expr_free(value, []str.new()).contains(name) { return true }
+            }
+            AddAct { target, value } | PushAct { target, value } => {
+                if expr_free(value, []str.new()).contains(name) { return true }
+            }
+            JournalAct { code, params } => {
+                for q in params {
+                    if expr_free(q.value, []str.new()).contains(name) { return true }
+                }
+            }
+            ForEachAct { var, list, body } => {
+                if reads_name_in_actions(body, name) { return true }
+            }
+            LetAct { name: bound, value, body } => {
+                if reads_name_in_actions(body, name) { return true }
+            }
+            IfAct { cond, then_actions, else_actions } => {
+                if reads_name_in_actions(then_actions, name) || reads_name_in_actions(else_actions, name) { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+fn uses_new_id(e Expr) -> bool => primitive_names(e).contains("new_id")
+
+fn check_new_id(mut cx Checker) -> () {
+    ro def = cx.def
+    // the allowed places: the values of the bindings in the entry of an operation
+    mut allowed = []str.new()
+    mut i = 0
+    for st in def.states {
+        if st.kind == OperationKind {
+            mut k = 0
+            for a in st.entry {
+                match a {
+                    BindAct { name, value } => {
+                        if uses_new_id(value) {
+                            allowed.push("$.states[${i}].entry[${k}].value")
+                            mut written = false
+                            for r in st.rows {
+                                if reads_name_in_actions(r.actions, name) { written = true }
+                            }
+                            if !written { cx_issue(cx, "$.states[${i}].entry[${k}]", "the binding ${name} of new_id is not written to the data by a row of the state (format 2.5, section 7)") }
+                        }
+                    }
+                    _ => ()
+                }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    for s in cx.sites {
+        if uses_new_id(s.expr) && !allowed.contains(s.place) {
+            cx_issue(cx, s.place, "new_id may stand only in a binding of the entry of an operation (format 2.5, section 7)")
+        }
+    }
+}
+
+fn collect_call_names(def MachineDef, mut used []str) -> () {
+    for st in def.states {
+        for r in st.rows { collect_calls_in(r.actions, used) }
+        collect_calls_in(st.entry, used)
+    }
+    for r in def.common { collect_calls_in(r.actions, used) }
+}
+
+fn collect_calls_in(actions []Action, mut used []str) -> () {
+    for a in actions {
+        match a {
+            CallAct { name, args, named } => push_unique(used, name)
+            ForEachAct { var, list, body } => collect_calls_in(body, used)
+            LetAct { name, value, body } => collect_calls_in(body, used)
+            IfAct { cond, then_actions, else_actions } => {
+                collect_calls_in(then_actions, used)
+                collect_calls_in(else_actions, used)
+            }
+            _ => ()
+        }
+    }
+}
+
+fn check_call_actions(mut cx Checker, actions []Action, path str, pos Position) -> () {
+    mut i = 0
+    for a in actions {
+        ro p = "${path}[${i}]"
+        match a {
+            CallAct { name, args, named } => {
+                match check_call_position(cx.registry, name, pos) {
+                    Ok(u) => {
+                        match find_tool(cx.registry, name) {
+                            Some(prim) => {
+                                if prim.class == Volatile || prim.class == Pure {
+                                    cx_issue(cx, p, "the call of the ${class_word(prim.class)} tool ${name} as an action has no effect: bind its result with a binding")
+                                }
+                                ro wanted = if has_tail(cx.registry, name) { prim.params.len() - 1 } else { prim.params.len() }
+                                if wanted != args.len() { cx_issue(cx, p, "${name} takes ${wanted} arguments, got ${args.len()}") }
+                                if named.len() > 0 && !has_tail(cx.registry, name) { cx_issue(cx, p, "${name} has no named tail: the pairs `имя: значение` are for an external function with `...имя: Тип` (AL-129)") }
+                            }
+                            None => ()
+                        }
+                    }
+                    Err(x) => cx_issue(cx, p, x.message)
+                }
+                if pos == ForkEntryPos { cx_issue(cx, p, "a fork has no calls in its entry") }
+            }
+            ForEachAct { var, list, body } => check_call_actions(cx, body, "${p}.body", pos)
+            LetAct { name, value, body } => check_call_actions(cx, body, "${p}.body", pos)
+            IfAct { cond, then_actions, else_actions } => {
+                check_call_actions(cx, then_actions, "${p}.then", pos)
+                check_call_actions(cx, else_actions, "${p}.else", pos)
+            }
+            _ => ()
+        }
+        i += 1
+    }
+}

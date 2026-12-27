@@ -1,0 +1,480 @@
+module alula.machine_table
+
+import std.encoding.json.{JsonValue, JsonObject}
+import alula.machine.{TypeSpec, TypeDefs, FieldDef, Bind}
+
+// ---- parties ----------------------------------------------------------------------------------------------------------------
+
+fn party_kind_of(word str, path str) -> Result[PartyKind, LoadError] {
+    match word {
+        "agent" => Ok(AgentParty)
+        "human" => Ok(HumanParty)
+        "enhanced" => Ok(EnhancedParty)
+        "gatekeeper" => Ok(GatekeeperParty)
+        "free_input" => Ok(FreeInputParty)
+        "machine" => Ok(MachineParty)
+        "service" => Ok(ServiceParty)
+        _ => Err(le(path, "the kind of a party must be agent, human, enhanced, gatekeeper, free_input, machine or service, got ${word}"))
+    }
+}
+
+fn dec_signals(v JsonValue, defs TypeDefs, version str, path str) -> Result[[]SignalDef, LoadError] {
+    ro items = j_arr(v, path)?
+    mut out = []SignalDef.new()
+    mut i = 0
+    for item in items {
+        ro p = "${path}[${i}]"
+        ro o = j_obj(item, p)?
+        j_only(o, ["name", "fields"], p)?
+        ro name = j_need_str(o, "name", p)?
+        for w in out {
+            if w.name == name { return Err(le(p, "the signal ${name} is repeated")) }
+        }
+        ro fields = j_fields_or_empty(o, "fields", defs, version, p)?
+        out.push(SignalDef { name, fields })
+        i += 1
+    }
+    Ok(out)
+}
+
+fn dec_signals_or_empty(o JsonObject, key str, defs TypeDefs, version str, path str) -> Result[[]SignalDef, LoadError] {
+    if !j_has(o, key) { return Ok([]SignalDef.new()) }
+    ro v = j_need(o, key, path)?
+    dec_signals(v, defs, version, "${path}.${key}")
+}
+
+// The `разбор` of a party of 0.28: {"primitive": "name"} (a key `role` is not in the tree since 2.24: one function per role, AL-131; the type of the result comes from the declaration
+// of the function, the tree holds it not — 0.28). A tree of the seam of 2.25 keeps the type after `->`: {"tool": "name", "type": "T"}.
+fn dec_parse(o JsonObject, defs TypeDefs, version str, path str, modern bool) -> Result[ParseDef, LoadError] {
+    if modern && j_has(o, "type") { return Err(le("${path}.type", "0.28: the parse holds no type; the type of the result comes from the declaration of the function (the column `разбор` names the function only)")) }
+    if !modern {
+        j_only(o, ["primitive", "type"], path)?
+        ro primitive225 = j_need_str(o, "primitive", path)?
+        ro result225 = j_type(o, "type", defs, version, path)?
+        return Ok(ParseDef { tool: primitive225, result: Some(result225) })
+    }
+    j_only(o, ["primitive"], path)?
+    ro tool = j_need_str(o, "primitive", path)?
+    Ok(ParseDef { tool, result: None })
+}
+
+fn dec_parties(root JsonObject, defs TypeDefs, version str, modern bool) -> Result[[]PartyDef, LoadError] {
+    ro items = j_arr_or_empty(root, "parties", "$")?
+    mut out = []PartyDef.new()
+    mut i = 0
+    for item in items {
+        ro p = "$.parties[${i}]"
+        ro o = j_obj(item, p)?
+        if j_has(o, "words") { return Err(le("${p}.words", "the key words of a party is the former name of signals (the signals of a party, format 2.13, AL-38; there is no transition period)")) }
+        j_only(o, party_keys(), p)?
+        ro name = j_need_str(o, "name", p)?
+        ro id = j_str_or(o, "id", "", p)?
+        ro kind = party_kind_of(j_need_str(o, "kind", p)?, "${p}.kind")?
+        ro profile = j_expr_opt(o, "profile", p)?
+        ro signals = dec_signals_or_empty(o, "signals", defs, version, p)?
+        ro progress = dec_signals_or_empty(o, "progress", defs, version, p)?
+        ro setting = j_str_or(o, "setting", "", p)?
+        ro nested = j_str_or(o, "nested", "", p)?
+        mut input_spec = []TypeSpec.new()
+        if j_has(o, "input_type") { input_spec.push(j_type(o, "input_type", defs, version, p)?) }
+        // 0.27 (AL-146): the fields of the input of the called machine and the names of the types that came with it
+        mut input_fields = []FieldDef.new()
+        if j_has(o, "input") { input_fields = j_fields(j_need(o, "input", p)?, defs, version, "${p}.input")? }
+        mut callee_types = []str.new()
+        for v in j_arr_or_empty(o, "callee_types", p)? { callee_types.push(j_str(v, "${p}.callee_types")?) }
+        mut result_spec = []TypeSpec.new()
+        if j_has(o, "result") { result_spec.push(j_type(o, "result", defs, version, p)?) }
+        mut parse = []ParseDef.new()
+        if j_has(o, "parse") { parse.push(dec_parse(j_need_obj(o, "parse", p)?, defs, version, "${p}.parse", modern)?) }
+        ro counter = j_str_or(o, "counter", "", p)?
+        // 0.33 (AL-161): the frozen nominal identity of the contract types of a service (`<set>:<name>`, the main set `standard`)
+        mut contract_types = []str.new()
+        for v in j_arr_or_empty(o, "contract_types", p)? { contract_types.push(j_str(v, "${p}.contract_types")?) }
+        out.push(PartyDef { name, id, kind, profile, signals, progress, setting, nested, input_spec, input_fields, callee_types, result_spec, parse, counter, contract_types })
+        i += 1
+    }
+    Ok(out)
+}
+
+// ---- events, actions, rows --------------------------------------------------------------------------------------------------
+
+// The binding of the fields of an event: an object {"field": "name"}.
+fn dec_binds(o JsonObject, key str, path str) -> Result[[]Bind, LoadError] {
+    mut out = []Bind.new()
+    if !j_has(o, key) { return Ok(out) }
+    ro bo = j_need_obj(o, key, path)?
+    for field in bo.keys() {
+        match bo.get(field) {
+            Some(v) => out.push(Bind { field, name: j_str(v, "${path}.${key}.${field}")? })
+            None => ()
+        }
+    }
+    Ok(out)
+}
+
+fn dec_event(v JsonValue, path str) -> Result[EventPat, LoadError] {
+    ro o = j_obj(v, path)?
+    ro kind = j_need_str(o, "kind", path)?
+    match kind {
+        "answer" => {
+            j_only(o, ["kind", "bind"], path)?
+            Ok(AnswerEv { bind: j_str_or(o, "bind", "", path)? })
+        }
+        "answer_variant" => {
+            j_only(o, ["kind", "variant", "bind"], path)?
+            Ok(AnswerVariantEv { variant: j_need_str(o, "variant", path)?, binds: dec_binds(o, "bind", path)? })
+        }
+        "failure" => {
+            j_only(o, ["kind", "reasons", "bind"], path)?
+            Ok(FailureEv { reasons: j_strings_or_empty(o, "reasons", path)?, bind: j_str_or(o, "bind", "", path)? })
+        }
+        "timeout" => {
+            j_only(o, ["kind"], path)?
+            Ok(TimeoutEv)
+        }
+        "progress" => {
+            j_only(o, ["kind", "name", "bind"], path)?
+            // `часть(имя)` of 2.26 binds the whole part: `bind` is the name, the bind of the empty field (section 7а)
+            if j_has(o, "bind") {
+                match j_str(j_need(o, "bind", path)?, "${path}.bind") {
+                    Ok(whole) => return Ok(ProgressEv { name: j_need_str(o, "name", path)?, binds: [Bind { field: "", name: whole }] })
+                    Err(e) => ()
+                }
+            }
+            Ok(ProgressEv { name: j_need_str(o, "name", path)?, binds: dec_binds(o, "bind", path)? })
+        }
+        "word" => Err(le("${path}.kind", "the event kind word is the former name of signal: a signal of a party is the event signal (format 2.13, AL-38; there is no transition period)"))
+        "signal" => {
+            j_only(o, ["kind", "name", "bind"], path)?
+            Ok(SignalEv { name: j_need_str(o, "name", path)?, binds: dec_binds(o, "bind", path)? })
+        }
+        "now" => {
+            j_only(o, ["kind"], path)?
+            Ok(NowEv)
+        }
+        _ => Err(le("${path}.kind", "the kind of an event must be answer, answer_variant, failure, timeout, progress, signal or now, got ${kind}"))
+    }
+}
+
+fn dec_named_exprs(o JsonObject, key str, path str) -> Result[[]NamedExpr, LoadError] {
+    ro items = j_arr_or_empty(o, key, path)?
+    mut out = []NamedExpr.new()
+    mut i = 0
+    for item in items {
+        ro p = "${path}.${key}[${i}]"
+        ro po = j_obj(item, p)?
+        j_only(po, ["name", "value"], p)?
+        ro name = j_need_str(po, "name", p)?
+        for seen in out {
+            if seen.name == name { return Err(le(p, "the parameter ${name} is repeated")) }
+        }
+        out.push(NamedExpr { name, value: j_expr(po, "value", p)? })
+        i += 1
+    }
+    Ok(out)
+}
+
+fn dec_lvalue(o JsonObject, key str, path str) -> Result[LValue, LoadError] {
+    ro v = j_need(o, key, path)?
+    ro p = "${path}.${key}"
+    match v.str() {
+        Some(name) => return Ok(LValue { root: name, steps: []PathStep.new() })
+        None => ()
+    }
+    ro lo = j_obj(v, p)?
+    j_only(lo, ["name", "path"], p)?
+    ro root = j_need_str(lo, "name", p)?
+    ro items = j_arr_or_empty(lo, "path", p)?
+    mut steps = []PathStep.new()
+    mut i = 0
+    for item in items {
+        ro sp = "${p}.path[${i}]"
+        ro so = j_obj(item, sp)?
+        j_only(so, ["key", "field"], sp)?
+        if j_has(so, "key") {
+            if j_has(so, "field") { return Err(le(sp, "key and field are alternatives")) }
+            steps.push(KeyStep(j_expr(so, "key", sp)?))
+        } else {
+            steps.push(FieldStep(j_need_str(so, "field", sp)?))
+        }
+        i += 1
+    }
+    Ok(LValue { root, steps })
+}
+
+/// Whether the actions, or the body of a `for`, a `let` or an `if` among them, hold the action `push`.
+fn actions_have_push(actions []Action) -> bool {
+    mut found = false
+    for a in actions {
+        match a {
+            PushAct { target, value } => { found = true }
+            ForEachAct { var, list, body } => {
+                if actions_have_push(body) { found = true }
+            }
+            LetAct { name, value, body } => {
+                if actions_have_push(body) { found = true }
+            }
+            IfAct { cond, then_actions, else_actions } => {
+                if actions_have_push(then_actions) || actions_have_push(else_actions) { found = true }
+            }
+            _ => ()
+        }
+        if found { break }
+    }
+    found
+}
+
+fn dec_actions(v JsonValue, path str) -> Result[[]Action, LoadError] {
+    ro items = j_arr(v, path)?
+    mut out = []Action.new()
+    mut i = 0
+    for item in items {
+        out.push(dec_action(item, "${path}[${i}]")?)
+        i += 1
+    }
+    Ok(out)
+}
+
+fn dec_actions_or_empty(o JsonObject, key str, path str) -> Result[[]Action, LoadError] {
+    if !j_has(o, key) { return Ok([]Action.new()) }
+    ro v = j_need(o, key, path)?
+    dec_actions(v, "${path}.${key}")
+}
+
+fn dec_action(v JsonValue, path str) -> Result[Action, LoadError] {
+    ro o = j_obj(v, path)?
+    ro kind = j_need_str(o, "do", path)?
+    match kind {
+        "assign" => {
+            j_only(o, ["do", "target", "value"], path)?
+            Ok(AssignAct { target: dec_lvalue(o, "target", path)?, value: j_expr(o, "value", path)? })
+        }
+        "add" => {
+            j_only(o, ["do", "target", "value"], path)?
+            Ok(AddAct { target: dec_lvalue(o, "target", path)?, value: j_expr(o, "value", path)? })
+        }
+        "push" => {
+            j_only(o, ["do", "target", "value"], path)?
+            Ok(PushAct { target: dec_lvalue(o, "target", path)?, value: j_expr(o, "value", path)? })
+        }
+        "journal" => {
+            j_only(o, ["do", "code", "params"], path)?
+            Ok(JournalAct { code: j_need_str(o, "code", path)?, params: dec_named_exprs(o, "params", path)? })
+        }
+        "journal_value" => {
+            j_only(o, ["do", "value"], path)?
+            Ok(JournalValueAct(j_expr(o, "value", path)?))
+        }
+        "journal_all" => {
+            j_only(o, ["do"], path)?
+            Ok(JournalAllAct)
+        }
+        "for_each" => {
+            j_only(o, ["do", "var", "in", "body"], path)?
+            Ok(ForEachAct {
+                var: j_need_str(o, "var", path)?, list: j_expr(o, "in", path)?,
+                body: dec_actions(j_need(o, "body", path)?, "${path}.body")?
+            })
+        }
+        "let" => {
+            j_only(o, ["do", "name", "value", "body"], path)?
+            Ok(LetAct {
+                name: j_need_str(o, "name", path)?, value: j_expr(o, "value", path)?,
+                body: dec_actions(j_need(o, "body", path)?, "${path}.body")?
+            })
+        }
+        "bind" => {
+            j_only(o, ["do", "name", "value"], path)?
+            Ok(BindAct { name: j_need_str(o, "name", path)?, value: j_expr(o, "value", path)? })
+        }
+        "if" => {
+            j_only(o, ["do", "cond", "then", "else"], path)?
+            Ok(IfAct {
+                cond: j_expr(o, "cond", path)?, then_actions: dec_actions(j_need(o, "then", path)?, "${path}.then")?,
+                else_actions: dec_actions_or_empty(o, "else", path)?
+            })
+        }
+        "call" => {
+            j_only(o, ["do", "primitive", "args", "named"], path)?
+            Ok(CallAct { name: j_need_str(o, "primitive", path)?, args: j_exprs_or_empty(o, "args", path)?, named: dec_named_tail(o, path)? })
+        }
+        "machine_error" => {
+            j_only(o, ["do", "code", "params"], path)?
+            Ok(MachineErrorAct { code: j_need_str(o, "code", path)?, params: dec_named_exprs(o, "params", path)? })
+        }
+        "cancel_open" => {
+            j_only(o, ["do", "party", "except"], path)?
+            Ok(CancelOpenAct { party: j_str_or(o, "party", "", path)?, except: j_exprs_or_empty(o, "except", path)? })
+        }
+        "pass" => {
+            j_only(o, ["do", "nested", "signal"], path)?
+            Ok(PassAct { nested: j_expr(o, "nested", path)?, signal: j_need_str(o, "signal", path)? })
+        }
+        _ => Err(le("${path}.do", "unknown action ${kind}"))
+    }
+}
+
+fn dec_next(o JsonObject, path str) -> Result[Goto, LoadError] {
+    ro restart = j_bool_or(o, "restart", false, path)?
+    if !j_has(o, "to") { return Ok(Goto { target: ToNothing, restart }) }
+    ro word = j_need_str(o, "to", path)?
+    match word {
+        "@previous" => Ok(Goto { target: ToPrevious, restart })
+        "@prepare_return" => Ok(Goto { target: ToPrepareReturn, restart })
+        "@same" => Ok(Goto { target: ToSame, restart })
+        _ => Ok(Goto { target: ToState(word), restart })
+    }
+}
+
+fn dec_row(v JsonValue, path str) -> Result[TableRow, LoadError] {
+    ro o = j_obj(v, path)?
+    j_only(o, row_keys(), path)?
+    ro n = j_int(j_need(o, "n", path)?, "${path}.n")?
+    ro event = dec_event(j_need(o, "event", path)?, "${path}.event")?
+    ro cond = j_expr_opt(o, "cond", path)?
+    ro is_else = j_bool_or(o, "else", false, path)?
+    if is_else && cond.len() > 0 { return Err(le(path, "a row has a condition or else, not both")) }
+    ro actions = dec_actions_or_empty(o, "actions", path)?
+    ro next = dec_next(o, path)?
+    Ok(TableRow { n, event, cond, is_else, actions, next })
+}
+
+fn dec_rows(o JsonObject, key str, path str) -> Result[[]TableRow, LoadError] {
+    ro items = j_arr_or_empty(o, key, path)?
+    mut out = []TableRow.new()
+    mut i = 0
+    for item in items {
+        out.push(dec_row(item, "${path}.${key}[${i}]")?)
+        i += 1
+    }
+    Ok(out)
+}
+
+// ---- states -----------------------------------------------------------------------------------------------------------------
+
+fn state_kind_of(word str, path str) -> Result[StateKind, LoadError] {
+    match word {
+        "appeal" => Ok(AppealKind)
+        "operation" => Ok(OperationKind)
+        "fork" => Ok(ForkKind)
+        "end" => Ok(EndKind)
+        _ => Err(le(path, "the kind of a state must be appeal, operation, fork or end, got ${word}"))
+    }
+}
+
+fn dec_inputs(o JsonObject, path str) -> Result[[]InputField, LoadError] {
+    ro items = j_arr_or_empty(o, "inputs", path)?
+    mut out = []InputField.new()
+    mut i = 0
+    for item in items {
+        ro p = "${path}.inputs[${i}]"
+        ro io = j_obj(item, p)?
+        j_only(io, ["field", "value", "reads"], p)?
+        ro field = j_need_str(io, "field", p)?
+        for seen in out {
+            if seen.field == field { return Err(le(p, "the field ${field} is repeated")) }
+        }
+        ro reads = j_str_or(io, "reads", "party", p)?
+        if reads != "party" && reads != "executor" { return Err(le("${p}.reads", "reads must be party or executor, got ${reads}")) }
+        out.push(InputField { field, value: j_expr(io, "value", p)?, to_party: reads == "party" })
+        i += 1
+    }
+    Ok(out)
+}
+
+fn dec_accept(o JsonObject, path str) -> Result[[]AcceptRow, LoadError] {
+    ro items = j_arr_or_empty(o, "accept", path)?
+    mut out = []AcceptRow.new()
+    mut i = 0
+    for item in items {
+        ro p = "${path}.accept[${i}]"
+        ro ao = j_obj(item, p)?
+        j_only(ao, ["event", "actions"], p)?
+        out.push(AcceptRow { event: dec_event(j_need(ao, "event", p)?, "${p}.event")?, actions: dec_actions_or_empty(ao, "actions", p)? })
+        i += 1
+    }
+    Ok(out)
+}
+
+fn dec_state(v JsonValue, path str) -> Result[StateDef, LoadError] {
+    ro o = j_obj(v, path)?
+    j_only(o, state_keys(), path)?
+    ro name = j_need_str(o, "name", path)?
+    ro kind = state_kind_of(j_need_str(o, "kind", path)?, "${path}.kind")?
+    ro reads = j_strings_or_empty(o, "reads", path)?
+    ro reads_all = j_bool_or(o, "reads_all", false, path)?
+    ro party = j_str_or(o, "party", "", path)?
+    ro set = j_expr_opt(o, "set", path)?
+    ro silence = j_expr_opt(o, "silence", path)?
+    ro edits = j_str_or(o, "edits", "", path)?
+    ro edit_check = j_str_or(o, "edit_check", "", path)?
+    ro form_returns = j_int_or(o, "form_returns", 0, path)?
+    ro inputs = dec_inputs(o, path)?
+    ro accept = dec_accept(o, path)?
+    ro entry = dec_actions_or_empty(o, "entry", path)?
+    ro rows = dec_rows(o, "rows", path)?
+    mut except_field = ""
+    mut except_values = []str.new()
+    if j_has(o, "except") {
+        ro eo = j_need_obj(o, "except", path)?
+        j_only(eo, ["field", "values"], "${path}.except")?
+        except_field = j_need_str(eo, "field", "${path}.except")?
+        except_values = j_strings(j_need(eo, "values", "${path}.except")?, "${path}.except.values")?
+    }
+    Ok(StateDef {
+        name, kind, reads, reads_all, party, set, silence, edits, edit_check, form_returns,
+        inputs, accept, entry, rows, except_field, except_values
+    })
+}
+
+fn dec_states(root JsonObject) -> Result[[]StateDef, LoadError] {
+    ro items = j_need_arr(root, "states", "$")?
+    mut out = []StateDef.new()
+    mut i = 0
+    for item in items {
+        out.push(dec_state(item, "$.states[${i}]")?)
+        i += 1
+    }
+    Ok(out)
+}
+
+// ---- ends -------------------------------------------------------------------------------------------------------------------
+
+fn dec_answer(v JsonValue, path str) -> Result[AnswerDef, LoadError] {
+    ro o = j_obj(v, path)?
+    ro kind = j_need_str(o, "kind", path)?
+    match kind {
+        "answer" => {
+            j_only(o, ["kind", "value"], path)?
+            Ok(AnswerValue(j_expr(o, "value", path)?))
+        }
+        "refusal" => {
+            j_only(o, ["kind", "code", "text"], path)?
+            Ok(RefusalValue { code: j_expr(o, "code", path)?, text: j_expr(o, "text", path)? })
+        }
+        _ => Err(le("${path}.kind", "the answer of an end must be answer or refusal, got ${kind}"))
+    }
+}
+
+// The result type of the machine and the rows of its table "Ends".
+type EndsPart { spec TypeSpec, rows []EndRow }
+
+fn dec_ends(root JsonObject, defs TypeDefs, version str) -> Result[EndsPart, LoadError] {
+    ro eo = j_need_obj(root, "ends", "$")?
+    j_only(eo, ["result", "rows"], "$.ends")?
+    ro spec = j_type(eo, "result", defs, version, "$.ends")?
+    ro items = j_need_arr(eo, "rows", "$.ends")?
+    mut rows = []EndRow.new()
+    mut i = 0
+    for item in items {
+        ro p = "$.ends.rows[${i}]"
+        ro o = j_obj(item, p)?
+        j_only(o, ["state", "n", "when", "answer"], p)?
+        rows.push(EndRow {
+            state: j_need_str(o, "state", p)?, n: j_int(j_need(o, "n", p)?, "${p}.n")?,
+            when: j_expr(o, "when", p)?, answer: dec_answer(j_need(o, "answer", p)?, "${p}.answer")?
+        })
+        i += 1
+    }
+    Ok(EndsPart { spec, rows })
+}

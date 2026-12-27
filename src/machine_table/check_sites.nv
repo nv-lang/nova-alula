@@ -1,0 +1,530 @@
+module alula.machine_table
+
+import alula.machine.{Expr, FieldDef, Registry, Position}
+import alula.machine.{ConditionPos, InputPos, ProfilePos, ForkEntryPos, OperationEntryPos, EndEntryPos, AcceptPos, ActionPos}
+
+// ---- the places of expressions ------------------------------------------------------------------------------------------
+
+// Where an expression stands: in a global place (constants, parameters, definitions, the initial values, the invariants of the input),
+// in the table "Input" of an appeal (with `silence`, `set` and the profile of the party), or in the body of a state.
+// `pre`: the expression is computed when the machine is loaded, before a call brings its input (a constant, the default of a parameter,
+// the limit of requests, the body of a definition); such a place does not read `input` in any version.
+type Site { place str, expr Expr, pos Position, area int, state int, bound []str, locals []FieldDef, pre bool, kind str }
+
+fn area_global() -> int => 0
+fn area_input() -> int => 1
+fn area_body() -> int => 2
+fn area_party() -> int => 3
+
+type Checker { def MachineDef, registry Registry, issues []LoadError, sites []Site, locals []FieldDef, rule_version str }
+
+/// Whether the rows of a machine may read `input.<field>`, by the version of the rule: the version of the tree, or the version of its source that the
+/// translator hands over (`check_machine_as`). A file of 0.36 reads the input in its rows, a file before 0.36 does not (specification, section 1).
+fn Checker @input_in_rows() -> bool {
+    ro v = if @rule_version != "" { @rule_version } else { @def.alula_version }
+    v == ALULA_VERSION || v == "0.36"
+}
+
+fn cx_issue(mut cx Checker, path str, message str) -> () {
+    cx.issues.push(LoadError { path, message })
+}
+
+fn names_with(bound []str, name str) -> []str {
+    // the copy of the list is `clone()`: `mut out = items` on a `ro` list is still E_READONLY_COERCE on Oracle 0.1.19 (item 45); write `mut out = bound` when item 45 is fixed
+    mut out = bound.clone()
+    out.push(name)
+    out
+}
+
+fn names_with_all(bound []str, more []str) -> []str {
+    // the copy of the list is `clone()`: `mut out = items` on a `ro` list is still E_READONLY_COERCE on Oracle 0.1.19 (item 45); write `mut out = bound` when item 45 is fixed
+    mut out = bound.clone()
+    out.append(more)
+    out
+}
+
+fn is_identifier(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    mut first = true
+    for c in s.chars() {
+        ro one = "${c}"
+        ro letter = (one >= "a" && one <= "z") || (one >= "A" && one <= "Z")
+        ro digit = one >= "0" && one <= "9"
+        if first && !letter { return false }
+        if !letter && !digit && one != "_" { return false }
+        first = false
+    }
+    true
+}
+
+// Is the text a name of the language: a letter of any alphabet or `_` first, then letters, digits and `_` (the internal names of a machine are written to the tree as the author wrote them, AL-46)?
+fn is_name(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    mut first = true
+    for c in s.chars() {
+        ro letter = c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ((c as int) >= 128 && c.is_alphabetic())
+        ro digit = c >= '0' && c <= '9'
+        if first && !letter { return false }
+        if !letter && !digit { return false }
+        first = false
+    }
+    true
+}
+
+// A code of the journal or a name of its parameter: latin lower letters, digits and underscores, starts with a letter.
+fn is_snake(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    mut first = true
+    for c in s.chars() {
+        ro letter = c.is_ascii_lowercase()
+        ro digit = c.is_ascii_digit()
+        if first && !letter { return false }
+        if !letter && !digit && c != '_' { return false }
+        first = false
+    }
+    true
+}
+
+fn catalog_names() -> []str => [
+    "filter", "map", "any", "all", "count", "first_where", "fold", "dict", "range", "keys", "values", "length", "has", "require",
+    "remove", "without_key", "text", "float", "int", "max", "min", "record_text", "require_non_empty", "journal_event", "concat", "time_to_text", "text_to_time"
+]
+
+fn macro_names() -> []str => ["filter", "map", "any", "all", "count", "first_where", "fold", "dict"]
+
+// ---- walks over an expression ---------------------------------------------------------------------------------------------
+
+fn kids(e Expr) -> []Expr {
+    match e {
+        Lit(v) => []Expr.new()
+        Name(n) => []Expr.new()
+        FieldOf { target, name } => [target]
+        IndexOf { target, index } => [target, index]
+        CallFn { name, args } => args
+        Lambda { params, body } => [body]
+        CallTool { name, args, named } => {
+            mut out = args.clone()
+            for f in named { out.push(f.value) }
+            out
+        }
+        MatchOn { subject, arms } => {
+            mut out = [subject]
+            for a in arms {
+                out.append(a.guard)
+                out.push(a.body)
+            }
+            out
+        }
+        LetIn { name, value, body } => [value, body]
+        IfElse { cond, then_branch, else_branch } => [cond, then_branch, else_branch]
+        RecordLit { type_name, fields } => field_values(fields)
+        WithFields { base, fields } => {
+            mut out = [base]
+            out.append(field_values(fields))
+            out
+        }
+        VariantLit { type_name, name, fields } => field_values(fields)
+        ListLit(items) => items
+        TupleLit(items) => items
+        DictLit(entries) => {
+            mut out = []Expr.new()
+            for en in entries {
+                out.push(en.key)
+                out.push(en.value)
+            }
+            out
+        }
+        Binary { op, left, right } => [left, right]
+        Not(x) => [x]
+        Negate(x) => [x]
+        Decode { text, spec } => [text]
+        SomeExpr(x) => [x]
+    }
+}
+
+fn field_values(fields []FieldExpr) -> []Expr {
+    mut out = []Expr.new()
+    for f in fields { out.push(f.value) }
+    out
+}
+
+fn push_unique(mut out []str, name str) -> () {
+    if !out.contains(name) { out.push(name) }
+}
+
+// The names an expression reads (the free ones: not bound by a lambda, a `let` or an arm of a `match` inside it).
+fn free_names(e Expr, bound []str, mut out []str) -> () {
+    match e {
+        Name(n) => {
+            if !bound.contains(n) { push_unique(out, n) }
+        }
+        Lambda { params, body } => free_names(body, names_with_all(bound, params), out)
+        LetIn { name, value, body } => {
+            free_names(value, bound, out)
+            free_names(body, names_with(bound, name), out)
+        }
+        MatchOn { subject, arms } => {
+            free_names(subject, bound, out)
+            for a in arms {
+                mut inner = names_with_all(bound, []str.new())
+                for p in a.patterns {
+                    match p {
+                        CasePattern { type_name, name, binds } => {
+                            for b in binds { inner.push(b.name) }
+                        }
+                        _ => ()
+                    }
+                }
+                for g in a.guard { free_names(g, inner, out) }
+                free_names(a.body, inner, out)
+            }
+        }
+        _ => {
+            for k in kids(e) { free_names(k, bound, out) }
+        }
+    }
+}
+
+fn expr_free(e Expr, bound []str) -> []str {
+    mut out = []str.new()
+    free_names(e, bound, out)
+    out
+}
+
+// The fields of the input an expression reads: the name of each `input.<field>`; "" for `input` read as a whole.
+// The tests of the names are written out: a nested pattern with a literal (item 10 of the notes on Oracle) is not trusted.
+fn input_uses(e Expr, mut out []str) -> () {
+    mut whole = false
+    match e {
+        Name(n) => { if n == "input" { out.push(""); whole = true } }
+        FieldOf { target, name } => {
+            match target {
+                Name(n) => { if n == "input" { out.push(name); whole = true } }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+    if whole { return }
+    for k in kids(e) { input_uses(k, out) }
+}
+
+// The names of the functions an expression calls (a definition or the catalog).
+fn called_names(e Expr, mut out []str) -> () {
+    match e {
+        CallFn { name, args } => push_unique(out, name)
+        _ => ()
+    }
+    for k in kids(e) { called_names(k, out) }
+}
+
+fn call_nodes(e Expr, path str, mut out []CallSeen) -> () {
+    match e {
+        CallFn { name, args } => out.push(CallSeen { place: path, name, count: args.len() })
+        _ => ()
+    }
+    mut i = 0
+    for k in kids(e) {
+        call_nodes(k, "${path}.${i}", out)
+        i += 1
+    }
+}
+
+type CallSeen { place str, name str, count int }
+
+// `if` inside a branch of another `if` (format 3.3): the path of the inner one, or "".
+// AL-157 (0.29): the exception is the chain along the else branch - the else branch of an if may itself be an if
+// (the shorthand `else if` or the expanded one-expression block `else { if … }`; the tree is the same); the chain
+// keeps its own rule: its then branch and anything deeper are still checked, the other nesting stays forbidden.
+fn nested_if(e Expr, inside bool, path str) -> str {
+    match e {
+        IfElse { cond, then_branch, else_branch } => {
+            if inside { return path }
+            ro from_cond = nested_if(cond, inside, "${path}.cond")
+            if from_cond != "" { return from_cond }
+            ro from_then = nested_if(then_branch, true, "${path}.then")
+            if from_then != "" { return from_then }
+            match else_branch {
+                IfElse { cond: c2, then_branch: t2, else_branch: e2 } => nested_if(else_branch, false, "${path}.else")
+                _ => nested_if(else_branch, true, "${path}.else")
+            }
+        }
+        _ => {
+            mut i = 0
+            for k in kids(e) {
+                ro r = nested_if(k, inside, "${path}.${i}")
+                if r != "" { return r }
+                i += 1
+            }
+            ""
+        }
+    }
+}
+
+// ---- the sites ----------------------------------------------------------------------------------------------------------------
+
+/// `kind`: the kind of the place, given where the site is made (a constant, an invariant, a row, the entry of a state, an end...): the
+/// report `input_reads` names its areas by it and never parses the diagnostic path.
+fn add_site(mut cx Checker, path str, e Expr, pos Position, area int, state int, bound []str, kind str) -> () {
+    cx.sites.push(Site { place: path, expr: e, pos, area, state, bound, locals: cx.locals, pre: false, kind })
+}
+
+fn add_pre_site(mut cx Checker, path str, e Expr, area int, state int, bound []str, kind str) -> () {
+    add_site(cx, path, e, ConditionPos, area, state, bound, kind)
+    cx.sites[cx.sites.len() - 1].pre = true
+}
+
+fn bind_names_of(ev EventPat) -> []str {
+    mut out = []str.new()
+    match ev {
+        AnswerEv { bind } => {
+            if bind != "" { out.push(bind) }
+        }
+        AnswerVariantEv { variant, binds } => {
+            for b in binds { out.push(b.name) }
+        }
+        FailureEv { reasons, bind } => {
+            if bind != "" { out.push(bind) }
+        }
+        ProgressEv { name, binds } => {
+            for b in binds { out.push(b.name) }
+        }
+        SignalEv { name, binds } => {
+            for b in binds { out.push(b.name) }
+        }
+        _ => ()
+    }
+    out
+}
+
+// The sites of a list of actions. `entry` is the position of the expressions of the actions of the block: a row (`ActionPos`), an "On entry" of its kind, "On accept" (AL-116: an acting call stands in no expression of "On accept" or of a fork).
+fn sites_of_actions(mut cx Checker, actions []Action, path str, entry Position, state int, bound []str, kind str) -> () {
+    mut scope = names_with_all(bound, []str.new())
+    mut i = 0
+    for a in actions {
+        ro p = "${path}[${i}]"
+        match a {
+            AssignAct { target, value } => {
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                sites_of_lvalue(cx, target, p, state, scope, kind)
+            }
+            AddAct { target, value } | PushAct { target, value } => {
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                sites_of_lvalue(cx, target, p, state, scope, kind)
+            }
+            JournalAct { code, params } => {
+                for q in params { add_site(cx, "${p}.params.${q.name}", q.value, entry, area_body(), state, scope, kind) }
+            }
+            JournalValueAct(value) => add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+            JournalAllAct => ()
+            ForEachAct { var, list, body } => {
+                add_site(cx, "${p}.in", list, entry, area_body(), state, scope, kind)
+                sites_of_actions(cx, body, "${p}.body", entry, state, names_with(scope, var), kind)
+            }
+            LetAct { name, value, body } => {
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                sites_of_actions(cx, body, "${p}.body", entry, state, names_with(scope, name), kind)
+            }
+            BindAct { name, value } => {
+                add_site(cx, "${p}.value", value, entry, area_body(), state, scope, kind)
+                scope = names_with(scope, name)
+            }
+            IfAct { cond, then_actions, else_actions } => {
+                add_site(cx, "${p}.cond", cond, ConditionPos, area_body(), state, scope, kind)
+                sites_of_actions(cx, then_actions, "${p}.then", entry, state, scope, kind)
+                sites_of_actions(cx, else_actions, "${p}.else", entry, state, scope, kind)
+            }
+            CallAct { name, args, named } => {
+                mut k = 0
+                for arg in args {
+                    add_site(cx, "${p}.args[${k}]", arg, entry, area_body(), state, scope, kind)
+                    k += 1
+                }
+                for f in named { add_site(cx, "${p}.named.${f.name}", f.value, entry, area_body(), state, scope, kind) }
+            }
+            MachineErrorAct { code, params } => {
+                for q in params { add_site(cx, "${p}.params.${q.name}", q.value, entry, area_body(), state, scope, kind) }
+            }
+            CancelOpenAct { party, except } => {
+                mut k = 0
+                for x in except {
+                    add_site(cx, "${p}.except[${k}]", x, entry, area_body(), state, scope, kind)
+                    k += 1
+                }
+            }
+            PassAct { nested, signal } => add_site(cx, "${p}.nested", nested, entry, area_body(), state, scope, kind)
+        }
+        i += 1
+    }
+}
+
+fn sites_of_lvalue(mut cx Checker, target LValue, path str, state int, bound []str, kind str) -> () {
+    mut k = 0
+    for s in target.steps {
+        match s {
+            KeyStep(e) => add_site(cx, "${path}.target.path[${k}].key", e, ActionPos, area_body(), state, bound, kind)
+            FieldStep(f) => ()
+        }
+        k += 1
+    }
+}
+
+fn collect_sites(mut cx Checker) -> () {
+    ro none = []str.new()
+    mut i = 0
+    for c in cx.def.constants {
+        add_pre_site(cx, "$.constants[${i}].value", c.value, area_global(), -1, none, "constant")
+        i += 1
+    }
+    i = 0
+    for p in cx.def.params {
+        add_pre_site(cx, "$.params[${i}].default", p.default_value, area_global(), -1, none, "param")
+        i += 1
+    }
+    i = 0
+    for d in cx.def.definitions {
+        mut ix = 0
+        for name in d.params {
+            if ix < d.specs.len() { cx.locals.push(FieldDef { name, spec: d.specs[ix] }) }
+            ix += 1
+        }
+        add_pre_site(cx, "$.definitions[${i}].body", d.body, area_global(), -1, d.params, "definition")
+        cx.locals = []FieldDef.new()
+        i += 1
+    }
+    i = 0
+    for inv in cx.def.input.invariants {
+        add_site(cx, "$.input.invariants[${i}]", inv, ConditionPos, area_global(), -1, field_names(cx.def.input.fields), "invariants")
+        i += 1
+    }
+    i = 0
+    for d in cx.def.data {
+        match d.initial {
+            InitialExpr(e) => add_site(cx, "$.data[${i}].initial.expr", e, ConditionPos, area_global(), -1, none, "initial")
+            _ => ()
+        }
+        for b in d.monotonic.bound { add_site(cx, "$.data[${i}].monotonic.bound", b, ConditionPos, area_global(), -1, none, "bound") }
+        i += 1
+    }
+    for e in cx.def.request_limit { add_pre_site(cx, "$.request_limit", e, area_global(), -1, none, "request_limit") }
+    // the profile of a party stands in the table of the parties: it reads the data, the constants, the parameters, `input` and (a set) `party`; rule 11 does not apply to it (ША4)
+    i = 0
+    for pt in cx.def.parties {
+        for e in pt.profile { add_site(cx, "$.parties[${i}].profile", e, ProfilePos, area_party(), -1, none, "profile") }
+        i += 1
+    }
+    i = 0
+    for r in cx.def.common {
+        sites_of_row(cx, r, "$.common_events[${i}]", -1, none, "common_events")
+        i += 1
+    }
+    i = 0
+    for st in cx.def.states {
+        sites_of_state(cx, st, "$.states[${i}]", i)
+        i += 1
+    }
+    i = 0
+    for er in cx.def.end_rows {
+        ro p = "$.ends.rows[${i}]"
+        ro at = find_state(cx.def, er.state)
+        add_site(cx, "${p}.when", er.when, ConditionPos, area_body(), at, none, "ends")
+        match er.answer {
+            AnswerValue(v) => add_site(cx, "${p}.answer.value", v, ActionPos, area_body(), at, none, "ends")
+            RefusalValue { code, text } => {
+                add_site(cx, "${p}.answer.code", code, ActionPos, area_body(), at, none, "ends")
+                add_site(cx, "${p}.answer.text", text, ActionPos, area_body(), at, none, "ends")
+            }
+        }
+        i += 1
+    }
+}
+
+fn field_names(fields []FieldDef) -> []str {
+    mut out = []str.new()
+    for f in fields { out.push(f.name) }
+    out
+}
+
+// Resolve a signal in the same order as check_event_for.
+fn signal_fields(def MachineDef, state int, name str) -> []FieldDef {
+    if state >= 0 && state < def.states.len() {
+        ro ix = find_party(def, def.states[state].party)
+        if ix >= 0 {
+            ro at = signal_decl(def.parties[ix].signals, name)
+            if at >= 0 { return def.parties[ix].signals[at].fields }
+        }
+    }
+    for party in def.parties {
+        if is_free_party(party) {
+            ro at = signal_decl(party.signals, name)
+            if at >= 0 { return party.signals[at].fields }
+        }
+    }
+    ro at = signal_decl(def.signals, name)
+    if at >= 0 { return def.signals[at].fields }
+    []FieldDef.new()
+}
+
+fn sites_of_row(mut cx Checker, r TableRow, path str, state int, bound []str, kind str) -> () {
+    match r.event {
+        SignalEv { name, binds } => {
+            ro fields = signal_fields(cx.def, state, name)
+            for b in binds {
+                for f in fields {
+                    if f.name == b.field { cx.locals.push(FieldDef { name: b.name, spec: f.spec }) }
+                }
+            }
+        }
+        _ => ()
+    }
+    ro scope = names_with_all(bound, bind_names_of(r.event))
+    for c in r.cond { add_site(cx, "${path}.cond", c, ConditionPos, area_body(), state, scope, kind) }
+    sites_of_actions(cx, r.actions, "${path}.actions", ActionPos, state, scope, kind)
+    cx.locals = []FieldDef.new()
+}
+
+fn entry_position(kind StateKind) -> Position {
+    match kind {
+        OperationKind => OperationEntryPos
+        ForkKind => ForkEntryPos
+        EndKind => EndEntryPos
+        AppealKind => ActionPos
+    }
+}
+
+fn sites_of_state(mut cx Checker, st StateDef, path str, ix int) -> () {
+    ro none = []str.new()
+    mut k = 0
+    for f in st.inputs {
+        add_site(cx, "${path}.inputs[${k}].value", f.value, InputPos, area_input(), ix, none, "inputs")
+        k += 1
+    }
+    for e in st.silence { add_site(cx, "${path}.silence", e, ConditionPos, area_input(), ix, none, "silence") }
+    for e in st.set { add_site(cx, "${path}.set", e, ConditionPos, area_input(), ix, none, "set") }
+    k = 0
+    for a in st.accept {
+        ro scope = bind_names_of(a.event)
+        sites_of_actions(cx, a.actions, "${path}.accept[${k}].actions", AcceptPos, ix, scope, "accept")
+        k += 1
+    }
+    ro entry_scope = none
+    sites_of_actions(cx, st.entry, "${path}.entry", entry_position(st.kind), ix, entry_scope, "entry")
+    k = 0
+    for r in st.rows {
+        // the bindings of the "On entry" are visible to the rows: they are the names bound by the entry bindings
+        sites_of_row(cx, r, "${path}.rows[${k}]", ix, entry_binds(st), "rows")
+        k += 1
+    }
+}
+
+// The names that the `bind` actions at the top of the "On entry" of a state bind (they live for the rows of the state).
+fn entry_binds(st StateDef) -> []str {
+    mut out = []str.new()
+    for a in st.entry {
+        match a {
+            BindAct { name, value } => out.push(name)
+            _ => ()
+        }
+    }
+    out
+}

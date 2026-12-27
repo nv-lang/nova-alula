@@ -1,0 +1,200 @@
+module alula.machine_text
+
+import alula.machine_table.{fail_code_names}
+
+// ---- the requirements ----------------------------------------------------------------------------------------------------------------------------------
+
+/// The requirements of the libraries against the machine (section 9): a datum with a type that takes every value the library writes, a party (with the signals that the library names), an end.
+fn libs_requires(runs []TxLibRun, blocks []TxBlock, data []TxJ, mut cx TxCx) -> () {
+    for run in runs {
+        ro u = run.use
+        for req in run.reqs {
+            if req.kind == "end" {
+                // the end is named by its name in the machine, or the machine names it by the JSON name of the name of the library (a file written by the generator: `Halted` for `ОСТАНОВЛЕНО`)
+                mut latin = jn_peek(cx, req.name, "состояния", [req.name])
+                ro known = pair_get(cx.env.states, req.name)
+                match known {
+                    Some(x) => { latin = x }
+                    None => ()
+                }
+                mut found = false
+                for blk in blocks {
+                    if (blk.ru == req.name || blk.latin == latin) && blk.kind == "end" { found = true }
+                }
+                if found && known == None { pair_add(cx.env.states, req.name, latin) }
+                if !found { note(cx, tx_err(u.line, u.col, "check", "библиотека `${run.title}` требует конец `${req.name}`; в машине его нет (раздел 9)")) }
+            } else if req.kind == "party" {
+                // A generated file names the party and its signals by their JSON names, as it names data and ends.
+                if !pair_has(cx.env.parties, req.name) {
+                    ro auto = jn_peek(cx, req.name, "стороны", [req.name])
+                    match pair_get(cx.env.parties, auto) {
+                        Some(en) => pair_add(cx.env.parties, req.name, en)
+                        None => ()
+                    }
+                }
+                if !pair_has(cx.env.parties, req.name) {
+                    note(cx, tx_err(u.line, u.col, "check", "библиотека `${run.title}` требует сторону `${req.name}`; в машине её нет (раздел 9)"))
+                } else {
+                    for bare in req.signals {
+                        if !pair_has(cx.env.psignals, bare) {
+                            ro auto = jn_peek(cx, bare, "сигнала", [req.name, bare])
+                            match pair_get(cx.env.psignals, auto) {
+                                Some(en) => pair_add(cx.env.psignals, bare, en)
+                                None => ()
+                            }
+                        }
+                        if !pair_has(cx.env.psignals, bare) { note(cx, tx_err(u.line, u.col, "check", "библиотека `${run.title}` требует у стороны `${req.name}` сигнал `${bare}`; в столбце `${kw(cx.words, "column", "signals")}` его нет (раздел 9)")) }
+                    }
+                }
+            } else {
+                // a datum is named by its name, or by the JSON name of the name of the library (a file written by the generator)
+                mut by_json = ""
+                if pair_get(cx.env.globals, req.name) == None {
+                    ro auto = jn_peek(cx, req.name, "данного", [req.name])
+                    for d in data {
+                        if tj_name(d) == auto { by_json = auto }
+                    }
+                    if by_json != "" { pair_add(cx.env.globals, req.name, by_json) }
+                }
+                match pair_get(cx.env.globals, req.name) {
+                    None => note(cx, tx_err(u.line, u.col, "check", "библиотека `${run.title}` требует данное `${req.name}` с типом `${req.type_text}`; в машине его нет (раздел 9)"))
+                    Some(en) => {
+                        mut have = ""
+                        for d in data {
+                            if tj_name(d) == en { have = tj_str_of(d, "type") }
+                        }
+                        match lib_type_json(req.type_text, u.line, u.col, cx) {
+                            Ok(want) => {
+                                if have != "" && !lib_type_takes(have, want) {
+                                    note(cx, tx_err(u.line, u.col, "check", "библиотека `${run.title}` требует данное `${req.name}` с типом `${want}`; в машине тип `${have}` (раздел 9)"))
+                                }
+                            }
+                            Err(err) => note(cx, tx_err(u.line, u.col, err.kind, "в библиотеке ${run.title}: ${err.message}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Does the type of the machine take every value of the required type? A set of literals is taken by a text or by a set that holds every literal; any other type by the same type.
+fn lib_type_takes(have str, want str) -> bool {
+    if have == want { return true }
+    if want.starts_with("\"") {
+        if have == "str" || have == "text" { return true }
+        if !have.starts_with("\"") { return false }
+        ro mine = lib_set_values(have)
+        for v in lib_set_values(want) {
+            if !mine.contains(v) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// The library `контракт` connected without a line (section 7а): the type of the failure codes and its ten codes, the data of the engine are names of the machine (read by name, written by the engine).
+fn contract_register(mut cx TxCx) -> () {
+    ro type_word = kw(cx.words, "type", "FailCode")
+    if !pair_has(cx.env.types, type_word) { pair_add(cx.env.types, type_word, "FailCode") }
+    for code in fail_code_names() {
+        ro word = kw(cx.words, "enum_value", code)
+        if !pair_has(cx.env.cases, word) { pair_add(cx.env.cases, word, code) }
+        pair_add(cx.env.case_types, word, "FailCode")
+    }
+    // the built-in decode outcome (AL-155, section 7а): `ИсходДекодирования(T)` and its two forms - `Принято { значение T }` and `Отказ { путь, причина }`
+    ro decode_word = kw(cx.words, "type", "DecodeOutcome")
+    if !pair_has(cx.env.types, decode_word) { pair_add(cx.env.types, decode_word, "DecodeOutcome") }
+    ro accepted_word = kw(cx.words, "enum_value", "Accepted")
+    ro rejected_word = kw(cx.words, "enum_value", "Rejected")
+    if !pair_has(cx.env.cases, accepted_word) { pair_add(cx.env.cases, accepted_word, "Accepted") }
+    if !pair_has(cx.env.cases, rejected_word) { pair_add(cx.env.cases, rejected_word, "Rejected") }
+    pair_add(cx.env.case_types, accepted_word, "DecodeOutcome")
+    pair_add(cx.env.case_types, rejected_word, "DecodeOutcome")
+    // the fields of the two forms (AL-155, section 7а): `Принято { значение }` and `Отказ { путь, причина }` -
+    // registered under the owner forms so that a literal or a pattern finds their JSON names
+    ro value_word = kw(cx.words, "column", "value")
+    ro path_word = kw(cx.words, "readable", "path")
+    ro reason_word = kw(cx.words, "readable", "reason")
+    pair_add(cx.env.fields, "${accepted_word}.${value_word}", "value")
+    pair_add(cx.env.fields, "${rejected_word}.${path_word}", "path")
+    pair_add(cx.env.fields, "${rejected_word}.${reason_word}", "reason")
+    for en in contract_data_names() {
+        ro word = kw(cx.words, "readable", en)
+        if !pair_has(cx.env.globals, word) { pair_add(cx.env.globals, word, en) }
+    }
+}
+
+// ---- the contract (section 7а) ----------------------------------------------------------------------------------------------------------------------
+
+/// The data of the engine of the library `контракт`: the JSON name, the type and the initial value of the tree. The machine reads them by name; only the engine writes them.
+fn contract_data_names() -> []str => ["call_request_id", "open_requests"]
+
+fn contract_datum_json(en str, v226 bool) -> TxJ {
+    ro word = if v226 { "str" } else { "text" }
+    if en == "open_requests" { return jobj([kv("name", js(en)), kv("type", js(if v226 { "[]str" } else { "[]text" })), kv("initial", jobj([kv("expr", x_list([]TxJ.new()))])), kv("engine", TxBool(true))]) }
+    jobj([kv("name", js(en)), kv("type", js(word)), kv("initial", jobj([kv("expr", x_lit(js("")))])), kv("engine", TxBool(true))])
+}
+
+/// A row of `## Данные` (of the machine or of a library) that declares a datum of the engine of the contract is an error: the contract declares it (section 7а).
+fn contract_data_refused(r TxEntry, mut cx TxCx) -> () {
+    if r.cells.len() == 0 { return }
+    ro name = r.cells[0].text.trim_ascii()
+    mut en = name
+    match readable_json(cx.words, name) {
+        Some(k) => { en = k }
+        None => ()
+    }
+    if contract_data_names().contains(en) {
+        note(cx, tx_err(r.line, r.cells[0].col, "name", "данное `${name}` объявлено в библиотеке `контракт` (раздел 7а, «Данные движка»): её пишет только движок, в `## Данные` она не повторяется, читается по имени"))
+    }
+}
+
+/// The rows of `## Данные` of a file of 2.26 against the data of the engine of the contract.
+fn contract_data_check(entries []TxEntry, sec TxSection, mut cx TxCx) -> () {
+    mut i = sec.first
+    mut header = true
+    while i < sec.last {
+        ro e = entries[i]
+        if e.kind == EN_ROW {
+            if header { header = false } else { contract_data_refused(e, cx) }
+        } else {
+            header = true
+        }
+        i += 1
+    }
+}
+
+/// A declaration of the type of the failure codes in a file of 2.26: the name is taken by the library `контракт` (section 7а).
+fn lib_types_contract(entries []TxEntry, sec TxSection, mut cx TxCx) -> () {
+    ro fail_word = kw(cx.words, "type", "FailCode")
+    ro decode_word = kw(cx.words, "type", "DecodeOutcome")
+    mut i = sec.first
+    while i < sec.last {
+        ro e = entries[i]
+        if e.kind == EN_TEXT {
+            ro t = e.text.trim_ascii()
+            if t.starts_with("${fail_word}") {
+                ro rest = t["${fail_word}".byte_len()..]
+                if rest == "" || rest.starts_with(" ") || rest.starts_with("{") {
+                    note(cx, tx_err(e.line, e.indent + 1, "name", "тип `${fail_word}` объявлен в библиотеке `контракт` (вшита в язык, подключается неявно, раздел 7а): объявлять его не нужно, имя занято; свои коды продукт добавляет своей библиотекой"))
+                }
+            }
+            if t.starts_with("${decode_word}") {
+                ro rest = t["${decode_word}".byte_len()..]
+                if rest == "" || rest.starts_with(" ") || rest.starts_with("(") {
+                    note(cx, tx_err(e.line, e.indent + 1, "name", "тип `${decode_word}` объявлен в библиотеке `контракт` (вшита в язык, подключается неявно, раздел 7а, AL-155): объявлять его не нужно, имя занято; форму записи даёт функция каталога `декодировать`"))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// The data of the engine that the tree of a machine of 2.26 holds: those that the machine or its libraries read (by name; `открытые_запросы` also by `передать` and `отменить_открытые`).
+fn contract_data_used(text str, v226 bool) -> []TxJ {
+    mut out = []TxJ.new()
+    if text.contains("\"op\":\"name\",\"name\":\"call_request_id\"") { out.push(contract_datum_json("call_request_id", v226)) }
+    if text.contains("\"op\":\"name\",\"name\":\"open_requests\"") || text.contains("\"do\":\"pass\"") || text.contains("\"do\":\"cancel_open\"") { out.push(contract_datum_json("open_requests", v226)) }
+    out
+}

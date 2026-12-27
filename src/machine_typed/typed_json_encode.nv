@@ -1,0 +1,416 @@
+module alula.machine_typed
+
+import std.runtime.string_builder.{StringBuilder}
+import alula.machine.{Value, Null, Bool, Int, Float, Text, List, Dict, DictEntry, is_uuid}
+
+// ---- the typed JSON of the contract --------------------------------------------------------------------
+
+fn f64_special_tag(x f64) -> Option[str] {
+    if x.is_nan() { return Some("{\"$float\":\"NaN\"}") }
+    if x.is_infinite() { return Some(if x < 0.0 { "{\"$float\":\"-Infinity\"}" } else { "{\"$float\":\"Infinity\"}" }) }
+    None
+}
+
+fn encode_primitive_json(v Value, s str) -> Result[str, str] {
+    if s == "null" {
+        match v {
+            Null => Ok("null")
+            _ => Err("expected null")
+        }
+    } else if s == "bool" {
+        match v {
+            Bool(b) => Ok(if b { "true" } else { "false" })
+            _ => Err("expected bool")
+        }
+    } else if s == "i64" {
+        match v {
+            Int(n) => Ok("\"${n}\"")
+            _ => Err("expected i64")
+        }
+    } else if s == "f64" {
+        match v {
+            Float(x) => match f64_special_tag(x) {
+                Some(tag) => Ok(tag)
+                None => Ok(canonical_f64_text(x))
+            }
+            _ => Err("expected f64")
+        }
+    } else if s == "str" {
+        match v {
+            Text(t) => {
+                if has_surrogate(t) { return Err("a text holds only Unicode scalar values") }
+                Ok(json_str_literal(t))
+            }
+            _ => Err("expected str")
+        }
+    } else {
+        match v {
+            Text(t) => {
+                if !is_uuid(t) { return Err("expected canonical id") }
+                Ok(json_str_literal(t))
+            }
+            _ => Err("expected canonical id")
+        }
+    }
+}
+
+fn encode_typed_json(v Value, schema Value, declarations Value) -> Result[str, str] {
+    match schema {
+        Text(s) => encode_primitive_json(v, s)
+        Dict(_) => encode_constructed_json(v, schema, declarations)
+        _ => Err("malformed schema descriptor")
+    }
+}
+
+fn encode_constructed_json(v Value, schema Value, declarations Value) -> Result[str, str] {
+    match v_entries(schema) {
+        None => return Err("malformed schema descriptor")
+        Some(entries) => {
+            if entries.len() != 1 { return Err("malformed schema descriptor") }
+            ro e = entries[0]
+            ro kind = match e.key {
+                Text(k) => k
+                _ => return Err("malformed schema descriptor")
+            }
+            if kind == "named" {
+                match v_text(e.value) {
+                    None => return Err("declared type name must be qualified ASCII identifiers")
+                    Some(name) => match entry_of_entries(declarations, name) {
+                        None => return Err("unknown or mismatched declared type")
+                        Some(decl) => match entry_of_dict(decl, "type") {
+                            None => return Err("unknown or mismatched declared type")
+                            Some(inner) => encode_typed_json(v, inner, declarations)
+                        }
+                    }
+                }
+            } else if kind == "list" {
+                match v_list(v) {
+                    None => return Err("expected list")
+                    Some(items) => {
+                        consume out = StringBuilder.new()
+                        out.append("[")
+                        mut first = true
+                        mut failed = ""
+                        for item in items {
+                            if !first { out.append(",") }
+                            match encode_typed_json(item, e.value, declarations) {
+                                Ok(t) => { out.append(t) }
+                                Err(m) => { failed = m; break }
+                            }
+                            first = false
+                        }
+                        ro text = out.into_str()
+                        if failed != "" { return Err(failed) }
+                        Ok("${text}]")
+                    }
+                }
+            } else if kind == "tuple" {
+                match e.value {
+                    List(schemas) => match tuple_items(v) {
+                        Err(m) => Err(m)
+                        Ok(items) => {
+                            if items.len() != schemas.len() { return Err("expected fixed tuple") }
+                            consume out = StringBuilder.new()
+                            out.append("[")
+                            mut i = 0
+                            mut failed = ""
+                            while failed == "" && i < items.len() {
+                                if i > 0 { out.append(",") }
+                                match encode_typed_json(items[i], schemas[i], declarations) {
+                                    Ok(t) => { out.append(t) }
+                                    Err(m) => { failed = m }
+                                }
+                                i += 1
+                            }
+                            ro text = out.into_str()
+                            if failed != "" { return Err(failed) }
+                            Ok("${text}]")
+                        }
+                    }
+                    _ => Err("malformed schema descriptor")
+                }
+            } else if kind == "optional" {
+                match v {
+                    Null => Ok("{\"none\":true}")
+                    _ => match v_some(v) {
+                        Some(inner) => match encode_typed_json(inner, e.value, declarations) {
+                            Err(m) => Err(m)
+                            Ok(t) => Ok("{\"some\":${t}}")
+                        }
+                        None => Err("optional uses none/some wrapper")
+                    }
+                }
+            } else if kind == "map" {
+                match e.value {
+                    List(schemas) => match v_entries(v) {
+                        None => return Err("map is a list of pairs")
+                        Some(dentries) => {
+                            if schemas.len() != 2 { return Err("malformed schema descriptor") }
+                            consume out = StringBuilder.new()
+                            out.append("[")
+                            mut first = true
+                            mut failed = ""
+                            for entry in dentries {
+                                if !first { out.append(",") }
+                                ro pair = match encode_typed_json(entry.key, schemas[0], declarations) {
+                                    Err(m) => Err(m)
+                                    Ok(k) => match encode_typed_json(entry.value, schemas[1], declarations) {
+                                        Err(m) => Err(m)
+                                        Ok(x) => Ok("[${k},${x}]")
+                                    }
+                                }
+                                match pair {
+                                    Ok(t) => { out.append(t) }
+                                    Err(m) => { failed = m; break }
+                                }
+                                first = false
+                            }
+                            ro text = out.into_str()
+                            if failed != "" { return Err(failed) }
+                            Ok("${text}]")
+                        }
+                    }
+                    _ => Err("malformed schema descriptor")
+                }
+            } else if kind == "int_min" {
+                ro bound = match v_text(e.value) {
+                    None => return Err("expected canonical decimal i64 string")
+                    Some(t) => match parse_i64_canonical(t) {
+                        Err(m) => return Err(m)
+                        Ok(n) => n
+                    }
+                }
+                match v {
+                    Int(n) => {
+                        if n < bound { return Err("value outside bounded i64") }
+                        Ok("\"${n}\"")
+                    }
+                    _ => Err("value outside bounded i64")
+                }
+            } else if kind == "literal_set" {
+                match e.value {
+                    List(words) => match v {
+                        Text(t) => {
+                            mut found = false
+                            for w in words {
+                                match v_text(w) {
+                                    Some(x) => { if x == t { found = true } }
+                                    None => ()
+                                }
+                            }
+                            if !found { return Err("value outside literal set") }
+                            Ok(json_str_literal(t))
+                        }
+                        _ => Err("value outside literal set")
+                    }
+                    _ => Err("malformed schema descriptor")
+                }
+            } else if kind == "full_map" {
+                match e.value {
+                    List(args) => match v_entries(v) {
+                        None => return Err("full_map is a list of pairs")
+                        Some(dentries) => {
+                            if args.len() != 2 { return Err("malformed schema descriptor") }
+                            ro enum_name = match v_text(args[0]) {
+                                None => return Err("malformed schema descriptor")
+                                Some(n) => n
+                            }
+                            // the piece of one entry: a key of the declared fieldless enumeration and its value, or the reason the key is not one
+                            ro (text, failed) = full_map_text(dentries, enum_name, args[1], declarations)
+                            if failed != "" { return Err(failed) }
+                            match declared_case_count(declarations, enum_name) {
+                                Err(m) => return Err(m)
+                                Ok(count) => {
+                                    if dentries.len() != count { return Err("full_map must contain all enum cases") }
+                                }
+                            }
+                            Ok("${text}]")
+                        }
+                    }
+                    _ => Err("malformed schema descriptor")
+                }
+            } else if kind == "record" {
+                match v_text(e.value) {
+                    None => return Err("declared type name must be qualified ASCII identifiers")
+                    Some(name) => encode_record_json(v, name, declarations)
+                }
+            } else if kind == "variant" {
+                match v_text(e.value) {
+                    None => return Err("declared type name must be qualified ASCII identifiers")
+                    Some(name) => encode_variant_json(v, name, declarations)
+                }
+            } else {
+                Err("unknown schema constructor")
+            }
+        }
+    }
+}
+
+fn encode_record_json(v Value, name str, declarations Value) -> Result[str, str] {
+    match record_name(v) {
+        None => return Err("record fields do not match schema")
+        Some(vname) => {
+            if vname != name { return Err("the record value is not of the declared type ${name}") }
+            match v_record(v) {
+                None => return Err("record fields do not match schema")
+                Some(vfields) => match entry_of_entries(declarations, name) {
+                    None => return Err("unknown or mismatched declared type")
+                    Some(decl) => match entry_of_dict(decl, "fields") {
+                        None => return Err("record fields do not match schema")
+                        Some(f) => match v_entries(f) {
+                            None => return Err("record fields do not match schema")
+                            Some(df) => {
+                                if df.len() != vfields.len() { return Err("record fields do not match schema") }
+                                for pair in df {
+                                    match v_text(pair.key) {
+                                        None => return Err("record fields do not match schema")
+                                        Some(fname) => {
+                                            mut found = false
+                                            for vf in vfields {
+                                                if vf.name == fname { found = true }
+                                            }
+                                            if !found { return Err("record fields do not match schema") }
+                                        }
+                                        _ => return Err("record fields do not match schema")
+                                    }
+                                }
+                                consume out = StringBuilder.new()
+                                out.append("{")
+                                mut first = true
+                                mut failed = ""
+                                for vf in vfields {
+                                    if !first { out.append(",") }
+                                    match entry_of_dict(f, vf.name) {
+                                        None => { failed = "record fields do not match schema"; break }
+                                        Some(fschema) => match encode_typed_json(vf.value, fschema, declarations) {
+                                            Err(m) => { failed = m; break }
+                                            Ok(t) => { out.append(json_str_literal(vf.name)); out.append(":"); out.append(t) }
+                                        }
+                                    }
+                                    first = false
+                                }
+                                ro text = out.into_str()
+                                if failed != "" { return Err(failed) }
+                                Ok("${text}}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The `[` and the pairs of a full map by the schema: the builder is closed before the reason of a failure is returned (a `StringBuilder` is consumed on every way out).
+fn full_map_text(dentries []DictEntry, enum_name str, value_schema Value, declarations Value) -> (str, str) {
+    consume out = StringBuilder.new()
+    out.append("[")
+    mut first = true
+    mut failed = ""
+    for entry in dentries {
+        if !first { out.append(",") }
+        ro piece = match full_map_key(entry.key, enum_name) {
+            Err(m) => Err(m)
+            Ok(cn) => match encode_typed_json(entry.value, value_schema, declarations) {
+                Err(m) => Err(m)
+                Ok(x) => Ok("[{\"case\":\"${cn}\",\"fields\":{}},${x}]")
+            }
+        }
+        match piece {
+            Ok(t) => { out.append(t) }
+            Err(m) => { failed = m; break }
+        }
+        first = false
+    }
+    (out.into_str(), failed)
+}
+
+// The case name of a key of a full map: a fieldless case of the declared enumeration, or the reason it is not one.
+fn full_map_key(key Value, enum_name str) -> Result[str, str] {
+    match variant_type_name(key) {
+        None => Err("full_map key must be a fieldless enum case")
+        Some(tn) => {
+            if tn != enum_name { return Err("full_map key must be a fieldless enum case") }
+            match variant_case(key) {
+                None => Err("full_map key must be a fieldless enum case")
+                Some(cn) => match v_variant(key) {
+                    None => Err("full_map key must be a fieldless enum case")
+                    Some(kf) => {
+                        if kf.len() != 0 { return Err("full_map key must be a fieldless enum case") }
+                        Ok(cn)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn encode_variant_json(v Value, name str, declarations Value) -> Result[str, str] {
+    match variant_type_name(v) {
+        None => return Err("variant uses case/fields")
+        Some(vname) => {
+            if vname != name { return Err("the variant value is not of the declared type ${name}") }
+            match variant_case(v) {
+                None => return Err("variant uses case/fields")
+                Some(vcase) => match v_variant(v) {
+                    None => return Err("variant uses case/fields")
+                    Some(vfields) => match entry_of_entries(declarations, name) {
+                        None => return Err("unknown or mismatched declared type")
+                        Some(decl) => match entry_of_dict(decl, "cases") {
+                            None => return Err("variant case/fields do not match schema")
+                            Some(c) => match entry_of_dict(c, vcase) {
+                                None => return Err("variant case/fields do not match schema")
+                                Some(cf) => match v_entries(cf) {
+                                    None => return Err("variant case/fields do not match schema")
+                                    Some(cfields) => {
+                                        if cfields.len() != vfields.len() { return Err("variant case/fields do not match schema") }
+                                        for pair in cfields {
+                                            match v_text(pair.key) {
+                                                None => return Err("variant case/fields do not match schema")
+                                                Some(fname) => {
+                                                    mut found = false
+                                                    for vf in vfields {
+                                                        if vf.name == fname { found = true }
+                                                    }
+                                                    if !found { return Err("variant case/fields do not match schema") }
+                                                }
+                                                _ => return Err("variant case/fields do not match schema")
+                                            }
+                                        }
+                                        consume out = StringBuilder.new()
+                                        out.append("{\"case\":\"${vcase}\",\"fields\":{")
+                                        mut first = true
+                                        mut failed = ""
+                                        for vf in vfields {
+                                            if !first { out.append(",") }
+                                            match entry_of_dict(cf, vf.name) {
+                                                None => { failed = "variant case/fields do not match schema"; break }
+                                                Some(fschema) => match encode_typed_json(vf.value, fschema, declarations) {
+                                                    Err(m) => { failed = m; break }
+                                                    Ok(t) => { out.append(json_str_literal(vf.name)); out.append(":"); out.append(t) }
+                                                }
+                                            }
+                                            first = false
+                                        }
+                                        ro text = out.into_str()
+                                        if failed != "" { return Err(failed) }
+                                        Ok("${text}}}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `typed_json_encode(value, schema, declarations)`: the schema is validated first; the typed JSON of the
+// contract is built (a record field is present exactly once, a fieldless case is `{"case": C, "fields": {}}`).
+export fn typed_json_encode(v Value, schema Value, declarations Value) -> Result[str, str] {
+    match typed_validate(schema, declarations) {
+        Ok(_) => encode_typed_json(v, schema, declarations)
+        Err(m) => Err(m)
+    }
+}
