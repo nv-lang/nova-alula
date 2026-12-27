@@ -911,3 +911,11 @@ Canopus CLI и Hub, с исходным overlay и с обоими переим�
 дали rc=1 на трёх ошибках эффекта Log в Polaris. Компиляция Hub до C
 не дошла, оба бинарника отсутствуют. Runtime не запускался.
 Входы и логи: /home/karkas/work/canopus-2725.ML3eUue9.
+
+Oracle 70498e00 отдельно проверен на исправление кодогенерации Hub.
+Неизменённый минимальный пример прошёл check и build. В C выбран
+импортированный вызов и корректный тип Result. Полный Hub с исходными
+именами и без both.patch дал check=1, build=1 на трёх ошибках эффекта
+Log в Polaris до генерации C. Это подтверждает минимум, полный Hub
+на этой ревизии остаётся непроверенным в рантайме.
+Логи: /home/karkas/.bb-machines/unitcraft.getbb.app/thread-storage/thr_dt8wuuyrmu.
