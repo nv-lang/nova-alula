@@ -1,0 +1,69 @@
+// A resource reservation survives executor exit. The kernel lock serializes
+// access to its durable epoch record and is held only during a transaction.
+module alula.durable
+
+import std.text
+
+export type Reservation { epoch int, owner str, held bool }
+export type ReservationResult enum
+    | Reserved(int)
+    | Released(int)
+    | Occupied(int)
+    | Stale(int)
+    | Unavailable
+
+fn read_reservation(path str) Fs -> Option[Reservation] {
+    match read_opt(path) {
+        Ok(None) => Some(Reservation { epoch: 0, owner: "", held: false })
+        Ok(Some(bytes)) => {
+            ro wire = match bytes.to_str() { Ok(s) => s, Err(_) => return None }
+            ro words = wire.split(" ").collect()
+            if words.len() != 3 || !safe_word(words[1]) { return None }
+            ro epoch = match words[0].to_int() { Ok(n) => n, Err(_) => return None }
+            if epoch < 1 || "${epoch}" != words[0] { return None }
+            if words[2] != "held\n" && words[2] != "free\n" { return None }
+            Some(Reservation { epoch, owner: words[1], held: words[2] == "held\n" })
+        }
+        Err(_) => None
+    }
+}
+
+fn save_reservation(path str, epoch int, owner str, held bool) Fs -> bool {
+    ro state = if held { "held" } else { "free" }
+    on_disk(write_whole(path, "${epoch} ${owner} ${state}\n".bytes(), "reserve"))
+}
+
+fn reserve_step(path str, owner str, epoch int, acquire bool) Fs -> ReservationResult {
+    ro old = read_reservation(path) ?? return Unavailable
+    if acquire {
+        if old.held {
+            if old.owner == owner && old.epoch - 1 == epoch {
+                if !save_reservation(path, old.epoch, owner, true) { return Unavailable }
+                return Reserved(old.epoch)
+            }
+            return Occupied(old.epoch)
+        }
+        if old.epoch != epoch { return Stale(old.epoch) }
+        if epoch >= 9223372036854775807 { return Unavailable }
+        if !save_reservation(path, epoch + 1, owner, true) { return Unavailable }
+        return Reserved(epoch + 1)
+    }
+    if old.epoch != epoch || old.owner != owner { return Stale(old.epoch) }
+    if !save_reservation(path, epoch, owner, false) { return Unavailable }
+    Released(epoch)
+}
+
+/// Acquire with the previously observed free epoch. Release with the epoch
+/// returned by acquisition. Owner identifies a unique acquisition attempt.
+/// The authority directory must be private and dedicated to reservations.
+export fn reserve(dir str, resource str, owner str, epoch int, acquire bool) Fs Os -> ReservationResult {
+    if !safe_word(resource) || !safe_word(owner) || epoch < 0 { return Unavailable }
+    match take(dir, resource, owner) {
+        Ok(Taken(consume lock)) => {
+            ro outcome = reserve_step("${dir}/${resource}.reservation", owner, epoch, acquire)
+            if release(lock).is_err() { return Unavailable }
+            outcome
+        }
+        _ => Unavailable
+    }
+}
