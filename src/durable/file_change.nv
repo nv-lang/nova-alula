@@ -1,0 +1,106 @@
+module alula.durable
+
+import std.fs.{Path, symlink_metadata, rename}
+import std.io.{ErrorKind}
+import std.crypto.sha256.{Sha256}
+
+export type FileChange enum
+    | ReplaceFile(str, []u8)
+    | MoveFile(str, str)
+    | DeleteFile(str)
+
+export type FileChangeResult enum
+    | ChangeDone
+    | ChangeRefused
+    | ChangeUnknown
+    | ChangeConflict
+    | ChangeUnavailable
+
+fn allowed_change(change FileChange) -> bool {
+    match change {
+        ReplaceFile(name, bytes) => safe_word(name) && bytes.len() <= 65536
+        MoveFile(from, to) => safe_word(from) && safe_word(to) && from != to
+        DeleteFile(name) => safe_word(name)
+    }
+}
+
+fn describe_change(change FileChange) -> str {
+    match change {
+        ReplaceFile(name, bytes) => "replace ${name} ${bytes.len()} ${Sha256.hash_str(bytes)}"
+        MoveFile(from, to) => "move ${from} ${to}"
+        DeleteFile(name) => "delete ${name}"
+    }
+}
+
+fn regular_entry(path str, absent bool) Fs -> bool {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(meta) => meta.is_file()
+        Err(e) => absent && e.kind == ErrorKind.NotFound
+    }
+}
+
+fn perform_file_change(root str, change FileChange) Fs -> SendResult {
+    match change {
+        ReplaceFile(name, bytes) => {
+            ro path = "${root}/${name}"
+            if !regular_entry(path, true) { return Refused("not-regular") }
+            if !on_disk(write_whole(path, bytes, "edit")) { return Lost("write") }
+        }
+        MoveFile(from, to) => {
+            ro src = "${root}/${from}"
+            ro dst = "${root}/${to}"
+            if !regular_entry(src, false) || !regular_entry(dst, true) { return Refused("not-regular") }
+            if rename(Path.posix(src), Path.posix(dst)).is_err() { return Lost("move") }
+            if sync_folder(dst).is_err() { return Lost("move-sync") }
+        }
+        DeleteFile(name) => {
+            ro path = "${root}/${name}"
+            if !regular_entry(path, false) { return Refused("not-regular") }
+            if remove_synced(path).is_err() { return Lost("delete") }
+        }
+    }
+    Applied("changed")
+}
+
+fn file_outcome(result SendResult) -> FileChangeResult {
+    match result {
+        Applied("changed") => ChangeDone
+        Refused(_) => ChangeRefused
+        _ => ChangeUnknown
+    }
+}
+
+/// One private ledger serializes edits to a trusted directory. The caller
+/// authorizes the operation before invoking this function. Do not share the
+/// directory with an uncoordinated writer or let callers replace ancestors.
+#cfg(os.linux)
+export fn change_file(root str, ledger str, id str, change FileChange) Fs Os -> FileChangeResult =>
+    change_file_impl(root, ledger, id, change, false)
+
+/// Fault injection for the local proof. An edit may be durable while its receipt is absent.
+#cfg(os.linux)
+export fn change_file_without_receipt(root str, ledger str, id str, change FileChange) Fs Os -> FileChangeResult =>
+    change_file_impl(root, ledger, id, change, true)
+
+#cfg(os.linux)
+fn change_file_impl(root str, ledger str, id str, change FileChange, lose_receipt bool) Fs Os -> FileChangeResult {
+    if !allowed_change(change) { return ChangeRefused }
+    ro body = "${Sha256.hash_str(root.bytes())} ${describe_change(change)}"
+    match admit(ledger, "files", id, body.bytes(), id) {
+        Ok(Permitted(consume permit)) => {
+            ro outcome = perform_file_change(root, change)
+            if lose_receipt {
+                ro _ = permit.abandon()
+                return ChangeUnknown
+            }
+            match permit.settle(outcome) {
+                Ok(true) => file_outcome(outcome)
+                _ => ChangeUnknown
+            }
+        }
+        Ok(AlreadyDone(result)) => file_outcome(result)
+        Ok(Unknown) => ChangeUnknown
+        Ok(Conflict) => ChangeConflict
+        _ => ChangeUnavailable
+    }
+}
