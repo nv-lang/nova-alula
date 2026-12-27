@@ -285,3 +285,11 @@ Linux на bce6dae: свежие CLI и FileIdentity на Oracle 5813ace76,
 стоимость, этот путь и повтор на SHA интеграции остаются открыты.
 Логи: /home/karkas/.bb-scratch/alula036-nested.fDeQlITQ и
 /home/karkas/work/alula036-dict-wire.rcvAC6pi/parent-nested.LrIFddQE.
+
+Windows на 5bbad39: SHA архива 9e579ed45ebec49066298264788ff0e620a49d6352b69ac6887ae0621bf6aa15.
+Oracle 0.1.19, Clang 22.1.5, нативный -Release rc=0.
+Примеры 113/113, Admission 6/6 с ожидаемым отказом Alula.js,
+Process/Supervisor/Files/FileIdentity прошли. Отдельно проверены
+отказ Linux-only prepare до записи, start и два resume с ровно
+одним эффектом. Журналы и SHA:
+/home/karkas/work/alula036-5bbad39-win-evidence.
