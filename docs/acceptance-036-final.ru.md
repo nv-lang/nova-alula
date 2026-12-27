@@ -329,3 +329,16 @@ src/examples/data. Prepare и Process прошли. Словарная матр�
 Независимо сверены точные байты семантической пробы. Oracle №45
 по-прежнему требует явного клонирования. Логи:
 /home/karkas/.bb-scratch/alula036-record-wide-final.sAG1QIl8.
+
+## Заключительная приёмка fab4965
+
+Точный проверяемый исходник — fab496522904a921c4832e84219dc58cf84787a1,
+Oracle 0.1.19 (5813ace76). Linux checker 31/31, свежие CLI/FileIdentity.
+Prepare, закрепление и изолированная репетиция Oracle прошли.
+Матрица словарей 20/20 побайтно, восстановление эталонного снимка прошло.
+Логи: /home/karkas/work/alula036-fab4965-check.as1xud4Y.
+
+Windows -Release: rc=0, примеры 113/113, Admission 6/6 с ожидаемым
+отказом Alula.js для 0.36. Отдельно проверены отказ Linux-only prepare
+и один эффект через start и два resume. Логи и SHA:
+/home/karkas/work/alula036-fab4965-win-evidence.
