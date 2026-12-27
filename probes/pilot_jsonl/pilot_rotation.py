@@ -4,10 +4,56 @@ import os
 import runpy
 import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_json(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("x", encoding="utf-8") as output:
+        json.dump(value, output)
+        output.flush()
+        os.fsync(output.fileno())
+    temporary.replace(path)
+    sync_directory(path.parent)
+
+
+def archive_identity(archive):
+    info = archive.stat(follow_symlinks=False)
+    return [info.st_dev, info.st_ino, info.st_size]
+
+
+def cleanup_from_disk(pin):
+    # The fixture producer owns the private directory and serializes rotation.
+    sealed = json.loads(pin.read_bytes())
+    manifest = sealed["manifest"]
+    archive = pin.parent / manifest["archive"]
+    ack = archive.with_name(archive.name + ".drained")
+    try:
+        acknowledged = json.loads(ack.read_bytes())
+        identity = archive_identity(archive)
+    except FileNotFoundError:
+        return False
+    if acknowledged != manifest or identity != sealed["identity"]:
+        return False
+    archive.unlink()
+    sync_directory(archive.parent)
+    return True
+
+
+if len(sys.argv) == 3 and sys.argv[1] == "--cleanup":
+    sys.exit(0 if cleanup_from_disk(Path(sys.argv[2])) else 3)
+
 
 test = Path(sys.argv[1]).resolve(strict=True)
 with tempfile.TemporaryDirectory() as tmp:
@@ -57,41 +103,23 @@ with tempfile.TemporaryDirectory() as tmp:
 
     with archive.open("ab") as stream:
         stream.write(b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     size = archive.stat().st_size
     notice = log.with_name(log.name + ".rotation")
     manifest = {"archive": archive.name, "bytes": size}
-    def publish_notice(value):
-        temporary = notice.with_suffix(".rotation.tmp")
-        with temporary.open("x", encoding="utf-8") as output:
-            json.dump(value, output)
-            output.flush()
-            os.fsync(output.fileno())
-        temporary.replace(notice)
-        fd = os.open(notice.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-    publish_notice(manifest)
+    pin = archive.with_name(archive.name + ".producer")
+    publish_json(pin, {"manifest": manifest, "identity": archive_identity(archive)})
+    publish_json(notice, manifest)
     ack = log.with_name(archive.name + ".drained")
 
-    def archive_identity():
-        info = archive.stat()
-        return info.st_dev, info.st_ino, info.st_size
-
-    sealed_identity = archive_identity()
-
     def cleanup_archive():
-        # The fixture producer owns the private directory and serializes rotation.
-        try:
-            acknowledged = json.loads(ack.read_bytes())
-        except FileNotFoundError:
-            return False
-        if acknowledged != manifest or archive_identity() != sealed_identity:
-            return False
-        archive.unlink()
-        return True
+        result = subprocess.run(
+            [sys.executable, "-I", __file__, "--cleanup", str(pin)], timeout=5
+        )
+        if result.returncode not in (0, 3):
+            result.check_returncode()
+        return result.returncode == 0
 
     retained = archive.with_suffix(".retained")
     archive.rename(retained)
@@ -161,7 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
     retained.replace(archive)
     if not cleanup_archive() or archive.exists():
         raise RuntimeError("the producer did not delete the correctly acknowledged archive")
-    print("PASS producer deletes only the original archive with a matching acknowledgement")
+    print("PASS restarted producer deletes only the original archive with a matching acknowledgement")
     db.close()
     db = sqlite3.connect(db_path)
     tokens.account_codex(db, log)
@@ -171,7 +199,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     settled = snapshot()
     ack_bytes = ack.read_bytes()
-    publish_notice({"archive": archive.name, "bytes": size + 1})
+    publish_json(notice, {"archive": archive.name, "bytes": size + 1})
     try:
         tokens.account_codex(db, log)
     except ValueError as error:

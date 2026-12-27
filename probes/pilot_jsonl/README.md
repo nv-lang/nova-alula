@@ -53,5 +53,7 @@ The producer fixture checks both the acknowledgement and the sealed
 file identity before cleanup. It keeps an unacknowledged archive and
 rejects an incorrect acknowledgement and a replaced archive even with
 a correct acknowledgement. This models serialized ownership of a
-private directory. The identity captured by this fixture stays in the
-producer process.
+private directory. The fixture syncs the closed archive before publishing
+its seal. It persists the original file identity before the notice. Each
+cleanup check starts a separate producer process, which reads that identity
+from disk. Successful deletion is followed by directory sync.
