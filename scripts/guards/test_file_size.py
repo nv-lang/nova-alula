@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-GUARD = Path(__file__).with_name("guard-file-size.py").resolve()
+GUARD = Path(__file__).with_name("check-file-size.py").resolve()
 judge = runpy.run_path(str(GUARD))["judge"]
 guardlib = judge.__globals__["guardlib"]
 

@@ -196,6 +196,8 @@ python tools/migrate-alula-232.py --alula target/alula.exe <folder>   # move the
 python -c "import subprocess,sys; out=subprocess.run(['target/alula.exe','migrate-registry','--from1','src/machine/registry72_v1.fixture'],capture_output=True).stdout; sys.exit(1 if b'\r' in out else 0)"   # the migrator stdout is byte-exact LF on every OS (0.33.1)
 ```
 
+[Repository conventions](docs/norms/repository-conventions.md) cover file size, archives and acceptance.
+
 Tests are `*_test.nv` beside the sources. The output of a unit must stay under 4 KB (item 20 of the notes), hence the short names of the tests.
 
 ### Release acceptance for shared profiles
