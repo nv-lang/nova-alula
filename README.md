@@ -214,18 +214,25 @@ python3 scripts/check-admission-release.py --alula ./target/alula --corpus-035 -
 
 On Linux, use the bundled CLI release checks to run the examples, guards,
 migration, Admission, the isolated executor probes and the live service
-store checks on the same source tree.
-From the root with the pinned SDK loaded and the release CLI built:
+store checks on the same source tree. The checker also builds and runs
+the five interprocess proofs (lock, admit, engine, executor and HTTP).
+From the root with the release CLI built, load the pinned Oracle 0.1.19
+through its `env.sh`. Use Python 3.11 or later and the local Nova dependency
+cache. On Selectel, run the builds and checker through `nova-heavy-slot`:
 
 ```sh
-(cd probes/file_identity && nova build main.nv -o "$PWD/../../target/file-identity")
-bash scripts/check-linux-release.sh target/alula /path/to/alula-0.35.3 \
+. /path/to/oracle-0.1.19/env.sh
+nova-heavy-slot --targeted bash -c 'cd probes/file_identity &&
+  nova build main.nv --toolchain clang --timeout 600 -o "$PWD/../../target/file-identity"'
+nova-heavy-slot --targeted bash scripts/check-linux-release.sh target/alula /path/to/alula-0.35.3 \
   ../alula-js target/file-identity /path/to/existing-log-directory
 ```
 
-The check records input identities, separate logs and an exit status for
-each step. It continues collecting results after a failed step and exits
-nonzero if any check fails or the dependency locks used by this run change.
+The check records input identities, separate build and proof logs and an
+exit status for each step in `results.tsv`. It compares the dependency
+pins in the tracked probe locks with the package lock and verifies that
+the locks are unchanged at the end. It continues collecting results
+after a failed step and exits nonzero if any check fails.
 The live store checks use separate temporary ledgers and disposable keys. Run the full plain and strict unit suites and
 the consumer acceptance separately as required by the release project.
 
