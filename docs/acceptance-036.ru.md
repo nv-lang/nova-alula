@@ -863,3 +863,15 @@ qualified вернул rc=2 до записи focus.facts и решения. С 
 90 файлов focus.* и stdout при одинаковых путях. Ревью подтвердило
 однократное добавление каждого проверенного фрагмента.
 Логи: /home/karkas/.bb-scratch/pilot-linear.UDlawihy.
+
+### Canopus на точном финальном кандидате Алулы
+
+На bd8a51e повторён согласованный диагностический комплект Canopus
+с Oracle 5ae7c79a3 и собственной std. CLI check и build: rc=1, по две
+D446 в stt_prober и stt_poll_ready, без D493. Hub check: rc=0.
+Hub build: rc=1, Clang отклонил сгенерированный C: переменная nova_unit
+получает указатель на Result[(),NetError]. Исходное место —
+ask_mcp_server.nv:226, привязка результата serve_http_connection.
+Точный граф и логи переданы интеграторам. Оба бинарника отсутствуют,
+сквозной loopback-тест не запускался.
+Входы и доказательства: /home/karkas/work/canopus-bd8a51e-replay.IP2tenIN.
