@@ -27,6 +27,8 @@ class ReleaseGuard(unittest.TestCase):
     def test_retired_syntax(self):
         for path, suffix in [('spec/alula-spec.md', 'если х то { у }'),
                              ('spec/alula-spec.en.md', 'xs.filter(x => x)'),
+                             ('spec/alula-spec-7-12.md', 'если х то { у }'),
+                             ('spec/alula-spec-7-12.en.md', 'xs.filter(x => x)'),
                              ('examples/router.alula.md', '- Invariant: xs.any(|x| x)')]:
             refused(path, files[path] + '\n' + suffix + '\n')
 

@@ -90,9 +90,14 @@ def check(files, report):
         one(path, r'^# .* (?:версия|version) ([\d.]+)\s*$', version)
         one(path, r'^\*\*(?:Версия языка в дереве|The language version in the tree)\*\*.*?`"([^"]+)"`', version)
 
-        # Check the grammar and examples, not historical changelog entries.
-        if re.search(r'\b(?:then|то)\s*\{|\.(?:filter|фильтр|map|отобразить|any|любой|all|все|count|количество|first_where|первый_где)\(\s*(?:\||\w+\s*=>)', files.get(path, '')):
-            report(path, 'retired conditional or lambda syntax in the specification')
+        continuation = 'spec/alula-spec-7-12' + suffix + '.md'
+        if not files.get(continuation, '').startswith('## 7. '):
+            report(continuation, 'expected the specification continuation starting at section 7')
+
+        # Check the grammar and examples in both parts of the specification.
+        for part in (path, continuation):
+            if re.search(r'\b(?:then|то)\s*\{|\.(?:filter|фильтр|map|отобразить|any|любой|all|все|count|количество|first_where|первый_где)\(\s*(?:\||\w+\s*=>)', files.get(part, '')):
+                report(part, 'retired conditional or lambda syntax in the specification')
 
     table = 'src/machine_table/json.nv'
     one(table, r'^export const ALULA_VERSION = "([^"]+)"', version)
@@ -174,6 +179,7 @@ def relevant(path):
     return path in {
         'README.md', 'nova.toml', 'src/thin_host/registry.md', 'src/machine/registry72_v2.fixture',
         'src/syntax/source.nv', 'spec/alula-spec.md', 'spec/alula-spec.en.md',
+        'spec/alula-spec-7-12.md', 'spec/alula-spec-7-12.en.md',
         'src/alula_cli/help.nv', 'src/alula_cli/commands.nv', 'src/machine/host.nv',
         'src/machine/spec.nv', 'src/syntax/types.nv', 'src/machine_manifest/artifact_v2.nv',
         'src/machine/schema/machine-2.schema.json', 'src/machine_table/json.nv',

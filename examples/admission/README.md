@@ -1,6 +1,6 @@
 # Choosing the next step for a queue
 
-[По-русски](README.ru.md) · [Machine and host boundary](../../spec/alula-spec.en.md#7b-boundary-between-the-machine-engine-and-host)
+[По-русски](README.ru.md) · [Machine and host boundary](../../spec/alula-spec-7-12.en.md#7b-boundary-between-the-machine-engine-and-host)
 
 Should a waiting task request a slot? [Admission](choose.alula.md) receives a single snapshot. The host supplies two observations. The fork picks the first matching rule.
 

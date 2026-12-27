@@ -26,6 +26,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)  # корень пакета: пути ниже считаются от него
 RU = 'spec/alula-spec.md'
 EN = 'spec/alula-spec.en.md'
+RU_CONTINUATION = 'spec/alula-spec-7-12.md'
+EN_CONTINUATION = 'spec/alula-spec-7-12.en.md'
+SPEC_NAVIGATION = b'<!-- alula-spec-continuation -->'
 RU_LOG = 'spec/alula-changelog.md'
 EN_LOG = 'spec/alula-changelog.en.md'
 LABEL = re.compile(r'(?<![\w`.])(?:E|T|А|АМ|ИС|СГ|СВ|СЖ|ША|ШВ|ШМ|С|AL-|[ИНПРСТ]-)\d+(?!\w)')
@@ -37,6 +40,15 @@ H3 = re.compile(r'^### (\d+\.\d+)')
 
 def read(name):
     return io.open(os.path.join(ROOT, name), encoding='utf-8').read()
+
+
+def spec_bytes(first, continuation):
+    with open(os.path.join(ROOT, first), 'rb') as source:
+        body, marker, _ = source.read().partition(SPEC_NAVIGATION)
+    if not marker:
+        raise ValueError(f'{first}: missing specification continuation marker')
+    with open(os.path.join(ROOT, continuation), 'rb') as source:
+        return body + source.read()
 
 
 def headings(text):
@@ -174,8 +186,13 @@ def selftest(ru, en, lru, len_):
 
 
 def main():
+    if '--export-ru' in sys.argv or '--export-en' in sys.argv:
+        parts = (RU, RU_CONTINUATION) if '--export-ru' in sys.argv else (EN, EN_CONTINUATION)
+        sys.stdout.buffer.write(spec_bytes(*parts))
+        return 0
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    ru, en = read(RU), read(EN)
+    ru = spec_bytes(RU, RU_CONTINUATION).decode('utf-8').replace('\r\n', '\n')
+    en = spec_bytes(EN, EN_CONTINUATION).decode('utf-8').replace('\r\n', '\n')
     lru, len_ = read(RU_LOG), read(EN_LOG)
     if '--selftest' in sys.argv:
         return selftest(ru, en, lru, len_)

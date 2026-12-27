@@ -17,7 +17,7 @@ chooses how to proceed. Keep that choice in one place so a policy change require
 
 - For one decision over a coherent snapshot, use `Input` and a fork. Run the [six admission tests](examples/admission/README.md) with `alula test examples/admission`.
 - For events that arrive independently, use signals. The [Echo machine](examples/echo.alula.md) handles each message as it arrives.
-- For external calls, see the [service binding guide](docs/norms/local-service-binding.md) and the [machine, engine and host boundary](spec/alula-spec.en.md#7b-boundary-between-the-machine-engine-and-host).
+- For external calls, see the [service binding guide](docs/norms/local-service-binding.md) and the [machine, engine and host boundary](spec/alula-spec-7-12.en.md#7b-boundary-between-the-machine-engine-and-host).
 
 ## Designing an application
 
@@ -142,6 +142,9 @@ One folder under `src/` is one module `alula.<folder>` and one unit of tests (Or
 | `src/` | the package: one folder is one module `alula.<folder>` and one unit of tests |
 | `scripts/` | the build of the program, the guards (`scripts/guards/`), the generators of the files of the package |
 | `spikes/` | the notes and the reproductions of the defects of Oracle ([env](spikes/env/README.md)) |
+
+The language specification is split after section 6. The complete text can be exported with
+`python3 tools/check-alula-translation.py --export-ru` or `--export-en`.
 
 The specification, the samples and the table of words were kept by the methodology (`unitcraft/ai-dev-methodology`) until version 0.3.1; since version 0.3.2 the
 language is kept here, and the methodology keeps what is not the language: the journal, the glossary of the names, the specification of machines, the protocol of calls.
