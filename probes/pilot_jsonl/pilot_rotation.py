@@ -60,8 +60,37 @@ with tempfile.TemporaryDirectory() as tmp:
     size = archive.stat().st_size
     notice = log.with_name(log.name + ".rotation")
     manifest = {"archive": archive.name, "bytes": size}
-    notice.write_text(json.dumps(manifest))
+    def publish_notice(value):
+        temporary = notice.with_suffix(".rotation.tmp")
+        with temporary.open("x", encoding="utf-8") as output:
+            json.dump(value, output)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(notice)
+        fd = os.open(notice.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    publish_notice(manifest)
     ack = log.with_name(archive.name + ".drained")
+    retained = archive.with_suffix(".retained")
+    archive.rename(retained)
+    stamp = retained.stat()
+    archive.write_bytes(retained.read_bytes())
+    os.utime(archive, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    try:
+        tokens.account_codex(db, log)
+    except ValueError as error:
+        if str(error) != "rotation identity mismatch":
+            raise
+    else:
+        raise RuntimeError("an equal-size, equal-content replacement archive was accepted")
+    if ack.exists() or snapshot() != committed:
+        raise RuntimeError("the replaced archive changed accounting or received acknowledgement")
+    retained.replace(archive)
+    print("PASS archive replacement with identical bytes and mtime is rejected")
     db.close()
     pid = os.fork()
     if pid == 0:
@@ -107,4 +136,18 @@ with tempfile.TemporaryDirectory() as tmp:
     if db.execute("SELECT sum(total) FROM usage").fetchone() != (87,):
         raise RuntimeError("new generation not accounted exactly once")
     print("PASS archive accounting commits before acknowledgement, restart replays receipt")
+
+    settled = snapshot()
+    ack_bytes = ack.read_bytes()
+    publish_notice({"archive": archive.name, "bytes": size + 1})
+    try:
+        tokens.account_codex(db, log)
+    except ValueError as error:
+        if str(error) != "archive receipt conflict":
+            raise
+    else:
+        raise RuntimeError("an existing receipt accepted a different seal")
+    if snapshot() != settled or ack.read_bytes() != ack_bytes:
+        raise RuntimeError("a conflicting seal changed accounting or acknowledgement")
+    print("PASS a conflicting seal cannot reuse or replace the acknowledgement")
     db.close()

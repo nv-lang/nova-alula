@@ -42,3 +42,9 @@ acknowledgement publication. It reopens the database, also tests a failed
 publication, and compares the committed cursor and usage before retrying.
 This wiring is in the isolated candidate. The real producer still needs
 to emit the notice and verify the acknowledgement before cleanup.
+
+The producer fixture publishes the notice with file sync, rename and
+directory sync. The consumer rejects an archive replacement even when
+its bytes and timestamp match. Once a receipt exists, a notice reusing
+the archive name with a different sealed length is rejected. The checks
+compare the saved cursor, usage and acknowledgement as applicable.
