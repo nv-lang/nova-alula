@@ -45,6 +45,16 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), P
     instance = start(3)
     path = root / ".alula" / instance
     assert len(calls) == 1
+    state_files = [path / name for name in ("inst.snapshot", "inst.events", "inst.journal")]
+    before = [file.read_bytes() for file in state_files]
+    saved_config = path / "executor.toml"
+    original_binding = saved_config.read_bytes()
+    saved_config.write_bytes(original_binding.replace(b'get = "build"', b'get = "other"'))
+    cli("resume", instance, rc=1, reason="artifacts changed")
+    assert len(calls) == 1
+    assert [file.read_bytes() for file in state_files] == before
+    saved_config.write_bytes(original_binding)
+    print("PASS waiting snapshot and both journals untouched by a binding mismatch")
     assert "finished Done" in cli("resume", instance)
     assert len(calls) == 2 and calls[0] != calls[1]
     assert "finished Done" in cli("resume", instance) and len(calls) == 2
