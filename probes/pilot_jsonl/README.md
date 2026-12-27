@@ -37,7 +37,8 @@ Keep the paths in a trusted directory and serialize producer rotations.
 After the transaction commits, the monitor publishes <archive>.drained
 with the same JSON and syncs its directory. The producer may remove the
 archive after verifying that acknowledgement. The persisted receipt can
-regenerate the acknowledgement after an interrupted publication. The
-test blocks publication once and reopens the database before retrying.
+regenerate the acknowledgement after an interrupted publication. The Linux test kills the reader after the SQLite commit and before
+acknowledgement publication. It reopens the database, also tests a failed
+publication, and compares the committed cursor and usage before retrying.
 This wiring is in the isolated candidate. The real producer still needs
 to emit the notice and verify the acknowledgement before cleanup.

@@ -1,10 +1,13 @@
 """Run Pilot's own isolated test and check that path replacement fails closed."""
 import json
+import os
 import runpy
+import signal
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 test = Path(sys.argv[1]).resolve(strict=True)
 with tempfile.TemporaryDirectory() as tmp:
@@ -59,6 +62,27 @@ with tempfile.TemporaryDirectory() as tmp:
     manifest = {"archive": archive.name, "bytes": size}
     notice.write_text(json.dumps(manifest))
     ack = log.with_name(archive.name + ".drained")
+    db.close()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            with sqlite3.connect(db_path) as child_db:
+                with patch("tempfile.NamedTemporaryFile", side_effect=lambda **_: signal.raise_signal(signal.SIGSTOP)):
+                    tokens.account_codex(child_db, log)
+        finally:
+            os._exit(1)
+    _, stopped = os.waitpid(pid, os.WUNTRACED)
+    if not os.WIFSTOPPED(stopped) or os.WSTOPSIG(stopped) != signal.SIGSTOP:
+        raise RuntimeError("reader failed to reach the pre-acknowledgement barrier")
+    os.kill(pid, signal.SIGKILL)
+    _, killed = os.waitpid(pid, 0)
+    if not os.WIFSIGNALED(killed) or os.WTERMSIG(killed) != signal.SIGKILL:
+        raise RuntimeError("reader did not die at the barrier")
+    db = sqlite3.connect(db_path)
+    if ack.exists() or not archive.exists() or db.execute("SELECT sum(total) FROM usage").fetchone() != (65,):
+        raise RuntimeError("crash must leave the archive and committed accounting without acknowledgement")
+    after_crash = snapshot()
+
     ack.mkdir()
     try:
         tokens.account_codex(db, log)
@@ -68,6 +92,8 @@ with tempfile.TemporaryDirectory() as tmp:
         raise RuntimeError("expected acknowledgement publication failure")
     if not archive.exists() or db.execute("SELECT sum(total) FROM usage").fetchone() != (65,):
         raise RuntimeError("archive accounting must commit before acknowledgement")
+    if snapshot() != after_crash:
+        raise RuntimeError("failed acknowledgement changed committed usage or cursor")
     ack.rmdir()
     db.close()
     db = sqlite3.connect(db_path)
