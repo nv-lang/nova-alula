@@ -33,3 +33,21 @@ The network part of the probe of CI (`probes/executor_probe`: `ci` over HTTP, `t
 5. Files: a substituted path, links, limits, rotation; Reservation: two instances for one key of a series, a stale owner does not release a new reservation.
 
 The items 1–5 are not made: the matrix says where a name goes and by which contract, but it does not replace the checks. The real behaviour of the outside services is checked on a dedicated test environment only; an imitation is not counted.
+
+## Find migration sites
+
+Compile the source with its real registry before running the inventory.
+Supply a reviewed JSON map from the host's confirmed binding names to the
+legacy names in the table. For example, {"shell_cmd":"run_command"} maps
+only the confirmed shell binding. A coincidentally named local
+definition is left alone. Run:
+
+    python3 tools/audit-legacy-tools.py --bindings bindings.json machine.alula.json
+
+Each result names the compiled file, its JSON Pointer, the call context
+and its target operation. Review the matching source row. For example,
+an action that runs git status becomes a Process appeal with program and
+argv, then a response row that reads exit and output. Put the subsequent
+actions on that response row. Add a failure row and keep unknown effects
+pending for reconciliation. The inventory never regenerates files or
+converts shell text to argv.
