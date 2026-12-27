@@ -16,7 +16,9 @@ env = {key: value for key, value in os.environ.items()
        if key in {"PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR",
                   "USERPROFILE", "HOME", "INCLUDE", "LIB", "LIBPATH",
                   "NOVA_CLANG", "NOVA_GC_LIB_DIR", "NOVA_STD_PATH",
-                  "NOVA_RT_DIR", "NOVA_CG_INCLUDE"}}
+                  "NOVA_RT_DIR", "NOVA_CG_INCLUDE", "NOVA_VCVARS", "COMSPEC",
+                  "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)",
+                  "PROGRAMW6432", "PROCESSOR_ARCHITECTURE", "PATHEXT"}}
 
 with tempfile.TemporaryDirectory(prefix="alula-oracle-") as tmp:
     root = Path(tmp)

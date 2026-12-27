@@ -13,3 +13,7 @@ verdict. It reopens the same Alula instance and compares the output byte
 for byte. A local marker verifies that resume did not execute Nova again.
 The Oracle test may build temporary artifacts in the disposable checkout.
 No workspace services are involved.
+
+On Windows supply NOVA_VCVARS with the absolute path to vcvars64.bat
+from the selected Visual Studio Build Tools installation. The probe passes
+it along with the explicitly named environment variables.
