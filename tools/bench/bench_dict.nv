@@ -1,7 +1,6 @@
 // bench_dict.nv - the measurements of the design of 0.36, section 5.2 (the README beside it holds the numbers): the dict on
-// `[]DictEntry` (a linear search) and the fields of a record on the sorted array against `IndexMap[str, Value]` and a binary search.
-// The dict on `IndexMap` is not measured: on Nova Oracle 0.1.19 a hash map keyed by a type of the product does not compile, neither
-// does a key of a tuple (tools/bench/map_probe.sh); only primitive keys work. Keys are texts of a fixed length.
+// `[]DictEntry` baseline, the indexed dictionary candidate, and the fields of a record. The original heap key probes
+// still fail on Oracle 0.1.19. The indexed candidate uses a value-record key.
 // A program run by hand: copy it to `src/bench_dict.nv`, `nova build src/bench_dict.nv -o /tmp/bench-dict --mode release`,
 // then `bench-dict <op> <n> <repeats>` timed from the shell, and remove the copy (a second entry with `main` beside `alula.nv`
 // is not built by the suites).
@@ -9,13 +8,13 @@ module alula.bench_dict
 
 import std.os.{args}
 import std.fs.{Path, read_text}
-import alula.engine.{Incoming, EventKind, StepEnvironment, Transition}
+import alula.engine.{Incoming, EventKind, StepEnvironment}
 import alula.examples.{sample_registry}
 import alula.machine_run.{load_alula_machine, AlulaState, AlulaMachine}
 import std.collections.index_map.{IndexMap}
-import alula.machine.{Value, DictEntry, RecordField, make_dict, dict_get, value_compare, make_record, record_get}
+import alula.machine.{Value, DictStorage, DictEntry, RecordField, make_dict, value_compare, make_record, record_get}
 
-fn key(i int) -> Value => Text("key-${(((i * 7919) % 100003))}")
+fn key(i int) -> Value => Text("key-${1000000 + ((i * 7919) % 100003)}")
 
 fn entries_of(n int) -> []DictEntry {
     mut out = []DictEntry.new()
@@ -25,10 +24,25 @@ fn entries_of(n int) -> []DictEntry {
     out
 }
 
-fn list_of(d Value) -> []DictEntry {
+fn new_list(es []DictEntry) -> []DictEntry {
+    mut out = []DictEntry.new()
+    for e in es {
+        ro i = find_in_list(out, e.key)
+        if i < 0 { out.push(e) }
+        else { out[i] = DictEntry { key: out[i].key, value: e.value } }
+    }
+    out
+}
+
+fn find_in_list(es []DictEntry, key Value) -> int {
+    for i in 0..es.len() { if value_compare(es[i].key, key) == 0 { return i } }
+    -1
+}
+
+fn storage_of(d Value) -> DictStorage {
     match d {
-        Dict(entries) => entries
-        _ => []DictEntry.new()
+        Dict(store) => store
+        _ => panic("dict expected")
     }
 }
 
@@ -38,33 +52,38 @@ fn parse(s str) -> int {
     n
 }
 
-fn build_list(es []DictEntry) -> u64 {
-    ro d = make_dict(es)
-    list_of(d).len() as u64
-}
-
-fn get_list(d Value, es []DictEntry) -> u64 {
+fn get_list(d []DictEntry, es []DictEntry) -> u64 {
     mut found = 0
-    for e in es { if dict_get(list_of(d), e.key) != None { found += 1 } }
+    for e in es { if find_in_list(d, e.key) >= 0 { found += 1 } }
     found as u64
 }
 
-// A write to every key as a snapshot does: a copy of the list, then the place of each key by a search.
-fn update_list(d Value, es []DictEntry) -> u64 {
-    mut out = list_of(d).clone()
+fn update_list(d []DictEntry, es []DictEntry) -> u64 {
+    mut out = d.clone()
     for e in es {
-        mut i = 0
-        while i < out.len() {
-            if value_compare(out[i].key, e.key) == 0 {
-                out[i] = DictEntry { key: out[i].key, value: Int(1) }
-                break
-            }
-            i += 1
-        }
+        ro i = find_in_list(out, e.key)
+        if i >= 0 { out[i] = DictEntry { key: out[i].key, value: Int(1) } }
     }
     out.len() as u64
 }
 
+fn get_index(d DictStorage, es []DictEntry) -> u64 {
+    mut found = 0
+    for e in es { if d.get(e.key) != None { found += 1 } }
+    found as u64
+}
+
+fn put_index(d DictStorage, es []DictEntry) -> u64 {
+    mut out = d.copied()
+    for e in es { out.put(e.key, Int(1)) }
+    out.len() as u64
+}
+
+fn updated_index(d DictStorage, es []DictEntry) -> u64 {
+    mut out = d.copied()
+    for e in es { out = out.updated(e.key, Int(1)) }
+    out.len() as u64
+}
 
 // ---- the fields of a record: the sorted array of today, `IndexMap[str, Value]`, the array with a binary search -----------------------------
 
@@ -184,12 +203,28 @@ fn main() Os Fs Io -> () {
     ro n = parse(a[2])
     ro repeats = parse(a[3])
     ro es = entries_of(n)
-    ro d = make_dict(es)
     mut sink = 0 as u64
+    if op.ends_with("-list") || op.ends_with("-index") {
+        if op.ends_with("-list") {
+            ro d = if op == "build-list" { []DictEntry.new() } else { new_list(es) }
+            for r in 0..repeats {
+                if op == "build-list" { sink = sink ^ (new_list(es).len() as u64) }
+                if op == "get-list" { sink = sink ^ get_list(d, es) }
+                if op == "update-list" { sink = sink ^ update_list(d, es) }
+            }
+        } else {
+            ro d = storage_of(make_dict(es))
+            for r in 0..repeats {
+                if op == "build-index" { sink = sink ^ (storage_of(make_dict(es)).len() as u64) }
+                if op == "get-index" { sink = sink ^ get_index(d, es) }
+                if op == "put-index" { sink = sink ^ put_index(d, es) }
+                if op == "updated-index" { sink = sink ^ updated_index(d, es) }
+            }
+        }
+        println("${sink}")
+        return
+    }
     for r in 0..repeats {
-        if op == "build-list" { sink = sink ^ build_list(es) }
-        if op == "get-list" { sink = sink ^ get_list(d, es) }
-        if op == "update-list" { sink = sink ^ update_list(d, es) }
         ro fs = fields_sorted(n)
         ro fr = fields_reversed(n)
         ro rec = make_record("R", fs)
