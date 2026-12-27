@@ -249,9 +249,8 @@ machine_run 217/217, примеры 113/113. На 512 вставках — од�
 /home/karkas/work/alula036-versioned-evidence.Z1pA1CIt.
 
 Windows на bce6dae: свежий распакованный архив сверил SHA и точный Git
-коммит. С Oracle 0.1.19 и Clang 22.1.5 повтор -Release завершился rc=0.
-Примеры 113/113, Admission 6/6 с ожидаемым отказом Alula.js, процесс,
-замок и Files/FileIdentity прошли. Первый запуск выдал все те же
-контрольные строки, но внешняя обёртка ожидала завершение дерева
-процессов и не сохранила rc; второй запуск явно дождался процесса
-PowerShell. Логи и SHA: /home/karkas/work/alula036-bce6dae-win-evidence.
+коммит. С Oracle 0.1.19 и Clang 22.1.5 лог -Release содержит 113/113
+примеров, 6/6 Admission с ожидаемым отказом Alula.js, а также успешные
+пробы процесса, замка и Files/FileIdentity. Внешняя обёртка не сохранила
+код процесса. Повтор с прямым чтением кода пока идёт.
+Логи и SHA: /home/karkas/work/alula036-bce6dae-win-evidence.
