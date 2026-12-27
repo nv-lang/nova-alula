@@ -751,3 +751,20 @@ SDK остановилась на D216 в runtime/local.nv:30:15, сборка R
 
 Логи и lock: /home/karkas/work/cluster-staging036.jJyxKt и
 /home/karkas/work/cluster-official036.hafcP8.
+
+### Финальный Windows-прогон bd8a51e
+
+Нативный -Release на Windows x86_64 с Oracle 0.1.19
+(5813ace76, сборка из архива тега), Clang 22.1.5 и Alula.js d77a385f
+дал rc=0: Process, Supervisor, Files и FileIdentity прошли,
+примеры 113/113, Admission 6/6 с ожидаемым отказом Alula.js 0.36.
+Конкурентный resume сразу получил отказ замка при живом владельце.
+
+Отдельная проба подтвердила ожидаемый отказ prepare на Windows до
+изменения каталога. Штатный start дал один эффект и два resume
+побайтно повторили вывод. Первый запуск из распакованного архива
+остановился на D420 при сборке FileIdentity. Для повтора в одноразовой
+копии добавлен Git-индекс, исходники те же.
+
+Входы, пробы, SHA бинарников и журналы обоих прогонов сохранены в
+/home/karkas/work/alula-bd8a51e-win-evidence.syBEoZG3.
