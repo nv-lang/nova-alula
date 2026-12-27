@@ -1,0 +1,129 @@
+// Parse and correct answer forms at an appeal.
+module alula.machine_run
+
+import std.text
+import alula.engine.{FailCode, param}
+import alula.machine.{Value, Int, Bool, Text, ToolHost, ToolFailed, check_call_args, check_value, normalize_at, decode_typed, enum_value, spec_text, find_tool}
+import alula.machine_table.{StateDef, PartyDef, MachineParty, party_kind_spec, TextAnswer, find_party}
+
+// ---- `Правит`, the parse of an answer and the returns of the form (rule 14, format 4.2) --------------------------------------------------------
+
+// The same event with another value (the value of the answer is the result of the parse).
+fn with_value(ev EventVal, v Value) -> EventVal {
+    EventVal { kind: ev.kind, name: ev.name, id: ev.id, request: ev.request, party: ev.party, fields: ev.fields, value: v, reason: ev.reason }
+}
+
+// An answer that the party could not put in the form: a failure "form not fixed" (rule 16), the rows of the state that take a failure see it.
+fn as_form_not_fixed(ev EventVal) -> EventVal {
+    EventVal { kind: EvFailure, name: ev.name, id: ev.id, request: ev.request, party: ev.party, fields: ev.fields, value: enum_value("FailCode", "FormNotFixed"), reason: "FormNotFixed" }
+}
+
+type Parsed enum
+    | ParsedOk(Value)
+    | ParsedBad(str)
+
+// The parse of the party (`разбор`): the volatile tool (one per role, AL-131) gets the answer and gives the value of the answer, or refuses: an answer that the parse does not take is
+// not by the form (the host: `ToolFailed`, format 2.12, AL-33). A value that is not of the type of the parse is a defect of the host, not an answer not by the form; so is any other failure of the host.
+fn apply_parse(ctx Ctx, party PartyDef, mut host ToolHost) -> Result[Parsed, Fault] {
+    ro pr = party.parse[0]
+    ro args = [ctx.event.value]
+    match check_call_args(ctx.table.registry, ctx.def.types, pr.tool, args) {
+        Ok(u) => ()
+        Err(x) => return Err(defect_fault("type_mismatch", "${pr.tool}: ${x.path} ${x.message}"))
+    }
+    match host.call_tool(pr.tool, args) {
+        Ok(v) => {
+            // the type of the result of the parse: of a tree of the seam of 2.25 — the type after `->` of the tree; of a tree of 0.28 — the result of the declaration
+            // of the function in the registry of the host (the tree holds the type not)
+            ro spec = match pr.result {
+                Some(r) => Some(r)
+                None => match find_tool(ctx.table.registry, pr.tool) {
+                    Some(pf) => Some(pf.result)
+                    None => None
+                }
+            }
+            match spec {
+                Some(s) => {
+                    // the kind table names the wire: the parse of a text answer (an agent; a service, AL-161) gets the text and returns a text read by the codec
+                    if party_kind_spec(party.kind).answer == TextAnswer {
+                        // the transport of the parse of an agent is a text (AL-153): not a text is a defect of
+                        // the host; the text is read by the external codec — a refusal is an answer not by the
+                        // form (rule 18); the result `строка` is the text itself
+                        return match v {
+                            Text(t) => match s {
+                                TextType => Ok(ParsedOk(Text(t)))
+                                _ => match decode_typed(t, s, ctx.def.types) {
+                                    Ok(x) => Ok(ParsedOk(x))
+                                    Err(e) => Ok(ParsedBad("${e.path}: ${e.reason}"))
+                                }
+                            }
+                            _ => Err(defect_fault("type_mismatch", "the parse ${pr.tool} of an agent party answered not with a text"))
+                        }
+                    }
+                    match check_value(s, v, ctx.def.types) {
+                        Ok(u) => Ok(ParsedOk(normalize_at(s, v, ctx.def.types)))
+                        Err(x) => Err(defect_fault("type_mismatch", "the value of the parse ${pr.tool} is not of the type ${spec_text(s)}: ${x.path} ${x.message}"))
+                    }
+                }
+                None => Ok(ParsedOk(v))
+            }
+        }
+        Err(x) => {
+            match x.kind {
+                ToolFailed => Ok(ParsedBad(x.message))
+                _ => Err(eval_fault(x))
+            }
+        }
+    }
+}
+
+// The number of the returns of the form that the appeal has used for the answer it waits for (the mechanics keep it in the data).
+fn form_used(ctx Ctx) -> int {
+    match data_get(ctx.data, "$form_used") {
+        Int(n) => n
+        _ => 0
+    }
+}
+
+// The idle term of the new request of the party: a call of a nested machine has none.
+fn term_of(mut ctx Ctx, st StateDef, party PartyDef, mut host ToolHost) -> Result[int, Fault] {
+    if party.kind == MachineParty { return Ok(0) }
+    silence_of(ctx, st, host)
+}
+
+// The answer is not by the form and a return is left: a new request of the same party (rule 18: for a nested machine it has a new identifier, the same one would give the ready answer,
+// rule 35), the input read again. The return is counted; the answer is not accepted.
+fn return_form(mut ctx Ctx, st StateDef, party PartyDef, why str, mut host ToolHost) -> Result[(), Fault] {
+    ro used = form_used(ctx) + 1
+    ctx.data = data_put(ctx.data, "$form_used", Int(used))
+    note(ctx, "form_returned", [param("party", ctx.event.party), param("returns", "${used}"), param("request", ctx.event.request)])
+    ro idle_term = term_of(ctx, st, party, host)?
+    send_one(ctx, st, party, ctx.event.party, idle_term, host)?
+    ctx.fired = true
+    Ok(())
+}
+
+// Did the object that the answer edits change since the attempt began (`Правит`, rule 14)? The check is a volatile tool without parameters.
+fn object_edited(ctx Ctx, st StateDef, mut host ToolHost) -> Result[bool, Fault] {
+    match host.call_tool(st.edit_check, []Value.new()) {
+        Ok(v) => {
+            match v {
+                Bool(b) => Ok(b)
+                _ => Err(defect_fault("type_mismatch", "the check ${st.edit_check} of Edits must give a bool"))
+            }
+        }
+        Err(x) => Err(eval_fault(x))
+    }
+}
+
+// The answer is not accepted: the request goes again, the input read again (a new attempt).
+fn reject_edited(mut ctx Ctx, st StateDef, mut host ToolHost) -> Result[(), Fault] {
+    ro pi = find_party(ctx.def, st.party)
+    if pi < 0 { return Err(defect_fault("unknown_name", "no party ${st.party}")) }
+    ro party = ctx.def.parties[pi]
+    note(ctx, "answer_edited", [param("party", ctx.event.party), param("request", ctx.event.request)])
+    ro idle_term = term_of(ctx, st, party, host)?
+    send_one(ctx, st, party, ctx.event.party, idle_term, host)?
+    ctx.fired = true
+    Ok(())
+}
