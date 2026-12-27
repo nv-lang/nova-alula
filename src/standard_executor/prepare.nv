@@ -1,0 +1,130 @@
+module alula.standard_executor
+
+import std.fs.{Path, create_dir, remove_dir_all, rename, symlink_metadata}
+import std.io.{ErrorKind}
+import alula.engine.{Journal, Store, Pins, decode_snapshot, start_engine_pinned}
+import alula.machine_run.{AlulaMachine, AlulaState}
+import alula.durable.{file_journal, file_store, release, sync_directory, take}
+
+#cfg(os.linux)
+fn real_directory(path str) Fs -> bool {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) => m.is_dir()
+        Err(_) => false
+    }
+}
+
+#cfg(os.linux)
+fn sync_prepared(root str) Fs -> Result[(), str] {
+    // Sync the new instance entry in .alula, then the .alula entry in cwd.
+    if sync_directory(root).is_err() || sync_directory(".").is_err() {
+        return Err("cannot sync instance publication")
+    }
+    Ok(())
+}
+
+#cfg(os.linux)
+fn confirm_publication(root str, id str) Fs -> bool {
+    if id.starts_with("i-") { return true }
+    real_directory(root) && sync_prepared(root).is_ok()
+}
+
+#cfg(!os.linux)
+fn confirm_publication(root str, id str) Fs -> bool => true
+
+#cfg(!os.linux)
+fn prepare_instance(root str, a []str) Fs Os Io Time -> int => error("prepare requires Linux")
+
+#cfg(os.linux)
+fn prepare_instance(root str, a []str) Fs Os Io Time -> int {
+    if a.len() != 11 || a[3] != "--id" || a[5] != "--registry" || a[7] != "--config" || a[9] != "--input" {
+        ro _ = error("expected prepare FILE --id ID --registry FILE --config FILE --input FILE")
+        return 2
+    }
+    ro id = a[4]
+    // The start allocator owns i-*. Both entry points may use the same root.
+    if !word(id) || id.starts_with("i-") {
+        ro _ = error("invalid prepare ID")
+        return 2
+    }
+    ro _ = create_dir(Path.posix(root))
+    if !real_directory(root) { return error("invalid instance root") }
+    match take(root, "prepare-${id}", id) {
+        Ok(Taken(consume lock)) => {
+            ro outcome = publish_bundle(root, id, a)
+            if release(lock).is_err() { return error("cannot release prepare lock") }
+            match outcome { Ok(()) => 0, Err(reason) => error(reason) }
+        }
+        _ => error("prepare unavailable or already owned")
+    }
+}
+
+#cfg(os.linux)
+fn check_initial_snapshot(machine AlulaMachine, id str, pins Pins) Store -> Result[(), str] {
+    ro snapshot = match Store.load(id) {
+        Some(saved) => saved
+        None => return Err("missing initial snapshot for ${id}")
+    }
+    if snapshot.step != 1 { return Err("invalid initial snapshot step for ${id}") }
+    match decode_snapshot[AlulaState, AlulaMachine](machine, snapshot) {
+        Some(state) => {
+            if state.pins.contract_id == pins.contract_id && state.pins.artifact_id == pins.artifact_id {
+                return Ok(())
+            }
+            Err("initial snapshot pins do not match for ${id}")
+        }
+        None => Err("invalid initial snapshot for ${id}")
+    }
+}
+
+#cfg(os.linux)
+fn publish_bundle(root str, id str, a []str) Fs Time -> Result[(), str] {
+    ro contents = text_file(a[2])?
+    ro registry = text_file(a[6])?
+    ro config = text_file(a[8])?
+    ro input = text_file(a[10])?
+    ro command = "${digest(a[2])}${digest(a[6])}${digest(a[8])}${digest(a[10])}"
+    ro files = "${digest(contents)}${digest(registry)}${digest(config)}${digest(input)}"
+    ro identity = digest("prepare-v1:${command}:${files}")
+    ro dir = "${root}/${id}"
+    match symlink_metadata(Path.posix(dir)) {
+        Ok(m) => {
+            if !m.is_dir() { return Err("prepare conflict for ${id}") }
+            ro saved = text_file("${dir}/prepared")?
+            if !saved.starts_with("${identity} ") { return Err("prepare conflict for ${id}") }
+            ro actual = restore(dir)?
+            ro artifact = bundle_pins(id, actual).artifact_id
+            if saved != "${identity} ${artifact}" || text_file("${dir}/artifact")? != artifact {
+                return Err("instance artifacts changed")
+            }
+            return sync_prepared(root)
+        }
+        Err(e) => { if e.kind != ErrorKind.NotFound { return Err("cannot inspect instance ${id}") } }
+    }
+    ro tree = compile_source(a[2], contents, registry)?
+    ro b = Bundle { tree, registry, config, input }
+    ro checked = checked_bundle(b)?
+    ro pins = bundle_pins(id, b)
+    ro stage = "${root}/.prepare-${id}"
+    // A previous owner may have died before publication. Only the holder
+    // of this ID's stable root lock can touch its staging directory.
+    match symlink_metadata(Path.posix(stage)) {
+        Ok(m) => {
+            if !m.is_dir() || remove_dir_all(Path.posix(stage)).is_err() {
+                return Err("cannot clear staging directory")
+            }
+        }
+        Err(e) => { if e.kind != ErrorKind.NotFound { return Err("cannot inspect staging directory") } }
+    }
+    if create_dir(Path.posix(stage)).is_err() { return Err("cannot create staging directory") }
+    save_bundle(stage, b, pins)?
+    with Journal = file_journal(stage, "inst"), Store = file_store(stage, "inst") {
+        ro _ = start_engine_pinned[AlulaState, AlulaMachine](checked.0, id, pins)
+        check_initial_snapshot(checked.0, id, pins)?
+    }
+    save("${stage}/prepared", "${identity} ${pins.artifact_id}")?
+    // No other protocol writer can create this ID while we hold its lock.
+    // The published directory contains the complete bundle and pinned snapshot.
+    if rename(Path.posix(stage), Path.posix(dir)).is_err() { return Err("cannot publish instance directory") }
+    sync_prepared(root)
+}

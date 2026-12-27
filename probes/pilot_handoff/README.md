@@ -124,3 +124,42 @@ admission against the frozen intent, returning 0 for an applied send and
 3 when the response is lost or replay is denied. The CLI's exit code 3
 for `start` denotes a pending instance. The replay covers the local
 double. The Codex writer of `.rotation` remains unverified.
+
+## Two-phase CLI on Linux
+
+Run both commands from the same private, durable working directory on a
+local filesystem that supports directory fsync. Keep that directory and its
+`.alula` tree under the caller's exclusive administrative control. Before
+invoking Alula, Pilot must durably record the chosen ID with the reservation
+and freeze the command paths, inputs and Process grant for that intent.
+
+```sh
+alula prepare machine.alula.md --id "$instance" --registry registry.md --config executor.toml --input input.json
+alula resume "$instance"
+```
+
+The ID has 1–128 ASCII letters, digits, underscores or hyphens. The
+`i-` prefix belongs to the existing `start` allocator. Preparation
+publishes the pinned machine, registry, config, input and initial engine
+snapshot as one directory entry. Before the rename, the executor reloads
+the initial snapshot and checks both pins. After the rename it syncs
+`.alula` and the working directory. Exit 0 with empty stdout confirms
+durable preparation. Retry the same command after interruption or contention. The
+command paths and file contents must match the published instance. Conflicting
+preparation fails and leaves the published instance intact.
+
+Only `resume` applies input and dispatches. The existing per-instance lock,
+Process authorization, admission journal and unknown-outcome recovery apply.
+If Pilot receives no transport receipt, it must preserve the same reservation
+and ID. A Process `Completed` value reports the child exit status. It carries
+no delivery guarantee. In particular the ProcessStand fixture returns
+`finished Done` for exit 1, which Pilot must treat as unknown without a
+receipt. A killed executor with an admitted foreground call and no stored
+outcome reports unknown on resume without relaunching the command.
+
+Run the Linux crash and contention proof with
+`python3 -I probes/pilot_handoff/prepare_proof.py path/to/alula`. It builds a
+test-only rename interposer with `cc` and uses a local command double that
+checks the seven arguments and exact stdin bytes. The proof injects a
+snapshot publication error, a snapshot directory sync error, an unpinned
+snapshot and a working-directory sync failure.
