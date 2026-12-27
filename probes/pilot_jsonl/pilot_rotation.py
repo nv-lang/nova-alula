@@ -1,4 +1,5 @@
 """Run Pilot's own isolated test and check that path replacement fails closed."""
+import json
 import runpy
 import sqlite3
 import sys
@@ -22,7 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
             db.execute("SELECT * FROM usage ORDER BY source,event"))
 
     committed = snapshot()
-    log.rename(log.with_suffix(".old"))
+    log.rename(log.with_name(log.name + ".sealed-test"))
     log.write_text(state["event"]("21:01:00", 9) * 4)
     try:
         with db:
@@ -36,7 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
         raise RuntimeError("rotation altered committed usage or cursor")
     print("PASS same path with longer replacement, no cursor or usage change")
 
-    archive = log.with_suffix(".old")
+    archive = log.with_name(log.name + ".sealed-test")
     with archive.open("a") as stream:
         stream.write(state["event"]("21:00:01", 4))
         stream.write(state["event"]("21:00:02", 5).rstrip("\n"))
@@ -54,17 +55,30 @@ with tempfile.TemporaryDirectory() as tmp:
     with archive.open("ab") as stream:
         stream.write(b"\n")
     size = archive.stat().st_size
-    tokens.rotate_codex(db, log, archive, size)
-    if db.execute("SELECT sum(total) FROM usage").fetchone() != (65,):
-        raise RuntimeError("archive records missing")
+    notice = log.with_name(log.name + ".rotation")
+    manifest = {"archive": archive.name, "bytes": size}
+    notice.write_text(json.dumps(manifest))
+    ack = log.with_name(archive.name + ".drained")
+    ack.mkdir()
+    try:
+        tokens.account_codex(db, log)
+    except OSError:
+        pass
+    else:
+        raise RuntimeError("expected acknowledgement publication failure")
+    if not archive.exists() or db.execute("SELECT sum(total) FROM usage").fetchone() != (65,):
+        raise RuntimeError("archive accounting must commit before acknowledgement")
+    ack.rmdir()
+    db.close()
+    db = sqlite3.connect(db_path)
+    tokens.account_codex(db, log)
+    if json.loads(ack.read_text()) != manifest:
+        raise RuntimeError("missing acknowledgement")
     archive.unlink()
     db.close()
     db = sqlite3.connect(db_path)
-    tokens.rotate_codex(db, log, archive, size)
-    for _ in range(2):
-        with db:
-            tokens.codex(db, log)
+    tokens.account_codex(db, log)
     if db.execute("SELECT sum(total) FROM usage").fetchone() != (87,):
         raise RuntimeError("new generation not accounted exactly once")
-    print("PASS archive tail rolls back, sealed archive drains, saved receipt survives archive removal")
+    print("PASS archive accounting commits before acknowledgement, restart replays receipt")
     db.close()

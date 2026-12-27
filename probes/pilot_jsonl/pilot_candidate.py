@@ -81,5 +81,51 @@ source = source[:index] + '''def alula_lines(stream):
 
 
 ''' + source[index:]
+index = source.index("def main(")
+source = source[:index] + '''def account_codex(db, path):
+    import tempfile
+
+    notice = path.with_name(path.name + ".rotation")
+    try:
+        manifest = json.loads(notice.read_bytes())
+    except FileNotFoundError:
+        manifest = None
+    if manifest is not None:
+        if not isinstance(manifest, dict) or set(manifest) != {"archive", "bytes"}:
+            raise ValueError("invalid rotation notice")
+        name, size = manifest["archive"], manifest["bytes"]
+        prefix = path.name + ".sealed-"
+        if (not isinstance(name, str) or not name.startswith(prefix)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]+", name[len(prefix):])
+                or type(size) is not int or size < 0):
+            raise ValueError("invalid archive identity or length")
+        archive = path.with_name(name)
+        rotate_codex(db, path, archive, size)
+        ack = path.with_name(name + ".drained")
+        encoded = (json.dumps(manifest, sort_keys=True) + "\\n").encode()
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                out.write(encoded)
+                out.flush()
+                os.fsync(out.fileno())
+                out.close()
+                temporary.replace(ack)
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                temporary.unlink(missing_ok=True)
+    with db:
+        codex(db, path)
+
+
+''' + source[index:]
+old = "            with db:\n                codex(db, path)"
+if source.count(old) != 1:
+    raise ValueError("Pilot accounting entry point has changed")
+source = source.replace(old, "            account_codex(db, path)")
 with target.open("x") as output:
     output.write(source)

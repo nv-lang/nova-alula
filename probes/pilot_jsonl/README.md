@@ -28,3 +28,16 @@ and a receipt. A retry can recover that receipt after the archive is
 removed, including after reopening the database. The cumulative baseline
 carries forward for the same logical stream. The producer must supply a
 sealed archive. Uncoordinated copy-truncate is outside this contract.
+
+The candidate monitor now reads a notice next to the live JSONL file.
+Publish the notice atomically as <live-name>.rotation after closing the
+old writer and publishing the replacement. Its JSON has archive and bytes
+fields. Use a unique archive basename <live-name>.sealed-<generation>.
+Keep the paths in a trusted directory and serialize producer rotations.
+After the transaction commits, the monitor publishes <archive>.drained
+with the same JSON and syncs its directory. The producer may remove the
+archive after verifying that acknowledgement. The persisted receipt can
+regenerate the acknowledgement after an interrupted publication. The
+test blocks publication once and reopens the database before retrying.
+This wiring is in the isolated candidate. The real producer still needs
+to emit the notice and verify the acknowledgement before cleanup.
