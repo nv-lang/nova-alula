@@ -157,15 +157,20 @@ fn settings(text str) -> Result[Settings, str] {
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
 
-fn prepare(source str, registry str, config str, input str) Fs -> Result[Bundle, str] {
-    ro contents = text_file(source)?
-    ro declarations = text_file(registry)?
+fn compile_source(source str, contents str, declarations str) -> Result[str, str] {
     ro host = match load_host(declarations, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
     ro report = translate_checked_with(contents.replace("\r\n", "\n"), host, []NamedText.new())
     if report.errors.len() > 0 { return Err(error_text(report.errors[0], source)) }
+    Ok(report.json)
+}
+
+fn prepare(source str, registry str, config str, input str) Fs -> Result[Bundle, str] {
+    ro contents = text_file(source)?
+    ro declarations = text_file(registry)?
+    ro tree = compile_source(source, contents, declarations)?
     ro bindings = text_file(config)?
     ro start = text_file(input)?
-    Ok(Bundle { tree: report.json, registry: declarations, config: bindings, input: start })
+    Ok(Bundle { tree, registry: declarations, config: bindings, input: start })
 }
 
 fn restore(dir str) Fs -> Result[Bundle, str] {
@@ -190,7 +195,7 @@ fn http_result(m AlulaMachine, name str) -> bool {
     false
 }
 
-fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result[int, str] {
+fn checked_bundle(b Bundle) -> Result[(AlulaMachine, Settings), str] {
     ro host = match load_host(b.registry, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
     ro machine = match load_alula_machine(b.tree, host) { Ok(m) => m, Err(_) => return Err("invalid machine tree") }
     ro cfg = settings(b.config)?
@@ -207,18 +212,33 @@ fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result
         if p.id == "http" && cfg.port > 0 && field.name == "resource" && spec_text(field.spec) == "str" && http_result(machine, result) { continue }
         return Err("no authorized binding for ${p.id}")
     }
+    Ok((machine, cfg))
+}
+
+fn bundle_pins(id str, b Bundle) -> Pins {
     ro contract = digest("${digest(b.tree)}${digest(b.registry)}")
     ro artifact = digest("local-v1:${id}:${contract}:${digest(b.config)}:${digest(b.input)}")
-    ro pins = Pins { contract_id: contract, artifact_id: artifact }
+    Pins { contract_id: contract, artifact_id: artifact }
+}
+
+fn save_bundle(dir str, b Bundle, pins Pins) Fs -> Result[(), str] {
+    save("${dir}/machine.alula.json", b.tree)?
+    save("${dir}/registry.md", b.registry)?
+    save("${dir}/executor.toml", b.config)?
+    save("${dir}/input.json", b.input)?
+    save("${dir}/artifact", pins.artifact_id)
+}
+
+fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result[int, str] {
+    ro checked = checked_bundle(b)?
+    ro machine = checked.0
+    ro cfg = checked.1
+    ro pins = bundle_pins(id, b)
     if fresh {
-        save("${dir}/machine.alula.json", b.tree)?
-        save("${dir}/registry.md", b.registry)?
-        save("${dir}/executor.toml", b.config)?
-        save("${dir}/input.json", b.input)?
-        save("${dir}/artifact", artifact)?
+        save_bundle(dir, b, pins)?
     } else {
         ro saved = text_file("${dir}/artifact")?
-        if artifact != saved { return Err("instance artifacts changed") }
+        if pins.artifact_id != saved { return Err("instance artifacts changed") }
     }
     mut run = Session { index: owner_index(), dir, id, cfg, answers: []Incoming.new(), done: []str.new(), stop: "", fresh }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
@@ -271,10 +291,11 @@ fn locked(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> int {
 export fn execute_instance() Fs Os Io Time -> int {
     ro a = args().collect()
     if a.len() == 3 && a[2] == "--help" {
-        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID")
+        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
         return 0
     }
     ro root = ".alula"
+    if a[1] == "prepare" { return prepare_instance(root, a) }
     if a[1] == "resume" {
         if a.len() != 3 || !word(a[2]) { return 2 }
         ro dir = "${root}/${a[2]}"
@@ -282,6 +303,7 @@ export fn execute_instance() Fs Os Io Time -> int {
             Ok(m) => { if !m.is_dir() { return error("not an instance directory") } }
             Err(_) => return error("no such instance")
         }
+        if !confirm_publication(root, dir, a[2]) { return error("cannot confirm instance publication") }
         ro b = match restore(dir) { Ok(x) => x, Err(e) => return error(e) }
         return locked(dir, a[2], b, false)
     }
