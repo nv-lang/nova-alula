@@ -352,3 +352,11 @@ src/examples/data. Логи: /home/karkas/work/alula036-fab4965-test.IQyeDQHV
 fab496522904a921c4832e84219dc58cf84787a1. GitHub подтвердил объект тега
 5fb127ea680d266de092bc7356da0391cd038000 и точный коммит.
 Ограничения выпуска зафиксированы в сообщении тега.
+
+Pilot после публикации: d9e9079 меняет только lock относительно
+5cbf49f, привязка =0.36.0 разрешилась в публичный fab4965.
+Сборка на Oracle 5813ace76, CLI и stub по 6/6, handoff PASS.
+Независимо проверены публичный тег Алулы, точный lock, SHA бинарников
+и повторён CLI-сценарий 6/6 в сетевой изоляции. Рабочий go не запускался.
+Логи интегратора: /home/karkas/.bb-scratch/thr_385zkvxwpb/reclaim/pilot/public-036-fab4965.
+Независимый повтор: /home/karkas/work/pilot-public-036-accept.tavrOnMF.
