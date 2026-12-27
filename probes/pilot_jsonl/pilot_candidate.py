@@ -23,6 +23,43 @@ source = source[:start] + '''    with path.open("rb") as stream:
         for line in alula_lines(stream):
             offset += len(line)
 ''' + source[end:]
+source = source.replace("def codex(db, path):\n    key = str(path)",
+                        "def codex(db, path, *, logical_path=None):\n    key = str(logical_path or path)", 1)
+source = source.replace("{path.stem}:{stamp}", "{Path(key).stem}:{stamp}")
+index = source.index("def codex(")
+source = source[:index] + '''def rotate_codex(db, path, archive, sealed_size):
+    """Drain a trusted, closed archive and commit handoff before acknowledging."""
+    key, archive_key = str(path), str(archive)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS drained_jsonl(
+            file TEXT, archive TEXT, bytes INTEGER, PRIMARY KEY(file,archive))""")
+        receipt = db.execute("SELECT bytes FROM drained_jsonl WHERE file=? AND archive=?",
+                             (key, archive_key)).fetchone()
+        if receipt is not None:
+            if receipt != (sealed_size,):
+                raise ValueError("archive receipt conflict")
+            return
+        saved = db.execute("SELECT device,inode FROM cursor_identity WHERE file=?",
+                           (key,)).fetchone()
+        if saved is None:
+            raise ValueError("missing prior cursor identity")
+        old, new = archive.stat(), path.stat()
+        if (old.st_dev, old.st_ino) != saved or (new.st_dev, new.st_ino) == saved:
+            raise ValueError("rotation identity mismatch")
+        if old.st_size != sealed_size:
+            raise ValueError("archive size differs from seal")
+        codex(db, archive, logical_path=path)
+        offset, = db.execute("SELECT offset FROM cursor WHERE file=?", (key,)).fetchone()
+        if offset != sealed_size or archive.stat().st_size != sealed_size:
+            raise ValueError("archive has uncommitted tail")
+        db.execute("UPDATE cursor SET offset=0 WHERE file=?", (key,))
+        db.execute("UPDATE cursor_identity SET device=?,inode=? WHERE file=?",
+                   (new.st_dev, new.st_ino, key))
+        db.execute("INSERT INTO drained_jsonl VALUES(?,?,?)", (key, archive_key, sealed_size))
+
+
+''' + source[index:]
 index = source.index("def codex(")
 source = source[:index] + '''def alula_lines(stream):
     import tempfile

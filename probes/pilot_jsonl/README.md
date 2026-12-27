@@ -19,5 +19,12 @@ the new destination as arguments. Run pilot_rotation.py with the copied
 tests/tokens.py as its argument and ALULA_JSONL_FRAME pointing to the built
 binary. Use a fresh database. The test runs the real Pilot reducer and checks
 its hourly and daily reports. A replacement found at the old pathname is
-rejected before changing the cursor or usage. This candidate cannot drain an
-archived generation. It does not detect every copy-truncate sequence.
+rejected before changing the cursor or usage. To rotate, the operator closes the
+writer of the old generation, preserves it under a unique archive name
+and supplies its final byte size to rotate_codex. Keep the archive until
+the function returns. An incomplete final record rolls back the handoff.
+A single SQLite transaction saves archive usage, the new cursor identity,
+and a receipt. A retry can recover that receipt after the archive is
+removed, including after reopening the database. The cumulative baseline
+carries forward for the same logical stream. The producer must supply a
+sealed archive. Uncoordinated copy-truncate is outside this contract.
