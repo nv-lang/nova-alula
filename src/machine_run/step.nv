@@ -151,7 +151,11 @@ fn scope_of(ctx Ctx) -> Scope {
 }
 
 fn run_expr(ctx Ctx, e Expr, mut host ToolHost) -> Result[Value, Fault] {
-    match eval_defs(e, scope_of(ctx), ctx.table, host) {
+    eval_in_scope(ctx, e, scope_of(ctx), host)
+}
+
+fn eval_in_scope(ctx Ctx, e Expr, scope Scope, mut host ToolHost) -> Result[Value, Fault] {
+    match eval_defs(e, scope, ctx.table, host) {
         Ok(v) => Ok(v)
         Err(x) => Err(eval_fault(x))
     }
@@ -537,21 +541,21 @@ fn party_id_of(ctx Ctx, name str) -> str {
 
 fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), Fault] {
     mut i = 0
+    mut ordinary_until = 0
     while i < actions.len() {
-        ro at = i
-        ro a = actions[at]
+        if i >= ordinary_until {
+            if Some(batch) = dict_batch(ctx, actions, i, "", 2) {
+                ordinary_until = i + batch.edits.len()
+                if run_dict_batch(ctx, batch, "", Lit(Null), [Null], host)? {
+                    i = ordinary_until
+                    continue
+                }
+            }
+        }
+        ro a = actions[i]
         i += 1
         match a {
             AssignAct { target, value } => {
-                match root_dict_batch(ctx, actions, at, "", 2) {
-                    Some(batch) => {
-                        if run_dict_batch(ctx, batch, "", Lit(Null), [Null], host)? {
-                            i += batch.edits.len() - 1
-                            continue
-                        }
-                    }
-                    None => ()
-                }
                 ro keys = resolve_keys(ctx, target, host)?
                 ro v = run_expr(ctx, value, host)?
                 write_resolved(ctx, target, keys, v, host)?
@@ -560,7 +564,7 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                 ro keys = resolve_keys(ctx, target, host)?
                 ro cur = read_by(ctx, target.root, target.steps, keys)?
                 ro delta = run_expr(ctx, value, host)?
-                ro sum = run_expr(ctx_with(ctx, "$left", cur, "$right", delta), Binary { op: Add, left: Name("$left"), right: Name("$right") }, host)?
+                ro sum = add_assignment_values(ctx, cur, delta, host)?
                 write_resolved(ctx, target, keys, sum, host)?
             }
             PushAct { target, value } => {
@@ -625,8 +629,8 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                 match items {
                     List(xs) => {
                         mut handled = false
-                        if xs.len() > 1 {
-                            match root_dict_batch(ctx, body, 0, var, body.len()) {
+                        if xs.len() > 1 && body.len() > 0 {
+                            match dict_batch(ctx, body, 0, var, body.len()) {
                                 Some(batch) => {
                                     handled = run_dict_batch(ctx, batch, var, list, xs, host)?
                                 }
@@ -770,19 +774,6 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
         }
     }
     Ok(())
-}
-
-// A copy of the context with two more names in the scope (used to add by the operator of the language).
-fn ctx_with(ctx Ctx, left_name str, left_value Value, right_name str, right_value Value) -> Ctx {
-    // the copy of the list is `clone()`: `mut out = items` on a `ro` list is still E_READONLY_COERCE on Oracle 0.1.19 (item 45); write `mut locals = ctx.locals` when item 45 is fixed
-    mut locals = ctx.locals.clone()
-    locals.push(Binding { name: left_name, value: left_value })
-    locals.push(Binding { name: right_name, value: right_value })
-    Ctx {
-        entered_wait: ctx.entered_wait, def: ctx.def, table: ctx.table, name: ctx.name, started: ctx.started, input: ctx.input, data: ctx.data, event: ctx.event, locals,
-        record: ctx.record, planned: ctx.planned, fired: ctx.fired, finished: ctx.finished, defect: ctx.defect, chain: ctx.chain,
-        taken: ctx.taken, limit: ctx.limit, trace: ctx.trace, step_no: ctx.step_no, again: ctx.again, stamp: ctx.stamp, has_stamp: ctx.has_stamp, writes: 0, acc: ctx.acc, acc_meta: ctx.acc_meta, dict_work: ctx.dict_work, form_refused: ctx.form_refused
-    }
 }
 
 // The names of the nested machines in a value: a list of texts, or one text (a name that is not a list is a name).

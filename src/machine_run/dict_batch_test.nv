@@ -1,9 +1,10 @@
 module alula.machine_run
 
-import alula.machine.{NamedText, Expr, value_json}
+import alula.machine.{NamedText, Expr, DictStorage, value_json, parse_value}
 import alula.engine.{EventKind, Order, StepEnvironment}
 import alula.machine_text.{translate_checked_with}
 import alula.examples.{sample_registry}
+import alula.machine_table.{Action, LValue}
 
 type DictBatchOutcome { state AlulaState, work DictWriteWork, orders []Order }
 
@@ -25,11 +26,14 @@ fn dict_batch_outcome(m AlulaMachine, before AlulaState) -> DictBatchOutcome {
     { state, work, orders: environment.orders }
 }
 
-fn batch_fixture(data str, actions str) -> AlulaMachine {
+fn batch_fixture(data str, actions str, types str = "") -> AlulaMachine {
     ro source = PUSH_RUN_MACHINE.replace("VERSION", "0.36")
         .replace("| число | число | 0 | — |", "| число | число | 0 | — |\n${data}")
         .replace("@@ACTIONS@@", actions)
-    ro report = translate_checked_with(source, sample_registry(), []NamedText.new())
+    ro text = if types == "" { source } else {
+        source.replace("## Данные", "## Типы\n\n```\n${types}\n```\n\n## Данные")
+    }
+    ro report = translate_checked_with(text, sample_registry(), []NamedText.new())
     for e in report.errors { panic(e.message) }
     build_from(report.json)
 }
@@ -129,6 +133,106 @@ test "dictionary batch on defect discards the draft with the step" {
     assert(r.work.normalizations == 64)
     assert(m.encode_state(r.state) == wire)
     assert(m.encode_state(before) == wire)
+}
+
+test "dictionary batch owns each nested path and each root independently" {
+    ro m = batch_fixture(
+        "| data | словарь[вещественное, словарь[число, число]] | [-0.0:[0:0],1.0:[0:0]] | — |\n| second | словарь[число, число] | [0:0] | — |",
+        "для и из 1..=64 { data[0.0][и] = и<br>second[и] = и<br>data[-0.0][и] += 1 }")
+    mut before = batch_started(m)
+    // Supply the same nested dictionary at two distinct paths.
+    ro shared = parse_value("{\"$dict\":[[0,0]]}").unwrap()
+    mut store = DictStorage.new()
+    store.put(Float(-0.0), shared)
+    store.put(Float(1.0), shared)
+    before.data = data_put(before.data, "data", Dict(store))
+    ro wire = m.encode_state(before)
+    ro r = dict_batch_outcome(m, before)
+    assert(r.state.name == "Done")
+    assert(r.work.copied_pairs == 4)
+    assert(r.work.normalizations == 192)
+    assert(m.encode_state(before) == wire)
+    ro after = r.state.datum_json_probe("data")
+    assert(after.starts_with("{\"$dict\":[[-0.0,{\"$dict\":[[0,0],[1,2],"))
+    assert(after.ends_with("[64,65]]}],[1.0,{\"$dict\":[[0,0]]}]]}"))
+    assert(r.state.datum_json_probe("second").ends_with("[64,64]]}"))
+}
+
+test "dictionary batch updates full dictionaries and preserves record and list paths" {
+    ro m = batch_fixture(
+        "| rows | []Row | [Row {counts: [Mode.B:0,Mode.A:0]}] | — |",
+        "для и из 1..=64 { rows[0].counts[Mode.A] += и<br>rows[0].counts[Mode.B] = и }",
+        types: "Mode перечисление A | B\nRow { counts полный_словарь[Mode, число] }")
+    ro before = batch_started(m)
+    ro r = dict_batch_outcome(m, before)
+    assert(r.state.name == "Done")
+    assert(r.work.copied_pairs == 2)
+    assert(r.work.normalizations == 128)
+    assert(before.datum_json_probe("rows").contains("\"B\"},0]"))
+    ro after = r.state.datum_json_probe("rows")
+    assert(after.contains("\"B\"},64]"))
+    assert(after.contains("\"A\"},2080]"))
+}
+
+test "dictionary batch preserves key validation and error precedence" {
+    ro m = batch_fixture("| counts | словарь[число>=0, словарь[число>=0, число>=0]] | [0:[0:0]] | — |",
+        "counts[0][0] = 0")
+    ro before = batch_started(m)
+    ro event = stop()
+    for test_case in [0, 1, 2, 3, 4] {
+        mut ctx = new_ctx(m, before, event)
+        mut work = DictWriteWork { copied_pairs: 0, normalizations: 0 }
+        ctx.dict_work = Some(work)
+        mut host = ScriptedHost { at: event.at, replies: m.replies, ids: 0 }
+        ro good = LValue { root: "counts", steps: [KeyStep(Lit(Int(0))), KeyStep(Lit(Int(0)))] }
+        ro wrong_parent = if test_case == 0 { 0 } else { -1 }
+        ro bad = LValue { root: "counts", steps: [KeyStep(Lit(Int(wrong_parent))), KeyStep(Lit(Int(-1)))] }
+        ro div_zero = Binary { op: Div, left: Lit(Int(1)), right: Lit(Int(0)) }
+        ro bad_act = match test_case {
+            0 | 1 => AssignAct { target: bad, value: Lit(Int(-2)) }
+            2 => AssignAct { target: bad, value: div_zero }
+            3 => AddAct { target: bad, value: div_zero }
+            _ => AssignAct { target: good, value: Binary { op: Add, left: Lit(Int(i64.MAX)), right: Lit(Int(1)) } }
+        }
+        ro expected = ["bound_violation", "missing_key", "division_by_zero", "missing_key", "overflow"]
+        ro actions = [AssignAct { target: good, value: Lit(Int(5)) }, bad_act]
+        match run_actions(ctx, actions, host) {
+            Err(fault) => assert(fault.params[0].value == expected[test_case])
+            Ok(_) => assert(false)
+        }
+        assert(work.copied_pairs == 2)
+        assert(work.normalizations == 1)
+        assert(value_json(data_get(ctx.data, "counts")) == "{\"$dict\":[[0,{\"$dict\":[[0,5]]}]]}")
+        assert(before.datum_json_probe("counts") == "{\"$dict\":[[0,{\"$dict\":[[0,0]]}]]}")
+    }
+}
+
+test "dictionary batch discards nested drafts across roots on a step defect" {
+    ro m = batch_fixture(
+        "| grid | словарь[число, словарь[число, число]] | [0:[0:0]] | — |\n| second | словарь[число, число] | [0:0] | — |",
+        "для и из 1..=64 { grid[0][и] = и<br>second[и] = и }<br>число.добавить(1)")
+    ro before = batch_started(m)
+    ro wire = m.encode_state(before)
+    ro r = dict_batch_outcome(m, before)
+    assert(summary(r.orders).contains("machine_defect"))
+    assert(r.work.copied_pairs == 3)
+    assert(r.work.normalizations == 128)
+    assert(m.encode_state(r.state) == wire)
+    assert(m.encode_state(before) == wire)
+}
+
+test "dictionary batch falls back for an unwrapped optional in a supplied state" {
+    ro m = batch_fixture("| row | Row | Row {counts: [0:0], flag: 1} | — |",
+        "row.counts[0] = 2<br>row.counts[1] = 3",
+        types: "Row { counts словарь[число, число], flag ?число }")
+    mut before = batch_started(m)
+    ro bare = parse_value("{\"$record\":\"Row\",\"fields\":{\"counts\":{\"$dict\":[[0,0]]},\"flag\":1}}").unwrap()
+    before.data = data_put(before.data, "row", bare)
+    ro r = dict_batch_outcome(m, before)
+    assert(r.state.name == "Done")
+    assert(r.work.normalizations == 0)
+    assert(r.state.datum_json_probe("row").contains("\"flag\":{\"$some\":1}"))
+    assert(before.datum_json_probe("row").contains("\"flag\":1"))
 }
 
 test "cancel of an open set requeues its parties and advances to the following action" {
