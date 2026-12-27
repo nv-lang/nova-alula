@@ -889,3 +889,17 @@ Cluster и Pilot через публичный тег выполняются п�
 остаётся на списке — перенос на IndexMap заблокирован ограничениями
 закреплённой Oracle. Подробный аудит и владельцы открытых проверок:
 /home/karkas/work/alula036-audit.8kfV61FI/report.md.
+
+Canopus проверяется отдельно от тега. На Oracle 5ae7c79a3 независимый
+повтор подтвердил ошибку C и то, что одного переименования в MCP
+недостаточно. Интегратор переименовал обе частные функции
+serve_connection (MCP и daemon/local) и собрал Hub с rc=0.
+На Oracle a530b7cb5 CLI с обоими переименованиями остановился на трёх
+E_UNDECLARED_TRANSITIVE_EFFECT для Log в Polaris. Наличие или отсутствие
+D446 в этом прогоне не подтверждает полную сборку CLI.
+Логи: /home/karkas/work/stt-hub.vZVRi1zy и
+/home/karkas/work/hub-c-5ae7c79.zwsIgwW9.
+
+Интегратор Oracle подтвердил, что опубликованного решения для
+типизированного ключа IndexMap на 5813ace76 пока нет. Репродукторы
+tools/bench/map_index.nv и tools/bench/map_hash.nv сохраняются.
