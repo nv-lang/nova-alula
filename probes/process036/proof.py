@@ -36,13 +36,15 @@ stderr_limit = 512
     assert (repo/'untracked').exists()
     import time, fcntl
     spec=dict(grant,program='/usr/bin/python3',argv=['-c',
-        "import os,time; f=open('count','a'); f.write('x'); f.close(); time.sleep(1)"])
+        "import time; from pathlib import Path; f=open('count','a'); f.write('x'); "
+        "f.close(); Path('ready').touch(); time.sleep(3)"])
     configure(spec)
     p=sp.Popen(start(spec),cwd=root,stdout=sp.PIPE,stderr=sp.PIPE,text=True)
     try:
         until=time.monotonic()+4
-        while not (repo/'count').exists() and time.monotonic()<until:
+        while not (repo/'ready').exists() and p.poll() is None and time.monotonic()<until:
             time.sleep(.01)
+        assert (repo/'ready').exists(), 'child did not reach the crash barrier'
         assert (repo/'count').read_text()=='x'
         with (root/'authority.lock').open() as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -50,7 +52,9 @@ stderr_limit = 512
         p.kill()
         stdout,stderr=p.communicate(timeout=3)
     finally:
-        if p.poll() is None: p.kill()
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=3)
     instance=next(d.name for d in (root/'.alula').iterdir() if 'admit process-1' in (d/'inst.journal').read_text() and 'done process-1' not in (d/'inst.journal').read_text())
     configure(spec)
     for _ in range(2):
