@@ -9,9 +9,58 @@ import tempfile
 import time
 
 
+SYNCHRONIZE = 0x00100000
+WAIT_TIMEOUT = 258
+
+
 def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
+
+
+def check_contention(resume, root, host, handle, child_pid):
+    def owner_state():
+        return dict(host_pid=host.pid, host_returncode=host.poll(),
+                    child_pid=child_pid, child_wait=win.WaitForSingleObject(handle, 0))
+
+    def owner_alive(state):
+        return state['host_returncode'] is None and state['child_wait'] == WAIT_TIMEOUT
+
+    # File redirection makes the deadline a process-exit check. Inherited
+    # writers cannot keep a pipe reader waiting for EOF.
+    with tempfile.TemporaryFile(dir=root) as stdout, tempfile.TemporaryFile(dir=root) as stderr:
+        before = owner_state()
+        require(owner_alive(before), ('owner exited before contender launch', before))
+        started = time.monotonic()
+        try:
+            contender = sp.Popen(resume, cwd=root, stdout=stdout, stderr=stderr)
+        except OSError as exc:
+            raise RuntimeError(('contender launch failed', time.monotonic() - started,
+                                before, owner_state())) from exc
+        spawned = time.monotonic()
+        timed_out = False
+        try:
+            contender.wait(timeout=5)
+        except sp.TimeoutExpired:
+            timed_out = True
+        finally:
+            observed = time.monotonic()
+            returncode = contender.poll()
+            after = owner_state()
+            if returncode is None:
+                contender.kill()
+                contender.wait(timeout=5)
+        stdout.seek(0)
+        stderr.seek(0)
+        out, err = stdout.read(), stderr.read()
+        detail = dict(pid=contender.pid, spawn_s=round(spawned - started, 3),
+                      wait_s=round(observed - spawned, 3), returncode=returncode,
+                      before=before, after=after, stdout=out, stderr=err)
+        require(not timed_out, ('contender process-exit deadline exceeded', detail))
+        require(owner_alive(after), ('owner exited during contention', detail))
+        require(returncode != 0 and b'instance unavailable or already owned' in err,
+                ('contender did not report ownership refusal', detail))
+        print('PASS contender refused while CLI and external process were alive', detail)
 
 
 def run(cli, root):
@@ -57,13 +106,11 @@ stderr_limit = 512
                 raise RuntimeError(host.communicate())
             require(time.monotonic() < until, 'command did not start')
             time.sleep(.02)
-        handle = win.OpenProcess(0x00100000, False, int((root/'pid').read_bytes()))
+        child_pid = int((root/'pid').read_bytes())
+        handle = win.OpenProcess(SYNCHRONIZE, False, child_pid)
         instance, = [d.name for d in (root/'.alula').iterdir() if d.name != completed]
         resume = [cli, 'resume', instance]
-        contender = sp.run(resume, cwd=root, capture_output=True, timeout=5)
-        require(contender.returncode != 0 and b'instance unavailable or already owned' in contender.stderr,
-                (contender.returncode, contender.stdout, contender.stderr))
-        require(win.WaitForSingleObject(handle, 0) == 258, 'command already exited')
+        check_contention(resume, root, host, handle, child_pid)
         host.kill()
         host.wait(timeout=5)
         require(win.WaitForSingleObject(handle, 3000) == 0, 'orphan process')
