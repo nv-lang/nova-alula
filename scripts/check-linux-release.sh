@@ -53,4 +53,30 @@ for probe in process036 supervisor036 files036 poll036 agent036; do
     check "$probe" python3 -I "probes/$probe/proof.py" "$cli"
 done
 check file-identity python3 -I probes/file_identity/proof.py "$identity"
+
+build_bridge() (
+    cd probes/service_bridge_probe || exit
+    nova build main.nv -o "$logs/service-bridge"
+)
+
+test_live_store() (
+    umask 077
+    local fixture
+    fixture=$(mktemp -d -- "$logs/live-store.XXXXXXXX") || exit
+    trap 'rm -f -- "$fixture/key"' EXIT
+    head -c 32 /dev/urandom > "$fixture/key" || exit
+    export ALULA_STORE_TEST_DIRECTORY="$fixture"
+    export ALULA_STORE_TEST_KEY_PATH="$fixture/key"
+    ALULA_STORE_TEST_PYTHON=$(realpath -e -- "$(command -v python3)") || exit
+    export ALULA_STORE_TEST_PYTHON
+    export ALULA_STORE_TEST_BACKEND="$root/tools/service_call_backend.py"
+    nova test src/service_calls --jobs 2 --timeout 600 "$@"
+)
+
+check service-bridge-build build_bridge
+check service-store-tools env ALULA_STORE_TEST_PROBE="$logs/service-bridge" \
+    python3 tools/test_service_call_store.py
+check service-store-native test_live_store
+check service-store-native-strict test_live_store --strict-effects
+
 exit "$failed"

@@ -213,7 +213,8 @@ python3 scripts/check-admission-release.py --alula ./target/alula --corpus-035 -
 ```
 
 On Linux, use the bundled CLI release checks to run the examples, guards,
-migration, Admission and the isolated executor probes on the same binaries.
+migration, Admission, the isolated executor probes and the live service
+store checks on the same source tree.
 From the root with the pinned SDK loaded and the release CLI built:
 
 ```sh
@@ -224,9 +225,9 @@ bash scripts/check-linux-release.sh target/alula /path/to/alula-0.35.3 \
 
 The check records input identities, separate logs and an exit status for
 each step. It continues collecting results after a failed step and exits
-nonzero if any check fails. Run the plain and strict unit suites, the
-service-store checks and the consumer acceptance separately as required
-by the release project.
+nonzero if any check fails. The live store checks use separate temporary
+ledgers and disposable keys. Run the full plain and strict unit suites and
+the consumer acceptance separately as required by the release project.
 
 Alula 0.36.0 does not load in Alula.js, so the release evidence holds three named runs. The first is the native check alone: the version of the CLI and 6 of 6 tests on the exact eight inputs; it prints that the cross-environment run was not made. The second adds the refusal of Alula.js, which counts only when its runner stops at `choose.alula.md` with the header 0.36 against 0.35 and its API (`loadDecision`) refuses the natively compiled tree of 0.36 while accepting the same tree with the single version 0.35. The third is the cross-environment run on the corpus of 0.35: its sources are read out of git at the commit of the pin, so it needs a repository with that history (a plain source archive fails) and the CLI of 0.35.3. A native pass is never reported as a cross-environment pass.
 
