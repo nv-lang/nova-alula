@@ -117,22 +117,6 @@ fn hs_class(word str) -> Option[ToolClass] {
     None
 }
 
-// The word of a class of the format 2.22 and the word that replaced it (AL-116): `reading` is `volatile`, `writing` and `irreversible` are `acting`. There is no transition period (the owner, 2026-10-20).
-fn hs_class_former(word str) -> Option[str] {
-    if word == "reading" { return Some("volatile") }
-    if word == "writing" || word == "irreversible" { return Some("acting") }
-    None
-}
-
-// The kind of a table by the first cell of its header: 1 tools, 2 the table by role (gone since 2.24, AL-131: an error), 3 types, 4 services (0.33, AL-161), 0 none.
-fn hs_table_kind(first str) -> int {
-    if first == "name" || first == "имя" { return 1 }
-    if first == "tool" || first == "примитив" { return 2 }
-    if first == "type" || first == "тип" { return 3 }
-    if first == "id" || first == "ид" || first == "service" || first == "сервис" { return 4 }
-    0
-}
-
 // The name of a set of types from a heading: `## Types` -> "", `## Types: session` -> "session"; a heading of another table -> "".
 fn hs_set_name(heading str) -> Option[str] {
     mut text = heading
@@ -148,8 +132,6 @@ fn hs_set_name(heading str) -> Option[str] {
     None
 }
 
-/// A row of a table of types, before the types are known: the set it is in, the name, the kind, the members, the line.
-type HostTypeRow { set str, name str, kind str, members str, line int }
 type HostPrimRow { cells []str, line int }
 type HostServiceRow { cells []str, line int }
 
@@ -160,237 +142,6 @@ fn hs_err(line int, message str) -> str => "registry.md:${line}: ${message}"
 
 // The name of a set as a diagnostic shows it (the main set has the empty name).
 fn hs_set_display(name str) -> str => if name == "" { "main" } else { name }
-
-// The names of the types of all the rows: the types that a signature may use are declared in the file (any set).
-fn hs_placeholder(rows []HostTypeRow) -> TypeDefs {
-    mut records = []RecordDef.new()
-    mut variants = []VariantDef.new()
-    for r in rows {
-        if r.kind == "record" { records.push(RecordDef { name: r.name, fields: []FieldDef.new() }) }
-        if r.kind == "variant" || r.kind == "enum" { variants.push(VariantDef { name: r.name, cases: []CaseDef.new(), values: []EnumValue.new() }) }
-    }
-    TypeDefs { records, variants }
-}
-
-// `name: type` -> the field; the type is read against the declared names.
-fn hs_field(text str, known TypeDefs, line int) -> Result[FieldDef, str] {
-    ro at = text.find(":") ?? -1
-    if at < 0 { return Err(hs_err(line, "a field is `name: type`, got `${text}`")) }
-    ro name = text[..at].trim_ascii()
-    ro type_text = text[at + 1..].trim_ascii()
-    if name == "" { return Err(hs_err(line, "a field has no name in `${text}`")) }
-    match parse_spec_version(type_text, known, "0.32") {
-        Ok(spec) => Ok(FieldDef { name, spec })
-        Err(message) => Err(hs_err(line, message))
-    }
-}
-
-fn hs_fields(text str, sep str, known TypeDefs, line int) -> Result[[]FieldDef, str] {
-    mut out = []FieldDef.new()
-    if hs_is_none(text) { return Ok(out) }
-    for part in hs_split_top(text, sep) {
-        ro f = hs_field(part, known, line)?
-        out.push(f)
-    }
-    Ok(out)
-}
-
-// A case of a variant: `Name` or `Name(field: type, field: type)`.
-fn hs_case(text str, known TypeDefs, line int) -> Result[CaseDef, str] {
-    ro open = text.find("(") ?? -1
-    if open < 0 { return Ok(CaseDef { name: text.trim_ascii(), fields: []FieldDef.new() }) }
-    if !text.ends_with(")") { return Err(hs_err(line, "a case with fields is `Name(field: type)`, got `${text}`")) }
-    ro name = text[..open].trim_ascii()
-    ro inner = text[open + 1..text.byte_len() - 1]
-    ro fields = hs_fields(inner, ",", known, line)?
-    Ok(CaseDef { name, fields })
-}
-
-fn hs_type_sets(rows []HostTypeRow, known TypeDefs) -> Result[[]HostTypeSet, str] {
-    mut names = []str.new()
-    for r in rows {
-        if !names.contains(r.set) { names.push(r.set) }
-    }
-    mut out = []HostTypeSet.new()
-    for set_name in names {
-        mut records = []RecordDef.new()
-        mut variants = []VariantDef.new()
-        for r in rows {
-            if r.set != set_name { continue }
-            ro set_word = if set_name == "" { "main" } else { set_name }
-            for prior in records { if prior.name == r.name { return Err(hs_err(r.line, "the type ${r.name} is declared twice in the set ${set_word}")) } }
-            for prior in variants { if prior.name == r.name { return Err(hs_err(r.line, "the type ${r.name} is declared twice in the set ${set_word}")) } }
-            if r.kind == "record" {
-                ro fields = hs_fields(r.members, ";", known, r.line)?
-                records.push(RecordDef { name: r.name, fields })
-            } else if r.kind == "variant" || r.kind == "enum" {
-                mut cases = []CaseDef.new()
-                mut values = []EnumValue.new()
-                for part in hs_split_top(r.members, ";") {
-                    ro equal = part.find("=") ?? -1
-                    if equal >= 0 && (part.find("(") ?? -1) < 0 {
-                        ro name = part[..equal].trim_ascii()
-                        ro reader = match source_reader(part[equal + 1..].trim_ascii(), []SyntaxWord.new()) {
-                            Ok(rd) => rd
-                            Err(issue) => return Err(hs_err(r.line, issue.message))
-                        }
-                        if name == "" || reader.tokens.len() != 1 || reader.tokens[0].kind != 4 { return Err(hs_err(r.line, "enum value is Name = quoted literal")) }
-                        cases.push(CaseDef { name, fields: []FieldDef.new() })
-                        values.push(EnumValue { name, value: reader.tokens[0].text })
-                    } else {
-                        ro c = hs_case(part, known, r.line)?
-                        cases.push(c)
-                    }
-                }
-                variants.push(VariantDef { name: r.name, cases, values })
-            } else {
-                return Err(hs_err(r.line, "the kind of the type ${r.name} is `record` or `variant`, got `${r.kind}`"))
-            }
-        }
-        // A named set of the v1 tables includes the main set whole (the prose of the v1 registries); the v1 format has no word for it, so the import states it as data.
-        // A file without a main set gives its named sets nothing to include.
-        ro includes = if set_name == "" || !names.contains("") { "" } else { "standard" }
-        out.push(HostTypeSet { name: set_name, defs: TypeDefs { records, variants }, includes })
-    }
-    Ok(out)
-}
-
-fn hs_params(cell str, known TypeDefs, line int) -> Result[[]ParamSpec, str] {
-    mut out = []ParamSpec.new()
-    if hs_is_none(cell) { return Ok(out) }
-    ro parts = hs_split_top(cell, ";")
-    mut at = 0
-    for part in parts {
-        // the named tail of a tool (AL-129) is written `...name: type` and stands last
-        ro tail = part.starts_with("...")
-        ro f = hs_field(if tail { part[3..].trim_ascii() } else { part }, known, line)?
-        if tail && at + 1 != parts.len() { return Err(hs_err(line, "the named tail `${part}` stands last in the parameters (AL-129)")) }
-        out.push(ParamSpec { name: f.name, spec: f.spec, tail })
-        at += 1
-    }
-    Ok(out)
-}
-
-fn hs_result(cell str, known TypeDefs, line int) -> Result[TypeSpec, str] {
-    if hs_is_none(cell) || cell == "nothing" { return Ok(NothingType) }
-    match parse_spec_version(cell, known, "0.32") {
-        Ok(spec) => Ok(spec)
-        Err(message) => Err(hs_err(line, message))
-    }
-}
-
-fn hs_primitive(row HostPrimRow, known TypeDefs) -> Result[Tool, str] {
-    ro c = row.cells
-    if c.len() != 6 { return Err(hs_err(row.line, "a tool is `name | parameters | result | class | reads | writes`, six cells, got ${c.len()}")) }
-    if c[0] == "" { return Err(hs_err(row.line, "the name of a tool is empty")) }
-    ro params = hs_params(c[1], known, row.line)?
-    ro result = hs_result(c[2], known, row.line)?
-    ro class = match hs_class(c[3]) {
-        Some(k) => k
-        None => {
-            match hs_class_former(c[3]) {
-                Some(now) => return Err(hs_err(row.line, "`${c[3]}` в формате 2.22 не бывает (AL-116): пишется `${now}`; переходного периода нет"))
-                None => return Err(hs_err(row.line, "the class of ${c[0]} is pure, volatile or acting, got `${c[3]}`"))
-            }
-        }
-    }
-    if class == Pure && (!hs_is_none(c[4]) || !hs_is_none(c[5])) {
-        return Err(hs_err(row.line, "the pure tool ${c[0]} reads its arguments only: its columns reads and writes are `—`, got `${c[4]}` and `${c[5]}` (AL-116)"))
-    }
-    Ok(Tool { name: c[0], params, result, class, reads: hs_list(c[4]), writes: hs_list(c[5]) })
-}
-
-/// The data of a file `registry.md`; the errors are the lines `registry.md:<line>: <reason>`. An empty text is a host that gives nothing.
-export fn parse_registry_table_legacy_v1(text str) -> Result[HostRegistryData, []str] {
-    mut type_rows = []HostTypeRow.new()
-    mut prim_rows = []HostPrimRow.new()
-    mut service_rows = []HostServiceRow.new()
-    mut errors = []str.new()
-    mut heading = ""
-    mut kind = 0
-    mut in_table = false
-    mut line_no = 0
-    for raw in text.split("\n") {
-        line_no += 1
-        ro line = (raw.strip_suffix("\r") ?? raw).trim_ascii()
-        if line.starts_with("#") {
-            heading = line
-            in_table = false
-            kind = 0
-            continue
-        }
-        if !line.starts_with("|") {
-            in_table = false
-            kind = 0
-            continue
-        }
-        ro cells = hs_cells(line)
-        if hs_is_separator(cells) { continue }
-        if !in_table {
-            in_table = true
-            kind = if cells.len() > 0 { hs_table_kind(cells[0]) } else { 0 }
-            // the role table is the four-column one; the `tool | reason` table of a host is not a role table
-            if kind == 2 && cells.len() != 4 { kind = 0 }
-            continue
-        }
-        if kind == 1 {
-            prim_rows.push(HostPrimRow { cells, line: line_no })
-        } else if kind == 2 {
-            errors.push(hs_err(line_no, "the table by role (`tool | role | result | reads`) is gone since 2.24 (AL-131): a parse is one function per role, each a row of the table of tools"))
-        } else if kind == 4 {
-            service_rows.push(HostServiceRow { cells, line: line_no })
-        } else if kind == 3 {
-            if cells.len() != 3 {
-                errors.push(hs_err(line_no, "a type is `type | kind | members`, three cells, got ${cells.len()}"))
-            } else {
-                ro set_name = match hs_set_name(heading) {
-                    Some(n) => n
-                    None => ""
-                }
-                type_rows.push(HostTypeRow { set: set_name, name: cells[0], kind: cells[1], members: cells[2], line: line_no })
-            }
-        }
-    }
-    if errors.len() > 0 { return Err(errors) }
-    ro known = hs_placeholder(type_rows)
-    mut data = host_registry_empty()
-    match hs_type_sets(type_rows, known) {
-        Ok(sets) => { data.type_sets = sets }
-        Err(message) => return Err([message])
-    }
-    for r in prim_rows {
-        match hs_primitive(r, known) {
-            Ok(p) => data.tools.push(p)
-            Err(message) => errors.push(message)
-        }
-    }
-    // the services of the host (0.33, AL-161): the contract types are found among the types of the file (any set)
-    ro all_types = match hs_all_defs(data.type_sets) {
-        Some(defs) => defs
-        None => known
-    }
-    // The places of the frozen contract, as in the v2 parse: the WINNING declaration of every type of the union and its
-    // set (the nominal identity of a type includes its set); the v1 rows carry the line of the declaration, not the column.
-    mut places = []ServiceTypePlace.new()
-    for w in hs_union_winners(data.type_sets) {
-        for r in type_rows {
-            if r.set == w.set && r.name == w.name {
-                places.push(ServiceTypePlace { name: w.name, set: w.set, line: r.line, col: 1 })
-            }
-        }
-    }
-    for r in service_rows {
-        match hs_service(r, all_types, places) {
-            Ok((row, entry)) => {
-                data.service_rows.push(row)
-                data.services.push(entry)
-            }
-            Err(message) => errors.push(message)
-        }
-    }
-    if errors.len() > 0 { return Err(errors) }
-    Ok(data)
-}
 
 // The word of the set that `name` includes ("" when the set is not there or includes nothing).
 fn hs_includes_of(sets []HostTypeSet, name str) -> str {
@@ -556,12 +307,6 @@ export fn load_host_report(registry_text str, journal_text str) -> Result[(Regis
     Ok((reg, warnings))
 }
 
-/// Explicit import of the former structured tables; never selected by sniffing.
-export fn load_host_legacy_v1(registry_text str, journal_text str) -> Result[Registry, []str] {
-    ro data = parse_registry_table_legacy_v1(registry_text)?
-    host_registry(data, parse_journal(journal_text))
-}
-
 fn hs_source_quote(value str) -> str {
     consume escaped = StringBuilder.new(value.byte_len())
     for c in value.chars() {
@@ -639,35 +384,6 @@ export fn encode_registry_v2(data HostRegistryData) -> str {
         for s in data.service_rows { out.append("| ${s.id} | ${s.input} | ${s.result} |\n") }
     }
     out.into_str()
-}
-
-export fn migrate_registry_v1(text str) -> Result[str, []str] {
-    // Import is explicit and fail-closed: never silently drop an unknown table.
-    mut in_table = false
-    mut in_fence = false
-    mut no = 0
-    for raw in text.split("\n") {
-        no += 1
-        ro line = raw.trim_ascii()
-        if line.starts_with("```") { in_fence = !in_fence; in_table = false; continue }
-        if in_fence { continue }
-        if !line.starts_with("|") { in_table = false; continue }
-        ro cells = hs_cells(line)
-        if hs_is_separator(cells) { continue }
-        if !in_table {
-            if cells.len() == 0 { return Err([hs_err(no, "empty v1 table header")]) }
-            ro kind = hs_table_kind(cells[0])
-            // The known Reasons table is explanatory prose, not registry contract metadata.
-            ro reasons = cells == ["tool", "reason"]
-            if kind != 1 && kind != 3 && kind != 4 && !reasons { return Err([hs_err(no, "unsupported v1 table; refusing to truncate it")]) }
-            in_table = true
-        }
-    }
-    ro data = parse_registry_table_legacy_v1(text)?
-    ro encoded = encode_registry_v2(data)
-    ro checked = parse_registry_table(encoded)?
-    if checked.tools != data.tools || checked.type_sets != data.type_sets { return Err(["v1 migration failed exact tool/type equality; no output emitted"]) }
-    Ok(encoded)
 }
 
 type HostSourceBlock { set str, tools bool, text str, line int }

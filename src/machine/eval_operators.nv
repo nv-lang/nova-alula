@@ -1,0 +1,170 @@
+// Evaluate scalar operators, field access and indexing.
+module alula.machine
+
+fn want_bool(v Value, seg str) -> Result[bool, EvalError] {
+    match v {
+        Bool(b) => Ok(b)
+        _ => Err(at(flaw(TypeMismatch, "expected bool, got ${kind_name(v)}"), seg))
+    }
+}
+
+fn floats(x f64, op_message str) -> Result[Value, EvalError] {
+    if x.is_finite() { return Ok(Float(x)) }
+    refuse(Overflow, op_message)
+}
+
+fn int_result(r Option[int], message str) -> Result[Value, EvalError] {
+    match r {
+        Some(n) => Ok(Int(n))
+        None => refuse(Overflow, message)
+    }
+}
+
+fn arith(op BinOp, l Value, r Value) -> Result[Value, EvalError] {
+    match l {
+        Int(a) => match r {
+            Int(b) => {
+                match op {
+                    Add => int_result(a.checked_add(b), "int overflow in +")
+                    Sub => int_result(a.checked_sub(b), "int overflow in -")
+                    Mul => int_result(a.checked_mul(b), "int overflow in *")
+                    Div => {
+                        if b == 0 { return refuse(DivisionByZero, "division by zero") }
+                        int_result(a.checked_div(b), "int overflow in /")
+                    }
+                    Mod => {
+                        if b == 0 { return refuse(DivisionByZero, "remainder by zero") }
+                        int_result(a.checked_rem(b), "int overflow in %")
+                    }
+                    _ => refuse(TypeMismatch, "not an arithmetic operator")
+                }
+            }
+            _ => refuse(TypeMismatch, "cannot mix int and ${kind_name(r)}")
+        }
+        Float(a) => match r {
+            Float(b) => {
+                match op {
+                    Add => floats(a + b, "float overflow in +")
+                    Sub => floats(a - b, "float overflow in -")
+                    Mul => floats(a * b, "float overflow in *")
+                    Div => {
+                        if b == 0.0 { return refuse(DivisionByZero, "division by zero") }
+                        floats(a / b, "float overflow in /")
+                    }
+                    _ => refuse(TypeMismatch, "the operator needs ints")
+                }
+            }
+            _ => refuse(TypeMismatch, "cannot mix float and ${kind_name(r)}")
+        }
+        List(a) => match r {
+            List(b) => {
+                match op {
+                    Add => {
+                        if a.len() + b.len() > MAX_ITEMS { return refuse(OutOfBudget, "a list longer than ${MAX_ITEMS}") }
+                        // one allocation and two bulk copies (Vec.concat); the operands stay as they were
+                        Ok(List(a.concat(b)))
+                    }
+                    _ => refuse(TypeMismatch, "lists can only be joined with +")
+                }
+            }
+            _ => refuse(TypeMismatch, "cannot join a list and ${kind_name(r)}")
+        }
+        Text(a) => match r {
+            Text(b) => {
+                match op {
+                    Add => Ok(Text("${a}${b}"))
+                    _ => refuse(TypeMismatch, "texts can only be joined with +")
+                }
+            }
+            _ => refuse(TypeMismatch, "cannot join a text and ${kind_name(r)}")
+        }
+        _ => refuse(TypeMismatch, "no arithmetic on ${kind_name(l)}")
+    }
+}
+
+fn order(op BinOp, l Value, r Value) -> Result[Value, EvalError] {
+    mut c = 0
+    match l {
+        Int(a) => match r {
+            Int(b) => { c = cmp_int(a, b) }
+            _ => return refuse(TypeMismatch, "cannot compare int and ${kind_name(r)}")
+        }
+        Float(a) => match r {
+            Float(b) => { c = cmp_float(a, b) }
+            _ => return refuse(TypeMismatch, "cannot compare float and ${kind_name(r)}")
+        }
+        _ => return refuse(TypeMismatch, "only numbers are ordered, got ${kind_name(l)}")
+    }
+    match op {
+        Lt => Ok(Bool(c < 0))
+        Le => Ok(Bool(c <= 0))
+        Gt => Ok(Bool(c > 0))
+        _ => Ok(Bool(c >= 0))
+    }
+}
+
+fn strict_op(op BinOp, l Value, r Value) -> Result[Value, EvalError] {
+    match op {
+        Eq => Ok(Bool(value_equal(l, r)))
+        Ne => Ok(Bool(!value_equal(l, r)))
+        Lt => order(op, l, r)
+        Le => order(op, l, r)
+        Gt => order(op, l, r)
+        Ge => order(op, l, r)
+        _ => arith(op, l, r)
+    }
+}
+
+fn binary(op BinOp, left Expr, right Expr, mut env Env, mut host ToolHost, depth int) -> Result[Value, EvalError] {
+    match op {
+        And => {
+            ro l = part(left, "left", env, host, depth)?
+            if !want_bool(l, "left")? { return Ok(Bool(false)) }
+            ro r = part(right, "right", env, host, depth)?
+            Ok(Bool(want_bool(r, "right")?))
+        }
+        Or => {
+            ro l = part(left, "left", env, host, depth)?
+            if want_bool(l, "left")? { return Ok(Bool(true)) }
+            ro r = part(right, "right", env, host, depth)?
+            Ok(Bool(want_bool(r, "right")?))
+        }
+        Coalesce => {
+            ro l = part(left, "left", env, host, depth)?
+            match l {
+                Null => part(right, "right", env, host, depth)
+                SomeV(inner) => Ok(inner)
+                _ => Ok(l)
+            }
+        }
+        _ => {
+            ro l = part(left, "left", env, host, depth)?
+            ro r = part(right, "right", env, host, depth)?
+            strict_op(op, l, r)
+        }
+    }
+}
+
+fn field_access(t Value, name str) -> Result[Value, EvalError] {
+    match t {
+        Record { name: record_name, fields } => match record_get(fields, name) {
+            Some(v) => Ok(v)
+            None => refuse(UnknownField, "no field ${name} in ${record_name}")
+        }
+        _ => refuse(TypeMismatch, "a field needs a record, got ${kind_name(t)}")
+    }
+}
+
+fn index_access(t Value, i Value) -> Result[Value, EvalError] {
+    match t {
+        List(items) => match i {
+            Int(n) => if n >= 0 && n < items.len() { Ok(items[n]) } else { Ok(Null) }
+            _ => Err(at(flaw(TypeMismatch, "the index of a list must be an int, got ${kind_name(i)}"), "index"))
+        }
+        Dict(entries) => match dict_get(entries, i) {
+            Some(v) => Ok(v)
+            None => Ok(Null)
+        }
+        _ => refuse(TypeMismatch, "an index needs a list or a dict, got ${kind_name(t)}")
+    }
+}
