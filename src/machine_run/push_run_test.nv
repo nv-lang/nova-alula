@@ -215,3 +215,49 @@ test "evpush a push over the limit of a list is refused and the step leaves the 
     if ok.state.datum_json_probe("spisok").split(",").collect().len() != 10000 { panic("to the limit") }
 }
 
+
+fn ordered_dict_machine(actions str) -> AlulaMachine {
+    ro source = PUSH_RUN_MACHINE.replace("VERSION", "0.36")
+        .replace("| число | число | 0 | — |", "| число | число | 0 | — |\n| counts | словарь[строка, число] | [\"b\": 1, \"a\": 2] | — |\n| saved | словарь[строка, число] | [] | — |")
+        .replace("@@ACTIONS@@", actions)
+    ro report = translate_checked_with(source, sample_registry(), []NamedText.new())
+    for e in report.errors { panic(e.message) }
+    build_from(report.json)
+}
+
+test "indexed dictionary writes isolate old states and aliases across snapshot restore" {
+    ro m = ordered_dict_machine("saved = counts<br>counts[\"b\"] = 3<br>counts[\"c\"] = 4")
+    ro begun = run1(m, m.initial(), stamped(EventKind.Input, "start", None, ""))
+    ro r = run1(m, begun.state, stop())
+    assert(r.state.name == "Done")
+    assert(begun.state.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("saved") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":3,\"a\":2,\"c\":4}")
+    ro wire = m.encode_state(r.state)
+    match m.decode_state(wire) {
+        Some(restored) => {
+            assert(m.encode_state(restored) == wire)
+            assert(restored.datum_json_probe("counts") == "{\"b\":3,\"a\":2,\"c\":4}")
+        }
+        None => assert(false)
+    }
+}
+
+test "indexed dictionary writes roll back after a later action fails" {
+    ro m = ordered_dict_machine("counts[\"b\"] = 3<br>counts[\"c\"] = 4<br>число.добавить(1)")
+    ro begun = run1(m, m.initial(), stamped(EventKind.Input, "start", None, ""))
+    ro r = run1(m, begun.state, stop())
+    assert(r.state.name != "Done")
+    assert(begun.state.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+}
+
+test "repeated indexed writes in one step preserve the first keys and the previous state" {
+    ro m = ordered_dict_machine("saved = counts<br>для и из 1..=64 { counts[\"b\"] = и<br>counts[\"c\"] = и }")
+    ro begun = run1(m, m.initial(), stamped(EventKind.Input, "start", None, ""))
+    ro r = run1(m, begun.state, stop())
+    assert(r.state.name == "Done")
+    assert(begun.state.datum_json_probe("counts") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("saved") == "{\"b\":1,\"a\":2}")
+    assert(r.state.datum_json_probe("counts") == "{\"b\":64,\"a\":2,\"c\":64}")
+}
