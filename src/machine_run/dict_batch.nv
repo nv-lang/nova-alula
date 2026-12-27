@@ -1,0 +1,134 @@
+// A private dictionary for a run of scalar root-key assignments. Nothing in
+// the run can observe the dictionary until it is handed back to the step.
+module alula.machine_run
+
+import alula.machine.{Value, DictStorage, TypeSpec, Expr, ToolHost, Binding, check_value, normalize_at}
+import alula.machine_table.{Action}
+
+type DictEdit { key Expr, value Expr }
+
+type DictBatch { root str, spec TypeSpec, key_spec TypeSpec, value_spec TypeSpec, edits []DictEdit }
+
+// Optional step diagnostics used by the executor tests. A transfer is one
+// existing pair copied into a writable index; an entry normalization is one
+// value normalized at its dictionary value type.
+type DictWriteWork { copied_pairs int, normalizations int }
+
+fn count_dict_work(mut ctx Ctx, copied int, normalized int) -> () {
+    if Some(mut work) = ctx.dict_work {
+        work.copied_pairs += copied
+        work.normalizations += normalized
+    }
+}
+
+fn scalar_dict_type(spec TypeSpec) -> bool {
+    match spec {
+        IntType | IntMin(_) | FloatType | BoolType | TextType | TextSet(_) | IdType => true
+        _ => false
+    }
+}
+
+// Calls, datum names and indexing can expose the working dictionary. Only the
+// loop binding and expressions made of scalar literals and operators enter.
+fn isolated_dict_expr(e Expr, local str) -> bool {
+    match e {
+        Lit(Int(_)) | Lit(Float(_)) | Lit(Bool(_)) | Lit(Text(_)) | Lit(Null) => true
+        Name(name) => local != "" && name == local
+        Not(x) | Negate(x) => isolated_dict_expr(x, local)
+        Binary { op, left, right } => isolated_dict_expr(left, local) && isolated_dict_expr(right, local)
+        _ => false
+    }
+}
+
+fn root_dict_batch(ctx Ctx, actions []Action, start int, local str, minimum int) -> Option[DictBatch] {
+    if start >= actions.len() { return None }
+    ro root = match actions[start] {
+        AssignAct { target, value } => target.root
+        _ => return None
+    }
+    ro at = data_def(ctx, root)
+    if at < 0 { return None }
+    ro spec = ctx.def.data[at].spec
+    match spec {
+        DictType { key: key_spec, value: value_spec } => {
+            if !scalar_dict_type(key_spec) || !scalar_dict_type(value_spec) { return None }
+            mut edits = []DictEdit.new()
+            for i in start..actions.len() {
+                match actions[i] {
+                    AssignAct { target, value } => {
+                        if target.root != root || target.steps.len() != 1 || !isolated_dict_expr(value, local) { break }
+                        match target.steps[0] {
+                            KeyStep(key) => {
+                                if !isolated_dict_expr(key, local) { break }
+                                edits.push(DictEdit { key, value })
+                            }
+                            _ => break
+                        }
+                    }
+                    _ => break
+                }
+            }
+            if edits.len() < minimum { return None }
+            Some(DictBatch { root, spec, key_spec, value_spec, edits })
+        }
+        _ => None
+    }
+}
+
+type DictDraft { store DictStorage, changed bool }
+
+fn DictDraft mut @set(mut ctx Ctx, key Value, value Value) -> () {
+    if !@changed {
+        count_dict_work(ctx, @store.len(), 0)
+        @store = @store.copied()
+        @changed = true
+    }
+    @store.put(key, value)
+}
+
+fn apply_dict_edits(mut ctx Ctx, batch DictBatch, mut draft DictDraft, mut host ToolHost) -> Result[(), Fault] {
+    for edit in batch.edits {
+        ro k = run_expr(ctx, edit.key, host)?
+        ro v = run_expr(ctx, edit.value, host)?
+        if check_value(batch.key_spec, k, ctx.def.types).is_err() ||
+            check_value(batch.value_spec, v, ctx.def.types).is_err() {
+            return Err(reason_fault("bound_violation"))
+        }
+        draft.set(ctx, k, normalize_at(batch.value_spec, v, ctx.def.types))
+        count_dict_work(ctx, 0, 1)
+        ctx.writes += 1
+    }
+    Ok(())
+}
+
+fn apply_dict_items(mut ctx Ctx, batch DictBatch, local str, list Expr, items []Value, mut draft DictDraft, mut host ToolHost) -> Result[(), Fault] {
+    for item in items {
+        ro mark = ctx.locals.len()
+        if local != "" {
+            keep(ctx, list, item)
+            ctx.locals.push(Binding { name: local, value: item })
+        }
+        ro result = apply_dict_edits(ctx, batch, draft, host)
+        pop_to(ctx, mark)
+        result?
+    }
+    Ok(())
+}
+
+fn run_dict_batch(mut ctx Ctx, batch DictBatch, local str, list Expr, items []Value, mut host ToolHost) -> Result[bool, Fault] {
+    ro original = data_get(ctx.data, batch.root)
+    ro store = match original {
+        Dict(entries) => entries
+        _ => return Ok(false)
+    }
+    // Prove the untouched pairs valid once. An invalid starting value takes
+    // the ordinary path, where overwriting an invalid pair can repair it.
+    if check_value(batch.spec, original, ctx.def.types).is_err() { return Ok(false) }
+    mut draft = DictDraft { store, changed: false }
+    ro result = apply_dict_items(ctx, batch, local, list, items, draft, host)
+    // A non-defect exit may retain the writes before the failing edit. On a
+    // defect, result_of still returns the untouched input state of the step.
+    if draft.changed { ctx.data = data_put(ctx.data, batch.root, Dict(draft.store)) }
+    result?
+    Ok(true)
+}
