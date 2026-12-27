@@ -171,10 +171,17 @@ fn find_variant(defs TypeDefs, name str) -> Option[VariantDef] {
 }
 
 // The fields of a record or of a case against their declarations: every declared field is there, no other, each of its type.
-fn check_fields(declared []FieldDef, fields []RecordField, owner str, defs TypeDefs, path str) -> Result[(), TypeCheckError] {
+fn check_fields(declared []FieldDef, fields []RecordField, owner str, defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
+    if normalized {
+        for i in 1..fields.len() {
+            if field_name_cmp(fields[i - 1].name, fields[i].name) >= 0 {
+                return type_error(path, "noncanonical fields")
+            }
+        }
+    }
     for d in declared {
         match record_get(fields, d.name) {
-            Some(value) => match check_at(d.spec, value, defs, "${path}.${d.name}") {
+            Some(value) => match check_at(d.spec, value, defs, "${path}.${d.name}", normalized: normalized) {
                 Ok(u) => ()
                 Err(e) => return Err(e)
             }
@@ -191,7 +198,7 @@ fn check_fields(declared []FieldDef, fields []RecordField, owner str, defs TypeD
     Ok(())
 }
 
-fn check_record(name str, v Value, defs TypeDefs, path str) -> Result[(), TypeCheckError] {
+fn check_record(name str, v Value, defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
     ro def = match find_record(defs, name) {
         Some(d) => d
         None => return type_error(path, "the record type ${name} is not declared")
@@ -199,13 +206,13 @@ fn check_record(name str, v Value, defs TypeDefs, path str) -> Result[(), TypeCh
     match v {
         Record { name: actual, fields } => {
             if actual != name { return type_error(path, "expected ${name}, got the record ${actual}") }
-            check_fields(def.fields, fields, name, defs, path)
+            check_fields(def.fields, fields, name, defs, path, normalized)
         }
         _ => mismatch(RecordType(name), v, path)
     }
 }
 
-fn check_variant(name str, v Value, defs TypeDefs, path str) -> Result[(), TypeCheckError] {
+fn check_variant(name str, v Value, defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
     ro def = match find_variant(defs, name) {
         Some(d) => d
         None => return type_error(path, "the variant type ${name} is not declared")
@@ -214,7 +221,7 @@ fn check_variant(name str, v Value, defs TypeDefs, path str) -> Result[(), TypeC
         Variant { type_name, name: case_name, fields } => {
             if type_name != name { return type_error(path, "expected ${name}, got ${type_name}") }
             for c in def.cases {
-                if c.name == case_name { return check_fields(c.fields, fields, "${name}.${case_name}", defs, path) }
+                if c.name == case_name { return check_fields(c.fields, fields, "${name}.${case_name}", defs, path, normalized) }
             }
             type_error(path, "${name} has no case ${case_name}")
         }
@@ -222,14 +229,14 @@ fn check_variant(name str, v Value, defs TypeDefs, path str) -> Result[(), TypeC
     }
 }
 
-fn check_dict(key_spec TypeSpec, value_spec TypeSpec, entries DictStorage, defs TypeDefs, path str) -> Result[(), TypeCheckError] {
+fn check_dict(key_spec TypeSpec, value_spec TypeSpec, entries DictStorage, defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
     mut i = 0
     for e in entries.entries() {
         match check_at(key_spec, e.key, defs, "${path}.key[${i}]") {
             Ok(u) => ()
             Err(x) => return Err(x)
         }
-        match check_at(value_spec, e.value, defs, "${path}[${value_json(e.key)}]") {
+        match check_at(value_spec, e.value, defs, "${path}[${value_json(e.key)}]", normalized: normalized) {
             Ok(u) => ()
             Err(x) => return Err(x)
         }
@@ -256,15 +263,16 @@ fn check_full(key_spec TypeSpec, entries DictStorage, defs TypeDefs, path str) -
     }
 }
 
-fn check_tuple(items []TypeSpec, v Value, defs TypeDefs, path str) -> Result[(), TypeCheckError] {
+fn check_tuple(items []TypeSpec, v Value, defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
     match v {
         Record { name, fields } => {
             if name != "" { return mismatch(TupleType(items), v, path) }
             if fields.len() != items.len() { return type_error(path, "expected a tuple of ${items.len()} fields, got ${fields.len()}") }
             mut i = 0
             for item in items {
+                if normalized && fields[i].name != "${i}" { return type_error(path, "noncanonical tuple order") }
                 match record_get(fields, "${i}") {
-                    Some(value) => match check_at(item, value, defs, "${path}.${i}") {
+                    Some(value) => match check_at(item, value, defs, "${path}.${i}", normalized: normalized) {
                         Ok(u) => ()
                         Err(e) => return Err(e)
                     }
@@ -278,7 +286,7 @@ fn check_tuple(items []TypeSpec, v Value, defs TypeDefs, path str) -> Result[(),
     }
 }
 
-fn check_at(spec TypeSpec, v Value, defs TypeDefs, path str) -> Result[(), TypeCheckError] {
+fn check_at(spec TypeSpec, v Value, defs TypeDefs, path str, normalized bool = false) -> Result[(), TypeCheckError] {
     match spec {
         IntType => match v {
             Int(n) => Ok(())
@@ -319,14 +327,14 @@ fn check_at(spec TypeSpec, v Value, defs TypeDefs, path str) -> Result[(), TypeC
         }
         OptionalType(inner) => match v {
             Null => Ok(())
-            SomeV(item) => check_at(inner, item, defs, path)
-            _ => check_at(inner, v, defs, path)
+            SomeV(item) => check_at(inner, item, defs, path, normalized: normalized)
+            _ => if normalized { type_error(path, "unwrapped optional") } else { check_at(inner, v, defs, path, normalized: false) }
         }
         ListType(inner) => match v {
             List(items) => {
                 mut i = 0
                 for item in items {
-                    match check_at(inner, item, defs, "${path}[${i}]") {
+                    match check_at(inner, item, defs, "${path}[${i}]", normalized: normalized) {
                         Ok(u) => ()
                         Err(e) => return Err(e)
                     }
@@ -337,12 +345,12 @@ fn check_at(spec TypeSpec, v Value, defs TypeDefs, path str) -> Result[(), TypeC
             _ => mismatch(spec, v, path)
         }
         DictType { key, value } => match v {
-            Dict(entries) => check_dict(key, value, entries, defs, path)
+            Dict(entries) => check_dict(key, value, entries, defs, path, normalized)
             _ => mismatch(spec, v, path)
         }
         FullDictType { key, value } => match v {
             Dict(entries) => {
-                match check_dict(key, value, entries, defs, path) {
+                match check_dict(key, value, entries, defs, path, normalized) {
                     Ok(u) => ()
                     Err(e) => return Err(e)
                 }
@@ -350,21 +358,22 @@ fn check_at(spec TypeSpec, v Value, defs TypeDefs, path str) -> Result[(), TypeC
             }
             _ => mismatch(spec, v, path)
         }
-        TupleType(items) => check_tuple(items, v, defs, path)
-        RecordType(name) => check_record(name, v, defs, path)
-        VariantType(name) => check_variant(name, v, defs, path)
+        TupleType(items) => check_tuple(items, v, defs, path, normalized)
+        RecordType(name) => check_record(name, v, defs, path, normalized)
+        VariantType(name) => check_variant(name, v, defs, path, normalized)
         DecodeOutcomeType(inner) => match v {
             Variant { type_name, name: case_name, fields } => {
                 if type_name != "DecodeOutcome" { return mismatch(spec, v, path) }
                 if case_name == "Accepted" {
+                    if normalized && fields.len() != 1 { return type_error(path, "noncanonical decode outcome") }
                     match record_get(fields, "value") {
-                        Some(value) => check_at(inner, value, defs, "${path}.value")
+                        Some(value) => check_at(inner, value, defs, "${path}.value", normalized: normalized)
                         None => type_error(path, "the case Accepted of the decode outcome has no field value")
                     }
                 } else if case_name == "Rejected" {
                     for want_field in ["path", "reason"] {
                         match record_get(fields, want_field) {
-                            Some(value) => match check_at(TextType, value, defs, "${path}.${want_field}") {
+                            Some(value) => match check_at(TextType, value, defs, "${path}.${want_field}", normalized: normalized) {
                                 Ok(u) => ()
                                 Err(e) => return Err(e)
                             }
@@ -386,6 +395,11 @@ fn check_at(spec TypeSpec, v Value, defs TypeDefs, path str) -> Result[(), TypeC
 
 /// Check a value against a type; the first mismatch is the error with its path.
 export fn check_value(spec TypeSpec, v Value, defs TypeDefs) -> Result[(), TypeCheckError] => check_at(spec, v, defs, "$")
+
+/// The stronger precondition for incremental scalar writes. A successful
+/// ordinary write normalizes the entire datum, so the incremental writer
+/// requires that untouched values already have that form.
+export fn check_normalized_value(spec TypeSpec, v Value, defs TypeDefs) -> Result[(), TypeCheckError] => check_at(spec, v, defs, "$", normalized: true)
 
 // The fields of a record, of a tuple or of a case with the bare optionals wrapped, each by its declared spec.
 fn normalize_fields(declared []FieldDef, fields []RecordField, defs TypeDefs) -> []RecordField {

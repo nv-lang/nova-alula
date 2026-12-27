@@ -2,7 +2,7 @@
 module alula.machine_run
 
 import std.text
-import alula.machine.{Value, Null, Int, Text, List, Dict, RecordField, Expr, TypeSpec, ToolHost, Binary, ListType, DictType, FullDictType, TupleType, RecordType, OptionalType}
+import alula.machine.{Value, Null, Int, Text, List, Dict, RecordField, Expr, TypeSpec, ToolHost, Binary, Scope, Binding, ListType, DictType, FullDictType, TupleType, RecordType, OptionalType}
 import alula.machine.{make_record, value_json, record_get, dict_get, check_value, normalize_at, Lit}
 import alula.machine_table.{LValue, PathStep}
 import alula.machine_table.{find_data}
@@ -13,20 +13,33 @@ fn missing_key() -> Fault => reason_fault("missing_key")
 
 // A value with the place at `steps[at..]` replaced: `x[key] = v` inserts or replaces in a dict, replaces an existing position of a list; with
 // more steps the element must be there (the short form `x[key].field = v`, format 5).
-fn update_at(cur Value, steps []PathStep, keys []Value, at int, v Value, ctx Ctx, mut host ToolHost) -> Result[Value, Fault] {
-    if at >= steps.len() { return Ok(v) }
+fn update_at(cur Value, steps []PathStep, keys []Value, at int, v Value, mut ctx Ctx, mut write Option[DictPathWrite]) -> Result[Value, Fault] {
+    if at >= steps.len() {
+        if Some(w) = write {
+            if check_value(w.leaf, v, ctx.def.types).is_err() { return Err(reason_fault("bound_violation")) }
+            return Ok(normalize_at(w.leaf, v, ctx.def.types))
+        }
+        return Ok(v)
+    }
+    ro at_leaf = at == steps.len() - 1
     match steps[at] {
         KeyStep(ke) => {
             ro key = keys[at]
             match cur {
                 Dict(entries) => {
                     ro next = match entries.get(key) {
-                        Some(old) => update_at(old, steps, keys, at + 1, v, ctx, host)?
+                        Some(old) => update_at(old, steps, keys, at + 1, v, ctx, descend_dict_write(write, key, at_leaf))?
                         None => {
-                            if at != steps.len() - 1 { return Err(missing_key()) }
-                            v
+                            if !at_leaf { return Err(missing_key()) }
+                            if Some(w) = write {
+                                if Some(spec) = w.insert_key {
+                                    if check_value(spec, key, ctx.def.types).is_err() { return Err(reason_fault("bound_violation")) }
+                                }
+                            }
+                            update_at(Null, steps, keys, at + 1, v, ctx, write)?
                         }
                     }
+                    if Some(mut w) = write { return Ok(w.draft.set(ctx, entries, key, next)) }
                     Ok(Dict(entries.updated(key, next)))
                 }
                 List(items) => {
@@ -37,7 +50,7 @@ fn update_at(cur Value, steps []PathStep, keys []Value, at int, v Value, ctx Ctx
                             mut i = 0
                             for x in items {
                                 if i == n {
-                                    ro inner = update_at(x, steps, keys, at + 1, v, ctx, host)?
+                                    ro inner = update_at(x, steps, keys, at + 1, v, ctx, descend_dict_write(write, key, at_leaf))?
                                     out.push(inner)
                                 } else {
                                     out.push(x)
@@ -60,13 +73,16 @@ fn update_at(cur Value, steps []PathStep, keys []Value, at int, v Value, ctx Ctx
                     for x in fields {
                         if x.name == f {
                             found = true
-                            ro inner = update_at(x.value, steps, keys, at + 1, v, ctx, host)?
+                            ro inner = update_at(x.value, steps, keys, at + 1, v, ctx, descend_dict_write(write, Text(f), at_leaf))?
                             out.push(RecordField { name: f, value: inner })
                         } else {
                             out.push(x)
                         }
                     }
                     if !found { return Err(defect_fault("unknown_field", "no field ${f}")) }
+                    // Batch roots have canonical field order. The new array
+                    // already has that order and holds the private subtrees.
+                    if write != None { return Ok(Record { name, fields: out }) }
                     Ok(make_record(name, out))
                 }
                 _ => Err(defect_fault("type_mismatch", "a field needs a record"))
@@ -82,7 +98,7 @@ fn write_resolved(mut ctx Ctx, target LValue, keys []Value, v Value, mut host To
     ro at = data_def(ctx, target.root)
     if at < 0 { return Err(defect_fault("unknown_name", "no datum ${target.root}")) }
     ro cur = data_get(ctx.data, target.root)
-    ro next = update_at(cur, target.steps, keys, 0, v, ctx, host)?
+    ro next = update_at(cur, target.steps, keys, 0, v, ctx, None)?
     if target.steps.len() == 1 && ctx.dict_work != None {
         match cur {
             Dict(entries) => count_dict_work(ctx, entries.len(), 0)
@@ -107,6 +123,13 @@ fn write_resolved(mut ctx Ctx, target LValue, keys []Value, v Value, mut host To
     Ok(())
 }
 
+// The operator evaluates just these two bindings, with the usual overflow,
+// type and expression error handling.
+fn add_assignment_values(ctx Ctx, left Value, right Value, mut host ToolHost) -> Result[Value, Fault] {
+    ro scope = Scope { bindings: [Binding { name: "$left", value: left }, Binding { name: "$right", value: right }] }
+    eval_in_scope(ctx, Binary { op: Add, left: Name("$left"), right: Name("$right") }, scope, host)
+}
+
 fn write_target(mut ctx Ctx, target LValue, v Value, mut host ToolHost) -> Result[(), Fault] {
     ro keys = resolve_keys(ctx, target, host)?
     write_resolved(ctx, target, keys, v, host)
@@ -114,10 +137,15 @@ fn write_target(mut ctx Ctx, target LValue, v Value, mut host ToolHost) -> Resul
 
 /// The address of a target resolved once: the key of every step (Null for a field step).
 fn resolve_keys(ctx Ctx, target LValue, mut host ToolHost) -> Result[[]Value, Fault] {
+    if target.steps.len() == 0 { return Ok([]Value.new()) }
+    resolve_keys_in(ctx, target, scope_of(ctx), host)
+}
+
+fn resolve_keys_in(ctx Ctx, target LValue, scope Scope, mut host ToolHost) -> Result[[]Value, Fault] {
     mut out = []Value.new()
     for s in target.steps {
         match s {
-            KeyStep(ke) => out.push(run_expr(ctx, ke, host)?)
+            KeyStep(ke) => out.push(eval_in_scope(ctx, ke, scope, host)?)
             FieldStep(f) => out.push(Null)
         }
     }
@@ -126,7 +154,11 @@ fn resolve_keys(ctx Ctx, target LValue, mut host ToolHost) -> Result[[]Value, Fa
 
 /// The value at the resolved address of a datum.
 fn read_by(ctx Ctx, root str, steps []PathStep, keys []Value) -> Result[Value, Fault] {
-    mut cur = data_get(ctx.data, root)
+    read_path(data_get(ctx.data, root), steps, keys)
+}
+
+fn read_path(mut original Value, steps []PathStep, keys []Value) -> Result[Value, Fault] {
+    mut cur = original
     for i in 0..steps.len() {
         match steps[i] {
             KeyStep(ke) => {
