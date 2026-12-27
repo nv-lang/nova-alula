@@ -571,3 +571,37 @@ D446 оставлен включённым, проверка до него не 
 `prepare.sh`, `build-oracle.sh`, `build-app.sh`, полные журналы
 `prepare.log`, `oracle.log`, `app-build.log`, `hub.log` и `cli.log`,
 коды возврата, `pins.txt`, два совпавших lock-файла и `sdk.sha256`.
+
+### Диагностический перенос атрибутов D524
+
+Исходный прогон закреплён в `91769a3`. В отдельной копии на тех же
+пинах заменены только 17 разделителей именованных аргументов `#serde`
+в Canopus `bd9b527d` и три в Cluster SDK `b80f996`.
+Обе сборки дошли до Polaris `ca88ef92` и вернули `rc=1`:
+`E_ATTR_ARGUMENT_EQUALS` (D524) в `vendor/polaris/src/auth.nv:100:15`,
+одна диагностика у хаба и пять у CLI. Полные логи, коды возврата,
+`d524-attributes.patch`, входные пины и контрольные суммы SDK сохранены
+в `/home/karkas/work/canopus-d524-attrs.7QgqYj6X`.
+
+Во второй свежей копии дополнительно заменены 315 разделителей в
+`#stable(since = …)` на `#stable(since: …)` в Polaris `ca88ef92`.
+Значения аргументов сохранены. Обе копии собраны без сети с той же
+Oracle, собранной заново для диагностического прогона, и с включённым
+D446. Бинарники Canopus не запускались.
+
+Хаб и CLI снова вернули `rc=1`. В обеих сборках Polaris выдал два D448
+(`E_FN_EFFECT_ROW_MISSING` для `Time` и `Random` в `auth.nv:307:16`
+и `603:16`), `E_MATCH_FOREIGN_VARIANT` для `Float` в
+`openapi.nv:104:9` и `E_MATCH_NON_EXHAUSTIVE` для `TypeShape` в
+`openapi.nv:101:5`. CLI дополнительно выдал 55 D493
+(`E_FIBER_UNSAFE_ARG`) и два D446 (`E_FIBER_UNSAFE_CALL`):
+`front.nv:1217:14` (`stt_prober`) и `sttproc.nv:259:14`
+(`stt_poll_ready`). Обе цепочки D446 сходятся в
+`stt_http_client → HttpClientBuilder.into_client → str.to_url → parse_url_inner
+→ parse_authority → validate_host → validate_ipv4_canonical
+→ __gen0_4e6578745b545d.collect`.
+
+Логи обеих целей, коды возврата, lock-файлы, входные пины,
+контрольные суммы SDK и оба патча сохранены в
+`/home/karkas/work/canopus-d524-polaris.OcV8C8wU`. Lock-файлы
+совпадают с исходным прогоном. Polaris `f6668805` в проверку не входил.
