@@ -1,32 +1,54 @@
 module alula.durable
 
-import std.fs.{OpenOptions, Path, symlink_metadata}
+import std.fs.{Path, symlink_metadata}
 import std.io.{ErrorKind}
 
-/// Bounded read of a regular direct child of an operator-owned root.
-/// The configured root and its ancestors must remain trusted and stable.
-#cfg(!os.windows)
-export fn read_file_window(root str, name str, offset int, limit int) Fs -> Result[[]u8, DiskError] {
+export type FileView consume { raw int, path str, identity str }
+export type FileObservation { identity str, data []u8 }
+
+/// Open an ordinary file relative to a stable, operator-owned parent.
+export fn open_file_view(root str, name str) Fs -> Result[FileView, DiskError] {
     ro path = "${root}/${name}"
-    if !file_name(name) || offset < 0 || limit < 1 || limit > 65536 {
-        return Err(DiskError { op: "read-window", path, detail: "invalid file name, offset or limit", tail_unknown: false })
-    }
-    consume file = match OpenOptions.new().read(true).regular(true).no_follow_final(true).open(Path.posix(path)) {
-        Ok(consume opened) => opened
-        Err(e) => return Err(DiskError { op: "open-window", path, detail: e.to_str(), tail_unknown: false })
-    }
-    mut data = []u8.new()
-    data.resize(limit, 0 as u8)
-    ro count = file.read_at(data, offset)
-    consume handle = file
-    if handle.close().is_err() {
-        return Err(DiskError { op: "close-window", path, detail: "failed to close file", tail_unknown: false })
-    }
-    match count {
-        Ok(n) => Ok(data[..n])
-        Err(e) => Err(DiskError { op: "read-window", path, detail: e.to_str(), tail_unknown: false })
+    if !file_name(name) || root.bytes().contains(0) { return Err(window_error(path, "invalid file name")) }
+    open_view(path)
+}
+
+export fn FileView @read_window(offset int, limit int) Fs -> Result[FileObservation, DiskError] {
+    if offset < 0 || limit < 1 || limit > 65536 { return Err(window_error(@path, "invalid offset or limit")) }
+    match read_view(@raw, @path, offset, limit) {
+        Ok(data) => Ok(FileObservation { data, @identity })
+        Err(e) => Err(e)
     }
 }
+
+export fn FileView consume @close() Fs -> Result[(), DiskError] {
+    ro path = @path
+    ro ok = close_view(@raw)
+    consume @
+    if ok { return Ok(()) }
+    Err(window_error(path, "failed to close file"))
+}
+
+export fn read_file_observation(root str, name str, offset int, limit int) Fs -> Result[FileObservation, DiskError] {
+    consume file = match open_file_view(root, name) {
+        Ok(consume opened) => opened
+        Err(e) => return Err(e)
+    }
+    ro result = file.read_window(offset, limit)
+    consume handle = file
+    if handle.close().is_err() { return Err(window_error("${root}/${name}", "failed to close file")) }
+    result
+}
+
+export fn read_file_window(root str, name str, offset int, limit int) Fs -> Result[[]u8, DiskError] {
+    match read_file_observation(root, name, offset, limit) {
+        Ok(result) => Ok(result.data)
+        Err(e) => Err(e)
+    }
+}
+
+fn window_error(path str, detail str) -> DiskError =>
+    { op: "read-window", path, detail, tail_unknown: false }
 
 /// Test the visible regular entry. A link or a special file is refused.
 export fn file_window_exists(root str, name str) Fs -> Result[bool, DiskError] {

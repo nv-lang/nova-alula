@@ -1,0 +1,47 @@
+module alula.durable
+
+#cfg(os.linux)
+extern "C" fn fs_open_checked(path *u8, regular bool, no_follow_final bool) -> int
+#cfg(os.linux)
+extern "C" fn statx(fd i32, path *u8, flags i32, mask u32, image *mut u64) -> i32
+
+#cfg(os.linux)
+fn open_view(path str) Fs -> Result[FileView, DiskError] {
+    mut name = path.bytes().clone()
+    name.push(0 as u8)
+    ro fd = unsafe { fs_open_checked(name.ptr(), true, true) }
+    if fd < 0 { return Err(window_error(path, "checked open refused")) }
+    // Linux UAPI statx is 256 bytes. Use aligned storage. AT_EMPTY_PATH
+    // addresses the descriptor, STATX_INO | STATX_BTIME requests identity.
+    // The pinned Linux SDKs use little-endian statx layout.
+    mut image = []u64.new()
+    image.resize(32, 0 as u64)
+    ro empty = [0 as u8]
+    ro rc = unsafe { statx(fd as i32, empty.ptr(), 4096 as i32, 2304 as u32, image.ptr()) }
+    if rc != 0 || (image[0] & (256 as u64)) == 0 {
+        ro _ = Fs.close(fd)
+        return Err(window_error(path, "file identity unavailable"))
+    }
+    ro identity = if (image[0] & (2048 as u64)) != 0 { "linux-${image[17]}-${image[4]}-${image[10]}-${image[11]}" }
+                  else { "linux-${image[17]}-${image[4]}" }
+    Ok(FileView { raw: fd, path, identity })
+}
+
+#cfg(os.linux)
+fn close_view(fd int) Fs -> bool => Fs.close(fd) == 0
+
+#cfg(os.linux)
+fn read_view(fd int, path str, offset int, limit int) Fs -> Result[[]u8, DiskError] {
+    mut data = []u8.new()
+    data.resize(limit, 0 as u8)
+    ro count = Fs.read_at(fd, data, offset)
+    if count < 0 { return Err(window_error(path, "read failed")) }
+    Ok(data[..count])
+}
+
+#cfg(!os.linux && !os.windows)
+fn open_view(path str) Fs -> Result[FileView, DiskError] => Err(window_error(path, "file identity unavailable"))
+#cfg(!os.linux && !os.windows)
+fn close_view(fd int) Fs -> bool => false
+#cfg(!os.linux && !os.windows)
+fn read_view(fd int, path str, offset int, limit int) Fs -> Result[[]u8, DiskError] => Err(window_error(path, "read unavailable"))

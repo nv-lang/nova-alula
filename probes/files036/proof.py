@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as tmp:
                      "--config", "cfg", "--input", "input"], rc)
 
     read = run(*calls[0])
-    assert read.splitlines()[-1] == b"313233", read
+    assert read.splitlines()[-1].endswith(b":313233"), read
     exists = run(*calls[5])
     assert exists.splitlines()[-1] == b"true", exists
     absent = run(*calls[6])
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert listing.splitlines()[-1] == b"three:one", listing
     run(*calls[9], rc=1)
     run(*calls[10], rc=1)
-    assert run(*calls[11]).splitlines()[-1] == b""
+    assert run(*calls[11]).splitlines()[-1].endswith(b":")
     run(*calls[1])
     assert (root / "one").read_text() == "new content"
     moved = run(*calls[2])

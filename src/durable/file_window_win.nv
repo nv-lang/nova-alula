@@ -19,18 +19,9 @@ extern "C" fn ReadFile(handle int, buf *mut u8, size u32, count *mut u32, overla
 #cfg(os.windows)
 extern "C" fn CloseHandle(handle int) -> i32
 
+// Keep the checked handle alive for the identity and every positioned read.
 #cfg(os.windows)
-fn window_error(path str, detail str) -> DiskError =>
-    { op: "read-window", path, detail, tail_unknown: false }
-
-/// Open reparse points as objects and reject them on the opened handle.
-/// No inherited handle, device read, or recovery by inspecting a pathname.
-#cfg(os.windows)
-export fn read_file_window(root str, name str, offset int, limit int) Fs -> Result[[]u8, DiskError] {
-    ro path = "${root}/${name}"
-    if !file_name(name) || offset < 0 || limit < 1 || limit > 65536 || root.bytes().contains(0) {
-        return Err(window_error(path, "invalid file name, offset or limit"))
-    }
+fn open_view(path str) Fs -> Result[FileView, DiskError] {
     mut wide = path.encode_utf16()
     wide.push(0 as u16)
     // GENERIC_READ, share read/write/delete, OPEN_EXISTING, OPEN_REPARSE_POINT.
@@ -44,6 +35,24 @@ export fn read_file_window(root str, name str, offset int, limit int) Fs -> Resu
         ro _ = CloseHandle(handle)
         return Err(window_error(path, "not a regular entry"))
     }
+    // FileIdInfo = volume serial number (8 bytes) and file ID (16 bytes).
+    mut file_id = []u32.new()
+    file_id.resize(6, 0 as u32)
+    ro identified = unsafe { GetFileInformationByHandleEx(handle, 18 as i32, file_id.ptr(), 24 as u32) }
+    if identified == 0 {
+        ro _ = CloseHandle(handle)
+        return Err(window_error(path, "file identity unavailable"))
+    }
+    mut identity = "windows"
+    for word in file_id { identity = "${identity}-${word}" }
+    Ok(FileView { raw: handle, path, identity })
+}
+
+#cfg(os.windows)
+fn close_view(handle int) Fs -> bool => CloseHandle(handle) != 0
+
+#cfg(os.windows)
+fn read_view(handle int, path str, offset int, limit int) Fs -> Result[[]u8, DiskError] {
     mut data = []u8.new()
     data.resize(limit, 0 as u8)
     mut count = []u32.new()
@@ -55,7 +64,6 @@ export fn read_file_window(root str, name str, offset int, limit int) Fs -> Resu
     ro failed = moved == (4294967295 as u32) && GetLastError() != 0
     ro read = if failed { 0 as i32 }
               else { unsafe { ReadFile(handle, data.ptr(), limit as u32, count.ptr(), 0) } }
-    ro closed = CloseHandle(handle)
-    if read == 0 || closed == 0 { return Err(window_error(path, "read or close failed")) }
+    if read == 0 { return Err(window_error(path, "read failed")) }
     Ok(data[..(count[0] as int)])
 }

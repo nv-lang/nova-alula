@@ -16,7 +16,7 @@ FilesCall enum
   | ListIt { names []str }
 FilesRequest { call FilesCall }
 FilesResult enum
-  | Read { hex str }
+  | Read { hex str, identity str }
   | Changed { operation str }
   | Exists { present bool }
   | Listed { names []str }
