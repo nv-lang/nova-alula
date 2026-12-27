@@ -7,6 +7,7 @@
 module alula.machine
 
 import alula.machine.{make_dict}
+import std.collections.hash_map.{HashMap}
 import std.runtime.string_builder.{StringBuilder}
 
 /// TypeSpec: a type of a value. `NothingType` is the type of "no result" (the value is `Null`). `IntMin(n)` is `int>=n`. `TextSet` is the set of
@@ -170,6 +171,24 @@ fn find_variant(defs TypeDefs, name str) -> Option[VariantDef] {
     None
 }
 
+// The index pays for itself between 10 and 30 fields in the engine's field-write probe.
+const LINEAR_FIELD_LIMIT = 10
+
+fn check_declared_field(d FieldDef, value Option[Value], defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
+    match value {
+        Some(v) => check_at(d.spec, v, defs, "${path}.${d.name}", normalized: normalized)
+        None => type_error(path, "the field ${d.name} is missing")
+    }
+}
+
+fn last_field_spec(declared []FieldDef, name str) -> Option[TypeSpec] {
+    for offset in 0..declared.len() {
+        ro d = declared[declared.len() - 1 - offset]
+        if d.name == name { return Some(d.spec) }
+    }
+    None
+}
+
 // The fields of a record or of a case against their declarations: every declared field is there, no other, each of its type.
 fn check_fields(declared []FieldDef, fields []RecordField, owner str, defs TypeDefs, path str, normalized bool) -> Result[(), TypeCheckError] {
     if normalized {
@@ -179,21 +198,46 @@ fn check_fields(declared []FieldDef, fields []RecordField, owner str, defs TypeD
             }
         }
     }
-    for d in declared {
-        match record_get(fields, d.name) {
-            Some(value) => match check_at(d.spec, value, defs, "${path}.${d.name}", normalized: normalized) {
+    if declared.len() <= LINEAR_FIELD_LIMIT && fields.len() <= LINEAR_FIELD_LIMIT {
+        for d in declared {
+            match check_declared_field(d, record_get(fields, d.name), defs, path, normalized) {
                 Ok(u) => ()
                 Err(e) => return Err(e)
+            }
+        }
+        for f in fields {
+            if last_field_spec(declared, f.name) == None { return type_error(path, "the field ${f.name} is not in ${owner}") }
+        }
+        return Ok(())
+    }
+    // Insert backwards so that the first physical occurrence wins.
+    mut first = HashMap[str, int].new(cap: fields.len())
+    for offset in 0..fields.len() {
+        ro i = fields.len() - 1 - offset
+        first.insert(fields[i].name, i)
+    }
+    mut unchecked = first.len()
+    for d in declared {
+        match first.get(d.name) {
+            Some(slot) => {
+                // A negative slot marks a name already seen in the declarations.
+                ro i = if slot < 0 { -1 - slot } else { slot }
+                match check_at(d.spec, fields[i].value, defs, "${path}.${d.name}", normalized: normalized) {
+                    Ok(u) => ()
+                    Err(e) => return Err(e)
+                }
+                if slot >= 0 {
+                    first.insert(d.name, -1 - slot)
+                    unchecked -= 1
+                }
             }
             None => return type_error(path, "the field ${d.name} is missing")
         }
     }
-    for f in fields {
-        mut known = false
-        for d in declared {
-            if d.name == f.name { known = true }
+    if unchecked > 0 {
+        for f in fields {
+            if (first.get(f.name) ?? -1) >= 0 { return type_error(path, "the field ${f.name} is not in ${owner}") }
         }
-        if !known { return type_error(path, "the field ${f.name} is not in ${owner}") }
     }
     Ok(())
 }
@@ -401,13 +445,28 @@ export fn check_value(spec TypeSpec, v Value, defs TypeDefs) -> Result[(), TypeC
 /// requires that untouched values already have that form.
 export fn check_normalized_value(spec TypeSpec, v Value, defs TypeDefs) -> Result[(), TypeCheckError] => check_at(spec, v, defs, "$", normalized: true)
 
-// The fields of a record, of a tuple or of a case with the bare optionals wrapped, each by its declared spec.
+// Wrap bare optionals without changing the order or multiplicity of the input fields.
 fn normalize_fields(declared []FieldDef, fields []RecordField, defs TypeDefs) -> []RecordField {
+    // The last declaration wins, including for host-supplied definitions.
+    ro index = if declared.len() <= LINEAR_FIELD_LIMIT && fields.len() <= LINEAR_FIELD_LIMIT {
+        None
+    } else {
+        mut slots = HashMap[str, int].new(cap: declared.len())
+        for i in 0..declared.len() { slots.insert(declared[i].name, i) }
+        Some(slots)
+    }
     mut out = []RecordField.new()
     for f in fields {
-        mut value = f.value
-        for d in declared {
-            if d.name == f.name { value = normalize_at(d.spec, f.value, defs) }
+        ro spec = match index {
+            Some(slots) => match slots.get(f.name) {
+                Some(i) => Some(declared[i].spec)
+                None => None
+            }
+            None => last_field_spec(declared, f.name)
+        }
+        ro value = match spec {
+            Some(t) => normalize_at(t, f.value, defs)
+            None => f.value
         }
         out.push(RecordField { name: f.name, value })
     }
