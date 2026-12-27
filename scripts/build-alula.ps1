@@ -53,6 +53,16 @@ if ($Test -or $Release) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & python -I probes/files036/proof.py $exe
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $identity = Join-Path $root 'target/file-identity.exe'
+        Push-Location -LiteralPath (Join-Path $root 'probes/file_identity')
+        try {
+            & nova build main.nv -o $identity --toolchain clang
+            if ($LASTEXITCODE -ne 0) { throw 'file identity probe build failed' }
+        } finally {
+            Pop-Location
+        }
+        & python -I probes/file_identity/proof.py $identity
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     & $exe test (Join-Path $root 'examples')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
