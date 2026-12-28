@@ -108,3 +108,28 @@ sudo -n unshare -n bash -c '
 В обоих прогонах тест явно предлагает истечение, указав срок 1 при открытии.
 Здесь проверяется сохранность решения Raft. Пробуждение лидера по реальным
 часам требует отдельного прогона.
+
+## Automatic
+
+Cluster `178cc51dca37c809d50cdd73a81b8a6f15156fae`, Linux, Oracle 0.1.19.
+Use the archive of that commit, its built target (cluster, node and machines)
+and the SDK probe built from tests/runtime/probe.nv with timer support.
+For the Alula 0.37.0 comparison stage the SDK with the release patch excluding
+src/delivery.nv, build the host, then build the probe against the same SDK.
+Use absolute paths and fresh evidence directories.
+
+```bash
+python3 -I probes/cluster_deadline/restart.py "$probe" "$target/machines" "$out/auto" auto
+python3 -I probes/cluster_deadline/restart.py "$probe" "$target/machines" "$out/late" overdue
+sudo -n unshare -n bash -c 'ip link set lo up && exec setpriv --reuid="$1" --regid="$2" \
+  --init-groups --no-new-privs env -i PATH=/usr/bin:/bin \
+  bash probes/cluster_deadline/automatic.sh "$3" "$4" "$5"' \
+  _ "$(id -u)" "$(id -g)" "$archive" "$target" "$out/raft"
+```
+
+The SDK cases kill the owner after opening and after firing. The overdue
+case waits six seconds before restarting. The independent Parallel cases
+exercise three local Raft processes with real clocks. They cover leader loss,
+lost acknowledgement, two observers, cancellation and full group restart.
+Compare the original receipt bytes and revision 2 after restart. The host
+must launch watch per group. No remote clock skew or external effects tested.

@@ -7,7 +7,9 @@ import subprocess
 import sys
 import time
 
-binary, kit, work = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
+if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] not in ("auto", "overdue")):
+    raise SystemExit("usage: restart.py PROBE KIT NEW_DIR [auto|overdue]")
+binary, kit, work = map(lambda arg: Path(arg).resolve(), sys.argv[1:4])
 work.mkdir(mode=0o700)
 profile = work / "profile"
 profile.mkdir()
@@ -46,6 +48,35 @@ def row(data):
     key = f"entry-{record['receipt']['position']}|".encode()
     assert hashlib.sha256(key + body).hexdigest().encode() == digest
     return record
+
+
+if len(sys.argv) == 5:
+    interrupt("auto-arm", mark)
+    opening = entries()
+    assert set(opening) == {"entry-1"}
+    first = row(opening["entry-1"])
+    due = first["due"]
+    assert due == first["observed"] + 5000
+    assert first["timer_id"] == "due/" + mark.read_text()
+    assert int(time.time() * 1000) < due
+    if sys.argv[4] == "overdue":
+        time.sleep(6)
+    started = time.time_ns() // 1_000_000
+    assert (started >= due) == (sys.argv[4] == "overdue")
+    interrupt("auto-wake", mark.with_suffix(".fire"))
+    fired = entries()
+    assert set(fired) == {"entry-1", "entry-2"} and fired["entry-1"] == opening["entry-1"]
+    second = row(fired["entry-2"])
+    assert second["epoch"] != first["epoch"]
+    assert second["event"]["id"] == first["timer_id"] and second["event"]["kind"] == "timer"
+    assert second["observed"] >= due and second["receipt"]["state"] == "Expiring"
+    assert second["receipt"] == json.loads(mark.with_suffix(".fire").read_bytes())
+    if sys.argv[4] == "overdue":
+        assert second["observed"] - started < 5000
+    report = subprocess.check_output(command("auto-check"), timeout=15)
+    assert b"PASS automatic wake" in report and entries() == fired
+    print(f"PASS {sys.argv[4]}: due={due} restarted={started} observed={second['observed']}")
+    sys.exit(0)
 
 
 interrupt("arm", mark)

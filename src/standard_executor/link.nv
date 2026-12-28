@@ -6,14 +6,14 @@ import std.text
 import std.os.{Proc, Os}
 import alula.process_runner.{run_granted}
 import alula.machine.{Text, value_json}
-import alula.engine.{Link, Incoming, EventKind}
+import alula.engine.{Link, Incoming, EventKind, OpenRequest}
 import alula.durable.{indexed_timer, OwnerIndex, indexed_admit, indexed_due, indexed_resolve, SendResult, Capture}
 import http.{Http, HttpConfig}
 import http.client.{HttpClient, RedirectPolicy}
 
 type Session {
     index OwnerIndex, dir str, id str, cfg Settings, environment str,
-    answers []Incoming, done []str, stop str, fresh bool, poll_only bool, wake_at int, wake_id str
+    answers []Incoming, done []str, stop str, fresh bool, poll_only bool, wake_at int, wake_id str, recovered []OpenRequest
 }
 
 fn service_link(mut run Session) -> Effect[Link] {
@@ -190,7 +190,14 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
     ro kind = provider_for(run.cfg, party)
     run.done.push(id)
     if kind == TimerProvider {
-        match deadline(Time.now().unix_millis() as int, interval(input)) {
+        // The snapshot may have committed the opening just before a crash
+        // interrupted admission. Do not start a fresh interval on recovery.
+        // An existing journal deadline always takes precedence in indexed_timer.
+        mut origin = Time.now().unix_millis() as int
+        for request in run.recovered {
+            if request.id == id { origin = request.waiting.sent; break }
+        }
+        match deadline(origin, interval(input)) {
             Ok(at) => {
                 match indexed_timer(run.index, run.dir, "inst", id, input.bytes(), at) {
                     Err(e) => { run.stop = "timer admission error ${id}: ${e.detail}" }

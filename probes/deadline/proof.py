@@ -199,6 +199,17 @@ with tempfile.TemporaryDirectory() as work:
             "old timer was replaced")
     print("PASS complete legacy timer keeps its original deadline")
 
+    name, at = probe.arm("interrupted admission")
+    path = probe.instance(name) / "inst.journal"
+    initial = json.loads(json.loads(probe.state(name)["inst.snapshot"])["data"])
+    opened = initial["open_requests"][0]["waiting"]["sent"]
+    # Reconstruct the durable prefix seen on SIGKILL before the timer append.
+    path.write_bytes(b"intend timer-1\n")
+    time.sleep(0.25)
+    require(probe.run("watch", name) == probe.final_output(name), "failed to finish interrupted admission")
+    probe.verify_final(name, opened + INTERVAL_MS, "interrupted admission")
+    print("PASS interrupted admission uses original request time")
+
     for bad in ["admit timer-1", "timer timer-1 1 other", "timer timer-1 0 timer-1"]:
         name, at = probe.arm("invalid")
         path = probe.instance(name) / "inst.journal"
