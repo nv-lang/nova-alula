@@ -54,7 +54,7 @@ fn word(s str) -> bool {
 }
 
 type Bundle { tree str, registry str, config str, input str, environment str }
-type Settings { services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
+type Settings { providers []ProviderMount, services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
 
 fn settings(text str) -> Result[Settings, str] {
     // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
@@ -64,6 +64,7 @@ fn settings(text str) -> Result[Settings, str] {
     mut agent_hash = ""
     mut files_authority = ""
     mut files_hash = ""
+    mut providers = []ProviderMount.new()
     mut services = []ServiceMount.new()
     mut seen = []str.new()
     mut port = 0
@@ -85,7 +86,14 @@ fn settings(text str) -> Result[Settings, str] {
         if seen.contains(key) { return Err("duplicate setting ${key}") }
         seen.push(key)
         ro value = line[at + 1..].trim_ascii()
-        if key.starts_with("service_") {
+        if key.starts_with("provider_") {
+            ro service = key[9..]
+            ro provider = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
+            if !word(service) || builtin(service) != Unbound || builtin(provider) == Unbound {
+                return Err("invalid provider alias")
+            }
+            providers.push(ProviderMount { id: service, kind: builtin(provider) })
+        } else if key.starts_with("service_") {
             ro id = key[8..]
             services.push(service_mount(id, value)?)
         } else if key == "queue_ms" || key == "stop_ms" {
@@ -156,7 +164,10 @@ fn settings(text str) -> Result[Settings, str] {
     if (files_authority == "") != (files_hash == "") { return Err("incomplete files binding") }
     if files_authority != "" && !files_supported() { return Err("Files binding requires Linux or Windows") }
     if (agent_port == 0) != (agent_authority == "") || (agent_port == 0) != (agent_hash == "") { return Err("incomplete agent binding") }
-    Ok(Settings { services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
+    for mount in providers {
+        if mount_index(services, mount.id) >= 0 { return Err("ambiguous service binding") }
+    }
+    Ok(Settings { providers, services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
 }
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
@@ -219,11 +230,12 @@ fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
         if p.input_fields.len() != 1 || p.result_spec.len() != 1 { return Err("unsupported service signature ${p.id}") }
         ro field = p.input_fields[0]
         ro result = p.result_spec[0]
-        if p.id == "process" && cfg.authority != "" && field.name == "call" && field.spec == VariantType("ProcessCall") && result == VariantType("ProcessResult") && process_binding(machine, cfg.queue > 0) { continue }
-        if p.id == "agent" && cfg.agent_port > 0 && field.name == "call" && field.spec == VariantType("AgentCall") && result == VariantType("AgentResult") && agent_binding(machine) { continue }
-        if p.id == "files" && cfg.files_authority != "" && field.name == "call" && field.spec == VariantType("FilesCall") && result == VariantType("FilesResult") && files_binding(machine) { continue }
-        if p.id == "timer" && cfg.timer && field.name == "interval_ms" && field.spec == IntType && result == TextType { continue }
-        if p.id == "http" && cfg.port > 0 && field.name == "resource" && field.spec == TextType && http_result(machine, result) { continue }
+        ro kind = provider_for(cfg, p.id)
+        if kind == ProcessProvider && cfg.authority != "" && field.name == "call" && field.spec == VariantType("ProcessCall") && result == VariantType("ProcessResult") && process_binding(machine, cfg.queue > 0) { continue }
+        if kind == AgentProvider && cfg.agent_port > 0 && field.name == "call" && field.spec == VariantType("AgentCall") && result == VariantType("AgentResult") && agent_binding(machine) { continue }
+        if kind == FilesProvider && cfg.files_authority != "" && field.name == "call" && field.spec == VariantType("FilesCall") && result == VariantType("FilesResult") && files_binding(machine) { continue }
+        if kind == TimerProvider && cfg.timer && field.name == "interval_ms" && field.spec == IntType && result == TextType { continue }
+        if kind == LoopbackProvider && cfg.port > 0 && field.name == "resource" && field.spec == TextType && http_result(machine, result) { continue }
         return Err("no authorized binding for ${p.id}")
     }
     for mount in cfg.services {

@@ -79,6 +79,26 @@ def check(kind, deny=False, lost=False, server=None, create=False, revoke=False)
         replay = run("resume", "sample", expected=code)
         if not lost:
             assert result == replay
+        if lost:
+            store = root / ".alula/sample"
+            artifact = (store / "artifact").read_text()
+            fingerprint = sha((store / "inst.gitlab-1.body").read_bytes())
+            key = sha(f"receipt-v1:{sha(b'sample')}:{sha(b'gitlab-1')}:{artifact}:{fingerprint}".encode())
+            receipts = mount / "receipts"
+            receipts.mkdir()
+            path = receipts / (key + ".json")
+            reply = dict(iid=457, project_id=42, title="demo") if create else body
+            receipt = dict(instance="sample", request="gitlab-1", artifact=artifact,
+                           input_sha256=fingerprint, operation=op, receipt_id="accepted-1",
+                           status=201 if create else 200, body=json.dumps(reply))
+            for bad in (dict(instance="other"), dict(input_sha256="0" * 64), dict(body="{}")):
+                write(path, {**receipt, **bad})
+                assert "unknown" in run("resume", "sample", expected=3)
+            write(path, receipt)
+            resolved = run("resume", "sample")
+            assert "finished Done" in resolved, resolved
+            path.unlink()
+            assert run("resume", "sample") == resolved
         if kind == "process":
             calls = root / "calls"
             assert (calls.read_text().splitlines() if calls.exists() else []) == ([] if deny else ["called"])

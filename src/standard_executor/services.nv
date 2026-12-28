@@ -15,7 +15,7 @@ import alula.durable.{SendResult}
 type ServiceMount { id str, directory str, pin str, bound Option[BoundService] }
 
 fn service_mount(id str, value str) -> Result[ServiceMount, str] {
-    if !word(id) || ["process", "http", "timer", "agent", "files"].contains(id) {
+    if !word(id) || builtin(id) != Unbound {
         return Err("invalid or reserved service id")
     }
     ro pair = match Json.parse(value) { Ok(v) => v.array(), Err(_) => None }
@@ -51,6 +51,9 @@ fn register_service(mut mounts []ServiceMount, party PartyDef, types TypeDefs) F
     ro i = mount_index(mounts, party.id)
     ro binding = parse_binding(read_binding(mounts[i])?)?
     ro registry = adapter_registry([gitlab_stand(party.id)])?
+    for op in binding.operations {
+        if !word(op.operation_id) { return Err("invalid mounted operation") }
+    }
     ro bound = bind_service(registry, party.id, party.input_spec, party.result_spec, types, binding)?
     mounts[i].bound = Some(bound)
     Ok(())
@@ -125,4 +128,29 @@ fn dispatch_service(m ServiceMount, input str, instance str, id str) Fs Os Proc 
         Ok(value) => Applied(value)
         Err(_) => Lost("unverified-response")
     }
+}
+
+// Only an operator-owned reconciler may publish receipts here. Never use
+// files supplied by the machine or the external process as evidence.
+fn verified_receipt(m ServiceMount, dir str, instance str, id str, input str) Fs -> Option[(str, str)] {
+    ro service = m.bound?
+    ro plan = prepare_operation(service, input).ok()?
+    ro _ = read_binding(m).ok()?
+    ro artifact = text_file("${dir}/artifact").ok()?
+    ro fingerprint = digest(input)
+    ro key = digest("receipt-v1:${digest(instance)}:${digest(id)}:${artifact}:${fingerprint}")
+    ro path = "${m.directory}/receipts/${key}.json"
+    ro text = text_file(path).ok()?
+    if text.byte_len() > 262144 { return None }
+    ro evidence = Json.parse(text).ok()?.object()?
+    if evidence.len() != 8 || string_field(evidence, "instance")? != instance ||
+        string_field(evidence, "request")? != id || string_field(evidence, "artifact")? != artifact ||
+        string_field(evidence, "input_sha256")? != fingerprint ||
+        string_field(evidence, "operation")? != plan.operation_id ||
+        !word(string_field(evidence, "receipt_id")?) { return None }
+    ro status = evidence.get("status")?.int()?
+    if status != plan.success_status { return None }
+    ro body = string_field(evidence, "body")?
+    ro answer = decode_operation(service, plan, WireResponse { status, body }).ok()?
+    Some((answer, "service=${digest(text)}"))
 }

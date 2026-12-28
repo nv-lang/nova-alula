@@ -92,8 +92,20 @@ fn finish_lookup(mut run Session, id str, answer SendResult, evidence str) Fs ->
 }
 
 fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> () {
+    ro kind = provider_for(run.cfg, party)
     run.stop = "unknown ${id} - no confirmed result for ${run.id}-${id}"
-    if party == "timer" {
+    ro mounted = mount_index(run.cfg.services, party)
+    if mounted >= 0 {
+        match verified_receipt(run.cfg.services[mounted], run.dir, run.id, id, input) {
+            Some((answer, evidence)) => {
+                run.stop = ""
+                finish_lookup(run, id, Applied(answer), evidence)
+            }
+            None => ()
+        }
+        return
+    }
+    if kind == TimerProvider {
         match indexed_due(run.index, run.dir, "inst", id) {
             Ok(Some((at, generation))) => {
                 if generation != id { return }
@@ -109,7 +121,7 @@ fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> (
             }
             _ => ()
         }
-    } else if party == "agent" {
+    } else if kind == AgentProvider {
         ro key = digest("${run.id}:${id}")
         match agent_request(run.cfg, key, input, true) {
             Applied(answer) => {
@@ -122,7 +134,7 @@ fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> (
             }
             _ => ()
         }
-    } else if party == "process" && run.cfg.queue > 0 {
+    } else if kind == ProcessProvider && run.cfg.queue > 0 {
         match operation(input) {
             Some((op, _)) => { if op == "RunIt" { return } }
             None => return
@@ -131,7 +143,7 @@ fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> (
         match result { Lost(_) => { return }, _ => () }
         run.stop = ""
         finish_lookup(run, id, result, "job=${id}")
-    } else if party == "http" && run.cfg.lookup != "" {
+    } else if kind == LoopbackProvider && run.cfg.lookup != "" {
         ro key = "${run.id}-${id}"
         match fetch(run.cfg, "/${run.cfg.lookup}/${key}") {
             HttpV1(status, body) => {
@@ -151,6 +163,7 @@ fn interval(input str) -> int {
 }
 
 fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -> () {
+    ro kind = provider_for(run.cfg, party)
     run.done.push(id)
     match indexed_admit(run.index, run.dir, "inst", id, input.bytes()) {
         Err(e) => { run.stop = "admission error ${id}: ${e.detail}" }
@@ -163,7 +176,7 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
             }
         }
         Ok(OwnerPermitted(mut p)) => {
-            if party == "timer" {
+            if kind == TimerProvider {
                 ro ms = interval(input)
                 if ms > 0 && ms <= 86400000 {
                     ro at = (Time.now().unix_millis() as int) + ms
@@ -180,7 +193,7 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
             ro at_service = mount_index(run.cfg.services, party)
             if at_service >= 0 {
                 result = dispatch_service(run.cfg.services[at_service], input, run.id, id)
-            } else if party == "process" {
+            } else if kind == ProcessProvider {
                 ro (op, _) = operation(input) ?? ("", "")
                 if op != "RunIt" {
                     result = dispatch_job(run.cfg, run.environment, run.id, id, input, false)
@@ -200,11 +213,11 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
                         None => ()
                     }
                 }
-            } else if party == "agent" {
+            } else if kind == AgentProvider {
                 result = agent_request(run.cfg, digest("${run.id}:${id}"), input, false)
-            } else if party == "files" {
+            } else if kind == FilesProvider {
                 result = files_request(run.cfg, run.id, id, input)
-            } else if party == "http" {
+            } else if kind == LoopbackProvider {
                 ro key = "${run.id}-${id}"
                 // request_text transmits a single text field verbatim.
                 ro resource = input
