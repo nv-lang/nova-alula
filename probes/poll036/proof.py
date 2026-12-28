@@ -1,6 +1,6 @@
 """Install only the CLI and the user bundle in an empty directory."""
 from pathlib import Path
-import tempfile, subprocess, shutil, sys, threading
+import tempfile, subprocess, shutil, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 here = Path(__file__).resolve().parent
@@ -66,6 +66,12 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), P
     outcomes = [(0, b""), (503, b"unavailable"), (200, b"passed")]
     lost = start(3)
     assert calls[-1] == f"/build/abc123?key={lost}-http-1"
+    # A supervisor scanning the directory has no authority to reconcile HTTP.
+    lost_dir = root / ".alula" / lost
+    def saved():
+        return {f.name: f.read_bytes() for f in lost_dir.iterdir() if f.is_file()}
+    unresolved = saved()
+    assert cli("poll-timer", lost) == "" and saved() == unresolved and len(calls) == 4
     cli("resume", lost, rc=3)
     assert "finished Done" in cli("resume", lost)
     assert calls[-2:] == [f"/status/{lost}-http-1"] * 2 and len(calls) == 6
@@ -93,4 +99,18 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), P
     assert calls[6:] == [f"/build/abc123?key={watched}-http-{n}" for n in (1, 2)], calls
     assert frozen[1].count(b" applied elapsed ") == 1
     print("PASS competing watchers, one follow-up GET, read-only replay of completion")
+    outcomes = [(200, b"pending"), (200, b"passed")]
+    key = start(3)
+    journal = root / ".alula" / key / "inst.journal"
+    due = next(int(line.split()[2]) for line in journal.read_text().splitlines() if line.startswith("timer "))
+    time.sleep(max(0, due + 10 - time.time_ns() // 1_000_000) / 1000)
+    contenders = [subprocess.Popen(["./alula", "poll-timer", key], cwd=root,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
+    for proc in contenders:
+        out, err = proc.communicate(timeout=12)
+        assert proc.returncode in (0, 4) and not out, (proc.returncode, out, err)
+    assert journal.read_bytes().count(b" applied elapsed ") == 1
+    assert calls[8:] == [f"/build/abc123?key={key}-http-{n}" for n in (1, 2)], calls
+    assert cli("poll-timer", key) == "" and len(calls) == 10
+    print("PASS four polls, one follow-up GET, unrelated unknown HTTP untouched")
     http.shutdown()

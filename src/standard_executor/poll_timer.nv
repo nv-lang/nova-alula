@@ -1,0 +1,54 @@
+module alula.standard_executor
+
+import std.os.{Os}
+import alula.durable.{take, release}
+import alula.engine.{OpenRequest}
+
+// The directory listing grants no authority. Re-read all pins and the opening
+// after taking ownership, even if the scanner saw this ID just a moment ago.
+fn advance_timer(dir str, id str, seen OpenRequest, pin str) Fs Os Io Time -> Result[int, str] {
+    ro b = restore(dir)?
+    match snapshot_wait(dir, id, b, None)? {
+        OpenTimer(req, artifact) => {
+            if pin != artifact { return Err("timer artifact changed") }
+            if req.id != seen.id || req.step != seen.step || req.attempt != seen.attempt ||
+                req.party != seen.party || req.input != seen.input || req.waiting.sent != seen.waiting.sent {
+                return Ok(0)
+            }
+            ro result = match timer_progress(dir, req, artifact, None)? {
+                Some(observed) => observed
+                None => drive_instance(dir, id, b, false, false, true)?
+            }
+            match result {
+                SleepingRun(wake) => { report("wake ${wake.at}"); Ok(3) }
+                StoppedRun(detail) => {
+                    if detail.starts_with("pending ") || detail.starts_with("unknown ") || detail.starts_with("waiting ") {
+                        report("pending")
+                        return Ok(3)
+                    }
+                    Err("timer execution stopped")
+                }
+                CompletedRun { state, result } => Ok(0)
+                RefusedRun { state, reason } => Ok(0)
+            }
+        }
+        _ => Ok(0)
+    }
+}
+
+fn poll_timer(dir str, id str) Fs Os Io Time -> int {
+    ro b = match restore(dir) { Ok(data) => data, Err(_) => return error("cannot read timer bundle") }
+    match snapshot_wait(dir, id, b, None) {
+        Ok(OpenTimer(seen, pin)) => match take(dir, "inst", id) {
+            Ok(Taken(consume lock)) => {
+                ro answer = advance_timer(dir, id, seen, pin)
+                if release(lock).is_err() { return error("cannot release instance") }
+                match answer { Ok(code) => code, Err(_) => error("timer poll failed") }
+            }
+            Ok(NotTaken(_, _)) => 4
+            Err(_) => error("cannot acquire instance lock")
+        }
+        Ok(_) => 0
+        Err(_) => error("cannot inspect timer snapshot")
+    }
+}

@@ -189,6 +189,17 @@ with tempfile.TemporaryDirectory() as work:
     probe.quiet_replay(name, recovered, "resume")
     print("PASS overdue recovery and explicit replay")
 
+    name, at = probe.arm("poll without sleep")
+    pending = probe.state(name)
+    require(probe.run("poll-timer", name, expected=3) == f"wake {at}\n".encode(), "unexpected wake hint")
+    require(probe.state(name) == pending, "early poll changed engine or admission")
+    time.sleep(max(0, at - now_ms() + 10) / 1000)
+    require(probe.run("poll-timer", name) == b"", "poll exposed machine output")
+    probe.verify_final(name, at, "poll")
+    done = probe.state(name)
+    require(probe.run("poll-timer", name) == b"" and probe.state(name) == done, "poll replay")
+    print("PASS poll-timer quiet sleep, due and terminal replay")
+
     name, at = probe.arm("legacy")
     path = probe.instance(name) / "inst.journal"
     old = f"intend timer-1\nadmit timer-1\ndue timer-1 {at} timer-1\n".encode()
@@ -215,6 +226,7 @@ with tempfile.TemporaryDirectory() as work:
         path = probe.instance(name) / "inst.journal"
         wire = f"intend timer-1\n{bad}\n".encode()
         path.write_bytes(wire)
+        require(probe.invoke("poll-timer", name).returncode == 1, "invalid deadline accepted by poll")
         denied = probe.invoke("watch", name)
         require(denied.returncode in (1, 3) and b"finished Done" not in denied.stdout, repr(denied))
         require(path.read_bytes() == wire, "invalid deadline was replaced")
