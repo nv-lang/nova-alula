@@ -122,6 +122,7 @@ class Probe:
         for key in ("state", "final_kind", "final_text", "open_requests", "closed"):
             require(now[key] == was[key], f"{label}: a replay changed {key}")
 
+
 def contenders(probe, kinds, label):
     name, at = probe.arm(label)
     commands = [(kind, name) for kind in kinds]
@@ -152,7 +153,6 @@ def contenders(probe, kinds, label):
     probe.verify_final(name, at, label)
     require(probe.run("resume", name) == final, f"{label}: replay differs")
     print(f"PASS {label}: {done} of {len(commands)} finished, one elapsed", flush=True)
-
 
 
 with tempfile.TemporaryDirectory() as work:
@@ -188,6 +188,16 @@ with tempfile.TemporaryDirectory() as work:
     require(probe.run("resume", name) == probe.final_output(name), "changed resume output")
     probe.quiet_replay(name, recovered, "resume")
     print("PASS overdue recovery and explicit replay")
+
+    name, at = probe.arm("legacy")
+    path = probe.instance(name) / "inst.journal"
+    old = f"intend timer-1\nadmit timer-1\ndue timer-1 {at} timer-1\n".encode()
+    path.write_bytes(old)
+    require(probe.run("watch", name) == probe.final_output(name), "old timer did not resume")
+    require(now_ms() >= at, "old timer fired early")
+    require(path.read_bytes() == old + f"resolved timer-1 applied elapsed due={at}\n".encode(),
+            "old timer was replaced")
+    print("PASS complete legacy timer keeps its original deadline")
 
     for bad in ["admit timer-1", "timer timer-1 1 other", "timer timer-1 0 timer-1"]:
         name, at = probe.arm("invalid")

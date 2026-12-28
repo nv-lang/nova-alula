@@ -130,3 +130,27 @@ with tempfile.TemporaryDirectory() as tmp:
             if proc and proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    instance = arm(root)
+    watcher = subprocess.Popen([cli, "watch", instance.name], cwd=root,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([watcher.stdout], [], [], 5)[0]
+        assert watcher.stdout.readline() == f"instance {instance.name}\n".encode()
+        with (instance / "inst.lock").open("rb") as lock:
+            until(lambda: unlocked(lock))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            binding = instance / "executor.toml"
+            binding.write_bytes(binding.read_bytes() + b"\n")
+            paths = [instance / name for name in ("inst.snapshot", "inst.journal", "inst.events")]
+            before = [path.read_bytes() for path in paths]
+        _, err = watcher.communicate(timeout=6)
+        assert watcher.returncode == 1 and b"artifacts changed" in err, err
+        assert before == [path.read_bytes() for path in paths]
+        print("PASS watcher rejects changed binding after releasing the instance lock")
+    finally:
+        if watcher.poll() is None:
+            watcher.kill()
+            watcher.wait(timeout=5)
