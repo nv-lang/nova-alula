@@ -21,7 +21,9 @@ chooses how to proceed. Keep that choice in one place so a policy change require
 
 ## Designing an application
 
-[Local machine API (after v0.37.0)](probes/machine_api/README.md) ? [0.37 service guide / Сервисы 0.37](probes/service037/README.md) · [0.36 integration plan](docs/alula-036.md) · [Единый проект 0.36](docs/alula-036.ru.md)
+After v0.37.0 · [Local machine API](probes/machine_api/README.md) · [Inspect a step](probes/inspect/README.md) · [Approval callbacks](probes/approval/README.md)
+
+[0.37 service guide / Сервисы 0.37](probes/service037/README.md) · [0.36 integration plan](docs/alula-036.md) · [Единый проект 0.36](docs/alula-036.ru.md)
 
 **Acceptance criterion.** Once the required operations are registered and available, adding a scenario should require no host code changes. Try a second application with the same host. Configure permissions and resources separately for each application.
 

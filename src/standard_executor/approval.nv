@@ -1,0 +1,102 @@
+module alula.standard_executor
+
+import std.os.{Os}
+import std.time.duration
+import std.text
+import alula.callback.{CallbackKey, CallbackAccepted, issue, read_status, deliver, cancel}
+import alula.engine.{Journal, Store, resume_engine_pinned}
+import alula.machine_run.{AlulaState, AlulaMachine}
+import alula.durable.{file_store, file_journal, take, release}
+
+fn approval_key(instance str, request str) -> CallbackKey {
+    // Every new appeal has its own durable request ID, even on a loop.
+    CallbackKey { instance, request, attempt: 1 }
+}
+
+fn approval_status(mut run Session, id str) Fs Time -> () {
+    ro key = approval_key(run.id, id)
+    run.stop = ""
+    match read_status(run.dir, key, Time.now().unix_millis() as int) {
+        Ok(StatusCompleted(answer)) => finish_lookup(run, id, Applied(answer.payload), "approval=${answer.receipt}")
+        Ok(StatusExpired) => finish_lookup(run, id, Refused("NoResult"), "approval=expired")
+        Ok(StatusCancelled) => finish_lookup(run, id, Refused("NoResult"), "approval=cancelled")
+        Ok(StatusPending(_)) => { run.stop = "waiting ${id} for approval" }
+        Ok(StatusMissing) => { run.stop = "waiting ${id} for issuance" }
+        _ => { run.stop = "unknown ${id} callback storage unavailable" }
+    }
+}
+
+fn decision(bytes []u8) -> Result[CallbackAccepted, str] {
+    ro value = match bytes.to_str() { Ok(s) => s, Err(_) => return Err("invalid UTF-8") }
+    if value != "approve" && value != "reject" { return Err("invalid decision") }
+    Ok(CallbackAccepted { payload: value, receipt: digest("approval-v1:${value}") })
+}
+
+fn active_approval(dir str, key CallbackKey) Fs Time -> Result[bool, str] {
+    ro bundle = restore(dir)?
+    ro pins = bundle_pins(key.instance, bundle)
+    if text_file("${dir}/artifact")? != pins.artifact_id { return Err("changed artifact") }
+    ro checked = checked_bundle(bundle)?
+    with Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst") {
+        ro engine = resume_engine_pinned[AlulaState, AlulaMachine](checked.0, key.instance, pins)?
+        for req in engine.open_requests() {
+            if req.id == key.request && provider_for(checked.1, req.party) == ApprovalProvider { return Ok(true) }
+        }
+        Ok(false)
+    }
+}
+
+fn operator_action(dir str, key CallbackKey, a []str) Fs Os Time -> Result[str, str] {
+    ro active = active_approval(dir, key)?
+    ro now = Time.now().unix_millis() as int
+    if a[2] == "deliver" && a.len() == 7 {
+        if !active {
+            match read_status(dir, key, now) {
+                Ok(StatusCompleted(_)) => ()
+                _ => return Err("closed request")
+            }
+        }
+        ro token = text_file(a[5])?
+        ro payload = text_file(a[6])?
+        match deliver(dir, key, token, payload.bytes(), Time.now().unix_millis() as int, decision) {
+            Ok(Accepted(answer)) => return Ok(digest("${key.instance}:${key.request}:${answer.receipt}"))
+            Ok(Duplicate(answer)) => return Ok(digest("${key.instance}:${key.request}:${answer.receipt}"))
+            _ => return Err("callback not accepted")
+        }
+    }
+    if !active { return Err("no open approval") }
+    if a[2] == "issue" && a.len() == 6 {
+        ro ttl = a[5].to_int() ?? 0
+        if ttl <= 0 || ttl > 86400000 { return Err("expected TTL in milliseconds, 1..86400000") }
+        match issue(dir, key, now + ttl, now) {
+            Ok(token) => return Ok(token)
+            _ => return Err("cannot issue callback")
+        }
+    }
+    if a[2] == "cancel" && a.len() == 5 {
+        match cancel(dir, key, now) {
+            Ok(StatusCancelled) => return Ok("cancelled")
+            _ => return Err("cannot cancel callback")
+        }
+    }
+    Err("invalid callback operation")
+}
+
+fn callback_command(a []str) Fs Os Time Io -> int {
+    if a.len() < 5 || !word(a[3]) || !word(a[4]) {
+        return error("callback issue INSTANCE REQUEST TTL_MS | deliver INSTANCE REQUEST TOKEN_FILE BODY_FILE | cancel INSTANCE REQUEST")
+    }
+    ro dir = ".alula/${a[3]}"
+    match take(dir, "inst", a[3]) {
+        Ok(Taken(consume lock)) => {
+            ro reply = operator_action(dir, approval_key(a[3], a[4]), a)
+            if release(lock).is_err() { return error("cannot release callback lock") }
+            match reply {
+                Ok(text) => { report(text)
+                    0 }
+                Err(reason) => error(reason)
+            }
+        }
+        _ => error("instance unavailable or already owned")
+    }
+}
