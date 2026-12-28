@@ -63,6 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def snapshot():
         return tuple(path.read_bytes() for path in files)
 
+    pending = snapshot()
     with (instance / "inst.lock").open("rb") as lock:
         for phase in ("sleep", "reply"):
             reader, writer = os.pipe()
@@ -72,7 +73,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert os.read(reader, len(report)) == report
                 until(lambda: unlocked(lock))
                 assert proc.poll() is None and int(time.time() * 1000) < due
-                assert journal.read_bytes() == initial
+                assert snapshot() == pending, "watch advanced a sleeping machine"
                 if phase == "reply":
                     # No more space for the result. The child blocks on stdout after releasing the lock.
                     size = fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ)
