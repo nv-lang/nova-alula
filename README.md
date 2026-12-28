@@ -86,7 +86,7 @@ Since task 253 the program is **0.28.0**, the language **0.28** (AL-148 ... AL-1
 
 For direct free input and transition outcomes see the [engine guide](src/engine/README.md#signal-receipts).
 
-Alula 0.36.0 writes format 0.36 and reads compiled JSON trees from 0.35, 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
+Alula 0.36.1 writes format 0.36 and reads compiled JSON trees from 0.35, 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
 In 0.36 the rows of a machine read `input.<field>` directly: the conditions and actions of rows, "On entry", "On accept", the common events and the ends. A file of 0.35 keeps reading it only in the invariants of the input, the initial values and the upper bounds of the data, the Request, the Set, the profile and the idle term of a party; the check follows the version in the header of the file. In every version the input is not read before it is accepted (constants, the defaults of parameters, the limit of requests, the body of a function), and a library does not read the input of the machine that includes it. A file of 0.36 reads a declared field only: the whole record of the input is not a value there, while a file of 0.35 may still read it where the input is read, as the CLI of 0.35.3 accepted. The report `input_reads` of a checked translation names the fields of the input by area and is not written into the tree.
 
@@ -105,7 +105,7 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
 The [package manifest](nova.toml) lists the external HTTP dependency used by the service transport.
-Alula 0.36.0 targets Nova Oracle 0.1.19 with Clang. Use the standard library from the same Oracle release.
+Alula 0.36.1 targets Nova Oracle 0.1.19 with Clang. Use the standard library from the same Oracle release.
 The Windows CLI of 0.35.1 was also tested with Oracle 0.1.19 RC11 and Clang; 0.35.2, 0.35.3 and 0.36.0 were checked on Linux with the official Oracle 0.1.19.
 
 ## What is here
@@ -241,7 +241,7 @@ after a failed step and exits nonzero if any check fails.
 The live store checks use separate temporary ledgers and disposable keys. Run the full plain and strict unit suites and
 the consumer acceptance separately as required by the release project.
 
-Alula 0.36.0 does not load in Alula.js, so the release evidence holds three named runs. The first is the native check alone: the version of the CLI and 6 of 6 tests on the exact eight inputs; it prints that the cross-environment run was not made. The second adds the refusal of Alula.js, which counts only when its runner stops at `choose.alula.md` with the header 0.36 against 0.35 and its API (`loadDecision`) refuses the natively compiled tree of 0.36 while accepting the same tree with the single version 0.35. The third is the cross-environment run on the corpus of 0.35: its sources are read out of git at the commit of the pin, so it needs a repository with that history (a plain source archive fails) and the CLI of 0.35.3. A native pass is never reported as a cross-environment pass.
+Alula 0.36.1 does not load in Alula.js, so the release evidence holds three named runs. The first is the native check alone: the version of the CLI and 6 of 6 tests on the exact eight inputs; it prints that the cross-environment run was not made. The second adds the refusal of Alula.js, which counts only when its runner stops at `choose.alula.md` with the header 0.36 against 0.35 and its API (`loadDecision`) refuses the natively compiled tree of 0.36 while accepting the same tree with the single version 0.35. The third is the cross-environment run on the corpus of 0.35: its sources are read out of git at the commit of the pin, so it needs a repository with that history (a plain source archive fails) and the CLI of 0.35.3. A native pass is never reported as a cross-environment pass.
 
 Keep the outputs and the commit IDs with the release evidence. A missing check or a mismatch blocks release. The ordinary `-Test` build and the source guards remain available without JavaScript. None of the commands publishes artifacts.
 
@@ -259,7 +259,7 @@ In `nova.toml` of the consumer:
 
 ```toml
 [dependencies]
-alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.36.0" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.36.1" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the
