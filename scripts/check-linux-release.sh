@@ -134,7 +134,7 @@ check dependency-pins check_dependency_pins
 check examples "$cli" test examples
 check guards sh scripts/guards/run-all.sh --ci
 check ordered python3 tools/test_ordered_comparison.py "$cli"
-check migration python3 tools/test_migrate_236.py --alula "$cli"
+check migration python3 tools/test_migrate_237.py --alula "$cli"
 check admission python3 scripts/check-admission-release.py --alula "$cli" --alula-js "$js"
 check admission-035 python3 scripts/check-admission-release.py --alula "$cli" --alula-js "$js" --corpus-035 --alula-035 "$old_cli"
 check parties bash probes/parties036/proof.sh "$cli"
@@ -142,6 +142,11 @@ for probe in process036 supervisor036 files036 poll036 agent036; do
     check "$probe" python3 -I "probes/$probe/proof.py" "$cli"
 done
 check file-identity python3 -I probes/file_identity/proof.py "$identity"
+
+check service037-tests "$cli" test probes/service037
+check service037 python3 -I probes/service037/proof.py "$cli"
+# The HTTPS fixture imports the adjacent service proof.
+check service037-https python3 -EsB probes/service037/https_test.py "$cli"
 
 build_probe() (
     require_build_prerequisites || exit
@@ -162,6 +167,31 @@ for probe in lock admit engine executor http; do
     check "$probe-build" build_probe "${probe}_probe" "$probe"
     check "$probe-proof" run_proof "$probe"
 done
+
+test_service_module() {
+    require_build_prerequisites || return
+    nova test "src/$1" --jobs 2 --timeout 600 --strict-effects
+}
+
+run_https_proof() {
+    if [[ ! -x "$logs/https" ]]; then
+        printf 'Missing executable %s; see https-build.log\n' "$logs/https" >&2
+        return 1
+    fi
+    python3 -I probes/https_probe/proof.py "$logs/https"
+}
+
+run_openapi_proof() {
+    require_build_prerequisites || return
+    # The release checker runs under the target slot acquired by its caller.
+    bash probes/openapi037/proof.sh --inside-nova-slot
+}
+
+check service-adapters-native test_service_module service_adapters
+check service-https-native test_service_module service_https
+check https-build build_probe https_probe https
+check https-proof run_https_proof
+check openapi037 run_openapi_proof
 
 test_live_store() (
     require_build_prerequisites || exit

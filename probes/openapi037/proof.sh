@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+nova_command=(nova-heavy-slot --targeted nova)
+if [[ ${1:-} == --inside-nova-slot ]]; then
+    nova_command=(nova)
+    shift
+fi
+
 probe=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$probe/../.." && pwd)
 sdk=${1:-"$repo"}
@@ -35,7 +41,7 @@ generate "$probe/gitlab.json" "$work/repeat.nv"
 cmp "$client" "$work/repeat.nv"
 cp "$probe/main.nv" "$work/src/openapi_probe/main.nv"
 cd "$work"
-nova-heavy-slot --targeted nova build src/openapi_probe/main.nv --strict-effects --toolchain clang --timeout 600 -o "$work/probe"
+"${nova_command[@]}" build src/openapi_probe/main.nv --strict-effects --toolchain clang --timeout 600 -o "$work/probe"
 "$work/probe"
 echo "PASS compiled Nova client and manual adapter comparison"
 
@@ -53,7 +59,7 @@ field["type"] = "string"
 output.write_text(json.dumps(document), encoding="utf-8")
 PY
 generate "$work/incompatible.json" "$client"
-if nova-heavy-slot --targeted nova build src/openapi_probe/main.nv --strict-effects --toolchain clang --timeout 600 \
+if "${nova_command[@]}" build src/openapi_probe/main.nv --strict-effects --toolchain clang --timeout 600 \
     -o "$work/incompatible" >"$work/incompatible.log" 2>&1; then
     echo "Expected the adapter build to fail after changing confidential from bool to str." >&2
     exit 1
