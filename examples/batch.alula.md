@@ -2,7 +2,7 @@
 
 - machine: Batch
 - revision: 1
-- alula_version: 0.36
+- alula_version: 0.37
 - language: en
 
 A set of nested calls (spec 4.2, `set:`; the party of the kind `machine`): one request to the machine `callee` for every name of the input `names`, no more than `LIMIT` at once (`Request limit`). The answers
@@ -49,7 +49,7 @@ Job { name str, attempt int>=0 }
 
 ### Pause
 - File: libs/pause.en.alula.md
-- Hash: 871ecaf52694
+- Hash: 7301898e8b11
 
 | parameter | value |
 |---|---|

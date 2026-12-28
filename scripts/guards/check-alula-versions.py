@@ -10,9 +10,9 @@ sys.path.insert(0, str(Path(__file__).parent / 'lib'))
 import guardlib
 
 # The older versions every reader of this release keeps; a reader may keep more.
-OLDER = ('0.32', '0.33', '0.34', '0.35')
+OLDER = ('0.32', '0.33', '0.34', '0.35', '0.36')
 # The version of the trees whose compiled artifacts are still accepted.
-LEGACY = ('0.33', '0.34', '0.35')
+LEGACY = ('0.33', '0.34', '0.35', '0.36')
 
 
 migrate_md = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'tools/migrate-alula-235.py'))['migrate_md']
@@ -20,9 +20,9 @@ migrate_md = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'tools/mig
 
 def needs_235(text, registry=False):
     """Would the 0.34 -> 0.35 migration change the text? The script reads a file of 0.34 only, so the header of the
-    current version is put down for the question; the migration raises it to 0.35 and the header is put back (0.36 changes no other byte)."""
-    down = re.sub(r'^((?:- )?alula_version:[ \t]*)0\.36', r'\g<1>0.34', text, flags=re.M)
-    up = re.sub(r'^((?:- )?alula_version:[ \t]*)0\.35', r'\g<1>0.36', migrate_md(down, registry), flags=re.M)
+    current version is put down for the question; the migration raises it to 0.35 and the header is put back (only the header is restored here)."""
+    down = re.sub(r'^((?:- )?alula_version:[ \t]*)0\.37', r'\g<1>0.34', text, flags=re.M)
+    up = re.sub(r'^((?:- )?alula_version:[ \t]*)0\.35', r'\g<1>0.37', migrate_md(down, registry), flags=re.M)
     return up != text
 
 

@@ -4,12 +4,12 @@ from hashlib import sha256
 
 DIRECTORY = 'examples/admission'
 CORPUS = '2967b25f189e54254eefbbba89f85d974f15360e'
-# Keep the source pin independent of a local git history. Only line endings vary.
+# Keep the source pin independent of a local git history. The two 0.37 sources lift the version header of the pinned 0.36 corpus.
 DIGESTS = {
-    'choose.alula.md': 'de53aba58d3f3018dd7a0122787999ddf1e27d72e92fca882e570e636747a2e4',
+    'choose.alula.md': 'f058a03b4bbd939137dc08637b2a447c0fde188f8d53f23f9f7cb7cff61515b8',
     'empty-available.alula.test.json': 'd47e91235548bdc289416f4f18c172ec8d66b134f1738206a67eaf135767b8e5',
     'empty-full.alula.test.json': '8fc2bc4cb546de881668104502d427151a2134be2db18456bc1ae6e35ae0c6a1',
-    'flags.alula.md': 'fe2c976797e00c4f7f2cda134763a67726e5b4040483f8264c26050629fb248d',
+    'flags.alula.md': '91a70bd51356fd8cbc4f61e6c0d9836b9c4469465f34069b346340090b6f9f5c',
     'missing-capacity.alula.test.json': 'b87525fd43f5efdc44569cc6375eabf79b59e67900c2285b35bbced998e5a9fa',
     'mixed-observations.alula.test.json': '9b78fc44aa0140109b4f16252d9d8ded45444c6bf18ecb701dac71a1ad7bb1ac',
     'waiting-available.alula.test.json': '0386469d8d5b80ac5c8bfc71479bae45af6f285dbfaca4b870fda7d64a9b9461',

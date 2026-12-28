@@ -3,7 +3,7 @@
     python3 tools/test_migrate_236.py [--alula ./target/alula]
 
 The sources and the paired trees of `caller` and `callee` with the library of the pause are taken from the base commit
-of 0.36 (4a8960f) and migrated in a temporary folder; the result must be the kit of the repository byte for byte."""
+of 0.36 (4a8960f) and migrated in a temporary folder; the result must be the pinned 0.36 kit byte for byte."""
 import argparse
 import hashlib
 import json
@@ -17,6 +17,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = '4a8960f'
+KIT_036 = 'aa83263'
 FILES = ['caller.alula.md', 'callee.alula.md', 'libs/pause.alula.md', 'caller.alula.json', 'callee.alula.json', 'registry.md', 'journal.md']
 # the files the migration moves: the sources, the trees and the registry; the journal is copied as it is
 MOVED = [name for name in FILES if name.endswith(('.alula.md', '.alula.json', 'registry.md'))]
@@ -26,6 +27,10 @@ parser.add_argument('--alula', default=str(ROOT / 'target' / 'alula'))
 args, REST = parser.parse_known_args()
 migrate = runpy.run_path(str(ROOT / 'tools' / 'migrate-alula-236.py'))['migrate']
 CLI = str(Path(args.alula).resolve())
+
+
+def kit_036(name):
+    return subprocess.check_output(['git', 'show', f'{KIT_036}:examples/{name}'], cwd=ROOT)
 
 
 def base_files(folder):
@@ -52,7 +57,7 @@ class Migrate(unittest.TestCase):
             self.assertEqual(migrate([str(folder)], CLI, dry=True), len(MOVED))
             self.assertEqual(migrate([str(folder)], CLI), len(MOVED))
             for name in FILES:
-                self.assertEqual((folder / name).read_bytes(), (ROOT / 'examples' / name).read_bytes(), name)
+                self.assertEqual((folder / name).read_bytes(), kit_036(name), name)
             # the second pass finds nothing to move and changes no byte
             before = state(folder)
             self.assertEqual(migrate([str(folder)], CLI), 0)
@@ -71,11 +76,11 @@ class Migrate(unittest.TestCase):
         for table in FORMS['OFFICIAL_NAMES'].values():
             every_word.update(table['words'])
             every_word.update(table.get('inner', {}))
-        tracked = subprocess.check_output(['git', 'ls-files', '-z', 'examples'], cwd=ROOT).decode().split('\0')
+        tracked = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', KIT_036, 'examples'], cwd=ROOT).decode().split('\0')
         trees = [name for name in tracked if name.endswith('.alula.json')]
         self.assertGreaterEqual(len(trees), 14)
         for name in trees:
-            raw = (ROOT / name).read_bytes()
+            raw = kit_036(name.removeprefix('examples/'))
             tree = json.loads(raw)
             self.assertIn(raw.decode('utf-8'), (dumps(tree), dumps(tree) + '\n'), name)
             self.assertEqual(lower(tree), tree, f'{name}: a joining of one element is not the action push')
@@ -277,15 +282,15 @@ class Forms(unittest.TestCase):
         for name, machine in (('callee', 'callee'), ('caller', 'caller'), ('fan', 'fan')):
             base = subprocess.check_output(['git', 'show', f'{BASE}:examples/{name}.alula.md'], cwd=ROOT).decode('utf-8')
             moved = form(FORMS['appends_form'](FORMS['header'].sub(r'\g<1>0.36\2', base), False), False)
-            now = (ROOT / 'examples' / f'{name}.alula.md').read_text(encoding='utf-8')
+            now = kit_036(f'{name}.alula.md').decode('utf-8')
             # the hash of the library is written by the migration after the library itself: not compared here
             self.assertEqual([l for l in moved.split('\n') if not l.startswith('- Хеш:')], [l for l in now.split('\n') if not l.startswith('- Хеш:')], name)
         pause = subprocess.check_output(['git', 'show', f'{BASE}:examples/libs/pause.alula.md'], cwd=ROOT).decode('utf-8')
-        self.assertEqual(form(FORMS['header'].sub(r'\g<1>0.36\2', pause), False), (ROOT / 'examples/libs/pause.alula.md').read_text(encoding='utf-8'))
+        self.assertEqual(form(FORMS['header'].sub(r'\g<1>0.36\2', pause), False), kit_036('libs/pause.alula.md').decode('utf-8'))
         # the second pass changes nothing; a file that only shares the name of the machine is left as it is
-        self.assertEqual(form((ROOT / 'examples/fan.alula.md').read_text(encoding='utf-8'), False), (ROOT / 'examples/fan.alula.md').read_text(encoding='utf-8'))
+        self.assertEqual(form(kit_036('fan.alula.md').decode('utf-8'), False), kit_036('fan.alula.md').decode('utf-8'))
         self.assertIsNone(table('# Машина: Веер\n\n- machine: fan\n- alula_version: 0.36\n'))
-        self.assertIsNone(table((ROOT / 'examples/batch.alula.md').read_text(encoding='utf-8')))
+        self.assertIsNone(table(kit_036('batch.alula.md').decode('utf-8')))
 
     def test_the_names_never_reach_another_file(self):
         """The review of 5ac1ec5: the step is gated by the content, not by an identifier. A byte that differs is another file."""

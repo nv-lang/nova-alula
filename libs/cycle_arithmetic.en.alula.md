@@ -1,7 +1,7 @@
 # Library: cycle_arithmetic
 
 - library: cycle_arithmetic
-- alula_version: 0.36
+- alula_version: 0.37
 - language: en
 
 ## Functions

@@ -41,10 +41,10 @@ class ReleaseGuard(unittest.TestCase):
         lang = 'src/machine_text/lang.nv'
         cases = [
             # the read lists per surface
-            (table, '"0.35", ALULA_VERSION', 'ALULA_VERSION'),
+            (table, '"0.35", "0.36", ALULA_VERSION', '"0.36", ALULA_VERSION'),
             (table, '"0.32", "0.33",', '"0.33",'),
-            (table, '=> ["2.25", "0.32", "0.33", "0.34", "0.35", ALULA_VERSION]', '=> [ALULA_VERSION]'),
-            (lang, '"0.35", ALULA_VERSION', 'ALULA_VERSION'),
+            (table, '=> ["2.25", "0.32", "0.33", "0.34", "0.35", "0.36", ALULA_VERSION]', '=> [ALULA_VERSION]'),
+            (lang, '"0.35", "0.36", ALULA_VERSION', '"0.36", ALULA_VERSION'),
             (lang, '"0.32", "0.33",', '"0.33",'),
             ('src/syntax/types.nv', 'version != "0.32" && ', ''),
             ('src/syntax/types.nv', ' && version != "0.33"', ''),
@@ -57,8 +57,8 @@ class ReleaseGuard(unittest.TestCase):
             ('src/alula_cli/commands.nv', ' && def.alula_version != "0.33"', ''),
             ('src/machine_manifest/artifact_v2.nv', ' && def.alula_version != "0.33"', ''),
             ('src/machine_text/jname.nv', 'format == "0.33" || ', ''),
-            ('src/machine/schema/machine-2.schema.json', '["0.36", "0.35", "0.34", "0.33", "0.32"]', '["0.36", "0.35", "0.34", "0.33"]'),
-            ('src/machine/schema/machine-2.schema.json', '["0.36", "0.35", "0.34", "0.33", "0.32"]', '["0.36", "0.34", "0.33", "0.32"]'),
+            ('src/machine/schema/machine-2.schema.json', '["0.37", "0.36", "0.35", "0.34", "0.33", "0.32"]', '["0.37", "0.36", "0.35", "0.34", "0.33"]'),
+            ('src/machine/schema/machine-2.schema.json', '["0.37", "0.36", "0.35", "0.34", "0.33", "0.32"]', '["0.37", "0.36", "0.34", "0.33", "0.32"]'),
             ('src/syntax/types.nv', ' && version != "0.34"', ''),
             ('src/machine_text/render_states.nv', ' && tree_version != "0.34"', ''),
             ('src/machine_text/library.nv', ' && format != "0.34"', ''),
@@ -68,14 +68,25 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/jname.nv', 'format == "0.34" || ', ''),
             (table, '"0.34", "0.35",', '"0.35",'),
             (lang, '"0.34", "0.35",', '"0.35",'),
+            # 0.36 remains readable on every surface
+            (table, ' "0.36",', ''),
+            (lang, ' "0.36",', ''),
+            ('src/syntax/types.nv', ' && version != "0.36"', ''),
+            ('src/machine_text/render_states.nv', ' && tree_version != "0.36"', ''),
+            ('src/machine_text/library.nv', ' && format != "0.36"', ''),
+            ('src/machine/host.nv', ' && value != "0.36"', ''),
+            ('src/alula_cli/commands.nv', ' && def.alula_version != "0.36"', ''),
+            ('src/machine_manifest/artifact_v2.nv', ' && def.alula_version != "0.36"', ''),
+            ('src/machine_text/jname.nv', 'format == "0.36" || ', ''),
+            ('src/machine/schema/machine-2.schema.json', ' "0.36",', ''),
             # the former set
             ('README.md', 'nova-oracle-0.1.19-windows', 'nova-oracle-0.1.13-windows'),
             ('README.md', 'Nova Oracle [0.1.19]', 'Nova Oracle [0.1.13]'),
             ('README.md', 'releases/tag/oracle-v0.1.19', 'releases/tag/oracle-v0.1.13'),
-            ('nova.toml', '0.36.1', '0.36.2'),
-            ('src/alula_cli/help.nv', '0.36.1', '0.36.2'),
-            ('README.md', 'version = "0.36.1"', 'version = "0.36.2"'),
-            (table, 'ALULA_VERSION = "0.36"', 'ALULA_VERSION = "0.33"'),
+            ('nova.toml', '0.37.0', '0.37.1'),
+            ('src/alula_cli/help.nv', '0.37.0', '0.37.1'),
+            ('README.md', 'version = "0.37.0"', 'version = "0.37.1"'),
+            (table, 'ALULA_VERSION = "0.37"', 'ALULA_VERSION = "0.33"'),
             (table, '=> [ALULA_VERSION]', '=> ["0.33"]'),
             (table, ', ALULA_VERSION]', ']'),
             (lang, ', ALULA_VERSION]', ']'),
@@ -92,19 +103,19 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/render_states.nv', 'alula_version: $' + '{ALULA_VERSION}', 'alula_version: 0.33'),
             ('src/machine_text/render_states.nv', 'tree_version != ALULA_VERSION', 'tree_version != "0.35"'),
             ('src/machine_text/jname.nv', 'format == ALULA_VERSION {', 'format == "0.35" {'),
-            ('src/machine_manifest/artifact_v2.nv', '0.36.1', '0.36.2'),
-            ('src/machine/host.nv', r'\nalula_version: 0.36', r'\nalula_version: 0.33'),
+            ('src/machine_manifest/artifact_v2.nv', '0.37.0', '0.37.1'),
+            ('src/machine/host.nv', r'\nalula_version: 0.37', r'\nalula_version: 0.33'),
             # the sources out of the former set
-            ('src/thin_host/registry.md', 'alula_version: 0.36', 'alula_version: 0.33'),
-            ('src/machine/registry72_v2.fixture', 'alula_version: 0.36', 'alula_version: 0.33'),
-            ('src/syntax/source.nv', 'parse_tree_type("int>=${text}", "0.36")', 'parse_tree_type("int>=${text}", "0.33")'),
+            ('src/thin_host/registry.md', 'alula_version: 0.37', 'alula_version: 0.33'),
+            ('src/machine/registry72_v2.fixture', 'alula_version: 0.37', 'alula_version: 0.33'),
+            ('src/syntax/source.nv', 'parse_tree_type("int>=${text}", "0.37")', 'parse_tree_type("int>=${text}", "0.33")'),
             # the shipped kit must name the current version explicitly
-            ('examples/echo.alula.json', '0.36', '0.33'),
-            ('examples/echo.alula.json', '"alula_version":"0.36",', ''),
-            ('examples/echo.alula.md', '0.36', '0.33'),
-            ('examples/echo.alula.md', '- alula_version: 0.36\n', ''),
-            ('spec/samples/agent-step.en.alula.md', '0.36', '0.33'),
-            ('libs/pause.alula.md', '0.36', '0.33'),
+            ('examples/echo.alula.json', '0.37', '0.33'),
+            ('examples/echo.alula.json', '"alula_version":"0.37",', ''),
+            ('examples/echo.alula.md', '0.37', '0.33'),
+            ('examples/echo.alula.md', '- alula_version: 0.37\n', ''),
+            ('spec/samples/agent-step.en.alula.md', '0.37', '0.33'),
+            ('libs/pause.alula.md', '0.37', '0.33'),
             ('libs/pause.alula.md', 'ПричинаПаузы перечисление', 'тип ПричинаПаузы перечисление'),
             ('libs/cycle_arithmetic.en.alula.md', 'ceiling_reached(', 'fn ceiling_reached('),
             ('src/thin_host/registry.md', 'ExecResult {', 'type ExecResult {'),
@@ -112,7 +123,7 @@ class ReleaseGuard(unittest.TestCase):
         ]
         for suffix in ('', '.en'):
             spec = 'spec/alula-spec' + suffix + '.md'
-            cases.extend([(spec, '0.36', '0.33'), (spec, '"0.36"', '"0.33"')])
+            cases.extend([(spec, '0.37', '0.33'), (spec, '"0.37"', '"0.33"')])
         for path, old, new in cases:
             with self.subTest(path=path, old=old):
                 self.assertIn(old, files[path])
@@ -135,8 +146,8 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/jname.nv', 'format == "0.33" || ', 'format == "0.33" || format == "0.26" || '),
             ('src/machine/schema/machine-2.schema.json', '"0.32"]', '"0.32", "0.31"]'),
             ('README.md', 'Load the Nova Oracle [0.1.19]', 'Load Nova Oracle 0.1.19 first'),
-            ('README.md', 'Alula 0.36.1 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.36.1 is built with Clang of Nova Oracle 0.1.19.'),
-            ('README.md', 'Alula 0.36.1 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.36.1 works against Nova Oracle 0.1.19 and Clang.'),
+            ('README.md', 'Alula 0.37.0 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.37.0 is built with Clang of Nova Oracle 0.1.19.'),
+            ('README.md', 'Alula 0.37.0 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.37.0 works against Nova Oracle 0.1.19 and Clang.'),
             ('README.md', 'C:/work/nova/nova-oracle-0.1.19-windows-x86_64/setup-env.ps1', 'D:/sdk/nova-oracle-0.1.19-linux-x86_64/setup-env.ps1'),
         ]
         for path, old, new in cases:
