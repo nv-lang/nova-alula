@@ -187,13 +187,12 @@ declaration `s` or `s { field T, … }`.
 | `edits`, `edit_check` | string | no | `- Edits: <datum>; check: <primitive>` |
 | `form_returns` | int ≥ 0 | no | `- Form returns:` |
 | `inputs` | `[]{field, value, reads?}` | no | the table of `- Request:`: `field` (req.), `value` (req., E; the cell `—` gives the name node of the field, AL-56), `reads` `party` (default) \| `executor` |
-
-A whole service request is a single `inputs` entry with an empty `field`, the expression in `value`, and `reads` set to `party`. It cannot be combined with named input rows.
-
 | `accept` | `[]{event, actions?}` | no | `- On accept:` |
 | `entry` | actions | no | `- On entry:` (`let` outside a block is `bind`) |
 | `rows` | `[]row` | no | the table of rows |
 | `except` | `{field, values}` | no | `- Except: field in [v, …]` (both req.; `values` strings) |
+
+A whole service request is a single `inputs` entry with an empty `field`, the expression in `value`, and `reads` set to `party`. It cannot be combined with named input rows.
 
 ### `row`, `event`
 
