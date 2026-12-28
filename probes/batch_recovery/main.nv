@@ -1,0 +1,53 @@
+module batch_fixture
+
+import std.os.{Os}
+import std.io.{stdout}
+import alula.batch_recovery.{BatchItem}
+import alula.batch_host.{Attempt, DispatchOutcome, Confirmation, run_wave}
+import alula.durable.{append_synced, read_opt}
+
+fn flag(name str) Fs -> bool => read_opt(name).unwrap().is_some()
+
+fn send_item(a Attempt) Fs -> DispatchOutcome {
+    ro key = a.item.key
+    if (key == "97" || key == "98") && (a.number == 1 || flag("deny")) {
+        return NoSend("closed-before-send")
+    }
+    ro line = "${key} ${a.number} ${a.identity}\n"
+    ro _ = append_synced("receiver", line.bytes()).unwrap()
+    if key == "99" {
+        while flag("hold") {}
+        return Uncertain
+    }
+    Confirmed("accepted-${key}")
+}
+
+fn lookup(a Attempt) Fs -> Option[Confirmation] {
+    if !flag("receipt") { return None }
+    ro observed = read_opt("receiver").unwrap().unwrap().to_str().unwrap()
+    if !observed.contains("${a.item.key} ${a.number} ${a.identity}\n") { return None }
+    ro identity = if flag("wrong") { "wrong" } else { a.identity }
+    Some(Confirmation { identity, result: "accepted-${a.item.key}", receipt: "receiver-${a.identity}" })
+}
+
+fn main() Fs Os Io -> () {
+    mut items = []BatchItem.new()
+    for i in 0..100 { items.push(BatchItem { key: "${i}", intent: "work-${i}" }) }
+    if flag("changed") { items[0] = BatchItem { key: "0", intent: "changed" } }
+    mut out = stdout()
+    match run_wave(".", "release-1", items, 2, 100, send_item, lookup) {
+        Err(reason) => { ro _ = out.write("error ${reason}\n".bytes()).unwrap() }
+        Ok(report) => {
+            ro _ = out.write("admitted ${report.sent_to_adapter.len()}\n".bytes()).unwrap()
+            for row in report.snapshot {
+                ro status = match row.state {
+                    QueuedItem => "pending"
+                    UnconfirmedItem => "unknown"
+                    CompletedItem(value) => value
+                    BlockedItem(_) => "refused"
+                }
+                ro _ = out.write("${row.key} ${row.attempts} ${status}\n".bytes()).unwrap()
+            }
+        }
+    }
+}

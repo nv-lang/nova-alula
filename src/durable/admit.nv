@@ -624,19 +624,35 @@ export fn journal_text(dir str, name str) Fs -> Result[str, DiskError] {
 // Observe a completed provider job under its lock. Unlike prepare, this path
 // cannot create a new intention or admit an operation after a missing lookup.
 export fn completed_job(dir str, name str, id str, body []u8) Fs -> Result[Option[SendResult], DiskError] {
+    mut index = owner_index()
+    match observe_job(index, dir, name, id, body)? {
+        RecordedResult(r) => Ok(Some(r))
+        _ => Ok(None)
+    }
+}
+
+export type JobObservation enum
+    | BeforeAdmission
+    | UnconfirmedSend
+    | RecordedResult(SendResult)
+
+/// Only under the journal owner lock. Reuse its index, without issuing a permit.
+export fn observe_job(mut index OwnerIndex, dir str, name str, id str, body []u8) Fs -> Result[JobObservation, DiskError] {
     if !safe_word(name) || !safe_word(id) { return Err(fail("lookup", dir, "invalid key")) }
     ro path = "${dir}/${name}.journal"
-    mut index = owner_index()
     ro j = recover(index, path)?
-    if !j.by_id.contains(id) { return Ok(None) }
+    if !j.by_id.contains(id) { return Ok(BeforeAdmission) }
     match read_opt("${dir}/${name}.${id}.body")? {
         Some(held) => { if held != body { return Err(fail("lookup", path, "conflict")) } }
         None => return Err(fail("lookup", path, "missing body"))
     }
     ro state = entry(j, id)
-    if state.kind == "" { return Ok(None) }
+    if state.kind == "" {
+        if pending(state) { return Ok(UnconfirmedSend) }
+        return Ok(BeforeAdmission)
+    }
     ro answer = held_answer(dir, name, id, state.kind, state.word)?
-    Ok(Some(answer))
+    Ok(RecordedResult(answer))
 }
 
 // A read-only scheduling hint. Only an intact prefix ending in an admission

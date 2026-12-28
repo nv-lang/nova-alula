@@ -1,0 +1,197 @@
+module alula.batch_host
+
+import std.os.{Os}
+import std.crypto.sha256.{Sha256}
+import std.text
+import alula.batch_recovery.{BatchItem, BatchSnapshot, BatchState, BatchLimits, BatchPlan, PreSendRefusal, plan_batch_recovery}
+import alula.durable.{OwnerIndex, owner_index, observe_job, indexed_admit, indexed_resolve, SendResult}
+import alula.durable.{take, release, write_whole, read_opt, sync_folder}
+
+// One private directory per immutable batch. A dispatch is synchronous and
+// must not leave a worker capable of sending after returning NoSend.
+export type Attempt { item BatchItem, number int, identity str }
+export type DispatchOutcome enum
+    | Confirmed(str)
+    | NoSend(str)
+    | Uncertain
+
+export type Confirmation { identity str, result str, receipt str }
+export type WaveStatus enum
+    | QueuedItem
+    | CompletedItem(str)
+    | BlockedItem(PreSendRefusal)
+    | UnconfirmedItem
+
+export type WaveItem { key str, intent str, attempts int, state WaveStatus }
+export type BatchRun { snapshot []WaveItem, sent_to_adapter []Attempt }
+
+fn hash_text(s str) -> str => Sha256.hash_str(s.bytes())
+
+fn identify(batch str, items []BatchItem, attempts int, width int) -> str {
+    mut pin = hash_text("batch-v1:${hash_text(batch)}:${attempts}:${width}")
+    for item in items {
+        pin = hash_text("${pin}:${hash_text(item.key)}:${hash_text(item.intent)}")
+    }
+    pin
+}
+
+fn check_manifest(dir str, pin str) Fs -> Result[(), str] {
+    ro path = "${dir}/batch.manifest"
+    match read_opt(path) {
+        Ok(Some(saved)) => {
+            if saved != pin.bytes() { return Err("batch manifest changed") }
+            if sync_folder(path).is_err() { return Err("cannot sync manifest") }
+        }
+        Ok(None) => {
+            match read_opt("${dir}/batch.journal") {
+                Ok(None) => ()
+                _ => return Err("missing batch manifest")
+            }
+            match write_whole(path, pin.bytes(), "manifest") {
+                Ok(Durable) => ()
+                _ => return Err("cannot persist batch manifest")
+            }
+        }
+        Err(_) => return Err("cannot read manifest")
+    }
+    Ok(())
+}
+
+fn attempt_for(pin str, item BatchItem, number int) -> Attempt {
+    ro identity = hash_text("${pin}:${hash_text(item.key)}:${number}")
+    Attempt { item, number, identity }
+}
+
+fn prior_refusal(number int) -> BatchState[str] {
+    RefusedBeforeSend(PreSendRefusal { prior_owner_epoch: number, fenced_through_epoch: number })
+}
+
+fn confirmed_value(value str) -> BatchState[str] => Finished(value)
+
+fn snapshot_item(mut index OwnerIndex, dir str, pin str, item BatchItem, limit int,
+    lookup fn(Attempt) Fs -> Option[Confirmation]) Fs -> Result[BatchSnapshot[str], str] {
+    mut state BatchState[str] = Pending
+    mut attempts = 0
+    while attempts < limit {
+        ro a = attempt_for(pin, item, attempts + 1)
+        ro seen = match observe_job(index, dir, "batch", a.identity, item.intent.bytes()) {
+            Ok(v) => v
+            Err(_) => return Err("unreadable batch attempt")
+        }
+        match seen {
+            BeforeAdmission => break
+            RecordedResult(Applied(value)) => {
+                attempts = a.number
+                state = confirmed_value(value)
+                break
+            }
+            RecordedResult(Refused(proof)) => {
+                if proof == "" { return Err("empty refusal evidence") }
+                attempts = a.number
+                state = prior_refusal(attempts)
+            }
+            UnconfirmedSend | RecordedResult(Lost(_)) => {
+                attempts = a.number
+                state = BatchUnknown
+                match lookup(a) {
+                    Some(c) => {
+                        if c.identity != a.identity || c.receipt == "" || c.result == "" {
+                            return Err("unbound batch confirmation")
+                        }
+                        ro evidence = hash_text(c.receipt)
+                        match indexed_resolve(index, dir, "batch", a.identity, Applied(c.result), evidence) {
+                            Ok(true) => { state = confirmed_value(c.result) }
+                            _ => return Err("cannot confirm batch receipt")
+                        }
+                    }
+                    None => ()
+                }
+                break
+            }
+            _ => return Err("unexpected batch record")
+        }
+    }
+    Ok(BatchSnapshot { key: item.key, intent: item.intent, attempts, state })
+}
+
+fn execute_attempt(mut index OwnerIndex, dir str, a Attempt,
+    dispatch fn(Attempt) Fs -> DispatchOutcome) Fs -> Result[(), str] {
+    match indexed_admit(index, dir, "batch", a.identity, a.item.intent.bytes()) {
+        Ok(OwnerPermitted(consume permit)) => {
+            ro outcome = match dispatch(a) {
+                Confirmed(value) if value != "" => SendResult.Applied(value)
+                NoSend(proof) if proof != "" => SendResult.Refused(proof)
+                _ => SendResult.Lost("unknown")
+            }
+            match permit.settle(outcome) {
+                Ok(true) => Ok(())
+                _ => Err("cannot settle batch attempt")
+            }
+        }
+        _ => Err("batch reservation denied")
+    }
+}
+
+fn no_lookup(a Attempt) Fs -> Option[Confirmation] => None
+
+fn wave(dir str, pin str, items []BatchItem, limit int, width int,
+    dispatch fn(Attempt) Fs -> DispatchOutcome, lookup fn(Attempt) Fs -> Option[Confirmation]) Fs -> Result[BatchRun, str] {
+    mut index = owner_index()
+    mut snapshots = []BatchSnapshot[str].new()
+    mut busy = 0
+    for item in items {
+        ro row = snapshot_item(index, dir, pin, item, limit, lookup)?
+        match row.state { BatchUnknown => { busy += 1 }, _ => () }
+        snapshots.push(row)
+    }
+    ro limits = BatchLimits { max_attempts: limit, max_concurrency: width, in_flight: busy }
+    ro plan = match plan_batch_recovery[str](items, snapshots, limits) {
+        Ok(p) => p
+        Err(_) => return Err("invalid batch")
+    }
+    mut issued = []Attempt.new()
+    for i in 0..items.len() {
+        match plan.decisions[i].disposition {
+            Ready(number) => {
+                ro a = attempt_for(pin, items[i], number)
+                execute_attempt(index, dir, a, dispatch)?
+                issued.push(a)
+                snapshots[i] = snapshot_item(index, dir, pin, items[i], limit, no_lookup)?
+            }
+            _ => ()
+        }
+    }
+    mut rows = []WaveItem.new()
+    for item in snapshots {
+        ro status = match item.state {
+            Pending => QueuedItem
+            Finished(result) => CompletedItem(result)
+            RefusedBeforeSend(proof) => BlockedItem(proof)
+            BatchUnknown => UnconfirmedItem
+        }
+        rows.push(WaveItem { key: item.key, intent: item.intent, attempts: item.attempts, state: status })
+    }
+    Ok(BatchRun { snapshot: rows, sent_to_adapter: issued })
+}
+
+export fn run_wave(dir str, batch str, items []BatchItem, limit int, width int,
+    dispatch fn(Attempt) Fs -> DispatchOutcome, lookup fn(Attempt) Fs -> Option[Confirmation]) Fs Os -> Result[BatchRun, str] {
+    if batch == "" || limit < 1 || width < 1 { return Err("invalid batch limits") }
+    mut keys = HashMap[str, bool].new(cap: items.len())
+    for item in items {
+        if item.key == "" || item.intent == "" || keys.get(item.key).is_some() { return Err("invalid batch item") }
+        keys.insert(item.key, true)
+    }
+    ro pin = identify(batch, items, limit, width)
+    match take(dir, "batch", "wave") {
+        Ok(Taken(consume lock)) => {
+            ro answer = match check_manifest(dir, pin) {
+                Ok(()) => wave(dir, pin, items, limit, width, dispatch, lookup)
+                Err(reason) => Err(reason)
+            }
+            if release(lock).is_err() { return Err("batch lock release failed") }
+            answer
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}
