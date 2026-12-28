@@ -41,4 +41,4 @@ custom host reuses request IDs. The CLI uses attempt 1 per distinct request.
 
 Run `python3 -B probes/approval/proof.py target/alula` for the negative controls.
 The SDK lives in [src/callback](../../src/callback). The deployment boundary
-with Cluster is described in [the contract proposal](../../docs/tasks/cluster-contract.ru.md).
+with Cluster is described in [the contract proposal](../../docs/tasks/184-cluster-contract.ru.md).

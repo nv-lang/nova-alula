@@ -46,7 +46,7 @@ printf '%s\n' "a9663167eb46efaeb51f1fcfe9c5d99b52ccf53e93040676a71809e6b1e35892 
     "$integrated" --version
     "$ALULA" --version
     sha256sum "$archive" "$ALULA" "$integrated" "$gateway" \
-        docs/tasks/cluster-contract.ru.md "$here/release-037.patch"
+        docs/tasks/184-cluster-contract.ru.md "$here/release-037.patch"
 } >"$out/inputs.log"
 
 mkdir "$out/cluster"

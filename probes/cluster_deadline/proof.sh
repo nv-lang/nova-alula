@@ -52,7 +52,7 @@ printf '%s\n' "a9663167eb46efaeb51f1fcfe9c5d99b52ccf53e93040676a71809e6b1e35892 
     git -C "$ALULA_SRC" rev-parse HEAD
     nova --version
     "$ALULA" --version
-    sha256sum "$archive" "$ALULA" docs/tasks/cluster-contract.ru.md "$here/proof.sh" \
+    sha256sum "$archive" "$ALULA" docs/tasks/184-cluster-contract.ru.md "$here/proof.sh" \
         "$root/probes/cluster_contract/release-037.patch" "$here/deadline.nv"
 } >"$out/inputs.log"
 

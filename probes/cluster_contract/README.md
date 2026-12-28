@@ -1,6 +1,6 @@
 # Local Alula and Cluster acceptance
 
-[Contract](../../docs/tasks/cluster-contract.ru.md)
+[Contract](../../docs/tasks/184-cluster-contract.ru.md)
 
 Run on Linux from the Alula checkout. The probe uses the archived Cluster
 2bf0095a68777678166660e224505ab5501877df, Oracle 0.1.19, clang, Bash,
