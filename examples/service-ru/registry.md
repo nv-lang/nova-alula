@@ -1,7 +1,7 @@
 # Реестр хозяина
 
 registry_version: 2
-alula_version: 0.36
+alula_version: 0.37
 language: ru
 
 ## Типы

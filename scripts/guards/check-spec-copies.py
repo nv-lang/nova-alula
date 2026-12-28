@@ -85,7 +85,12 @@ def migrated(text, origin):
     current = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-235.py"))
     # then 0.35 -> 0.36: the header `alula_version: 0.36` (tools/migrate-alula-236.py changes a file by files; here only the header of the text)
     of236 = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-236.py"))
-    return of236["header"].sub(r"\g<1>0.36\2", current["migrate_md"](migrate["migrate_md"](text)))
+    text = of236["header"].sub(r"\g<1>0.36\2", current["migrate_md"](migrate["migrate_md"](text)))
+    of237 = runpy.run_path(os.path.join(ROOT, "tools", "migrate-alula-237.py"))
+    text = of237["migrate_header"](text)
+    # Pinned include digests after raising the embedded samples' libraries to 0.37.
+    hashes = {"91da28756d5c": "eda97aaca247", "871ecaf52694": "7301898e8b11", "1d06aada51b8": "bad348d4ae92"}
+    return re.sub(r"^(- (?:Хеш|Hash): )([0-9a-f]{12})$", lambda m: m[1] + hashes.get(m[2], m[2]), text, flags=re.M)
 
 LINK = re.compile(r'\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)\s]*(?:\s+"[^"]*")?\)')
 

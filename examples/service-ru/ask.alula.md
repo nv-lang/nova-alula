@@ -2,7 +2,7 @@
 
 - machine: AskRu
 - revision: 1
-- alula_version: 0.36
+- alula_version: 0.37
 - language: ru
 
 ## Типы

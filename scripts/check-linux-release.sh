@@ -35,7 +35,7 @@ check() {
     "$@" > "$logs/$name.log" 2>&1 || rc=$?
     printf '%s\t%s\n' "$name" "$rc" >> "$logs/results.tsv"
     if (( rc != 0 )); then
-        printf 'FAIL %s (%s) — %s\n' "$name" "$rc" "$logs/$name.log"
+        printf 'FAIL %s (%s) вЂ” %s\n' "$name" "$rc" "$logs/$name.log"
         failed=1
     else
         printf 'PASS %s\n' "$name"
@@ -146,6 +146,7 @@ check file-identity python3 -I probes/file_identity/proof.py "$identity"
 check service037-tests "$cli" test probes/service037
 check service037 python3 -I probes/service037/proof.py "$cli"
 # The HTTPS fixture imports the adjacent service proof.
+check service037-crash python3 -EsB probes/service037/crash.py "$cli"
 check service037-https python3 -EsB probes/service037/https_test.py "$cli"
 
 build_probe() (

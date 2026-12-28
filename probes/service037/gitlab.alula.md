@@ -2,7 +2,7 @@
 
 - machine: GitLabStand
 - revision: 1
-- alula_version: 0.36
+- alula_version: 0.37
 - language: en
 
 ## Types
@@ -30,19 +30,19 @@ GitLabResult enum
 
 | name | type | initial | non_decreasing |
 |---|---|---|---|
-| output | str | "" | — |
+| output | str | "" | вЂ” |
 
 ## Parties
 
 | name | id | kind | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
-| gitlab | gitlab | service | — | — | — | — | attempts |
+| gitlab | gitlab | service | вЂ” | вЂ” | вЂ” | вЂ” | attempts |
 
 ## States
 
 - Initial state: Send
 
-### Send — appeal
+### Send вЂ” appeal
 - Party: gitlab
 - Request: input.request
 
@@ -55,9 +55,9 @@ GitLabResult enum
 | response: NotFound |  | | Failed |
 | failure(reason) |  | | Failed |
 
-### Done — end
+### Done вЂ” end
 
-### Failed — end
+### Failed вЂ” end
 
 ## Output
 

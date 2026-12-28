@@ -192,6 +192,8 @@ declaration `s` or `s { field T, … }`.
 | `rows` | `[]row` | no | the table of rows |
 | `except` | `{field, values}` | no | `- Except: field in [v, …]` (both req.; `values` strings) |
 
+A whole service request is a single `inputs` entry with an empty `field`, the expression in `value`, and `reads` set to `party`. It cannot be combined with named input rows.
+
 ### `row`, `event`
 
 | Key | Type | Req. | Meaning |
