@@ -38,3 +38,44 @@ cat "$parent/evidence/status.tsv"
 SIGKILL с восстановлением срока из журнала Cluster, Raft, удалённая доставка
 и автоматический распределённый планировщик. Для локального исполнителя Алулы
 есть [отдельная проверка с SIGKILL](../../docs/timer-watch.ru.md).
+
+<a id="restart"></a>
+## Восстановление срока в Cluster 0fa28af64
+
+Для этого прогона нужен другой архив. Его SHA256 равен
+`ab49b33e70791a08558dfe4d4d7339cce25763a0c4bc0cc678005910b9a5b9de`.
+Команды из корня Алулы для Linux, Oracle 0.1.19 и локального кэша зависимостей.
+В `CLUSTER_INPUTS` находятся архив, патч и публичный CLI Алулы 0.37.0.
+`KIT` указывает на каталог CallDeadline с JSON, манифестом и парой pins.
+
+```bash
+set -euo pipefail
+export GIT_ALLOW_PROTOCOL=file
+d=$(realpath "$CLUSTER_INPUTS")
+w=$(mktemp -d)
+archive="$d/cluster-0fa28af64bdef701d64c93a3bdd0433b2547fa87.tar"
+echo "ab49b33e70791a08558dfe4d4d7339cce25763a0c4bc0cc678005910b9a5b9de  $archive" | sha256sum -c
+tar xf "$archive" -C "$w"
+(
+  cd "$w"
+  git init -q
+  git apply --exclude=src/delivery.nv "$d/probe.patch"
+  grep -Fx 'commit = "8ad4c72a7f687ff20f3e2cd907c7323e3bee72b1"' sdk/nova.lock.toml
+  cp tests/runtime/held.nv sdk/src/runtime/
+  cp tests/runtime/{signals,probe}.nv sdk/src/
+  cd sdk
+  nova-heavy-slot --targeted nova build --toolchain clang src/probe.nv -o "$w/timer"
+)
+python3 -I probes/cluster_deadline/restart.py "$w/timer" "$KIT" "$w/evidence"
+```
+
+Процесс A фиксирует открытие и срок. После первого SIGKILL процесс Б
+восстанавливает индекс из журнала, отклоняет раннее событие и фиксирует
+истечение. После второго SIGKILL процесс В повторяет событие и получает
+прежнюю квитанцию без допуска. Контрольный экземпляр получает срок от
+хозяина, первым фиксирует ответ и отклоняет запоздалый таймер.
+
+Проверка читает четыре записи с диска и сверяет их контрольные суммы,
+три поколения владельца и единственное событие таймера. Оба маркера
+остаются за пределами профиля для сверки. Это проверка восстановления
+локального SDK при явно переданном времени, без сетевого планировщика.
