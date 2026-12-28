@@ -18,7 +18,7 @@ fn serve_job(cfg Settings, key str, leaf str) Fs Os Proc Time -> bool {
     ro base = "${cfg.authority}/${key}"
     ro body = match text_file("${base}.job") { Ok(s) => s, Err(_) => return false }
     ro parts = body.split("\n").collect()
-    if parts.len() != 4 || parts[0] != cfg.profile { return false }
+    if (parts.len() != 4 && parts.len() != 5) || parts[0] != cfg.profile { return false }
     ro queued_until = parts[1].to_int() ?? 0
     if queued_until <= 0 { return false }
     ro retry_until = clock_ms() + 1500
@@ -29,7 +29,7 @@ fn serve_job(cfg Settings, key str, leaf str) Fs Os Proc Time -> bool {
                 if parts[2] != boot_identity() || clock_ms() >= queued_until || queued_until > clock_ms() + cfg.queue {
                     outcome = Refused("Timeout")
                 } else {
-                    match launch_of(parts[3], cfg, "StartIt") {
+                    match launch_of(parts[3], cfg, "StartIt", if parts.len() == 5 { parts[4] } else { "" }) {
                         Some(spec) => {
                             ro at = clock_ms() + spec.timeout_ms
                             match permit.arm(at, key) {
@@ -110,7 +110,7 @@ fn process_reply(form str, key str, extra str) -> SendResult {
     Applied("{\"case\":\"${form}\",\"fields\":{\"identifier\":\"${key}\"${extra}}}")
 }
 
-fn dispatch_job(cfg Settings, instance str, id str, input str, lookup bool) Fs Os Time -> SendResult {
+fn dispatch_job(cfg Settings, environment str, instance str, id str, input str, lookup bool) Fs Os Time -> SendResult {
     ro (form, identifier) = match operation(input) { Some(pair) => pair, None => return Refused("FormNotFixed") }
     ro prefix = "job_${instance}_"
     ro key = if form == "StartIt" { "${prefix}${id}" } else { identifier }
@@ -119,12 +119,13 @@ fn dispatch_job(cfg Settings, instance str, id str, input str, lookup bool) Fs O
     ro path = "${base}.job"
     // The instance lock excludes concurrent submitters for this key.
     if form == "StartIt" && !lookup {
-        if launch_of(input, cfg, form).is_none() { return Refused("NoResult") }
+        if launch_of(input, cfg, form, environment).is_none() { return Refused("NoResult") }
         match read_opt(path) {
             Ok(None) => {
                 ro boot = boot_identity()
                 if boot == "" { return Refused("NoResult") }
-                if save(path, "${cfg.profile}\n${clock_ms()+cfg.queue}\n${boot}\n${input}").is_err() { return Lost("queue") }
+                ro extra = if environment == "" { "" } else { "\n${environment}" }
+                if save(path, "${cfg.profile}\n${clock_ms()+cfg.queue}\n${boot}\n${input}${extra}").is_err() { return Lost("queue") }
             }
             Ok(Some(_)) => ()
             Err(_) => return Lost("queue")
@@ -132,7 +133,9 @@ fn dispatch_job(cfg Settings, instance str, id str, input str, lookup bool) Fs O
     }
     ro body = match text_file(path) { Ok(s) => s, Err(_) => return Lost("missing-job") }
     ro parts = body.split("\n").collect()
-    if parts.len() != 4 || parts[0] != cfg.profile { return Lost("profile") }
+    if (parts.len() != 4 && parts.len() != 5) || parts[0] != cfg.profile { return Lost("profile") }
+    ro pinned = if parts.len() == 5 { parts[4] } else { "" }
+    if pinned != environment { return Lost("environment") }
     if form == "StartIt" && parts[3] != input { return Lost("conflict") }
     if form == "StopIt" {
         if !lookup && save("${base}.stop", id).is_err() { return Lost("stop") }
