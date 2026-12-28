@@ -1,0 +1,267 @@
+// verify_test.nv - the bounded exploration of a scenario (src/alula_cli/verify.nv): the real `inspect_step` of the machine of examples, the
+// verdicts and their codes, the shortest counterexample of a safety rule and of an unreachable goal, the three budgets, the evidence of the repeat,
+// the goals of a snapshot of the engine, the cycles of the graph, the redaction of the contents of events and states, and the wrong invocations
+// (the cases of tools/test_alula_verify.py).
+module alula.alula_cli
+
+import std.fs.{Path, MemFs, mock_fs, write_text}
+import std.text
+import std.io.{IoCapture, mock_io}
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import alula.examples.{example_registry_text, example_journal_text}
+
+fn verify_machine() -> str => embed_str("../../examples/retry.alula.json")
+
+const VERIFY_SECRET = "not-for-reporting-989"
+
+const VERIFY_START = `{"label": "start", "event": {"kind": "input", "name": "start"}}`
+const VERIFY_ANSWER = `{"label": "answer", "event": {"kind": "answered", "name": "answer", "request": "agent-1", "input": "not-for-reporting-989"}}`
+const VERIFY_NOTE = `{"label": "note", "event": {"kind": "input", "name": "note", "input": "{\"content\":\"later\"}"}}`
+const VERIFY_ACCEPT = `{"label": "accept", "event": {"kind": "input", "name": "accept"}}`
+const VERIFY_REJECT = `{"label": "reject", "event": {"kind": "input", "name": "reject"}}`
+
+fn verify_three() -> str => "[${VERIFY_START}, ${VERIFY_ANSWER}, ${VERIFY_ACCEPT}]"
+
+fn verify_four() -> str => "[${VERIFY_START}, ${VERIFY_ANSWER}, ${VERIFY_ACCEPT}, ${VERIFY_REJECT}]"
+
+fn verify_cycle() -> str => "[${VERIFY_START}, ${VERIFY_ANSWER}, ${VERIFY_NOTE}, ${VERIFY_ACCEPT}, ${VERIFY_REJECT}]"
+
+// The command over the memory file system: the machine and its host beside it, the scenario as the file of the command.
+fn verify_run(machine str, scenario str, registry str, steps int, states int, depth int, repeat int, show_states bool, json bool) -> Ran {
+    mut fs = MemFs.new()
+    mut cap = IoCapture.new([]u8.new())
+    mut code = -1
+    mut a = args_empty()
+    a.files = ["/work/${machine}"]
+    a.json = json
+    with Fs = mock_fs(fs), Io = mock_io(cap) {
+        ro m = write_text(Path.posix("/work/retry.alula.json"), verify_machine())
+        ro r = write_text(Path.posix("/work/registry.md"), if registry == "" { example_registry_text() } else { registry })
+        ro j = write_text(Path.posix("/work/journal.md"), example_journal_text())
+        if scenario != "" {
+            ro s = write_text(Path.posix("/work/scenario.json"), scenario)
+        }
+        code = run_verify_command(a, "/work/scenario.json", steps, states, depth, repeat, show_states)
+    }
+    Ran { code, out: cap.out_bytes().to_str_lossy(), err: cap.err_bytes().to_str_lossy(), back: "", present: false }
+}
+
+fn verify_usual(scenario str, show_states bool) Ran => verify_run("retry.alula.json", scenario, "", 40, 5000, 12, 1, show_states, true)
+
+fn verify_of(ran Ran) -> JsonObject => match Json.parse(ran.out.trim()) {
+    // the report of a JSON run is one object
+    Ok(Object(o)) => o
+    _ => JsonObject.new()
+}
+
+fn verify_part(o JsonObject, key str) -> JsonObject => match o.get(key) {
+    Some(Object(inner)) => inner
+    _ => JsonObject.new()
+}
+
+fn verify_str(o JsonObject, key str) -> str => match o.get(key) {
+    Some(Str(text)) => text
+    _ => ""
+}
+
+fn verify_int(o JsonObject, key str) -> int => match o.get(key) {
+    Some(Int(n)) => n
+    _ => -1
+}
+
+fn verify_names_of(path JsonValue, key str) -> []str {
+    mut out = []str.new()
+    for item in path.array() ?? []JsonValue.new() {
+        match item {
+            Object(edge) => out.push(verify_str(edge, key))
+            _ => out.push("")
+        }
+    }
+    out
+}
+
+// The scenario: the initial state, the events, and the optional goals and rules.
+fn verify_test_scenario(events str, accept str, rules str) -> str {
+    mut parts = ["\"initial\": \"Ask\"", "\"events\": ${events}"]
+    if accept != "" { parts.push("\"accept\": ${accept}") }
+    if rules != "" { parts.push("\"forbid\": ${rules}") }
+    "{${parts.join(", ")}}"
+}
+
+test "fn a goal reached from every state is verified" {
+    ro ran = verify_usual(verify_test_scenario(verify_three(), `["Accepted"]`, ""), false)
+    assert(ran.code == 0)
+    assert(ran.err == "")
+    ro r = verify_of(ran)
+    assert(verify_str(r, "verdict") == "verified")
+    assert(verify_str(r, "machine") == "Retry")
+    assert(verify_int(verify_part(r, "summary"), "accept") == 1)
+    assert(verify_int(verify_part(r, "used"), "states") == 4)
+    assert(!ran.out.contains(VERIFY_SECRET))
+    assert(ran.out.starts_with("{\n  \"budgets\": {\n    \"depth\": 12"))
+}
+
+test "fn acceptance on one branch cannot pay for a stuck branch" {
+    ro ran = verify_usual(verify_test_scenario(verify_four(), `["Accepted"]`, ""), false)
+    assert(ran.code == 1)
+    ro example = verify_part(verify_of(ran), "counterexample")
+    assert(verify_str(example, "kind") == "unreachable")
+    assert(verify_str(example, "state") == "Stopped")
+    assert(verify_int(example, "length") == 3)
+    assert(verify_names_of(example.get("path") ?? JsonValue.null(), "label") == ["start", "answer", "reject"])
+    assert(!ran.out.contains(VERIFY_SECRET))
+}
+
+test "fn a state that keeps changing is cut by the budget of steps" {
+    // note adds to the data of Review: every note is a new state, and the search stops at the budget without a verdict
+    ro ran = verify_usual(verify_test_scenario(verify_cycle(), `["Accepted"]`, ""), false)
+    assert(ran.code == 2)
+    ro r = verify_of(ran)
+    assert(verify_str(r, "verdict") == "inconclusive")
+    assert(verify_int(r, "steps") == 40)
+    ro cutoff = (r.get("cutoff") ?? JsonValue.null()).array() ?? []JsonValue.new()
+    assert(cutoff.len() == 1 && (cutoff[0].str() ?? "") == "steps")
+    assert((r.get("counterexample") ?? JsonValue.int(1)).is_null())
+}
+
+test "fn a forbidden row is the shortest counterexample and the repeat compares evidence" {
+    ro ran = verify_run("retry.alula.json", verify_test_scenario(verify_four(), `["Accepted"]`, `[{"where": "row", "value": "Review#4"}]`), "", 40, 5000, 12, 2, false, true)
+    assert(ran.code == 1)
+    ro r = verify_of(ran)
+    ro witness = verify_part(r, "counterexample")
+    assert(verify_str(witness, "kind") == "safety")
+    assert(verify_int(witness, "length") == 3)
+    assert(verify_int(witness, "rule") == 0)
+    assert(verify_str(witness, "where") == "row")
+    ro path = witness.get("path") ?? JsonValue.null()
+    assert(verify_names_of(path, "label") == ["start", "answer", "reject"])
+    assert(!ran.out.contains(VERIFY_SECRET))
+    ro evidence = verify_part(r, "evidence")
+    assert((evidence.get("identical") ?? JsonValue.null()).is_bool())
+    assert(verify_int(evidence, "repeat") == 2)
+    assert(((evidence.get("runs") ?? JsonValue.null()).array() ?? []JsonValue.new()).len() == 2)
+    assert(!r.contains("error"))
+}
+
+test "fn the states and the events are shown only when asked" {
+    ro hidden = verify_usual(verify_test_scenario(verify_four(), `["Accepted"]`, `[{"where": "row", "value": "Review#4"}]`), false)
+    ro shown = verify_usual(verify_test_scenario(verify_four(), `["Accepted"]`, `[{"where": "row", "value": "Review#4"}]`), true)
+    assert(hidden.code == 1 && shown.code == 1)
+    assert(!hidden.out.contains(VERIFY_SECRET) && !hidden.err.contains(VERIFY_SECRET))
+    assert(shown.out.contains(VERIFY_SECRET))
+    ro edge = ((verify_part(verify_of(hidden), "counterexample").get("path") ?? JsonValue.null()).array() ?? []JsonValue.new())[1]
+    assert(match edge {
+        Object(o) => !o.contains("event") && !o.contains("state") && o.contains("orders") && o.contains("report_sha256")
+        _ => false
+    })
+}
+
+test "fn a forbidden fragment in the start state is found without a step" {
+    ro ran = verify_usual(verify_test_scenario(verify_four(), `["Accepted"]`, `[{"where": "state", "value": {"state": "Ask"}}]`), false)
+    assert(ran.code == 1)
+    ro r = verify_of(ran)
+    assert(verify_int(verify_part(r, "counterexample"), "length") == 0)
+    assert(verify_int(r, "steps") == 0)
+}
+
+test "fn a finish order closes the state it leads to" {
+    ro ran = verify_usual(verify_test_scenario(verify_four(), "", `[{"where": "order", "value": {"kind": "signal"}}]`), false)
+    assert(ran.code == 0)
+    ro r = verify_of(ran)
+    assert(verify_str(r, "verdict") == "verified")
+    assert(verify_int(verify_part(r, "summary"), "finished") == 2)
+    assert(verify_int(verify_part(r, "summary"), "accept") == 0)
+}
+
+test "fn a forbidden order on the first step" {
+    ro ran = verify_usual(verify_test_scenario(verify_four(), `["Accepted"]`, `[{"where": "order", "value": {"kind": "send"}}]`), false)
+    assert(ran.code == 1)
+    assert(verify_int(verify_part(verify_of(ran), "counterexample"), "length") == 1)
+}
+
+test "fn the goal is read from a snapshot of the engine" {
+    ro snapshot = "{\"start\": {\"state\": \"Ask\", \"started\": false, \"input\": null, \"data\": null}, \"events\": ${verify_three()}, \"accept\": [\"Accepted\"]}"
+    ro ran = verify_usual(snapshot, false)
+    assert(ran.code == 0)
+    assert(verify_str(verify_of(ran), "verdict") == "verified")
+    // a snapshot that is a goal already is decisive before any search
+    ro done = "{\"start\": {\"state\": \"Accepted\", \"started\": true, \"input\": null, \"data\": null}, \"events\": ${verify_three()}, \"accept\": [\"Accepted\"]}"
+    ro early = verify_usual(done, false)
+    assert(early.code == 0)
+    ro r = verify_of(early)
+    assert(verify_int(r, "steps") == 0)
+    assert(verify_int(verify_part(r, "summary"), "accept") == 1)
+}
+
+test "fn every budget cuts the search into the inconclusive code" {
+    for cut in [("depth", 40, 5000, 1), ("steps", 1, 5000, 12), ("states", 40, 1, 12)] {
+        ro ran = verify_run("retry.alula.json", verify_test_scenario(verify_three(), `["Accepted"]`, ""), "", cut.1, cut.2, cut.3, 1, false, true)
+        assert(ran.code == 2)
+        ro r = verify_of(ran)
+        assert(verify_str(r, "verdict") == "inconclusive")
+        ro cutoff = (r.get("cutoff") ?? JsonValue.null()).array() ?? []JsonValue.new()
+        mut names = []str.new()
+        for c in cutoff { names.push(c.str() ?? "") }
+        assert(names.contains(cut.0))
+    }
+    ro text = verify_run("retry.alula.json", verify_test_scenario(verify_three(), `["Accepted"]`, ""), "", 1, 5000, 12, 1, false, false)
+    assert(text.code == 2)
+    assert(text.out.starts_with("machine Retry: inconclusive\nsteps 1, states 2, depth reached 1\n"))
+    assert(text.out.contains("inconclusive: cut by steps budget"))
+    assert(text.out.contains("repeat evidence identical: true (1 runs)"))
+}
+
+test "fn the text report names the counterexample transition by transition" {
+    ro ran = verify_run("retry.alula.json", verify_test_scenario(verify_four(), `["Accepted"]`, `[{"where": "row", "value": "Review#4"}]`), "", 40, 5000, 12, 1, false, false)
+    assert(ran.code == 1)
+    assert(ran.out.starts_with("machine Retry: violated\n"))
+    assert(ran.out.contains("steps 12, states 4, depth reached 3\n"))
+    assert(ran.out.contains("counterexample (safety: forbidden rule 0 in row), length 3\n"))
+    assert(ran.out.contains("  reject: go, rows [\"Review#4\",\"end:Stopped#1\"], orders [journal, finish, save]\n"))
+    assert(!ran.out.contains(VERIFY_SECRET))
+    ro far = verify_run("retry.alula.json", verify_test_scenario(verify_four(), `["Accepted"]`, ""), "", 40, 5000, 12, 1, false, false)
+    assert(far.code == 1)
+    assert(far.out.contains("counterexample (unreachable: no path to a goal from Stopped), length 3\n"))
+}
+
+test "fn a wrong invocation is the code 3 and names no content" {
+    for (scenario, reason) in [
+        ("{", "scenario is not JSON"),
+        ("[1]", "scenario must be a JSON object"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}], \"extra\": 1}", "unknown scenario field"),
+        ("{\"initial\": \"Ask\", \"start\": {}, \"events\": [${VERIFY_START}], \"accept\": [\"Accepted\"]}", "choose either initial or start"),
+        ("{\"initial\": \"Ask\"}", "scenario requires a nonempty events list"),
+        ("{\"initial\": \"Ask\", \"events\": [], \"accept\": [\"Accepted\"]}", "scenario requires a nonempty events list"),
+        ("{\"initial\": \"Ask\", \"events\": [1], \"accept\": [\"Accepted\"]}", "event #0 must be an object"),
+        ("{\"initial\": \"Ask\", \"events\": [{\"label\": \"a\", \"event\": {\"kind\": \"bogus\"}}], \"accept\": [\"Accepted\"]}", "event #0 must be an event object with kind and name"),
+        ("{\"initial\": \"Ask\", \"events\": [{\"label\": \"a\", \"event\": {\"kind\": \"bogus\", \"name\": \"${VERIFY_SECRET}\"}}], \"accept\": [\"Accepted\"]}", "invalid event #0"),
+        ("{\"initial\": \"Ask\", \"events\": [{\"label\": \"a\", \"event\": {\"kind\": \"input\", \"name\": \"${VERIFY_SECRET}\", \"step\": -1}}], \"accept\": [\"Accepted\"]}", "invalid event #0"),
+        ("{\"initial\": \"Ask\", \"events\": [{\"label\": \"a\", \"event\": {\"kind\": \"input\", \"name\": \"${VERIFY_SECRET}\", \"request\": \"\"}}], \"accept\": [\"Accepted\"]}", "invalid event #0"),
+        ("{\"initial\": \"Ask\", \"events\": [{\"label\": \"a\", \"event\": {\"kind\": \"input\", \"name\": \"${VERIFY_SECRET}\", \"input\": 7}}], \"accept\": [\"Accepted\"]}", "invalid event #0"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}, {\"label\": \"start\", \"event\": {\"kind\": \"input\", \"name\": \"again\"}}], \"accept\": [\"Accepted\"]}", "event #1 needs a unique nonempty label"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}], \"forbid\": 1}", "forbid must be a list"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}], \"forbid\": [{\"where\": \"state\", \"value\": 1, \"x\": 2}]}", "forbid #0 must be {where: state|order|row, value: fragment}"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}], \"forbid\": [{\"where\": \"party\", \"value\": 1}]}", "forbid #0 must be {where: state|order|row, value: fragment}"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}], \"accept\": []}", "accept must be a nonempty list of state names"),
+        ("{\"initial\": \"Ask\", \"events\": [${VERIFY_START}]}", "at least one safety rule or goal is required"),
+        ("{\"events\": [${VERIFY_START}], \"accept\": [\"Accepted\"]}", "scenario requires a start snapshot or an initial state name")
+    ] {
+        ro ran = verify_usual(scenario, false)
+        assert(ran.code == 3) // ${reason}
+        assert(ran.out == "")
+        assert(ran.err == "alula verify: ${reason}\n")
+        assert(!ran.err.contains(VERIFY_SECRET))
+    }
+    ro missing = verify_run("retry.alula.json", "", "", 40, 5000, 12, 1, false, true)
+    assert(missing.code == 3 && missing.err == "alula verify: cannot read /work/scenario.json\n")
+    ro absent = verify_run("absent.alula.json", verify_test_scenario(verify_three(), `["Accepted"]`, ""), "", 40, 5000, 12, 1, false, true)
+    assert(absent.code == 3 && absent.err == "alula verify: cannot read /work/absent.alula.json\n")
+    ro broken = verify_run("retry.alula.json", "{", "", 40, 5000, 12, 1, false, true)
+    assert(broken.code == 3)
+    ro host = verify_run("retry.alula.json", verify_test_scenario(verify_three(), `["Accepted"]`, ""), "| name |\n|---|\n| x | a | b | c | d | e |\n", 40, 5000, 12, 1, false, true)
+    assert(host.code == 3 && host.err.starts_with("alula verify: ") && !host.out.contains("verified"))
+    for bad in [(0, 5000, 12, 1), (40, 0, 12, 1), (40, 5000, -1, 1), (40, 5000, 12, 0)] {
+        ro ran = verify_run("retry.alula.json", verify_test_scenario(verify_three(), `["Accepted"]`, ""), "", bad.0, bad.1, bad.2, bad.3, false, true)
+        assert(ran.code == 3 && ran.out == "" && ran.err.starts_with("alula verify: "))
+    }
+}

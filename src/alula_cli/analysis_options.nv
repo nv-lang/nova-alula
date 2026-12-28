@@ -1,0 +1,74 @@
+// Analysis commands share machine/registry parsing with the other CLI commands.
+module alula.alula_cli
+
+import std.text
+
+fn analysis_error(command str, reason str) Io -> int {
+    put_err("alula ${command}: ${reason}\n")
+    if command == "verify" { return 3 }
+    2
+}
+
+fn analysis_command(command str, words []str) Fs Io -> int {
+    ro verifying = command == "verify"
+    mut common = []str.new()
+    mut seen = []str.new()
+    mut document = ""
+    mut show_contents = false
+    mut steps = 5000
+    mut states = 5000
+    mut depth = 12
+    mut repeats = 1
+    mut i = 0
+    while i < words.len() {
+        ro word = words[i]
+        i += 1
+        if word == "-h" || word == "--help" {
+            put_out(command_help(command))
+            return 0
+        }
+        if !is_option(word) { common.push(word); continue }
+        ro split_at = word.find("=") ?? word.byte_len()
+        ro name = word[..split_at]
+        if seen.contains(name) { return analysis_error(command, "duplicate option ${name}") }
+        seen.push(name)
+        if (verifying && word == "--show-states") || (!verifying && word == "--values") {
+            show_contents = true
+            continue
+        }
+        if word == "--json" { common.push(word); continue }
+        ro budget = name == "--budget-steps" || name == "--budget-states" || name == "--budget-depth" || name == "--repeat"
+        ro allowed = if verifying { name == "--scenario" || budget } else { name == "--history" }
+        if !allowed && name != "--registry" { return analysis_error(command, "unknown option ${name}") }
+        mut value = ""
+        if split_at < word.byte_len() {
+            value = word[split_at + 1..]
+        } else if i < words.len() && !is_option(words[i]) {
+            value = words[i]
+            i += 1
+        }
+        if value == "" { return analysis_error(command, "${name} needs a value") }
+        if name == "--registry" {
+            common.push("--registry=${value}")
+        } else if !budget {
+            document = value
+        } else {
+            ro n = value.to_int() ?? -1
+            if n < 0 || (n == 0 && name != "--budget-depth") || "${n}" != value {
+                return analysis_error(command, "invalid integer for ${name}")
+            }
+            if name == "--budget-steps" { steps = n }
+            if name == "--budget-states" { states = n }
+            if name == "--budget-depth" { depth = n }
+            if name == "--repeat" { repeats = n }
+        }
+    }
+    ro a = parse_args(command, common)
+    if a.error != "" { return analysis_error(command, a.error) }
+    if verifying {
+        if a.files.len() != 1 || document == "" { return analysis_error(command, "expected MACHINE --scenario FILE") }
+        return run_verify_command(a, document, steps, states, depth, repeats, show_contents)
+    }
+    if a.files.len() != 2 || document == "" { return analysis_error(command, "expected OLD NEW --history FILE") }
+    run_compare_command(a, document, show_contents)
+}

@@ -1,0 +1,522 @@
+// verify.nv - a bounded offline exploration of a machine over a finite event scenario (the native form of tools/alula_verify.py): the
+// scenario gives an alphabet of reusable events, a start snapshot (or an initial state name), forbidden fragments and optional goal states;
+// the states are explored breadth-first under three budgets through the real `inspect_step` of the machine (nothing is sent, no process is
+// started). The verdict is `verified`, `violated` (with the shortest counterexample), `inconclusive` (a budget cut the search) or `error`.
+// The report names labels, states, parties and rows; the contents of events and states go into it only with `show_states` (probes/verify/README.md).
+module alula.alula_cli
+
+// ORACLE-WORKAROUND(32): std.fs comes first: with the imports of the modules of the product before it, `.join` on a `Vec` resolves to `Path.join` (E_RECV_METHOD_MISMATCH); order the imports freely when item 32 is fixed
+import std.fs.{Fs}
+import std.text
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import std.crypto.sha256.{Sha256}
+import alula.engine.{Incoming, EventKind}
+import alula.machine_run.{AlulaMachine, inspect_step, inspect_snapshot}
+
+/// One scenario event: its public label, the decoded envelope and the JSON it was written as (shown only with `show_states`).
+type VEvent { label str, event Incoming, raw JsonValue }
+
+/// A safety rule: the fragment must not appear in the state of a transition, in one of its planned orders or in one of the names of its matched rows.
+type VRule { place str, value JsonValue }
+
+type VScenario { events []VEvent, rules []VRule, accept []str, start JsonValue }
+
+/// One transition of a counterexample: the choice the machine made, without the contents of the event and the state (unless `show_states`).
+type VEdge {
+    index int, label str, transition str, rows JsonValue, orders JsonValue, report_sha str, event JsonValue, state JsonValue
+}
+
+type VExample { kind str, place str, rule int, state str, length int, path []VEdge }
+
+/// A state of the closed scenario graph: its key, the depth, the parent and the transition to it, and the states that reach it.
+type VNode { key str, depth int, parent int, edge Option[VEdge], target bool, terminal bool, back []int }
+
+type VBudgets { steps int, states int, depth int }
+
+type VOutcome {
+    machine str, cutoff []str, used_steps int, used_states int, depth_reached int, targets int, finished int, leaves int,
+    example Option[VExample], order_sha str, reports_sha str
+}
+
+// The fields of a scenario; the places a rule looks into.
+fn verify_fields() -> []str => ["initial", "start", "events", "forbid", "accept"]
+fn verify_places() -> []str => ["state", "order", "row"]
+
+// ---- JSON: the canonical text, the digest, the subset match, the report -------------------------------------------------------------
+
+fn verify_hex(bytes []u8) -> str {
+    const digits = "0123456789abcdef"
+    mut out = []str.new()
+    for b in bytes {
+        ro n = b as int
+        ro high = n / 16
+        ro low = n % 16
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out.join("")
+}
+
+fn verify_digest(value JsonValue) -> str => Sha256.hash_str(analysis_canonical(value).bytes())
+
+fn verify_obj(pairs [](str, JsonValue)) -> JsonValue {
+    mut o = JsonObject.new()
+    for pair in pairs {
+        ro ignored = o.insert(pair.0, pair.1)
+    }
+    JsonValue.object(o)
+}
+
+// The kind of a value for the subset match: an integer is not a fraction, `true` is not `1`.
+fn verify_type(value JsonValue) -> int => match value {
+    Null => 0
+    Bool(_) => 1
+    Int(_) | U64(_) => 2
+    F64(_) => 3
+    Str(_) => 4
+    Array(_) => 5
+    Object(_) => 6
+}
+
+/// Recursive subset match: every key, index or scalar of the fragment must hold; a list matches a list of the same length, item by item.
+fn verify_contains(haystack JsonValue, fragment JsonValue) -> bool {
+    match fragment {
+        Object(wanted) => match haystack {
+            Object(have) => {
+                for key in wanted.keys() {
+                    match (have.get(key), wanted.get(key)) {
+                        (Some(item), Some(part)) => if !verify_contains(item, part) { return false }
+                        _ => return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        Array(wanted) => match haystack {
+            Array(have) => {
+                if have.len() != wanted.len() { return false }
+                for i in 0..wanted.len() {
+                    if !verify_contains(have[i], wanted[i]) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        _ => verify_type(haystack) == verify_type(fragment) && haystack.to_str() == fragment.to_str()
+    }
+}
+
+// ---- the scenario ------------------------------------------------------------------------------------------------------------------------------
+
+// The name of the state of a snapshot: the state object of a snapshot of the engine, or the state of the machine itself.
+fn verify_name(snapshot JsonValue) -> Option[str] => match snapshot {
+    Object(o) => match o.get("state") {
+        Some(Object(state)) => match state.get("state") {
+            Some(name) => name.str()
+            None => None
+        }
+        Some(name) => name.str()
+        None => None
+    }
+    _ => None
+}
+
+// The envelope of an event of the scenario (the checks of the driver); the reasons quote no content of the event.
+fn verify_envelope(index int, event JsonValue) -> Result[Incoming, str] {
+    ro o = match event {
+        Object(o) => o
+        _ => return Err("event #${index} must be an event object with kind and name")
+    }
+    if !o.contains("kind") || !o.contains("name") { return Err("event #${index} must be an event object with kind and name") }
+    for key in ["kind", "name", "input", "id", "trace"] {
+        match o.get(key) {
+            None => ()
+            Some(v) => if !v.is_str() { return Err("invalid event #${index}") }
+        }
+    }
+    for key in ["step", "at"] {
+        match o.get(key) {
+            None => ()
+            Some(v) => match v.int() {
+                Some(n) => if n < 0 { return Err("invalid event #${index}") }
+                None => return Err("invalid event #${index}")
+            }
+        }
+    }
+    ro request = match o.get("request") {
+        None => None
+        Some(v) => {
+            if v.is_null() {
+                None
+            } else if !v.is_str() || (v.str() ?? "") == "" {
+                return Err("invalid event #${index}")
+            } else {
+                v.str()
+            }
+        }
+    }
+    ro kind = match (o.get("kind") ?? JsonValue.null()).str() ?? "" {
+        "input" => EventKind.Input
+        "answered" => EventKind.Answered
+        "refused" => EventKind.Refused
+        "progress" => EventKind.Progress
+        "expired" => EventKind.Expired
+        _ => return Err("invalid event #${index}")
+    }
+    ro name = (o.get("name") ?? JsonValue.null()).str() ?? ""
+    if name == "" { return Err("invalid event #${index}") }
+    Ok(Incoming {
+        kind, name, request, input: verify_text_field(o, "input"), id: verify_text_field(o, "id"), trace: verify_text_field(o, "trace"),
+        step: verify_int_field(o, "step"), at: verify_int_field(o, "at")
+    })
+}
+
+fn verify_text_field(o JsonObject, key str) -> str => (o.get(key) ?? JsonValue.str("")).str() ?? ""
+
+fn verify_int_field(o JsonObject, key str) -> int => (o.get(key) ?? JsonValue.int(0)).int() ?? 0
+
+/// The scenario of a JSON text; the errors are the reasons of the driver (no content of the scenario is quoted).
+fn verify_scenario(text str) -> Result[VScenario, str] {
+    ro parsed = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return Err("scenario is not JSON")
+    }
+    ro o = match parsed {
+        Object(o) => o
+        _ => return Err("scenario must be a JSON object")
+    }
+    for key in o.keys() {
+        if !verify_fields().contains(key) { return Err("unknown scenario field") }
+    }
+    if o.contains("initial") && o.contains("start") { return Err("choose either initial or start") }
+    ro entries = match o.get("events") {
+        Some(Array(items)) => items
+        _ => return Err("scenario requires a nonempty events list")
+    }
+    if entries.len() == 0 { return Err("scenario requires a nonempty events list") }
+    mut events = []VEvent.new()
+    mut labels = []str.new()
+    for index in 0..entries.len() {
+        ro entry = entries[index]
+        ro entry_object = match entry {
+            Object(e) => Some(e)
+            _ => None
+        }
+        if entry_object.is_none() { return Err("event #${index} must be an object") }
+        ro body = match entry_object.unwrap().get("event") {
+            Some(v) => v
+            None => entry
+        }
+        ro label = match entry_object.unwrap().get("label") {
+            Some(v) => v
+            None => JsonValue.str("event-${index}")
+        }
+        ro event = match verify_envelope(index, body) {
+            Ok(v) => v
+            Err(m) => return Err(m)
+        }
+        ro name = match label.str() {
+            Some(l) => l
+            None => ""
+        }
+        if name == "" || labels.contains(name) { return Err("event #${index} needs a unique nonempty label") }
+        labels.push(name)
+        events.push(VEvent { label: name, event, raw: body })
+    }
+    mut rules = []VRule.new()
+    match o.get("forbid") {
+        None => ()
+        Some(v) => match v {
+            Array(checks) => {
+                for index in 0..checks.len() {
+                    ro check = match checks[index] {
+                        Object(c) => c
+                        _ => return Err(verify_rule_reason(index))
+                    }
+                    ro place = (check.get("where") ?? JsonValue.null()).str() ?? ""
+                    if check.len() != 2 || !check.contains("value") || !check.contains("where") || !verify_places().contains(place) {
+                        return Err(verify_rule_reason(index))
+                    }
+                    rules.push(VRule { place, value: check.get("value") ?? JsonValue.null() })
+                }
+            }
+            _ => return Err("forbid must be a list")
+        }
+    }
+    mut accept = []str.new()
+    match o.get("accept") {
+        None => ()
+        Some(v) => match v {
+            Array(names) => {
+                if names.len() == 0 { return Err("accept must be a nonempty list of state names") }
+                for name in names {
+                    match name.str() {
+                        Some(n) => accept.push(n)
+                        None => return Err("accept must be a nonempty list of state names")
+                    }
+                }
+            }
+            _ => return Err("accept must be a nonempty list of state names")
+        }
+    }
+    if rules.len() == 0 && accept.len() == 0 { return Err("at least one safety rule or goal is required") }
+    ro start = match o.get("start") {
+        Some(v) => v
+        None => verify_obj([
+            ("state", o.get("initial") ?? JsonValue.null()), ("started", JsonValue.bool(false)),
+            ("input", JsonValue.null()), ("data", JsonValue.null())])
+    }
+    if !start.is_object() || verify_name(start).is_none() { return Err("scenario requires a start snapshot or an initial state name") }
+    Ok(VScenario { events, rules, accept, start })
+}
+
+fn verify_rule_reason(index int) -> str => "forbid #${index} must be {where: state|order|row, value: fragment}"
+
+// ---- the exploration --------------------------------------------------------------------------------------------------------------------------
+
+// The values a rule looks into: the state of the step, its planned orders or the names of its matched rows.
+fn verify_targets(place str, state JsonValue, orders []JsonValue, rows []JsonValue) -> []JsonValue => match place {
+    "state" => [state]
+    "order" => orders
+    _ => rows
+}
+
+/// First forbidden fragment present in the transition (`state` -> `after`, `order` -> the planned orders, `row` -> the matched rows).
+fn verify_forbidden(rules []VRule, state JsonValue, orders []JsonValue, rows []JsonValue) -> Option[(str, int)] {
+    for i in 0..rules.len() {
+        ro rule = rules[i]
+        for target in verify_targets(rule.place, state, orders, rows) {
+            if verify_contains(target, rule.value) { return Some((rule.place, i)) }
+        }
+    }
+    None
+}
+
+/// One offline evaluation: the snapshot is decoded for the machine and one step is planned; nothing is sent.
+fn verify_step(machine AlulaMachine, snapshot JsonValue, event Incoming) -> Result[JsonObject, str] {
+    ro state = match machine.inspect_snapshot(snapshot.to_str()) {
+        Some(s) => s
+        None => return Err("invalid snapshot for ${machine.name()}")
+    }
+    Ok(machine.inspect_step(state, event))
+}
+
+/// The path from the start to a state: the transitions of its parents, from the first.
+fn verify_trace(nodes []VNode, id int) -> []VEdge {
+    mut reversed = []VEdge.new()
+    mut here = id
+    while nodes[here].parent >= 0 {
+        match nodes[here].edge {
+            Some(edge) => reversed.push(edge)
+            None => ()
+        }
+        here = nodes[here].parent
+    }
+    mut path = []VEdge.new()
+    mut i = reversed.len()
+    while i > 0 {
+        i -= 1
+        path.push(reversed[i])
+    }
+    path
+}
+
+fn verify_unsafe(hit (str, int), path []VEdge) -> VExample => { kind: "safety", place: hit.0, rule: hit.1, state: "", length: path.len(), path }
+
+fn verify_field(o JsonObject, key str) -> JsonValue => o.get(key) ?? JsonValue.null()
+
+fn verify_list(o JsonObject, key str) -> []JsonValue => verify_field(o, key).array() ?? []JsonValue.new()
+
+// The same for a value that may be of another kind: `null` and an empty list.
+fn verify_field_of(value JsonValue, key str) -> JsonValue => match value {
+    Object(o) => o.get(key) ?? JsonValue.null()
+    _ => JsonValue.null()
+}
+
+fn verify_list_of(value JsonValue, key str) -> []JsonValue => verify_field_of(value, key).array() ?? []JsonValue.new()
+
+fn verify_is_goal(sc VScenario, snapshot JsonValue) -> bool {
+    if sc.accept.len() == 0 { return false }
+    match verify_name(snapshot) {
+        Some(name) => sc.accept.contains(name)
+        None => false
+    }
+}
+
+// The transition as an item of a counterexample: the orders keep their kind and party, the rows their names.
+fn verify_edge(index int, event VEvent, report JsonObject, show_states bool) -> VEdge {
+    mut orders = []JsonValue.new()
+    for order in verify_list(report, "planned_orders") {
+        match order {
+            Object(o) => {
+                ro kind = verify_field(o, "kind")
+                match o.get("party") {
+                    Some(party) => orders.push(verify_obj([("kind", kind), ("party", party)]))
+                    None => orders.push(verify_obj([("kind", kind)]))
+                }
+            }
+            _ => ()
+        }
+    }
+    VEdge {
+        index, label: event.label, transition: verify_field(report, "transition").str() ?? "", rows: verify_field(report, "matched_rows"),
+        orders: JsonValue.array(orders), report_sha: verify_digest(JsonValue.object(report)),
+        event: if show_states { event.raw } else { JsonValue.null() },
+        state: if show_states { verify_field(report, "after") } else { JsonValue.null() }
+    }
+}
+
+/// The breadth-first search over the scenario graph and the reverse reachability of the goals from every state met.
+fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_states bool) -> Result[VOutcome, str] {
+    // A snapshot of the engine gives the machine its state object; a state of the machine is the snapshot itself.
+    ro start = match sc.start {
+        Object(o) => match verify_field(o, "state") {
+            Object(_) => verify_field(o, "state")
+            _ => sc.start
+        }
+        _ => sc.start
+    }
+    ro origin = verify_digest(start)
+    mut nodes = []VNode.new()
+    nodes.push(VNode { key: origin, depth: 0, parent: -1, edge: None, target: false, terminal: false, back: []int.new() })
+    mut index = HashMap[str, int].new()
+    ro ignored = index.insert(origin, 0)
+    mut snaps = []JsonValue.new()
+    snaps.push(start)
+    mut queue = []int.new()
+    queue.push(0)
+    mut cutoff = []str.new()
+    mut leaves = 0
+    mut used_steps = 0
+    mut depth_reached = 0
+    mut machine_name = ""
+    mut order_hash = Sha256.new()
+    mut reports_hash = Sha256.new()
+    mut example = match verify_forbidden(sc.rules, start, []JsonValue.new(), []JsonValue.new()) {
+        Some(hit) => Some(verify_unsafe(hit, []VEdge.new()))
+        None => None
+    }
+    // Validate an initially decisive snapshot against the real machine: the resulting transition is outside the search and is discarded.
+    if example.is_some() || verify_is_goal(sc, start) {
+        ro report = verify_step(machine, start, sc.events[0].event)?
+        machine_name = verify_field(report, "machine").str() ?? ""
+    }
+    mut head = 0
+    while head < queue.len() && example.is_none() {
+        ro here = queue[head]
+        head += 1
+        ro snapshot = snaps[here]
+        ro here_depth = nodes[here].depth
+        ro here_key = nodes[here].key
+        if verify_is_goal(sc, snapshot) {
+            nodes[here].target = true
+            continue
+        }
+        if nodes[here].terminal { continue }
+        if budgets.depth > 0 && here_depth >= budgets.depth {
+            if !cutoff.contains("depth") { cutoff.push("depth") }
+            continue
+        }
+        mut moves = 0
+        mut i = 0
+        while i < sc.events.len() {
+            if used_steps >= budgets.steps {
+                if !cutoff.contains("steps") { cutoff.push("steps") }
+                break
+            }
+            ro event = sc.events[i]
+            ro report = match verify_step(machine, snapshot, event.event) {
+                Ok(r) => r
+                Err(m) => return Err(m)
+            }
+            used_steps += 1
+            machine_name = verify_field(report, "machine").str() ?? machine_name
+            ro report_value = JsonValue.object(report)
+            order_hash.update(analysis_canonical(JsonValue.array([snapshot, event.raw, report_value])).bytes())
+            reports_hash.update(analysis_canonical(report_value).bytes())
+            ro after = verify_field(report, "after")
+            ro orders = verify_list(report, "planned_orders")
+            ro rows = verify_list(report, "matched_rows")
+            ro edge = verify_edge(i, event, report, show_states)
+            match verify_forbidden(sc.rules, after, orders, rows) {
+                Some(hit) => {
+                    mut path = verify_trace(nodes, here)
+                    path.push(edge)
+                    example = Some(verify_unsafe(hit, path))
+                    break
+                }
+                None => ()
+            }
+            mut finished = false
+            for order in orders {
+                match order {
+                    Object(o) => if verify_field(o, "kind").str() == Some("finish") { finished = true }
+                    _ => ()
+                }
+            }
+            // Completion is a property of the transition: a stay with a finish order differs from an ordinary stay in the same state.
+            ro key = "${if finished { "terminal:" } else { "" }}${verify_digest(after)}"
+            if key != here_key { moves += 1 }
+            match index.get(key) {
+                Some(id) => nodes[id].back.push(here)
+                None => {
+                    if nodes.len() >= budgets.states {
+                        if !cutoff.contains("states") { cutoff.push("states") }
+                    } else {
+                        ro id = nodes.len()
+                        nodes.push(VNode { key, depth: here_depth + 1, parent: here, edge: Some(edge), target: false, terminal: false, back: [here] })
+                        ro inserted = index.insert(key, id)
+                        snaps.push(after)
+                        queue.push(id)
+                        if nodes[id].depth > depth_reached { depth_reached = nodes[id].depth }
+                    }
+                }
+            }
+            if finished {
+                match index.get(key) {
+                    Some(id) => { nodes[id].terminal = true }
+                    None => ()
+                }
+            }
+            i += 1
+        }
+        if moves == 0 { leaves += 1 }
+        if cutoff.contains("steps") { break }
+    }
+    mut targets = 0
+    mut finished_count = 0
+    for node in nodes {
+        if node.target { targets += 1 }
+        if node.terminal { finished_count += 1 }
+    }
+    // CTL AG EF accept on the closed scenario graph. A possible escape is weaker than eventual progress under every fair execution.
+    if sc.accept.len() > 0 && cutoff.len() == 0 && example.is_none() {
+        mut reachable = []bool.new()
+        mut pending = []int.new()
+        for id in 0..nodes.len() {
+            reachable.push(nodes[id].target)
+            if nodes[id].target { pending.push(id) }
+        }
+        mut at = 0
+        while at < pending.len() {
+            for prev in nodes[pending[at]].back {
+                if !reachable[prev] {
+                    reachable[prev] = true
+                    pending.push(prev)
+                }
+            }
+            at += 1
+        }
+        for id in 0..nodes.len() {
+            if !reachable[id] {
+                example = Some(VExample {
+                    kind: "unreachable", place: "", rule: 0, state: verify_name(snaps[id]) ?? "", length: nodes[id].depth, path: verify_trace(nodes, id) })
+                break
+            }
+        }
+    }
+    Ok(VOutcome {
+        machine: machine_name, cutoff, used_steps, used_states: nodes.len(), depth_reached, targets, finished: finished_count, leaves,
+        example, order_sha: verify_hex(order_hash.finalize()[..32]), reports_sha: verify_hex(reports_hash.finalize()[..32]) })
+}

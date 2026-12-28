@@ -1,6 +1,13 @@
 # Проверка конечного сценария
 
-Из корня репозитория запустите на собранном CLI этой ветки
+Встроенная команда выполняет переходы в памяти. Запуск из корня репозитория
+
+```sh
+alula verify examples/retry.alula.json --scenario probes/verify/retry-scenario.json --repeat 2 --json
+```
+
+Ожидается нарушение с кодом 1 после start, answer, reject. Для отдельной
+сверки с реализацией на Python выполните
 
 ```sh
 python3 -I tools/alula_verify.py examples/retry.alula.json --cli "$ALULA_CLI" \

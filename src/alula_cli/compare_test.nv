@@ -1,0 +1,363 @@
+// compare_test.nv - `alula compare`: two pinned versions of a machine on one recorded history (the checks of tools/test_alula_compare.py, on the real
+// machine `Retry` and its copy with another idle term). The command runs in this process over the memory file system.
+module alula.alula_cli
+
+import std.fs.{Path, MemFs, mock_fs, write_text, read_text, create_dir_all}
+import std.io.{IoCapture, mock_io}
+import std.os.{MockOs, mock_os}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import std.crypto.sha256.{Sha256}
+import alula.machine.{NamedText}
+
+const RETRY = embed_str("../../examples/retry.alula.md")
+const REGISTRY = embed_str("../../examples/registry.md")
+const JOURNAL = embed_str("../../examples/journal.md")
+const SECRET = "hunter2-secret-reply"
+
+type CtRan { code int, out str, err str }
+
+// `alula compare OLD NEW --history FILE [--registry FILE] [--values]` over a memory file system that holds `files`.
+fn ct_run(files []NamedText, old str, new str, history str, registry str, values bool) -> CtRan {
+    mut os = MockOs.new()
+    mut fs = MemFs.new()
+    mut cap = IoCapture.new([]u8.new())
+    mut code = -1
+    with Os = mock_os(os), Fs = mock_fs(fs), Io = mock_io(cap) {
+        for f in files {
+            make_parents(f.name)
+            ro written = write_text(Path.posix(f.name), f.text)
+        }
+        mut a = args_empty()
+        a.files = [old, new]
+        if registry != "" { a.registry_file = registry; a.has_registry = true }
+        code = run_compare_command(a, history, values)
+    }
+    CtRan { code, out: cap.out_bytes().to_str_lossy(), err: cap.err_bytes().to_str_lossy() }
+}
+
+fn ct_sha(text str) -> str => Sha256.hash_str(text.bytes())
+
+fn ct_pin(name str, text str) -> JsonObject {
+    mut e = JsonObject.new()
+    e.insert("source", JsonValue.str(name))
+    e.insert("sha256", JsonValue.str(ct_sha(text)))
+    e
+}
+
+// A history with the four steps of the Python checks; `old` and `new` are the versions, `host` says whether the registry and the journal are pinned.
+fn ct_history(events []JsonValue, old JsonObject, new JsonObject, extra JsonObject) -> str {
+    mut versions = JsonObject.new()
+    versions.insert("old", JsonValue.object(old))
+    versions.insert("new", JsonValue.object(new))
+    ro initial = Json.parse("{\"state\":\"Ask\",\"started\":false,\"input\":null,\"data\":null}").unwrap()
+    mut d = JsonObject.new()
+    d.insert("format", JsonValue.str("alula-compare-history"))
+    d.insert("version", JsonValue.int(1))
+    d.insert("initial", initial)
+    d.insert("versions", JsonValue.object(versions))
+    d.insert("events", JsonValue.array(events))
+    for (key, value) in extra { d.insert(key, value) }
+    JsonValue.object(d).to_str()
+}
+
+// The four steps of the real run: the start that sends to the agent, its answer, a note of the reviewer, the acceptance.
+fn ct_events() -> []JsonValue {
+    ro e1 = Json.parse("{\"id\":\"start\",\"event\":{\"kind\":\"input\",\"name\":\"start\",\"id\":\"input-1\",\"step\":1,\"at\":1000}}").unwrap()
+    ro e2 = Json.parse("{\"id\":\"answer\",\"event\":{\"kind\":\"answered\",\"name\":\"answer\",\"request\":\"agent-1\",\"input\":\"${SECRET}\",\"step\":2,\"at\":1100},\"response_to\":{\"request\":\"agent-1\",\"send\":0,\"party\":\"agent\",\"input\":\"the question\"}}").unwrap()
+    ro e3 = Json.parse("{\"id\":\"note\",\"event\":{\"kind\":\"input\",\"name\":\"note\",\"input\":\"{\\\"content\\\":\\\"look\\\"}\",\"step\":3}}").unwrap()
+    ro e4 = Json.parse("{\"id\":\"accept\",\"event\":{\"kind\":\"input\",\"name\":\"accept\",\"step\":4}}").unwrap()
+    [e1, e2, e3, e4]
+}
+
+// The files of the real run: the machine, its variant, the host beside them, the history.
+fn ct_files(old_text str, new_text str, history str) -> []NamedText => [
+    NamedText { name: "/work/retry.alula.md", text: old_text },
+    NamedText { name: "/work/retry-new.alula.md", text: new_text },
+    NamedText { name: "/work/registry.md", text: REGISTRY },
+    NamedText { name: "/work/journal.md", text: JOURNAL },
+    NamedText { name: "/work/history.json", text: history },
+]
+
+fn ct_host() -> JsonObject {
+    mut h = JsonObject.new()
+    h.insert("path", JsonValue.str("registry.md"))
+    h.insert("sha256", JsonValue.str(ct_sha(REGISTRY)))
+    h
+}
+
+fn ct_with_host(mut pin JsonObject) -> JsonObject {
+    pin.insert("registry", JsonValue.object(ct_host()))
+    mut j = JsonObject.new()
+    j.insert("path", JsonValue.str("journal.md"))
+    j.insert("sha256", JsonValue.str(ct_sha(JOURNAL)))
+    pin.insert("journal", JsonValue.object(j))
+    pin
+}
+
+fn ct_report(out str) -> JsonObject => (Json.parse(out).unwrap().object() ?? JsonObject.new())
+
+fn ct_summary(report JsonObject) -> JsonObject => (report.get("summary") ?? JsonValue.null()).object() ?? JsonObject.new()
+
+fn ct_statuses(report JsonObject) -> []str {
+    mut out = []str.new()
+    for s in (report.get("steps") ?? JsonValue.null()).array() ?? []JsonValue.new() {
+        out.push(((s.object() ?? JsonObject.new()).get("status") ?? JsonValue.null()).str() ?? "")
+    }
+    out
+}
+
+fn ct_step(report JsonObject, index int, side str) -> str {
+    for s in (report.get("steps") ?? JsonValue.null()).array() ?? []JsonValue.new() {
+        ro o = s.object() ?? JsonObject.new()
+        if (o.get("index") ?? JsonValue.null()).int() == Some(index) { return (o.get(side) ?? JsonValue.null()).str() ?? "" }
+    }
+    ""
+}
+
+fn ct_first(report JsonObject) -> JsonObject => (ct_summary(report).get("first_divergence") ?? JsonValue.null()).object() ?? JsonObject.new()
+
+test "compare the same machine on both sides is the same and the code is 0" {
+    ro path = ct_history(ct_events(), ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_pin("retry.alula.md", RETRY)), JsonObject.new())
+    ro ran = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 0)
+    assert(ran.err == "")
+    ro report = ct_report(ran.out)
+    ro s = ct_summary(report)
+    assert((s.get("steps") ?? JsonValue.null()).int() == Some(4))
+    assert((s.get("compared") ?? JsonValue.null()).int() == Some(4))
+    assert((s.get("same") ?? JsonValue.null()).int() == Some(4))
+    assert((s.get("divergent") ?? JsonValue.null()).int() == Some(0))
+    assert((s.get("incomplete") ?? JsonValue.null()).int() == Some(0))
+    assert((s.get("first_divergence") ?? JsonValue.null()).is_null())
+    assert((s.get("truncated") ?? JsonValue.null()) == JsonValue.bool(false))
+    assert((report.get("format") ?? JsonValue.null()) == JsonValue.str("alula-compare-report"))
+    ro machines = (report.get("machine") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert((machines.get("old") ?? JsonValue.null()).str() == Some("Retry"))
+    assert((machines.get("new") ?? JsonValue.null()).str() == Some("Retry"))
+    ro parties = (report.get("parties") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert((parties.get("old") ?? JsonValue.null()).to_str() == "[\"agent\"]")
+    assert((report.get("values") ?? JsonValue.null()).str() == Some("digested"))
+    ro effects = (report.get("effects") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert(((effects.get("old") ?? JsonValue.null()).array() ?? []JsonValue.new()).len() == 4)
+    // the secret answer is not printed: the payload is a digest
+    assert(!ran.out.contains(SECRET))
+    assert(ran.out.contains("sha256:"))
+}
+
+test "compare a changed send is the first divergence and its answer is not fed to the new side" {
+    ro other = RETRY.replace("the question", "the other question")
+    ro path = ct_history(ct_events(), ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_pin("retry-new.alula.md", other)), JsonObject.new())
+    ro ran = ct_run(ct_files(RETRY, other, path), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 1)
+    assert(ran.err == "")
+    ro report = ct_report(ran.out)
+    assert(ct_statuses(report) == ["divergent", "incomplete", "incomplete", "incomplete"])
+    ro first = ct_first(report)
+    assert((first.get("step") ?? JsonValue.null()).int() == Some(0))
+    assert((first.get("fields") ?? JsonValue.null()).to_str() == "[\"planned_orders\"]")
+    assert(ct_step(report, 1, "old") == "replayed")
+    assert(ct_step(report, 1, "new") == "send_changed")
+    assert(ct_step(report, 2, "new") == "not_reached")
+    ro effects = (report.get("effects") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert(((effects.get("old") ?? JsonValue.null()).array() ?? []JsonValue.new()).len() == 4)
+    assert(((effects.get("new") ?? JsonValue.null()).array() ?? []JsonValue.new()).len() == 1)
+    assert(!ran.out.contains(SECRET))
+}
+
+test "compare the idle term, the state and the effect of the mutation are the first divergence" {
+    ro start = ct_events()
+    ro cases = [
+        ("Idle term: 5000", "Idle term: 6000", 0, "[\"planned_orders\"]"),
+        ("| notes | int>=0 | 0 | yes |", "| notes | int>=0 | 1 | yes |", 0, "[\"after\"]"),
+        ("journal(\"accepted\")", "journal(\"review_again\")", 3, "[\"planned_orders\"]"),
+    ]
+    for (from, to, step, fields) in cases {
+        ro new = RETRY.replace(from, to)
+        ro path = ct_history(start, ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_pin("retry-new.alula.md", new)), JsonObject.new())
+        ro ran = ct_run(ct_files(RETRY, new, path), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+        assert(ran.code == 1, ran.err)
+        ro first = ct_first(ct_report(ran.out))
+        assert((first.get("step") ?? JsonValue.null()).int() == Some(step))
+        assert((first.get("fields") ?? JsonValue.null()).to_str() == fields)
+    }
+}
+
+test "compare an answer to a send that was made otherwise is not fed" {
+    // The history observes a send with another input than the one the machine plans: the answer is not fed, the step is incomplete.
+    ro answer = Json.parse("{\"event\":{\"kind\":\"expired\",\"name\":\"x\",\"request\":\"agent-1\"},\"response_to\":{\"request\":\"agent-1\",\"send\":0,\"party\":\"agent\",\"input\":\"q\"}}").unwrap()
+    ro both = ct_with_host(ct_pin("retry.alula.md", RETRY))
+    ro path = ct_history([ct_events()[0], answer], both, both, JsonObject.new())
+    ro ran = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 3, ran.err)
+    assert(ct_step(ct_report(ran.out), 1, "old") == "send_changed")
+    assert(ct_step(ct_report(ran.out), 1, "new") == "send_changed")
+    ro effects = (ct_report(ran.out).get("effects") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro old_effects = (effects.get("old") ?? JsonValue.null()).array() ?? []JsonValue.new()
+    assert(old_effects.len() == 1)
+}
+
+test "compare a truncated history is incomplete and a shorter recorded_steps is refused" {
+    ro both = ct_with_host(ct_pin("retry.alula.md", RETRY))
+    ro one = [ct_events()[0]]
+    mut extra = JsonObject.new()
+    extra.insert("recorded_steps", JsonValue.int(3))
+    ro path = ct_history(one, both, both, extra)
+    ro ran = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 3, ran.err)
+    ro s = ct_summary(ct_report(ran.out))
+    assert((s.get("same") ?? JsonValue.null()).int() == Some(1))
+    assert((s.get("incomplete") ?? JsonValue.null()).int() == Some(2))
+    assert((s.get("truncated") ?? JsonValue.null()) == JsonValue.bool(true))
+    mut bad = JsonObject.new()
+    bad.insert("recorded_steps", JsonValue.int(0))
+    ro refused = ct_run(ct_files(RETRY, RETRY, ct_history(one, both, both, bad)), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(refused.code == 2)
+    assert(refused.out == "")
+}
+
+test "compare refusals of the history name the step and the field, never a request" {
+    ro both = ct_with_host(ct_pin("retry.alula.md", RETRY))
+    ro start = "{\"event\":{\"kind\":\"input\",\"name\":\"start\",\"step\":1}}"
+    ro cases = [
+        "{\"event\":{\"kind\":\"answered\",\"name\":\"answer\",\"request\":\"agent-1\"}}",
+        "[${start},{\"event\":{\"kind\":\"answered\",\"name\":\"a\",\"request\":\"r-2\"},\"response_to\":{\"request\":\"agent-1\",\"send\":0,\"party\":\"agent\",\"input\":\"q\"}}]",
+        "[${start},{\"event\":{\"kind\":\"answered\",\"name\":\"a\",\"request\":\"agent-1\"},\"response_to\":{\"request\":\"agent-1\",\"send\":0,\"party\":\"agent\",\"input\":\"q\"}}]",
+        "[${start},{\"event\":{\"kind\":\"answered\",\"name\":\"a\",\"request\":\"agent-1\"},\"response_to\":{\"request\":\"agent-1\",\"send\":1,\"party\":\"agent\",\"input\":\"q\"}}]",
+        "[${start},{\"event\":{\"kind\":\"answered\",\"name\":\"a\",\"request\":\"r\",\"response_to\":{\"request\":\"r\",\"send\":0,\"input\":\"q\"}}}]",
+        "{\"event\":{\"kind\":\"input\",\"name\":\"start\"},\"response_to\":{\"request\":\"r\",\"send\":0,\"party\":\"agent\",\"input\":\"q\"}}",
+        "[{\"event\":{\"kind\":\"signal\",\"name\":\"x\"}}]",
+        "[]",
+    ]
+    mut case_index = -1
+    for events in cases {
+        case_index += 1
+        ro path = "{\"format\":\"alula-compare-history\",\"version\":1,\"initial\":{},\"versions\":{\"old\":${JsonValue.object(both).to_str()},\"new\":${JsonValue.object(both).to_str()}},\"events\":${events}}"
+        ro ran = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+        // The third history is well formed, but neither side sent "q".
+        if case_index == 2 {
+            assert(ran.code == 3)
+            assert(ran.out.contains("incomplete"))
+            continue
+        }
+        assert(ran.code == 2)
+        assert(ran.out == "")
+        assert(!ran.err.contains("r-2"))
+        assert(!ran.err.contains("agent-1"))
+    }
+    // a document of another format or version, not an object, not JSON
+    for text in ["{\"format\":\"alula-compare-history\",\"version\":2,\"versions\":{}}", "{\"format\":\"other\",\"version\":1}", "[1,2]", "{not json"] {
+        ro ran = ct_run(ct_files(RETRY, RETRY, text), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+        assert(ran.code == 2, text)
+        assert(ran.out == "")
+    }
+    ro missing = ct_run(ct_files(RETRY, RETRY, "{}"), "/work/retry.alula.md", "/work/retry.alula.md", "/work/none.json", "", false)
+    assert(missing.code == 2)
+}
+
+test "compare a stale pin, a missing source and a changed sidecar are refused" {
+    mut stale = JsonObject.new()
+    stale.insert("sha256", JsonValue.str(ct_sha("# Machine changed\n")))
+    ro path = ct_history([ct_events()[0]], ct_with_host(stale), ct_with_host(stale), JsonObject.new())
+    ro ran = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 2)
+    assert(ran.out == "")
+    assert(ran.err.contains("sha256"))
+    ro good = ct_history([ct_events()[0]], ct_with_host(ct_pin("a", RETRY)), ct_with_host(ct_pin("a", RETRY)), JsonObject.new())
+    ro none = ct_run(ct_files(RETRY, RETRY, good), "/work/missing.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(none.code == 2)
+    assert(none.out == "")
+    // the registry beside the machine is not the pinned one
+    mut other = ct_files(RETRY, RETRY, good)
+    other[2] = NamedText { name: "/work/registry.md", text: "registry two\n" }
+    ro changed = ct_run(other, "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(changed.code == 2)
+    assert(changed.err.contains("registry"))
+}
+
+test "compare the registry override cannot bypass the pin and is reported" {
+    ro pin = ct_with_host(ct_pin("a", RETRY))
+    ro path = ct_history([ct_events()[0]], pin, pin, JsonObject.new())
+    // the same content under another name is accepted
+    mut files = ct_files(RETRY, RETRY, path)
+    files.push(NamedText { name: "/data/same-registry.md", text: REGISTRY })
+    ro same = ct_run(files, "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "/data/same-registry.md", false)
+    assert(same.code == 0, same.err)
+    ro versions = (ct_report(same.out).get("versions") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro side = (versions.get("new") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro registry = (side.get("registry") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert((registry.get("sha256") ?? JsonValue.null()).str() == Some(ct_sha(REGISTRY)))
+    // a changed one is refused
+    files.push(NamedText { name: "/data/other-registry.md", text: "registry two\n" })
+    ro changed = ct_run(files, "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "/data/other-registry.md", false)
+    assert(changed.code == 2)
+    // without a pinned registry the override is used and its digest is reported
+    ro plain = ct_history([ct_events()[0]], ct_pin("a", RETRY), ct_pin("a", RETRY), JsonObject.new())
+    mut files2 = ct_files(RETRY, RETRY, plain)
+    files2.push(NamedText { name: "/data/other-registry.md", text: "registry two\n" })
+    ro used = ct_run(files2, "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "/data/other-registry.md", false)
+    // "registry two" is not a registry: the machine cannot be loaded on both sides the same way, so the step is incomplete on both
+    assert(used.code == 3, used.err)
+    ro versions2 = (ct_report(used.out).get("versions") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro side2 = (versions2.get("new") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro registry2 = (side2.get("registry") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert((registry2.get("sha256") ?? JsonValue.null()).str() == Some(ct_sha("registry two\n")))
+    ro none = ct_run(files2, "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "/data/none.md", false)
+    assert(none.code == 2)
+}
+
+test "compare --values prints the payloads and the default digests them" {
+    ro both = ct_with_host(ct_pin("a", RETRY))
+    ro path = ct_history(ct_events(), both, both, JsonObject.new())
+    ro digested = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(digested.code == 0, digested.err)
+    assert(!digested.out.contains(SECRET))
+    ro plain = ct_run(ct_files(RETRY, RETRY, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", true)
+    assert(plain.code == 0, plain.err)
+    assert(plain.out.contains(SECRET))
+    assert(ct_report(plain.out).get("values") ?? JsonValue.null() == JsonValue.str("plain"))
+    // the same report otherwise
+    mut a = ct_report(digested.out)
+    mut b = ct_report(plain.out)
+    a.insert("values", JsonValue.str(""))
+    b.insert("values", JsonValue.str(""))
+    a.insert("effects", JsonValue.null())
+    b.insert("effects", JsonValue.null())
+    assert(JsonValue.object(a).to_str() == JsonValue.object(b).to_str())
+}
+
+test "compare a machine that cannot be loaded is incomplete, not a divergence" {
+    ro broken = "# Machine: Broken\n- machine: Broken\nnot a table\n"
+    ro path = ct_history([ct_events()[0]], ct_pin("a", broken), ct_pin("a", broken), JsonObject.new())
+    ro ran = ct_run(ct_files(broken, broken, path), "/work/retry.alula.md", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 3, ran.err)
+    assert(ct_step(ct_report(ran.out), 0, "old") == "inspect_exit_1")
+}
+
+test "compare the digest is of the canonical JSON with sorted keys at every depth" {
+    // sha256 of `{"b":1,"a":{"d":[2,{"z":1,"y":2}]}}` sorted: {"a":{"d":[2,{"y":2,"z":1}]},"b":1}
+    ro v = Json.parse("{\"b\":1,\"a\":{\"d\":[{\"z\":1,\"y\":2},2]}}").unwrap()
+    assert(analysis_canonical(v) == "{\"a\":{\"d\":[{\"y\":2,\"z\":1},2]},\"b\":1}")
+    assert(analysis_canonical(Json.parse("[1,2]").unwrap()) == "[1,2]")
+    ro full = Sha256.hash_str("{\"a\":{\"d\":[{\"y\":2,\"z\":1},2]},\"b\":1}".bytes())
+    ro want = "sha256:${full[..16]}"
+    assert(compare_digest(v) == want)
+    // a key that is not there is not a key that is null
+    assert(!compare_equal(Json.parse("{\"a\":null}").unwrap(), Json.parse("{}").unwrap()))
+    assert(compare_equal(Json.parse("{\"a\":1,\"b\":2}").unwrap(), Json.parse("{\"b\":2,\"a\":1}").unwrap()))
+    assert(!compare_equal(Json.parse("{\"a\":1}").unwrap(), Json.parse("{\"a\":2}").unwrap()))
+    assert(!compare_equal(Json.parse("[1,2]").unwrap(), Json.parse("[1]").unwrap()))
+}
+
+test "compare the report is printed with sorted keys and two signs of indent" {
+    ro v = Json.parse("{\"b\":{\"c\":[1,{}],\"a\":[]},\"a\":\"x\"}").unwrap()
+    assert(analysis_json(v, 0) == "{\n  \"a\": \"x\",\n  \"b\": {\n    \"a\": [],\n    \"c\": [\n      1,\n      {}\n    ]\n  }\n}")
+    assert(analysis_json(Json.parse("\"é\"").unwrap(), 0) == "\"é\"")
+}
+
+test "compare distinguishes absent keys from explicit null even inside arrays" {
+    ro a = Json.parse(`[{"a":null}]`).unwrap()
+    ro b = Json.parse(`[{"b":null}]`).unwrap()
+    assert(!compare_equal(a, b))
+    assert(!compare_equal(b, a))
+    assert(compare_equal(a, Json.parse(`[{"a":null}]`).unwrap()))
+}

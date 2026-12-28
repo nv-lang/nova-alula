@@ -144,6 +144,9 @@ done
 check inspect python3 -I probes/inspect/proof.py "$cli"
 check explain python3 -I probes/explain/proof.py "$cli"
 check compare-history env ALULA_CLI="$cli" python3 -I tools/test_alula_compare.py
+check compare-native env ALULA_CLI="$cli" ALULA_NATIVE_COMPARE=1 python3 -I tools/test_alula_compare.py -k test_real_
+check verify-native python3 -I tools/test_alula_verify.py "$cli" --native
+check analysis-native python3 -I probes/native_analysis/proof.py --native "$cli"
 check verify-scenarios python3 -I tools/test_alula_verify.py "$cli"
 check invariants python3 -I probes/invariants/proof.py "$cli"
 check timer-recovery python3 -I probes/deadline/proof.py "$cli"
@@ -174,6 +177,9 @@ run_proof() {
     bash "probes/${probe}_probe/proof.sh" "$logs/$probe"
 }
 
+check rollout-build build_probe rollout rollout
+check rollout-assignment python3 -I probes/rollout/proof.py "$logs/rollout"
+check rollout-process python3 -I probes/rollout/process.py "$logs/rollout" "$cli"
 check batch-build build_probe batch_recovery batch
 check batch-recovery python3 -I probes/batch_recovery/proof.py "$logs/batch"
 check batch-review python3 -I probes/batch_recovery/review.py "$logs/batch"

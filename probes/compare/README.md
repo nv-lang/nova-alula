@@ -1,5 +1,13 @@
 # Compare two pinned machine versions on a recorded history
 
+Use the built-in command from the repository root. This fixture should exit
+with code 1 and show a different first send. No receiver is invoked.
+
+```sh
+alula compare examples/retry.alula.md probes/compare/retry-idle-6000.alula.md --history probes/compare/history.json
+```
+
+The following Python reference is retained for differential tests.
 Task 183, `compare --history`. `tools/alula_compare.py` (Python standard library only)
 replays one event history on two pinned versions of a machine with the existing
 `alula inspect --json`, and prints the first divergence, the ordered effects, the parties and

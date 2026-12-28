@@ -1,0 +1,214 @@
+// verify_report.nv - the command of the verification (`alula verify <machine> --scenario <file>`): the inputs and their pins, the `repeat`
+// explorations with their evidence compared, the report as JSON or as text, and the exit code: 0 verified, 1 violated, 2 inconclusive, 3 error.
+module alula.alula_cli
+
+import std.fs.{Fs, Path, read}
+import std.text
+import std.encoding.json.{JsonValue, JsonObject}
+import std.crypto.sha256.{Sha256}
+import alula.machine_run.{AlulaMachine}
+
+type VRun { order_sha str, reports_sha str }
+
+/// The pins of the inputs: the machine, the scenario, the registry named by the option, and the registry and the journal beside the machine.
+fn verify_pins(a Args, file str, scenario_file str) Fs -> Result[JsonObject, str] {
+    mut names = [("machine", file), ("scenario", scenario_file)]
+    if a.has_registry { names.push(("registry", a.registry_file)) }
+    for name in ["registry.md", "journal.md"] {
+        if file_exists("${dir_of(file)}/${name}") { names.push((name, "${dir_of(file)}/${name}")) }
+    }
+    mut pins = JsonObject.new()
+    for pair in names {
+        match read(path_of(pair.1)) {
+            Ok(bytes) => {
+                ro ignored = pins.insert(pair.0, JsonValue.str(Sha256.hash_str(bytes)))
+            }
+            Err(_) => return Err("cannot read ${pair.1}")
+        }
+    }
+    Ok(pins)
+}
+
+fn verify_counterexample(example Option[VExample]) -> JsonValue {
+    match example {
+        None => JsonValue.null()
+        Some(e) => {
+            mut path = []JsonValue.new()
+            for edge in e.path {
+                // the contents of the event and the state are in the report only when they were asked for (`show_states`)
+                mut fields = [
+                    ("event_index", JsonValue.int(edge.index)), ("label", JsonValue.str(edge.label)),
+                    ("transition", JsonValue.str(edge.transition)), ("matched_rows", edge.rows), ("orders", edge.orders),
+                    ("report_sha256", JsonValue.str(edge.report_sha))]
+                if !edge.event.is_null() { fields.push(("event", edge.event)) }
+                if !edge.state.is_null() { fields.push(("state", edge.state)) }
+                path.push(verify_obj(fields))
+            }
+            mut details = [("kind", JsonValue.str(e.kind)), ("length", JsonValue.int(e.length)), ("path", JsonValue.array(path))]
+            if e.kind == "safety" {
+                details.push(("where", JsonValue.str(e.place)))
+                details.push(("rule", JsonValue.int(e.rule)))
+            } else {
+                details.push(("state", JsonValue.str(e.state)))
+            }
+            verify_obj(details)
+        }
+    }
+}
+
+// `machine X: verified`, the counters, the cut budgets, the counterexample transition by transition, the evidence of the repeat.
+fn verify_text(result JsonValue) -> str {
+    ro verdict = verify_field_of(result, "verdict").str() ?? ""
+    ro used = verify_field_of(result, "used")
+    ro summary = verify_field_of(result, "summary")
+    mut lines = ["machine ${verify_field_of(result, "machine").str() ?? ""}: ${verdict}"]
+    lines.push("steps ${verify_field_of(result, "steps").int() ?? 0}, states ${verify_field_of(used, "states").int() ?? 0}, depth reached ${verify_field_of(used, "depth_reached").int() ?? 0}")
+    if (verify_field_of(summary, "accept").int() ?? 0) > 0 { lines.push("accept states reached ${verify_field_of(summary, "accept").int() ?? 0}") }
+    ro example = verify_field_of(result, "counterexample")
+    ro cutoff = verify_list_of(result, "cutoff")
+    if cutoff.len() > 0 {
+        mut names = []str.new()
+        for c in cutoff { names.push(c.str() ?? "") }
+        ro cut = if example.is_null() { "inconclusive: cut by" } else { "search also cut by" }
+        lines.push("${cut} ${names.join(", ")} budget")
+    }
+    if !example.is_null() {
+        ro kind = verify_field_of(example, "kind").str() ?? ""
+        mut detail = "${kind}"
+        if kind == "safety" {
+            detail = "${kind}: forbidden rule ${verify_field_of(example, "rule").int() ?? 0} in ${verify_field_of(example, "where").str() ?? ""}"
+        } else if kind == "unreachable" {
+            detail = "${kind}: no path to a goal from ${verify_field_of(example, "state").str() ?? ""}"
+        }
+        lines.push("counterexample (${detail}), length ${verify_field_of(example, "length").int() ?? 0}")
+        for item in verify_list_of(example, "path") {
+            match item {
+                Object(edge) => {
+                    mut kinds = []str.new()
+                    for order in verify_list_of(edge, "orders") {
+                        match order {
+                            Object(o) => kinds.push(verify_field_of(o, "kind").str() ?? "")
+                            _ => ()
+                        }
+                    }
+                    lines.push("  ${verify_field_of(edge, "label").str() ?? ""}: ${verify_field_of(edge, "transition").str() ?? ""}, rows ${verify_field_of(edge, "matched_rows").to_str()}, orders [${kinds.join(", ")}]")
+                }
+                _ => ()
+            }
+        }
+    }
+    ro evidence = verify_field_of(result, "evidence")
+    ro identical = if verify_field_of(evidence, "identical").bool() == Some(true) { "true" } else { "false" }
+    lines.push("repeat evidence identical: ${identical} (${verify_field_of(evidence, "repeat").int() ?? 0} runs)")
+    if verdict == "error" { lines.push(verify_field_of(result, "error").str() ?? "") }
+    "${lines.join("\n")}\n"
+}
+
+// One exploration; the evidence digests of every run are compared after them all.
+fn verify_once(machine AlulaMachine, scenario VScenario, budgets VBudgets, repeat int, show_states bool) Fs -> Result[(VOutcome, []VRun), str] {
+    mut runs = []VRun.new()
+    mut first Option[VOutcome] = None
+    for _ in 0..repeat {
+        ro outcome = verify_explore(machine, scenario, budgets, show_states)?
+        runs.push(VRun { order_sha: outcome.order_sha, reports_sha: outcome.reports_sha })
+        if first.is_none() { first = Some(outcome) }
+    }
+    match first {
+        Some(outcome) => Ok((outcome, runs))
+        None => Err("repeat must be positive")
+    }
+}
+
+/// `alula verify`: the inputs are read and pinned, the scenario is explored `repeat` times, the pins are read again; the report and its code.
+fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_states bool) Fs Io -> Result[(JsonValue, int), str] {
+    ro file = a.files[0]
+    mut initial = verify_pins(a, file, scenario_file)?
+    ro machine_text = read_file(file).ok_or("cannot read ${file}")?
+    ro scenario_text = read_file(scenario_file).ok_or("cannot read scenario ${scenario_file}")?
+    ro (registry, warnings) = match host_of("verify", a, dir_of(file)) {
+        Ok(rw) => rw
+        Err(m) => return Err(m)
+    }
+    show_host_warnings(warnings)
+    ro machine = match machine_of_file(machine_text, file, registry, library_files(machine_text, file, a)) {
+        Ok(m) => m
+        Err(lines) => return Err(lines)
+    }
+    if verify_text_field(initial, "machine") != Sha256.hash_str(machine_text.bytes()) ||
+        verify_text_field(initial, "scenario") != Sha256.hash_str(scenario_text.bytes()) {
+        return Err("verification inputs changed")
+    }
+    ro scenario = verify_scenario(scenario_text)?
+    ro (outcome, runs) = verify_once(machine, scenario, budgets, repeat, show_states)?
+    ro final_pins = verify_pins(a, file, scenario_file)?
+    if !final_pins.equal(initial) { return Err("verification inputs changed") }
+    // In a Linux process this descriptor follows the running executable even across atomic upgrades.
+    if file_exists("/proc/self/exe") {
+        match read(path_of("/proc/self/exe")) {
+            Ok(bytes) => { ro _ = initial.insert("cli", JsonValue.str(Sha256.hash_str(bytes))) }
+            Err(_) => return Err("cannot identify running executable")
+        }
+    }
+    mut identical = true
+    for run in runs {
+        if run.order_sha != runs[0].order_sha || run.reports_sha != runs[0].reports_sha { identical = false }
+    }
+    ro counterexample = verify_counterexample(outcome.example)
+    ro verdict = if !identical {
+        "error"
+    } else if !counterexample.is_null() {
+        "violated"
+    } else if outcome.cutoff.len() > 0 {
+        "inconclusive"
+    } else {
+        "verified"
+    }
+    mut run_values = []JsonValue.new()
+    for run in runs {
+        run_values.push(verify_obj([("order_sha256", JsonValue.str(run.order_sha)), ("reports_sha256", JsonValue.str(run.reports_sha))]))
+    }
+    mut cut = []JsonValue.new()
+    for reason in outcome.cutoff { cut.push(JsonValue.str(reason)) }
+    mut fields = [
+        ("machine", JsonValue.str(outcome.machine)), ("verdict", JsonValue.str(verdict)), ("counterexample", counterexample),
+        ("budgets", verify_obj([("steps", JsonValue.int(budgets.steps)), ("states", JsonValue.int(budgets.states)), ("depth", JsonValue.int(budgets.depth))])),
+        ("used", verify_obj([("steps", JsonValue.int(outcome.used_steps)), ("states", JsonValue.int(outcome.used_states)), ("depth_reached", JsonValue.int(outcome.depth_reached))])),
+        ("summary", verify_obj([("accept", JsonValue.int(outcome.targets)), ("finished", JsonValue.int(outcome.finished)), ("leaves", JsonValue.int(outcome.leaves))])),
+        ("cutoff", JsonValue.array(cut)), ("steps", JsonValue.int(outcome.used_steps)),
+        ("order_sha256", JsonValue.str(outcome.order_sha)), ("reports_sha256", JsonValue.str(outcome.reports_sha)),
+        ("sha256", JsonValue.object(initial)),
+        ("evidence", verify_obj([("repeat", JsonValue.int(repeat)), ("identical", JsonValue.bool(identical)), ("runs", JsonValue.array(run_values))]))]
+    if !identical { fields.push(("error", JsonValue.str("repeated exploration produced different evidence"))) }
+    ro result = verify_obj(fields)
+    ro code = match verdict {
+        "verified" => 0
+        "violated" => 1
+        "inconclusive" => 2
+        _ => 3
+    }
+    Ok((result, code))
+}
+
+/// `alula verify <machine> --scenario <file> [--json]`: 0 verified, 1 violated, 2 inconclusive, 3 a wrong invocation, an input that cannot be read or a failed evaluation.
+fn run_verify_command(a Args, scenario_file str, steps int, states int, depth int, repeat int, show_states bool) Fs Io -> int {
+    if steps <= 0 || states <= 0 || depth < 0 || repeat <= 0 {
+        put_err("alula verify: the budgets and --repeat must be positive (--budget-depth 0 disables the limit)\n")
+        return 3
+    }
+    ro budgets = VBudgets { steps, states, depth }
+    match verify_report(a, scenario_file, budgets, repeat, show_states) {
+        Ok(pair) => {
+            if a.json {
+                stdout_binary()
+                put_out("${analysis_json(pair.0, 0)}\n")
+            } else {
+                put_out(verify_text(pair.0))
+            }
+            pair.1
+        }
+        Err(reason) => {
+            put_err("alula verify: ${reason}\n")
+            3
+        }
+    }
+}

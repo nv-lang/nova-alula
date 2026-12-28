@@ -1,0 +1,624 @@
+// compare.nv - `alula compare OLD NEW --history FILE [--registry FILE] [--values]`: two pinned versions of one machine replayed on one recorded
+// event history (the native form of tools/alula_compare.py). Every step is the step of `alula inspect --json`, made in this process on both versions
+// from the same initial snapshot. A response, refusal, progress or expiry is fed to a version only when the replay of that version has sent the request the
+// history observed, to the same party with the same input, and nobody has consumed it since; a step without that evidence is incomplete for that version:
+// the event is not fed, the replay stops there, and the step counts as incomplete, not as a divergence.
+//   0 same; 1 divergent; 2 refused (the history, a pin, the command line: nothing is run); 3 same so far but the evidence is incomplete.
+module alula.alula_cli
+
+import std.fs.{Fs, read, canonicalize}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import std.crypto.sha256.{Sha256}
+import std.text
+import alula.machine.{load_host_report}
+import alula.machine_run.{inspect_event, AlulaMachine}
+
+const COMPARE_FORMAT = "alula-compare-history"
+const COMPARE_VERSION int = 1
+fn compare_kinds() -> []str => ["input", "progress", "answered", "refused", "expired"]
+// The events that answer an open request; progress does not close it.
+fn compare_request_kinds() -> []str => ["progress", "answered", "refused", "expired"]
+fn compare_terminal_kinds() -> []str => ["answered", "refused", "expired"]
+fn compare_fields() -> []str => ["transition", "matched_rows", "planned_orders", "after"]
+// Values under these keys carry payloads; they are digested unless --values is given.
+fn compare_payload_keys() -> []str => ["request", "signal", "input", "params", "text", "data", "content", "value", "prompt"]
+fn compare_report_keys() -> []str => ["machine", "transition", "before", "after", "matched_rows", "planned_orders"]
+
+// One step of one replay: replayed with its report, or incomplete with the reason.
+type CompareStep { index int, replayed bool, reason str, report JsonObject }
+
+// A send this replay has planned and not yet cancelled or terminally answered.
+type CompareSend { step int, party JsonValue, input JsonValue }
+
+// A request ID bound to its send step (the history binds one request to one step).
+type CompareBinding { request str, send int }
+
+// The checked inputs of one version: the source and the files of the host that `inspect` is given.
+// The checked inputs of one version: the source and the files of the host that `inspect` is given, with the text that was digested (what is parsed
+// is what was checked).
+type CompareVersion { source str, sha256 str, source_text str, registry_path str, registry_sha256 str, registry_text str, journal_path str, journal_sha256 str, journal_text str }
+
+/// `alula compare`: `a.files` are OLD and NEW; `--registry` (`a.registry_file`) is one registry for both versions and cannot bypass a pin.
+export fn run_compare_command(a Args, history_file str, values bool) Fs Io -> int {
+    match compare_report(a, history_file) {
+        Err(reason) => usage_error("compare", reason)
+        Ok((document, old, new, versions)) => {
+            mut report = compare_build(document, old, new)
+            ro shown = compare_versions_json(versions)
+            report.insert("versions", JsonValue.object(shown))
+            report.insert("values", JsonValue.str(if values { "plain" } else { "digested" }))
+            stdout_binary()
+            put_out("${analysis_json(if values { JsonValue.object(report) } else { compare_redact(JsonValue.object(report)) }, 0)}\n")
+            ro summary = compare_object(report, "summary")
+            if compare_count(summary, "divergent") > 0 { return 1 }
+            if compare_count(summary, "incomplete") > 0 || (summary.get("truncated") ?? JsonValue.null()) == JsonValue.bool(true) { return 3 }
+            0
+        }
+    }
+}
+
+fn compare_count(o JsonObject, key str) -> int => (o.get(key) ?? JsonValue.int(0)).int() ?? 0
+
+// The whole comparison: the document is checked before anything is read of the versions, the pins before anything is replayed, and the pins again after.
+fn compare_report(a Args, history_file str) Fs -> Result[(JsonObject, []CompareStep, []CompareStep, []CompareVersion), str] {
+    ro text = read_file(history_file).ok_or("history is not a readable JSON document: cannot read ${history_file}")?
+    ro document = compare_load_history(text)?
+    ro history_dir = compare_resolved(dir_of(history_file))
+    ro override = if a.has_registry { a.registry_file } else { "" }
+    if override != "" && !file_exists(override) { return Err("the registry is not a readable file") }
+    ro versions = compare_resolve_versions(document, a.files, override, history_dir)?
+    ro events = compare_array(document, "events")
+    ro old = compare_replay(versions[0], document, events, a)
+    ro new = compare_replay(versions[1], document, events, a)
+    if !compare_versions_equal(compare_resolve_versions(document, a.files, override, history_dir)?, versions) {
+        return Err("comparison inputs changed during replay")
+    }
+    Ok((document, old, new, versions))
+}
+
+// ---- JSON of the report ----
+
+// `sha256:` and the first 16 hex digits of the digest of the canonical text.
+fn compare_digest(v JsonValue) -> str => "sha256:${Sha256.hash_str(analysis_canonical(v).bytes())[..16]}"
+
+// Two values are the same JSON (an object is the same whatever the order of its keys).
+fn compare_equal(x JsonValue, y JsonValue) -> bool {
+    match (x, y) {
+        (Object(a), Object(b)) => {
+            if a.len() != b.len() { return false }
+            for (key, value) in a {
+                // a key that is not there is not a key that is null
+                match b.get(key) {
+                    Some(other) => if !compare_equal(value, other) { return false }
+                    None => return false
+                }
+            }
+            true
+        }
+        (Array(p), Array(q)) => {
+            if p.len() != q.len() { return false }
+            mut i = 0
+            while i < p.len() {
+                if !compare_equal(p[i], q[i]) { return false }
+                i += 1
+            }
+            true
+        }
+        _ => x == y
+    }
+}
+
+// The values under the keys that carry payloads are replaced by their digests.
+fn compare_redact(v JsonValue) -> JsonValue {
+    match v {
+        Object(m) => {
+            mut out = JsonObject.new()
+            for (key, value) in m {
+                if compare_payload_keys().contains(key) { out.insert(key, JsonValue.str(compare_digest(value))) } else { out.insert(key, compare_redact(value)) }
+            }
+            JsonValue.object(out)
+        }
+        Array(xs) => {
+            mut out = []JsonValue.new()
+            for item in xs { out.push(compare_redact(item)) }
+            JsonValue.array(out)
+        }
+        _ => v
+    }
+}
+
+fn compare_text(o JsonObject, key str) -> str => (o.get(key) ?? JsonValue.null()).str() ?? ""
+
+// An object field, an empty object when it is not an object.
+fn compare_object(o JsonObject, key str) -> JsonObject => (o.get(key) ?? JsonValue.null()).object() ?? JsonObject.new()
+
+// An array field, empty when it is not an array.
+fn compare_array(o JsonObject, key str) -> []JsonValue => (o.get(key) ?? JsonValue.null()).array() ?? []JsonValue.new()
+
+// The key is there and is an object.
+fn compare_has_object(o JsonObject, key str) -> bool => (o.get(key) ?? JsonValue.null()).is_object()
+
+// The key is there and its value is not null.
+fn compare_given(o JsonObject, key str) -> bool => match o.get(key) { Some(v) => !v.is_null(), None => false }
+
+// ---- the history ----
+
+/// The document of the history is checked; the first problem found is the error. The messages name the step and the field, never a request ID or a payload.
+fn compare_load_history(text str) -> Result[JsonObject, str] {
+    ro parsed = match Json.parse(text) {
+        Ok(v) => v
+        Err(e) => return Err("history is not a readable JSON document")
+    }
+    if !parsed.is_object() { return Err("history is not a JSON object") }
+    ro document = parsed.object() ?? JsonObject.new()
+    if compare_text(document, "format") != COMPARE_FORMAT || (document.get("version") ?? JsonValue.null()).int() != Some(COMPARE_VERSION) {
+        return Err("history format must be ${COMPARE_FORMAT} version ${COMPARE_VERSION}")
+    }
+    if !compare_has_object(document, "versions") { return Err("versions must be an object") }
+    ro versions = compare_object(document, "versions")
+    for name in ["old", "new"] {
+        ro version = versions.get(name) ?? JsonValue.null()
+        // The source file is the positional argument; `source` is only its label in the document.
+        if !version.is_object() { return Err("versions.${name} must be an object with an optional source label and a sha256") }
+        ro fields = version.object() ?? JsonObject.new()
+        if fields.contains("source") && !(fields.get("source") ?? JsonValue.null()).is_str() {
+            return Err("versions.${name} must be an object with an optional source label and a sha256")
+        }
+        if !compare_is_hex_digest(fields.get("sha256") ?? JsonValue.null()) {
+            return Err("versions.${name}.sha256 must be a lowercase hex digest of the source file")
+        }
+        for side in ["registry", "journal"] {
+            if fields.contains(side) {
+                ro entry = fields.get(side) ?? JsonValue.null()
+                ro e = entry.object() ?? JsonObject.new()
+                if !entry.is_object() || !(e.get("path") ?? JsonValue.null()).is_str() || !(e.get("sha256") ?? JsonValue.null()).is_str() {
+                    return Err("versions.${name}.${side} needs a path and a sha256")
+                }
+            }
+        }
+    }
+    if !compare_has_object(document, "initial") { return Err("initial snapshot is missing") }
+    match document.get("events") {
+        Some(Array(steps)) => if steps.len() == 0 { return Err("events must be a non-empty list") }
+        _ => return Err("events must be a non-empty list")
+    }
+    ro steps = compare_array(document, "events")
+    // `recorded_steps` is the length of the real run the history was cut from; a shorter `events` list is a truncated history.
+    ro recorded = match document.get("recorded_steps") {
+        None => Some(steps.len())
+        Some(v) => v.int()
+    }
+    if recorded == None || (recorded ?? 0) < steps.len() { return Err("recorded_steps must be an integer not less than the number of events") }
+    mut opened = []CompareBinding.new()
+    mut bound = []CompareBinding.new()
+    mut index = 0
+    while index < steps.len() {
+        ro where = "events[${index}]"
+        if !steps[index].is_object() || !compare_has_object(steps[index].object() ?? JsonObject.new(), "event") { return Err("${where} needs an event object") }
+        ro step = steps[index].object() ?? JsonObject.new()
+        ro event = compare_object(step, "event")
+        ro kind = compare_text(event, "kind")
+        if !compare_kinds().contains(kind) || !(event.get("name") ?? JsonValue.null()).is_str() {
+            return Err("${where}.event needs a kind among ${compare_kinds().join(", ")} and a name")
+        }
+        if !compare_request_kinds().contains(kind) {
+            if compare_given(step, "response_to") { return Err("${where}: an ${kind} event carries no response_to") }
+            index += 1
+            continue
+        }
+        if !compare_has_object(step, "response_to") { return Err("${where}: a ${kind} event needs response_to with the observed send") }
+        ro binding = compare_object(step, "response_to")
+        for key in ["request", "party", "input"] {
+            if !(binding.get(key) ?? JsonValue.null()).is_str() { return Err("${where}.response_to.${key} is missing") }
+        }
+        ro sent = (binding.get("send") ?? JsonValue.null()).int()
+        if sent == None || (sent ?? -1) < 0 || (sent ?? -1) >= index { return Err("${where}.response_to.send must be the index of an earlier step") }
+        ro request = compare_text(binding, "request")
+        if !compare_equal(binding.get("request") ?? JsonValue.null(), event.get("request") ?? JsonValue.null()) {
+            return Err("${where}: the event names another request than the observed send")
+        }
+        if request == "" || compare_text(binding, "party") == "" { return Err("${where}: request and party must be nonempty") }
+        // One planned send answers to exactly one request ID.
+        if compare_bound_to(opened, request) >= 0 && compare_bound_to(opened, request) != (sent ?? -1) { return Err("${where}: request already bound to another send") }
+        if compare_step_bound(bound, sent ?? -1) != "" && compare_step_bound(bound, sent ?? -1) != request { return Err("${where}: step ${sent ?? -1} is already bound to another request") }
+        opened.push(CompareBinding { request, send: sent ?? -1 })
+        bound.push(CompareBinding { request, send: sent ?? -1 })
+        index += 1
+    }
+    Ok(document)
+}
+
+fn compare_is_hex_digest(v JsonValue) -> bool {
+    ro pin = v.str() ?? return false
+    if pin.byte_len() != 64 { return false }
+    for c in pin.bytes() {
+        ro ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok { return false }
+    }
+    true
+}
+
+// The step a request is bound to, -1 when it is none (the first binding wins; a later one for the same request is refused).
+fn compare_bound_to(bindings []CompareBinding, request str) -> int {
+    for b in bindings { if b.request == request { return b.send } }
+    -1
+}
+
+// The request a send step is bound to, "" when it is none.
+fn compare_step_bound(bindings []CompareBinding, send int) -> str {
+    for b in bindings { if b.send == send { return b.request } }
+    ""
+}
+
+// ---- the pins ----
+
+// The absolute path of a name (what the report names); a name that cannot be made absolute is named as it was given.
+fn compare_resolved(name str) Fs -> str {
+    match canonicalize(path_of(name)) {
+        Ok(p) => p.display()
+        Err(e) => name
+    }
+}
+
+// The path of a pinned file of the host: the option wins over the pin of the version, else the path is relative to the history.
+fn compare_host_path(explicit str, pinned_path str, history_dir str) -> str {
+    if explicit != "" { return explicit }
+    if path_of(pinned_path).is_absolute() { return pinned_path }
+    "${history_dir}/${pinned_path}"
+}
+
+// The digest of a file; None when it cannot be read.
+// A file as it was read: the digest is of these bytes, and the same bytes are what is parsed.
+type CompareFile { sha256 str, text str }
+
+// The file is read once; a file that is not UTF-8 text cannot be a machine, a registry or a journal.
+fn compare_read(name str) Fs -> Option[CompareFile] {
+    match read(path_of(name)) {
+        Ok(bytes) => match bytes.to_str() {
+            Ok(text) => Some(CompareFile { sha256: Sha256.hash_str(bytes), text })
+            Err(e) => None
+        }
+        Err(e) => None
+    }
+}
+
+fn compare_file_digest(name str) Fs -> Option[str] {
+    match compare_read(name) {
+        Some(f) => Some(f.sha256)
+        None => None
+    }
+}
+
+fn compare_unused_side(side JsonObject) -> JsonObject {
+    mut out = JsonObject.new()
+    out.insert("path", JsonValue.str(compare_text(side, "path")))
+    out.insert("sha256", JsonValue.str(compare_text(side, "sha256")))
+    out
+}
+
+// The pins of the given sources, of the registry and of the journal; the error names the version and the side.
+fn compare_resolve_versions(document JsonObject, sources []str, override str, history_dir str) Fs -> Result[[]CompareVersion, str] {
+    ro versions = compare_object(document, "versions")
+    mut out = []CompareVersion.new()
+    ro names = ["old", "new"]
+    mut i = 0
+    while i < 2 {
+        ro name = names[i]
+        ro pinned = compare_object(versions, name)
+        ro source = sources[i]
+        ro actual = compare_read(source).ok_or("versions.${name}: cannot read the source")?
+        if actual.sha256 != compare_text(pinned, "sha256") {
+            return Err("versions.${name}: the source has sha256 ${actual.sha256}, the history pins ${compare_text(pinned, "sha256")}")
+        }
+        mut entry = CompareVersion { source: compare_resolved(source), sha256: actual.sha256, source_text: actual.text, registry_path: "", registry_sha256: "", registry_text: "", journal_path: "", journal_sha256: "", journal_text: "" }
+        if pinned.contains("registry") {
+            // an override cannot bypass the pin: its digest must be the pinned one
+            ro side = compare_object(pinned, "registry")
+            ro path = compare_host_path(override, compare_text(side, "path"), history_dir)
+            ro side_file = compare_read(path).ok_or("versions.${name}.registry: cannot read")?
+            ro d = side_file.sha256
+            if d != compare_text(side, "sha256") {
+                return Err("versions.${name}.registry: the file has sha256 ${d}, the history pins ${compare_text(side, "sha256")}")
+            }
+            entry.registry_path = compare_resolved(path)
+            entry.registry_sha256 = d
+            entry.registry_text = side_file.text
+        } else if override != "" {
+            ro side_file = compare_read(override).ok_or("cannot read the registry")?
+            entry.registry_path = compare_resolved(override)
+            entry.registry_sha256 = side_file.sha256
+            entry.registry_text = side_file.text
+        }
+        if pinned.contains("journal") {
+            ro side = compare_object(pinned, "journal")
+            ro path = compare_host_path("", compare_text(side, "path"), history_dir)
+            ro side_file = compare_read(path).ok_or("versions.${name}.journal: cannot read")?
+            ro d = side_file.sha256
+            if d != compare_text(side, "sha256") {
+                return Err("versions.${name}.journal: the file has sha256 ${d}, the history pins ${compare_text(side, "sha256")}")
+            }
+            entry.journal_path = compare_resolved(path)
+            entry.journal_sha256 = d
+            entry.journal_text = side_file.text
+        }
+        out.push(entry)
+        i += 1
+    }
+    Ok(out)
+}
+
+fn compare_versions_equal(x []CompareVersion, y []CompareVersion) -> bool {
+    if x.len() != y.len() { return false }
+    mut i = 0
+    while i < x.len() {
+        if compare_version_text(x[i]) != compare_version_text(y[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn compare_version_text(v CompareVersion) -> str => "${v.source}|${v.sha256}|${v.registry_path}|${v.registry_sha256}|${v.journal_path}|${v.journal_sha256}"
+
+// The versions as the report names them: the checked digests and the files of the host `inspect` was given.
+fn compare_versions_json(versions []CompareVersion) -> JsonObject {
+    mut out = JsonObject.new()
+    ro names = ["old", "new"]
+    mut i = 0
+    while i < versions.len() {
+        ro v = versions[i]
+        mut entry = JsonObject.new()
+        entry.insert("source", JsonValue.str(v.source))
+        entry.insert("sha256", JsonValue.str(v.sha256))
+        if v.registry_path != "" {
+            mut side = JsonObject.new()
+            side.insert("path", JsonValue.str(v.registry_path))
+            side.insert("sha256", JsonValue.str(v.registry_sha256))
+            entry.insert("registry", JsonValue.object(side))
+        }
+        if v.journal_path != "" {
+            mut side = JsonObject.new()
+            side.insert("path", JsonValue.str(v.journal_path))
+            side.insert("sha256", JsonValue.str(v.journal_sha256))
+            entry.insert("journal", JsonValue.object(side))
+        }
+        out.insert(names[i], JsonValue.object(entry))
+        i += 1
+    }
+    out
+}
+
+// ---- the replay ----
+
+// The machine of one version with the host `inspect` is given: the files of the pins, else the registry and the journal beside the source.
+fn compare_machine(version CompareVersion, a Args) Fs -> Result[AlulaMachine, str] {
+    ro source = version.source
+    // the machine and the files of the host are the texts whose digests were checked, never a second read
+    ro text = version.source_text
+    ro registry_text = if version.registry_path != "" { version.registry_text } else { host_text(false, "", "${dir_of(source)}/registry.md")? }
+    ro journal_text = if version.journal_path != "" { version.journal_text } else { host_text(false, "", "${dir_of(source)}/journal.md")? }
+    ro (registry, warnings) = match load_host_report(registry_text, journal_text) {
+        Ok(rw) => rw
+        Err(lines) => return Err(lines.join("; "))
+    }
+    machine_of_file(text, source, registry, library_files(text, source, a))
+}
+
+// The report of `inspect` has every key the comparison reads.
+fn compare_report_complete(report JsonObject) -> bool {
+    for key in compare_report_keys() { if !report.contains(key) { return false } }
+    for order in compare_array(report, "planned_orders") { if !order.is_object() { return false } }
+    true
+}
+
+fn compare_stopped(mut results []CompareStep, index int, reason str) -> []CompareStep {
+    results.push(CompareStep { index, replayed: false, reason, report: JsonObject.new() })
+    results
+}
+
+/// One replay on one version: per step the report or the reason it stopped. The machine is loaded once; every step starts from the `after` of the
+/// previous one read back from its JSON, as `alula inspect` reads the snapshot of a file.
+/// `open_sends` holds the sends this replay has planned and not yet cancelled or terminally answered; `consumed` the requests whose terminal response was
+/// already fed. A response is fed only to the send step the history names, when that step planned exactly one open send, to the observed party with the
+/// observed input, and the request was not consumed.
+fn compare_replay(version CompareVersion, document JsonObject, events []JsonValue, a Args) Fs -> []CompareStep {
+    mut results = []CompareStep.new()
+    ro machine = match compare_machine(version, a) {
+        Ok(m) => m
+        // the machine cannot be loaded: `inspect` ends with the code 1 at the first step
+        Err(m) => return compare_stopped(results, 0, "inspect_exit_1")
+    }
+    mut open_sends = []CompareSend.new()
+    mut consumed = []str.new()
+    mut snapshot_text = (document.get("initial") ?? JsonValue.null()).to_str()
+    mut index = 0
+    while index < events.len() {
+        ro step = events[index].object() ?? JsonObject.new()
+        ro event = compare_object(step, "event")
+        ro kind = compare_text(event, "kind")
+        ro has_binding = compare_has_object(step, "response_to")
+        if has_binding {
+            ro binding = compare_object(step, "response_to")
+            ro request = compare_text(binding, "request")
+            ro send = (binding.get("send") ?? JsonValue.null()).int() ?? -1
+            mut sent = []CompareSend.new()
+            for open in open_sends { if open.step == send { sent.push(open) } }
+            ro reason = if sent.len() == 0 { "send_not_open" }
+                else if sent.len() > 1 { "send_ambiguous" }
+                else if !compare_equal(sent[0].party, binding.get("party") ?? JsonValue.null()) || !compare_equal(sent[0].input, binding.get("input") ?? JsonValue.null()) { "send_changed" }
+                else if consumed.contains(request) { "request_consumed" }
+                else { "" }
+            if reason != "" { return compare_stopped(results, index, reason) }
+            if compare_terminal_kinds().contains(kind) {
+                mut kept = []CompareSend.new()
+                for open in open_sends { if open.step != send { kept.push(open) } }
+                open_sends = kept
+                consumed.push(request)
+            }
+        }
+        ro event_value = step.get("event") ?? JsonValue.null()
+        ro incoming = match inspect_event(event_value.to_str()) {
+            Ok(v) => v
+            Err(m) => return compare_stopped(results, index, "inspect_exit_1")
+        }
+        ro state = machine.inspect_snapshot(snapshot_text) ?? return compare_stopped(results, index, "inspect_exit_1")
+        ro report = machine.inspect_step(state, incoming)
+        if !compare_report_complete(report) { return compare_stopped(results, index, "inspect_report_incomplete") }
+        for order in compare_array(report, "planned_orders") {
+            ro o = order.object() ?? JsonObject.new()
+            ro o_kind = compare_text(o, "kind")
+            if o_kind == "send" {
+                open_sends.push(CompareSend { step: index, party: o.get("party") ?? JsonValue.null(), input: o.get("input") ?? JsonValue.null() })
+            } else if o_kind == "cancel" {
+                // a cancel closes every open send to its party
+                mut kept = []CompareSend.new()
+                for open in open_sends { if !compare_equal(open.party, o.get("party") ?? JsonValue.null()) { kept.push(open) } }
+                open_sends = kept
+            }
+        }
+        snapshot_text = (report.get("after") ?? JsonValue.null()).to_str()
+        results.push(CompareStep { index, replayed: true, reason: "", report })
+        index += 1
+    }
+    results
+}
+
+// ---- the comparison ----
+
+// The result of one side at a step: `replayed`, the reason it stopped, or `not_reached` when its replay ended before.
+fn compare_side(result CompareStep) -> str => if result.replayed { "replayed" } else { result.reason }
+
+// Build the comparison of two replays: the steps, the effects, the parties and the summary.
+fn compare_build(document JsonObject, old []CompareStep, new []CompareStep) -> JsonObject {
+    ro events = compare_array(document, "events")
+    ro steps_count = events.len()
+    ro recorded = (document.get("recorded_steps") ?? JsonValue.int(steps_count)).int() ?? steps_count
+    mut steps = []JsonValue.new()
+    mut divergences = []JsonValue.new()
+    mut compared = 0
+    mut same = 0
+    mut incomplete = 0
+    mut index = 0
+    while index < steps_count {
+        ro absent = CompareStep { index, replayed: false, reason: "not_reached", report: JsonObject.new() }
+        ro before = if index < old.len() { old[index] } else { absent }
+        ro after = if index < new.len() { new[index] } else { absent }
+        mut entry = JsonObject.new()
+        entry.insert("index", JsonValue.int(index))
+        if !before.replayed || !after.replayed {
+            entry.insert("status", JsonValue.str("incomplete"))
+            entry.insert("old", JsonValue.str(if index < old.len() { compare_side(before) } else { "not_reached" }))
+            entry.insert("new", JsonValue.str(if index < new.len() { compare_side(after) } else { "not_reached" }))
+            incomplete += 1
+        } else {
+            compared += 1
+            mut changed = []JsonValue.new()
+            for field in compare_fields() {
+                if !compare_equal(before.report.get(field) ?? JsonValue.null(), after.report.get(field) ?? JsonValue.null()) { changed.push(JsonValue.str(field)) }
+            }
+            if changed.len() > 0 {
+                entry.insert("status", JsonValue.str("divergent"))
+                entry.insert("fields", JsonValue.array(changed.clone()))
+                // the first divergence of the report names the field and what each version had
+                mut divergence = JsonObject.new()
+                divergence.insert("step", JsonValue.int(index))
+                divergence.insert("fields", JsonValue.array(changed))
+                for f in changed {
+                    ro field = (f.str() ?? "")
+                    mut sides = JsonObject.new()
+                    sides.insert("old", before.report.get(field) ?? JsonValue.null())
+                    sides.insert("new", after.report.get(field) ?? JsonValue.null())
+                    divergence.insert(field, JsonValue.object(sides))
+                }
+                divergences.push(JsonValue.object(divergence))
+            } else {
+                same += 1
+                entry.insert("status", JsonValue.str("same"))
+            }
+        }
+        steps.push(JsonValue.object(entry))
+        index += 1
+    }
+    ro effects = compare_effects(old, new)
+    mut summary = JsonObject.new()
+    summary.insert("steps", JsonValue.int(steps_count))
+    summary.insert("compared", JsonValue.int(compared))
+    summary.insert("truncated", JsonValue.bool(recorded > steps_count))
+    mut report = JsonObject.new()
+    report.insert("format", JsonValue.str("alula-compare-report"))
+    report.insert("version", JsonValue.int(COMPARE_VERSION))
+    report.insert("machine", JsonValue.object(compare_machines(old, new)))
+    report.insert("steps", JsonValue.array(steps))
+    report.insert("effects", JsonValue.object(effects))
+    report.insert("parties", JsonValue.object(compare_parties(old, new)))
+    // `incomplete` also counts the steps of the real run that are not in the history.
+    summary.insert("incomplete", JsonValue.int(incomplete + recorded - steps_count))
+    summary.insert("same", JsonValue.int(same))
+    summary.insert("divergent", JsonValue.int(divergences.len()))
+    summary.insert("first_divergence", if divergences.len() > 0 { divergences[0] } else { JsonValue.null() })
+    report.insert("summary", JsonValue.object(summary))
+    report
+}
+
+// The ordered effects of every replayed step per version.
+fn compare_effects(old []CompareStep, new []CompareStep) -> JsonObject {
+    ro old_list = compare_effect_list(old)
+    ro new_list = compare_effect_list(new)
+    mut out = JsonObject.new()
+    out.insert("old", JsonValue.array(old_list))
+    out.insert("new", JsonValue.array(new_list))
+    out
+}
+
+fn compare_effect_list(replayed []CompareStep) -> []JsonValue {
+    mut out = []JsonValue.new()
+    for r in replayed {
+        if !r.replayed { continue }
+        mut e = JsonObject.new()
+        e.insert("step", JsonValue.int(r.index))
+        e.insert("orders", r.report.get("planned_orders") ?? JsonValue.array([]JsonValue.new()))
+        e.insert("transition", r.report.get("transition") ?? JsonValue.null())
+        out.push(JsonValue.object(e))
+    }
+    out
+}
+
+// The name of the machine of every replayed step, the first one that was replayed, else null.
+fn compare_machines(old []CompareStep, new []CompareStep) -> JsonObject {
+    mut out = JsonObject.new()
+    out.insert("old", compare_first_machine(old))
+    out.insert("new", compare_first_machine(new))
+    out
+}
+
+fn compare_first_machine(replayed []CompareStep) -> JsonValue {
+    for r in replayed { if r.replayed { return r.report.get("machine") ?? JsonValue.null() } }
+    JsonValue.null()
+}
+
+// The parties each version sent to, sorted, every one once.
+fn compare_parties(old []CompareStep, new []CompareStep) -> JsonObject {
+    mut out = JsonObject.new()
+    out.insert("old", compare_party_list(old))
+    out.insert("new", compare_party_list(new))
+    out
+}
+
+fn compare_party_list(replayed []CompareStep) -> JsonValue {
+    mut names = []str.new()
+    for r in replayed {
+        if !r.replayed { continue }
+        for order in compare_array(r.report, "planned_orders") {
+            ro o = order.object() ?? JsonObject.new()
+            if compare_text(o, "kind") == "send" {
+                match o.get("party") {
+                    Some(JsonValue.Str(p)) => if !names.contains(p) { names.push(p) }
+                    _ => ()
+                }
+            }
+        }
+    }
+    names.sort()
+    mut out = []JsonValue.new()
+    for name in names { out.push(JsonValue.str(name)) }
+    JsonValue.array(out)
+}

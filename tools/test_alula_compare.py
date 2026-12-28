@@ -56,7 +56,11 @@ class Compare(unittest.TestCase):
         self.log = self.work / "calls.log"
     def run_tool(self, *args):
         env = dict(os.environ, FAKE_LOG=str(self.log))
-        return subprocess.run([sys.executable, "-I", str(TOOL), *map(str, args)], cwd=self.work,
+        command = [sys.executable, "-I", str(TOOL), *map(str, args)]
+        if os.environ.get("ALULA_NATIVE_COMPARE") == "1" and self._testMethodName.startswith("test_real_"):
+            index = args.index("--cli")
+            command = [args[index + 1], "compare", *args[:index], *args[index + 2:]]
+        return subprocess.run(command, cwd=self.work,
                               capture_output=True, text=True, timeout=120, env=env)
 
     def history(self, events, old, new, initial=INITIAL, **extra):

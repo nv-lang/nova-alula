@@ -22,8 +22,9 @@ def run(scenario, code, *flags, text=False):
     path = work / "scenario.json"
     path.write_text(json.dumps(scenario))
     start = path.read_bytes()
-    result = subprocess.run([sys.executable, "-I", SCRIPT, "--cli", CLI, MACHINE, "--scenario",
-                             path, "--budget-steps", "40", *flags, *([] if text else ["--json"])],
+    command = [CLI, "verify"] if "--native" in sys.argv[2:] else [sys.executable, "-I", SCRIPT, "--cli", CLI]
+    result = subprocess.run([*command, MACHINE, "--scenario",
+                             path, *flags, *([] if text else ["--json"])],
                             cwd=work, text=True, capture_output=True, timeout=60)
     assert result.returncode == code, (result.returncode, result.stdout, result.stderr)
     assert SECRET not in result.stdout + result.stderr
