@@ -1,0 +1,124 @@
+// explain_test.nv - the explain of a step (task 183): the rows it checked, the rows it took, the kinds of its orders, nothing else.
+module alula.machine_run
+
+import std.text
+import std.encoding.json.{Json}
+import alula.engine.{Incoming, EventKind}
+
+fn checks_text(report JsonObject) -> str => checks_of(report).join(",")
+
+fn checks_of(report JsonObject) -> []str {
+    ro items = report.get("checks").unwrap().array().unwrap()
+    mut parts = []str.new()
+    for item in items {
+        ro o = item.object().unwrap()
+        parts.push("${o.get("row").unwrap().str().unwrap()}:${o.get("outcome").unwrap().str().unwrap()}")
+    }
+    parts
+}
+
+fn texts(report JsonObject, key str) -> str => texts_of(report, key).join(",")
+
+fn texts_of(report JsonObject, key str) -> []str {
+    ro items = report.get(key).unwrap().array().unwrap()
+    mut parts = []str.new()
+    for item in items { parts.push(item.str().unwrap()) }
+    parts
+}
+
+fn report_text(report JsonObject) -> str => JsonValue.object(report).to_str()
+
+fn started_gate() -> AlulaState => gate_started().state
+
+test "explain: a common event with a condition and an else row" {
+    ro m = gate()
+    ro report = m.explain_step(started_gate(), stop_by("ann"))
+    assert(report.get("machine").unwrap().str().unwrap() == "Gate")
+    assert(report.get("before").unwrap().str().unwrap() == "Work")
+    assert(report.get("after").unwrap().str().unwrap() == "Pause")
+    assert(texts(report, "matched_rows") == "common#1")
+    assert(texts(report, "planned_orders") == "journal,cancel,save")
+    // the first row fits and is taken; the else row is not looked at
+    assert(checks_text(report) == "common#1:chosen,common#2:skipped")
+}
+
+test "explain: a guard that is false moves on to the else row" {
+    ro m = gate()
+    ro paused = run1(m, started_gate(), stop_by("ann")).state
+    ro report = m.explain_step(paused, stop_by("ann"))
+    assert(report.get("before").unwrap().str().unwrap() == "Pause")
+    assert(report.get("after").unwrap().str().unwrap() == "Pause")
+    assert(texts(report, "matched_rows") == "common#2")
+    assert(checks_text(report) == "common#1:guard_false,common#2:chosen")
+}
+
+test "explain: a pattern that does not fit is not evaluated, the rows after the one taken are skipped" {
+    ro m = gate()
+    ro report = m.explain_step(started_gate(), stamped(EventKind.Answered, "answer", Some("agent-1"), "ready"))
+    assert(texts(report, "matched_rows") == "Work#1,end:Done#1")
+    assert(texts(report, "planned_orders") == "journal,finish,save")
+    // the common rows do not fit; in Work the answer fits row 1, row 2 (a failure) is not looked at; the end takes its only row
+    assert(checks_text(report) == "common#1:pattern_false,common#2:pattern_false,common:no_row,accept:Work:no_row,Work#1:chosen,Work#2:skipped,end:Done#1:chosen")
+}
+
+test "explain: a failure is read as no result when no row names it, an unknown event takes nothing" {
+    ro m = gate()
+    // Work names a failure with any reason: one pass
+    ro refused = m.explain_step(started_gate(), stamped(EventKind.Refused, "answer", Some("agent-1"), "Timeout"))
+    assert(texts(refused, "matched_rows") == "Work#2,end:Halted#2")
+    assert(texts(refused, "planned_orders") == "journal,finish,save")
+    assert(checks_text(refused) == "common#1:pattern_false,common#2:pattern_false,common:no_row,accept:Work:no_row,Work#1:pattern_false,Work#2:chosen,end:Halted#1:guard_false,end:Halted#2:chosen")
+    // an event the machine does not know: nothing is checked, nothing is saved
+    ro unknown = m.explain_step(started_gate(), signal_in("no_such_signal", ""))
+    assert(unknown.get("after").unwrap().str().unwrap() == "Work")
+    assert(texts(unknown, "matched_rows") == "")
+    assert(texts(unknown, "planned_orders") == "journal")
+    assert(checks_text(unknown) == "")
+}
+
+test "explain: the start reads the invariants, the forks of the chain check their rows" {
+    ro m = calc()
+    ro report = m.explain_step(m.initial(), start_with("{\"start\":1,\"label\":\"abc\"}"))
+    assert(report.get("before").unwrap().str().unwrap() == "Start")
+    assert(report.get("after").unwrap().str().unwrap() == "Finish")
+    assert(checks_text(report) == "invariant#0:guard_true,Start#1:chosen,Check#1:guard_false,Check#2:chosen,Step#1:chosen,Check#1:chosen,Check#2:skipped,end:Finish#1:chosen")
+}
+
+test "explain: an invariant that refuses the input stops the checks" {
+    ro m = calc()
+    ro report = m.explain_step(m.initial(), start_with("{\"start\":101,\"label\":\"abc\"}"))
+    assert(report.get("after").unwrap().str().unwrap() == "Start")
+    assert(checks_text(report) == "invariant#0:guard_false")
+    assert(texts(report, "planned_orders") == "journal,finish")
+}
+
+test "explain: the if of an action is checked under its row" {
+    ro m = build("actions.alula.json")
+    ro st = run1(m, m.initial(), signal_in("start", "")).state
+    assert(st.started)
+    ro big = m.explain_step(st, signal_in("branch", "9"))
+    assert(texts(big, "matched_rows") == "Wait#7")
+    assert(checks_text(big).ends_with("Wait#7@if#0:guard_true"))
+    ro small = m.explain_step(st, signal_in("branch", "1"))
+    assert(checks_text(small).ends_with("Wait#7@if#0:guard_false"))
+}
+
+test "explain: the report holds names only" {
+    ro m = gate()
+    // the stop of a human carries its author: the journal of the live step has it, the report does not
+    ro live = run1(m, started_gate(), stop_by("secret-author"))
+    assert(summary(live.orders).contains("secret-author"))
+    ro text = report_text(m.explain_step(started_gate(), stop_by("secret-author")))
+    // the author is in the live journal; the report has only names of rows and kinds of orders
+    assert(!text.contains("author"))
+    assert(!text.contains("secret-author"))
+}
+
+test "explain: the step is run once and gives the report of the step the engine makes" {
+    ro m = gate()
+    ro working = started_gate()
+    ro report = m.explain_step(working, stamped(EventKind.Answered, "answer", Some("agent-1"), "ready"))
+    ro live = run1(m, working, stamped(EventKind.Answered, "answer", Some("agent-1"), "ready"))
+    assert(texts_of(report, "planned_orders").len() == live.orders.len())
+    assert(live.state.name == report.get("after").unwrap().str().unwrap())
+}

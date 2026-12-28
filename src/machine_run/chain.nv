@@ -4,7 +4,7 @@ module alula.machine_run
 import std.text
 import std.encoding.json.{Json, JsonValue, JsonObject}
 import alula.engine.{Incoming, EventKind, Environment, Transition, SendOrder, CancelOrder, FailCode, JournalParam, journal_event, param, Go, Stay}
-import alula.machine.{Value, Null, Int, Text, List, Record, record_get, RecordField, Binding, ToolHost, TypeSpec, TypeDefs, RecordType, OptionalType, Lit, value_json, value_to_json, value_from_json, make_record, check_value, normalize_at, enum_value}
+import alula.machine.{Value, Null, Bool, Int, Text, List, Record, record_get, RecordField, Binding, ToolHost, TypeSpec, TypeDefs, RecordType, OptionalType, Lit, value_json, value_to_json, value_from_json, make_record, check_value, normalize_at, enum_value}
 import alula.machine_table.{StateDef, Goto, PartyDef, MachineDef, LValue, KeyStep, FieldStep, MachineParty, ServiceParty, party_kind_spec, find_state, find_party, find_data}
 import alula.machine_table.{ToState}
 
@@ -348,8 +348,17 @@ fn enter_end(mut ctx Ctx, st StateDef, mut host ToolHost) -> Result[(), Fault] {
     run_actions(ctx, st.entry, host)?
     for er in ctx.def.end_rows {
         if er.state != st.name { continue }
-        ro w = want_bool(run_expr(ctx, er.when, host)?)?
+        ro raw = run_expr(ctx, er.when, host)
+        ro w = if ctx.explain.on { explain_cond(ctx, raw, "end:${st.name}#${er.n}", "chosen")? } else { want_bool(raw?)? }
         if !w { continue }
+        if ctx.explain.on {
+            mut later = false
+            for other in ctx.def.end_rows {
+                if other.state != st.name { continue }
+                if later { explain_row(ctx, "end:${st.name}#${other.n}", "skipped") }
+                if other.n == er.n { later = true }
+            }
+        }
         ctx.taken.push("end:${st.name}#${er.n}")
         match er.answer {
             AnswerValue(e) => {
@@ -371,6 +380,7 @@ fn enter_end(mut ctx Ctx, st StateDef, mut host ToolHost) -> Result[(), Fault] {
         return Ok(())
     }
     pop_to(ctx, mark)
+    if ctx.explain.on { explain_row(ctx, "end:${st.name}", "no_row") }
     Err(defect_fault("no_end_row", "no row of the table Ends fits the end ${st.name}"))
 }
 
@@ -449,16 +459,21 @@ fn run_chain(mut ctx Ctx, next Goto, mut host ToolHost) -> Result[(), Fault] {
 
 // The first row of an operation or of a fork whose condition holds: its actions run, its "Where" comes back.
 fn run_work_row(mut ctx Ctx, st StateDef, mut host ToolHost) -> Result[Goto, Fault] {
+    mut i = 0
     for r in st.rows {
-        mut take = true
-        if r.cond.len() > 0 { take = want_bool(run_expr(ctx, r.cond[0], host)?)? }
+        // an `else` row has no condition: it is taken as a condition that is true
+        ro raw = if r.cond.len() > 0 { run_expr(ctx, r.cond[0], host) } else { Ok(Bool(true)) }
+        ro take = if ctx.explain.on { explain_cond(ctx, raw, "${st.name}#${r.n}", "chosen")? } else { want_bool(raw?)? }
         if take {
             ctx.taken.push("${st.name}#${r.n}")
+            if ctx.explain.on { explain_skipped(ctx, st.rows, i + 1, "${st.name}#") }
             ro go = take_goto(ctx, r.next)?
             run_actions(ctx, r.actions, host)?
             return Ok(go)
         }
+        i += 1
     }
+    if ctx.explain.on { explain_row(ctx, st.name, "no_row") }
     Err(Fault { defect: false, code: "fork_no_match", params: [param("fork", st.name)], kind: "", message: "" })
 }
 
@@ -596,7 +611,7 @@ fn input_scope_ctx(ctx Ctx, input Value) -> Ctx {
     }
     Ctx {
         entered_wait: ctx.entered_wait, def: ctx.def, table: ctx.table, name: ctx.name, started: ctx.started, input, data: ctx.data, event: ctx.event, locals,
-        record: ctx.record, planned: ctx.planned, fired: ctx.fired, finished: ctx.finished, defect: ctx.defect, chain: ctx.chain,
+        record: ctx.record, planned: ctx.planned, fired: ctx.fired, finished: ctx.finished, defect: ctx.defect, chain: ctx.chain, explain: ctx.explain,
         taken: ctx.taken, limit: ctx.limit, trace: ctx.trace, step_no: ctx.step_no, again: ctx.again, stamp: ctx.stamp, has_stamp: ctx.has_stamp, writes: 0, acc: [[]Value.new()], acc_meta: []Value.new(), dict_work: None, form_refused: false
     }
 }
@@ -609,8 +624,14 @@ fn start_machine(mut ctx Ctx, event Incoming, mut host ToolHost) -> Result[(), F
             mut with_input = input_scope_ctx(ctx, input)
             mut index = 0
             for inv in ctx.def.input.invariants {
-                ro ok = want_bool(run_expr(with_input, inv, host)?)?
+                ro raw = run_expr(with_input, inv, host)
+                ro ok = if ctx.explain.on { explain_cond(ctx, raw, "invariant#${index}", "guard_true")? } else { want_bool(raw?)? }
                 if !ok {
+                    mut rest = index + 1
+                    while with_input.explain.on && rest < ctx.def.input.invariants.len() {
+                        if ctx.explain.on { explain_row(ctx, "invariant#${rest}", "skipped") }
+                        rest += 1
+                    }
                     reject(ctx, [param("reason", "invariant"), param("index", "${index}")], "invariant ${index}")
                     return Ok(())
                 }
@@ -639,7 +660,7 @@ fn new_ctx(machine AlulaMachine, current AlulaState, event Incoming) -> Ctx {
         entered_wait: false, def: machine.def, table: machine.table, name: current.name, started: current.started, input: current.input, data: current.data,
         event: EventVal { kind: EvTimeout, name: "", id: "", request: "", party: "", fields: []RecordField.new(), value: Null, reason: "" },
         locals: []Binding.new(), record: Null, planned: []Planned.new(), fired: false, finished: false, defect: false, chain: 0,
-        taken: []str.new(), limit: machine.limit, trace: event.trace, step_no: event.step, again: false, stamp: event.at, has_stamp: true, writes: 0, acc: [[]Value.new()], acc_meta: []Value.new(), dict_work: None, form_refused: false
+        taken: []str.new(), limit: machine.limit, trace: event.trace, step_no: event.step, again: false, stamp: event.at, has_stamp: true, writes: 0, acc: [[]Value.new()], acc_meta: []Value.new(), dict_work: None, form_refused: false, explain: ExplainLog { on: false, checks: []ExplainCheck.new() }
     }
 }
 
@@ -649,14 +670,24 @@ fn ignore_event(mut ctx Ctx, label str) -> () {
 
 // "On accept" of an appeal: for an answer, a failure or a timeout, the first row that fits runs before the transition; its bindings stay.
 fn run_accept(mut ctx Ctx, st StateDef, mut host ToolHost) -> Result[(), Fault] {
+    mut i = 0
     for a in st.accept {
         ro h = hit_of(a.event, ctx.event)
         if h.yes {
+            if ctx.explain.on { explain_row(ctx, "accept:${st.name}#${i}", "chosen") }
+            mut j = i + 1
+            while ctx.explain.on && j < st.accept.len() {
+                if ctx.explain.on { explain_row(ctx, "accept:${st.name}#${j}", "skipped") }
+                j += 1
+            }
             for b in h.binds { ctx.locals.push(b) }
             run_actions(ctx, a.actions, host)?
             return Ok(())
         }
+        if ctx.explain.on { explain_row(ctx, "accept:${st.name}#${i}", "pattern_false") }
+        i += 1
     }
+    if ctx.explain.on { explain_row(ctx, "accept:${st.name}", "no_row") }
     Ok(())
 }
 
@@ -698,7 +729,7 @@ fn as_timeout_failure(ev EventVal) -> EventVal {
 
 fn run_event(mut ctx Ctx, mut host ToolHost) -> Result[(), Fault] {
     // the common events come first, in every state
-    ro common = choose(ctx, ctx.def.common, host)?
+    ro common = choose(ctx, ctx.def.common, "common", host)?
     if common.at >= 0 {
         ro row = ctx.def.common[common.at]
         ctx.taken.push("common#${row.n}")
@@ -734,10 +765,10 @@ fn run_event(mut ctx Ctx, mut host ToolHost) -> Result[(), Fault] {
             }
             if st.form_returns > 0 && is_answer_kind(ctx.event.kind) { ctx.data = data_put(ctx.data, "$form_used", Int(0)) }
             if is_answer_kind(ctx.event.kind) { run_accept(ctx, st, host)? }
-            mut chosen = choose(ctx, st.rows, host)?
+            mut chosen = choose(ctx, st.rows, st.name, host)?
             if chosen.at < 0 && ctx.event.kind == EvFailure && ctx.event.reason != "NoResult" {
                 ctx.event = as_no_result(ctx.event)
-                chosen = choose(ctx, st.rows, host)?
+                chosen = choose(ctx, st.rows, st.name, host)?
             }
             if chosen.at < 0 {
                 ignore_event(ctx, ctx.event.name)

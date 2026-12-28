@@ -1,0 +1,69 @@
+// explain.nv - why a step went where it went (task 183): the same evaluator as a live step and as the inspection, run once, with the record
+// of the rows it chose among on. The report has names only: the state before and after, the rows that were taken, the kinds of the orders
+// and, in the order of the evaluation, what every row it looked at came to. No datum, input, request, answer or text of an order: nothing that
+// a machine holds is copied into the report.
+module alula.machine_run
+
+import std.encoding.json.{JsonValue, JsonObject}
+import alula.engine.{Incoming}
+
+fn explain_check_json(c ExplainCheck) -> JsonObject {
+    mut o = JsonObject.new()
+    jput(o, "row", JsonValue.str(c.row))
+    jput(o, "outcome", JsonValue.str(c.outcome))
+    o
+}
+
+/// Explain one step of the machine from a state and an event: run the step exactly as the engine would (the scripted host, the clock of the
+/// event) and tell what it checked and what it ordered. The machine is not moved: the report is the only result.
+/// The report: `machine` (the name), `before` and `after` (the names of the state; `after` is `before` when the machine stays),
+/// `matched_rows` (the rows the step took, `State#n`, `common#n`, `end:State#n`), `planned_orders` (the kinds: `journal`, `send`, `cancel`,
+/// `finish`, `signal`, a refusal of a form as `refusal` first, `save` last when the step goes) and `checks`: every row of every list the step
+/// chose among, in the order of the evaluation, as `{row, outcome}`:
+///   `chosen`       the pattern fits and the condition is true or absent; the row is taken
+///   `guard_true`   a condition that is true where the choice goes on (`On accept`, an invariant of the input, the `if` of an action)
+///   `guard_false`  the pattern fits, the condition was evaluated and is false
+///   `pattern_false` the pattern does not fit the event; the condition was not evaluated
+///   `skipped`      not looked at: an earlier row was taken, or an invariant before it refused the input
+///   `no_row` is also the end of a list where every row refused
+/// The identity of a row: `State#n`, `common#n`, `end:State#n`, `accept:State#n` (the rows of "On accept", numbered from 0),
+/// `invariant#i` (the invariants of the input at the start), `State#n@if#k` (the `if` number `k` among the actions of the row).
+export fn AlulaMachine @explain_step(current AlulaState, event Incoming) -> JsonObject {
+    mut replies = @replies.clone()
+    mut host = ScriptedHost { at: event.at, replies, ids: 0 }
+    mut ctx = new_ctx(@, current, event)
+    ctx.explain.on = true
+    evaluate_ctx(ctx, current, event, host)
+    ro next = result_of(ctx, current).state_value()
+    ro moved = next.is_some()
+    ro after = match next {
+        Some(state) => state.name
+        None => current.name
+    }
+
+    mut rows = []JsonValue.new()
+    for row in ctx.taken { rows.push(JsonValue.str(row)) }
+    mut orders = []JsonValue.new()
+    if ctx.form_refused { orders.push(JsonValue.str("refusal")) }
+    for p in ctx.planned {
+        orders.push(JsonValue.str(match p {
+            PNote(e) => "journal"
+            PSend(s) => "send"
+            PCancel(c) => "cancel"
+            PFinish(c) => "finish"
+            PPass(s) => "signal"
+        }))
+    }
+    if moved { orders.push(JsonValue.str("save")) }
+    mut checks = []JsonValue.new()
+    for c in ctx.explain.checks { checks.push(JsonValue.object(explain_check_json(c))) }
+
+    mut report = JsonObject.new()
+    jput(report, "machine", JsonValue.str(@name()))
+    jput(report, "before", JsonValue.str(current.name))
+    jput(report, "after", JsonValue.str(after))
+    jput(report, "matched_rows", JsonValue.array(rows))
+    jput(report, "planned_orders", JsonValue.array(orders))
+    jput(report, "checks", JsonValue.array(checks))
+    report
+}

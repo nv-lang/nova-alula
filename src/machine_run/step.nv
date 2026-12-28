@@ -63,7 +63,8 @@ type Ctx {
     dict_work Option[DictWriteWork],
     // the answer of this step is an answer of a typed service of 0.36 that was not of the form (it did not read, or the parse refused): the machine refused it, and the
     // engine is told after the step (the request closes as a refusal, not as answered)
-    form_refused bool
+    form_refused bool,
+    explain ExplainLog
 }
 
 type Fault { defect bool, code str, params []JournalParam, kind str, message str }
@@ -71,6 +72,10 @@ type Fault { defect bool, code str, params []JournalParam, kind str, message str
 type Hit { yes bool, binds []Binding }
 
 type Chosen { at int, binds []Binding }
+
+// The record of one explain (task 183): the rows the step chose among and what each came to. `on` is false in a live step and in inspection: nothing is written, no text is made.
+type ExplainCheck { row str, outcome str }
+type ExplainLog { on bool, checks []ExplainCheck }
 
 // ---- faults ---------------------------------------------------------------------------------------------------------------
 
@@ -450,21 +455,65 @@ fn hit_of(pat EventPat, ev EventVal) -> Hit {
 }
 
 // The first row of a list that fits the event (the pattern and the condition); at < 0 - none. The bindings of the pattern are in the chosen.
-fn choose(mut ctx Ctx, rows []TableRow, mut host ToolHost) -> Result[Chosen, Fault] {
+fn explain_row(mut ctx Ctx, row str, outcome str) -> () {
+    if !ctx.explain.on { return }
+    ctx.explain.checks.push(ExplainCheck { row, outcome })
+}
+
+// The name of the row whose actions run (the last row the step took), or the state: for the record of an `if` inside actions.
+fn explain_owner(ctx Ctx) -> str {
+    if ctx.taken.len() > 0 { return ctx.taken[ctx.taken.len() - 1] }
+    ctx.name
+}
+
+fn explain_skipped(mut ctx Ctx, rows []TableRow, from int, prefix str) -> () {
+    if !ctx.explain.on { return }
+    mut i = from
+    while i < rows.len() {
+        if ctx.explain.on { explain_row(ctx, "${prefix}${rows[i].n}", "skipped") }
+        i += 1
+    }
+}
+
+// A condition the step has just evaluated. A condition that does not give a bool is a defect: the step fails before it comes here.
+fn explain_cond(mut ctx Ctx, value Result[Value, Fault], row str, success str) -> Result[bool, Fault] {
+    ro result = match value {
+        Ok(v) => want_bool(v)
+        Err(f) => Err(f)
+    }
+    match result {
+        Ok(yes) => explain_row(ctx, row, if yes { success } else { "guard_false" })
+        Err(_) => explain_row(ctx, row, "guard_error")
+    }
+    result
+}
+
+// `where` names the list for the explain (task 183): the state of the rows, or `common`.
+fn choose(mut ctx Ctx, rows []TableRow, where str, mut host ToolHost) -> Result[Chosen, Fault] {
     mut i = 0
     for r in rows {
         ro h = hit_of(r.event, ctx.event)
         if h.yes {
-            if r.cond.len() == 0 { return Ok(Chosen { at: i, binds: h.binds }) }
+            if r.cond.len() == 0 {
+                if ctx.explain.on { explain_row(ctx, "${where}#${r.n}", "chosen") }
+                if ctx.explain.on { explain_skipped(ctx, rows, i + 1, "${where}#") }
+                return Ok(Chosen { at: i, binds: h.binds })
+            }
             ro mark = ctx.locals.len()
             for b in h.binds { ctx.locals.push(b) }
             ro c = run_expr(ctx, r.cond[0], host)
             pop_to(ctx, mark)
-            ro yes = want_bool(c?)?
-            if yes { return Ok(Chosen { at: i, binds: h.binds }) }
+            ro yes = if ctx.explain.on { explain_cond(ctx, c, "${where}#${r.n}", "chosen")? } else { want_bool(c?)? }
+            if yes {
+                if ctx.explain.on { explain_skipped(ctx, rows, i + 1, "${where}#") }
+                return Ok(Chosen { at: i, binds: h.binds })
+            }
+        } else {
+            if ctx.explain.on { explain_row(ctx, "${where}#${r.n}", "pattern_false") }
         }
         i += 1
     }
+    if ctx.explain.on { explain_row(ctx, where, "no_row") }
     Ok(Chosen { at: -1, binds: []Binding.new() })
 }
 
@@ -668,7 +717,8 @@ fn run_actions(mut ctx Ctx, actions []Action, mut host ToolHost) -> Result[(), F
                 ctx.locals.push(Binding { name, value: v })
             }
             IfAct { cond, then_actions, else_actions } => {
-                ro c = want_bool(run_expr(ctx, cond, host)?)?
+                ro raw = run_expr(ctx, cond, host)
+                ro c = if ctx.explain.on { explain_cond(ctx, raw, "${explain_owner(ctx)}@if#${i - 1}", "guard_true")? } else { want_bool(raw?)? }
                 if c { run_actions(ctx, then_actions, host)? } else { run_actions(ctx, else_actions, host)? }
             }
             CallAct { name, args, named } => {
