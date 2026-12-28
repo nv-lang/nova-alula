@@ -1,9 +1,9 @@
 module batch_fixture
 
-import std.os.{Os}
+import std.os.{Os, args}
 import std.io.{stdout}
 import alula.batch_recovery.{BatchItem}
-import alula.batch_host.{Attempt, DispatchOutcome, Confirmation, run_wave}
+import alula.batch_host.{Attempt, DispatchOutcome, Confirmation, run_wave, preview_wave, apply_wave}
 import alula.durable.{append_synced, read_opt}
 
 fn flag(name str) Fs -> bool => read_opt(name).unwrap().is_some()
@@ -35,7 +35,33 @@ fn main() Fs Os Io -> () {
     for i in 0..100 { items.push(BatchItem { key: "${i}", intent: "work-${i}" }) }
     if flag("changed") { items[0] = BatchItem { key: "0", intent: "changed" } }
     mut out = stdout()
-    match run_wave(".", "release-1", items, 2, 100, send_item, lookup) {
+    ro argv = args()
+    ro scope = if flag("revoked") { "grant-2" } else { "grant-1" }
+    if argv.len() == 2 && argv[1] == "--plan" {
+        match preview_wave(".", "release-1", items, 2, 100, scope) {
+            Err(reason) => { ro _ = out.write("error ${reason}\n".bytes()).unwrap() }
+            Ok(review) => {
+                ro _ = out.write("plan ${review.fingerprint}\n".bytes()).unwrap()
+                for d in review.plan.decisions {
+                    ro why = match d.disposition {
+                        Ready(n) => "ready ${n}"
+                        Deferred(n) => "deferred ${n}"
+                        KeepFinished(_) => "finished"
+                        KeepUnknown => "reconcile"
+                        AttemptsExhausted => "exhausted"
+                    }
+                    ro _ = out.write("${d.key} ${why}\n".bytes()).unwrap()
+                }
+            }
+        }
+        return
+    }
+    ro result = if argv.len() == 3 && argv[1] == "--apply" {
+        apply_wave(".", "release-1", items, 2, 100, scope, argv[2], send_item)
+    } else if argv.len() == 1 {
+        run_wave(".", "release-1", items, 2, 100, send_item, lookup)
+    } else { Err("invalid wave arguments") }
+    match result {
         Err(reason) => { ro _ = out.write("error ${reason}\n".bytes()).unwrap() }
         Ok(report) => {
             ro _ = out.write("admitted ${report.sent_to_adapter.len()}\n".bytes()).unwrap()

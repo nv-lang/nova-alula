@@ -1,0 +1,79 @@
+module alula.batch_host
+
+import std.text
+import std.os.{Os}
+import std.crypto.sha256.{Sha256}
+import alula.batch_recovery.{BatchItem, BatchPlan, BatchSnapshot}
+import alula.durable.{take, take_for_review, release, owner_index, read_opt}
+
+/// The fingerprint is a precondition, not an authorization token. The trusted
+/// local host supplies the current deployment, fence generation and grant digest
+/// in scope on BOTH calls. The host must hold them stable throughout the call.
+export type WaveReview { fingerprint str, plan BatchPlan[str] }
+
+fn existing_bytes(path str) Fs -> Result[[]u8, str] {
+    match read_opt(path) {
+        Ok(Some(data)) => Ok(data)
+        _ => Err("missing or unreadable batch evidence")
+    }
+}
+
+// Called only under the journal owner lock. Never repair a torn tail during
+// review. No receiver lookup, receipt ingestion or permit issuance here.
+fn review_locked(dir str, pin str, scope str, items []BatchItem, limit int, width int) Fs -> Result[WaveReview, str] {
+    if scope == "" { return Err("missing batch review scope") }
+    ro manifest = existing_bytes("${dir}/batch.manifest")?
+    if manifest != pin.bytes() { return Err("batch manifest changed") }
+    ro bytes = existing_bytes("${dir}/batch.journal")?
+    if bytes.len() == 0 || bytes[bytes.len() - 1] != 10 { return Err("incomplete batch journal") }
+    mut index = owner_index()
+    mut rows = []BatchSnapshot[str].new()
+    ro reviewed = prepare_wave(index, dir, pin, items, limit, width, no_lookup, rows)?
+    mut key = hash_text("review-v1:${hash_text(dir)}:${pin}:${hash_text(scope)}:${Sha256.hash_str(bytes)}")
+    for d in reviewed.decisions {
+        ro tag = match d.disposition {
+            Ready(n) => "ready-${n}"
+            Deferred(n) => "deferred-${n}"
+            KeepFinished(result) => "finished-${hash_text(result)}"
+            KeepUnknown => "unknown"
+            AttemptsExhausted => "exhausted"
+        }
+        key = hash_text("${key}:${hash_text(d.key)}:${tag}")
+    }
+    Ok(WaveReview { fingerprint: key, plan: reviewed })
+}
+
+/// Preview a previously started local batch. No files are created or changed.
+export fn preview_wave(dir str, batch str, items []BatchItem, limit int, width int, scope str) Fs -> Result[WaveReview, str] {
+    if batch == "" || limit < 1 || width < 1 { return Err("invalid batch limits") }
+    ro pin = identify(batch, items, limit, width)
+    match take_for_review(dir, "batch") {
+        Ok(Taken(consume lock)) => {
+            ro result = review_locked(dir, pin, scope, items, limit, width)
+            if lock.abandon().is_err() { return Err("batch lock release failed") }
+            result
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}
+
+/// Recompute the review from disk. Never dispatch decisions supplied by the
+/// caller. Hold the same exclusive lock through admission, dispatch and settle.
+/// No multi-item transaction: after a partial run the old review is stale.
+export fn apply_wave(dir str, batch str, items []BatchItem, limit int, width int,
+    scope str, expected str, dispatch fn(Attempt) Fs -> DispatchOutcome) Fs Os -> Result[BatchRun, str] {
+    if batch == "" || limit < 1 || width < 1 || expected == "" { return Err("invalid batch review") }
+    ro pin = identify(batch, items, limit, width)
+    match take(dir, "batch", "apply") {
+        Ok(Taken(consume lock)) => {
+            ro result = match review_locked(dir, pin, scope, items, limit, width) {
+                Ok(review) if review.fingerprint == expected => wave(dir, pin, items, limit, width, dispatch, no_lookup)
+                Ok(_) => Err("stale batch review")
+                Err(reason) => Err(reason)
+            }
+            if release(lock).is_err() { return Err("batch lock release failed") }
+            result
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}

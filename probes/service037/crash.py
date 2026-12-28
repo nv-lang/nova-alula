@@ -57,7 +57,7 @@ class Receiver(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def fixture(root):
+def fixture(root, receiver=Receiver):
     cert, key = root / "cert.pem", root / "key.pem"
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -69,7 +69,7 @@ def fixture(root):
     with closing(sqlite3.connect(ledger)) as db, db:
         db.execute("CREATE TABLE requests (method TEXT, path TEXT)")
         db.execute("CREATE TABLE issues (iid INTEGER PRIMARY KEY, title TEXT)")
-    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), receiver) as server:
         server.ledger = ledger
         server.expected_body = json.dumps({"title": TITLE}, separators=(",", ":")).encode()
         server.accepted = threading.Event()

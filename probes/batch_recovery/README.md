@@ -28,3 +28,28 @@ append and checks contention and changed intent. Of 100 items, 97 keep their
 results, two refusals get a second attempt, and one lost reply is reconciled.
 102 admissions yield 100 receiver effects. A separate refusal run exhausts the
 budget across restarts. This is a local process-crash test, not a power-loss test.
+
+## Preview and apply
+
+Run `python3 -I probes/batch_recovery/review.py "$out/wave"` with the same binary.
+Its --plan and --apply FINGERPRINT arguments exercise the Nova SDK. These flags
+belong to the test host only.
+
+For a batch that has already started, call
+`preview_wave(dir, batch, items, limit, width, scope)`. Display the dispositions
+in order. Keep the fingerprint. The preview does not contact the receiver,
+ingest receipts, issue permits or modify files. It takes the existing kernel
+lock, refuses a missing or torn journal, and can sync intact journal bytes.
+
+On approval call
+`apply_wave(dir, batch, items, limit, width, scope, fingerprint, dispatch)`.
+The trusted host must independently derive the current scope on each call.
+Bind it to the deployment, writer generation and granted permissions. Hold
+those stable through dispatch. A fingerprint is not a credential. Never take
+the current scope from the supplied plan. Production adapters must independently
+check authority at dispatch time. The fixture uses a synthetic grant generation.
+
+A single exclusive lock covers revalidation and the individual reservations.
+A partial wave can commit. Request a new review after a crash. Unknown items
+await separate reconciliation through run_wave. Copying an old journal back
+over current state is outside the durability contract.
