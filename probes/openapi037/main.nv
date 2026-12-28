@@ -1,0 +1,114 @@
+module alula.openapi_probe
+
+import alula.openapi_client.{PipelineStatusRequest, CreateIssueRequest, SchemaNewIssue, build_pipeline_status, decode_pipeline_status, build_create_issue, decode_create_issue, build_health, decode_health}
+import alula.service_adapters.{PathSegment, WireResponse, gitlab_stand}
+import alula.machine.{Value, Int, RecordField, make_variant}
+import std.encoding.json.{JsonValue}
+
+fn pipeline_input() -> Value {
+    make_variant("GitLabRequest", "PipelineStatus", [
+        RecordField { name: "project", value: Int(42) },
+        RecordField { name: "pipeline", value: Int(123) },
+    ])
+}
+
+fn assert_segment(actual PathSegment, expected PathSegment) -> () {
+    match (actual, expected) {
+        (PathSegment.Literal { value: a }, PathSegment.Literal { value: b }) => assert(a == b)
+        (PathSegment.Segment { value: a }, PathSegment.Segment { value: b }) => assert(a == b)
+        _ => panic("path segment kind")
+    }
+}
+
+fn generated_decode(wire WireResponse) -> Result[str, str] {
+    match decode_pipeline_status(wire)? {
+        PipelineStatusResponse.Status200 { body } => {
+            if body.field_id != 123 || body.field_project_id != 42 { return Err("wrong pipeline") }
+            ro status = JsonValue.str(body.field_status).to_str()
+            Ok("{\"case\":\"Pipeline\",\"fields\":{\"status\":${status}}}")
+        }
+        PipelineStatusResponse.Status403 => Ok(`{"case":"Forbidden","fields":{}}`)
+        PipelineStatusResponse.Status404 => Ok(`{"case":"NotFound","fields":{}}`)
+    }
+}
+
+fn compare_responses(wire WireResponse) -> () {
+    ro adapter = gitlab_stand("gitlab")
+    ro manual = (adapter.decode)("pipeline-status", pipeline_input(), wire)
+    match (manual, generated_decode(wire)) {
+        (Ok(a), Ok(b)) => assert(a == b)
+        (Err(_), Err(_)) => {}
+        _ => panic("manual and generated response differ")
+    }
+}
+
+fn main() -> () {
+    ro request = PipelineStatusRequest {
+        path_id: 42, path_pipeline_id: 123,
+        query_scope: Some("a b&c"), query_tag: Some(["one/two", "three"]), header_x_trace: Some("é"),
+    }
+    ro plan = build_pipeline_status(request).unwrap()
+    ro adapter = gitlab_stand("gitlab")
+    ro expected = (adapter.prepare)("pipeline-status", pipeline_input()).unwrap()
+    assert(plan.route_id == "pipelineStatus")
+    assert(plan.path.len() == expected.path.len())
+    for i in 0..plan.path.len() { assert_segment(plan.path[i], expected.path[i]) }
+    assert(plan.query.len() == 3)
+    assert(plan.query[0].name == "scope" && plan.query[0].value == "a b&c")
+    assert(plan.query[1].name == "tag" && plan.query[1].value == "one/two")
+    assert(plan.query[2].name == "tag" && plan.query[2].value == "three")
+    assert(plan.headers.len() == 1)
+    assert(plan.headers[0].name == "X-Trace" && plan.headers[0].value == "é")
+    assert(plan.body.is_none())
+    assert(build_pipeline_status(PipelineStatusRequest {
+        path_id: 0, path_pipeline_id: 123, query_scope: None, query_tag: None, header_x_trace: None,
+    }).is_err())
+    assert(build_pipeline_status(PipelineStatusRequest {
+        path_id: 42, path_pipeline_id: 123, query_scope: None, query_tag: None, header_x_trace: Some("a\r\nb"),
+    }).is_err())
+    compare_responses(WireResponse { status: 200, body: "{\"id\":123,\"project_id\":42,\"status\":\"success\",\"extra\":1}" })
+    compare_responses(WireResponse { status: 403, body: "" })
+    compare_responses(WireResponse { status: 404, body: "" })
+    compare_responses(WireResponse { status: 200, body: "{malformed" })
+    assert(generated_decode(WireResponse { status: 200, body: "{\"id\":123,\"project_id\":42,\"status\":\"other\"}" }).is_err())
+    compare_responses(WireResponse { status: 200, body: "{\"id\":\"123\",\"project_id\":42,\"status\":\"failed\"}" })
+    compare_responses(WireResponse { status: 200, body: "{\"id\":123,\"status\":\"failed\"}" })
+    compare_responses(WireResponse { status: 200, body: "{\"id\":42,\"project_id\":123,\"status\":\"success\"}" })
+    compare_responses(WireResponse { status: 418, body: "" })
+    assert(generated_decode(WireResponse { status: 404, body: "{}" }).is_err())
+
+    ro issue = build_create_issue(CreateIssueRequest {
+        path_project: "a b/c?d",
+        body: SchemaNewIssue {
+            field_title: "é😀", field_confidential: true,
+            field_description: Some(None), field_weights: Some([1.5]),
+        },
+    }).unwrap()
+    assert(issue.headers.len() == 1)
+    assert(issue.headers[0].name == "Content-Type" && issue.headers[0].value == "application/json")
+    assert_segment(issue.path[3], PathSegment.Segment { value: "a b/c?d" })
+    assert(issue.body.unwrap() == "{\"confidential\":true,\"description\":null,\"title\":\"é😀\",\"weights\":[1.5]}")
+    assert(build_create_issue(CreateIssueRequest {
+        path_project: "42",
+        body: SchemaNewIssue {
+            field_title: "😀", field_confidential: false, field_description: None, field_weights: None,
+        },
+    }).is_err())
+    match decode_create_issue(WireResponse { status: 201, body: "{\"iid\":9223372036854775807}" }).unwrap() {
+        CreateIssueResponse.Status201 { body } => assert(body.field_iid == int.MAX)
+        _ => panic("expected creation")
+    }
+    match decode_create_issue(WireResponse { status: 422, body: "" }).unwrap() {
+        CreateIssueResponse.Status4XX => {}
+        _ => panic("expected 4XX")
+    }
+    match decode_create_issue(WireResponse { status: 503, body: "" }).unwrap() {
+        CreateIssueResponse.Default => {}
+        _ => panic("expected default")
+    }
+    assert(decode_create_issue(WireResponse { status: 201, body: "{\"iid\":2,\"extra\":0}" }).is_err())
+    assert(decode_create_issue(WireResponse { status: 201, body: "{\"iid\":2,\"iid\":3}" }).is_err())
+    assert(decode_create_issue(WireResponse { status: 999, body: "" }).is_err())
+    assert(build_health(()).unwrap().route_id == "health")
+    assert(decode_health(WireResponse { status: 204, body: "" }).is_ok())
+}
