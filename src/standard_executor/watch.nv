@@ -1,0 +1,89 @@
+module alula.standard_executor
+
+import std.os.{Os}
+import std.time.duration
+import alula.durable.{take, release, due_of, file_store}
+import alula.engine.{Store, decode_snapshot}
+import alula.machine_run.{AlulaState, AlulaMachine}
+
+// Only a hint while unlocked. The journal and the pinned snapshot are authoritative.
+type Wake { request str, at int, artifact str }
+
+fn saved_wait(dir str, id str, b Bundle, prior Option[Wake]) Fs Time -> Result[Option[RunOutcome], str] {
+    ro pins = bundle_pins(id, b)
+    if text_file("${dir}/artifact")? != pins.artifact_id ||
+        (prior.is_some() && prior.unwrap().artifact != pins.artifact_id) {
+        return Err("instance artifacts changed")
+    }
+    ro checked = checked_bundle(b)?
+    with Store = file_store(dir, "inst") {
+        ro snapshot = match Store.load(id) { Some(s) => s, None => return Err("missing snapshot") }
+        ro engine = match decode_snapshot[AlulaState, AlulaMachine](checked.0, snapshot) {
+            Some(data) => data
+            None => return Err("invalid snapshot")
+        }
+        if engine.pins.contract_id != pins.contract_id || engine.pins.artifact_id != pins.artifact_id {
+            return Err("timer snapshot identity changed")
+        }
+        if engine.final_kind == "answer" {
+            return Ok(Some(CompletedRun { state: engine.state.name, result: engine.final_text }))
+        }
+        if engine.final_kind == "refusal" {
+            return Ok(Some(RefusedRun { state: engine.state.name, reason: engine.final_text }))
+        }
+        if prior.is_none() { return Ok(None) }
+        ro wake = prior.unwrap()
+        for req in engine.open_requests {
+            if req.id == wake.request && provider_for(checked.1, req.party) == TimerProvider {
+                match due_of(dir, "inst", req.id) {
+                    Ok(Some((at, generation))) if generation == req.id && at == wake.at => {
+                        if (Time.now().unix_millis() as int) < at { return Ok(Some(SleepingRun(wake))) }
+                        return Ok(None)
+                    }
+                    _ => return Err("timer opening changed")
+                }
+            }
+        }
+        Ok(Some(StoppedRun("timer no longer open")))
+    }
+}
+
+fn poll_instance(dir str, id str, prior Option[Wake]) Fs Os Io Time -> Result[RunOutcome, str] {
+    ro b = restore(dir)?
+    match saved_wait(dir, id, b, prior)? {
+        Some(outcome) => {
+            if prior.is_none() { report("instance ${id}") }
+            Ok(outcome)
+        }
+        None => drive_instance(dir, id, b, false, prior.is_none(), true)
+    }
+}
+
+fn watch_instance(dir str, id str) Fs Os Io Time -> int {
+    mut prior = None as Option[Wake]
+    loop {
+        match take(dir, "inst", id) {
+            Ok(Taken(consume lock)) => {
+                ro answer = poll_instance(dir, id, prior)
+                if release(lock).is_err() { return error("cannot release instance") }
+                match answer {
+                    Err(reason) => return error(reason)
+                    Ok(SleepingRun(wake)) => { prior = Some(wake) }
+                    Ok(outcome) => {
+                        match render_run(outcome) { Ok(code) => return code, Err(reason) => return error(reason) }
+                    }
+                }
+            }
+            Ok(NotTaken(_, _)) => return error("instance already owned")
+            Err(_) => return error("cannot acquire instance lock")
+        }
+        ro wake = prior.unwrap()
+        // Bound each sleep to notice clock adjustments without polling the engine.
+        loop {
+            ro now = Time.now().unix_millis() as int
+            if now >= wake.at { break }
+            ro delay = if wake.at - now > 1000 { 1000 } else { wake.at - now }
+            Time.sleep(delay.to_millis())
+        }
+    }
+}

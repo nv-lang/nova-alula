@@ -74,4 +74,23 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), P
     cli("resume", instance, rc=1, reason="artifacts changed")
     assert len(calls) == 6
     print("PASS binding pin")
+    outcomes = [(200, b"pending"), (200, b"passed")]
+    watched = start(3)
+    waiting = root / ".alula" / watched
+    records = [waiting / name for name in ("inst.snapshot", "inst.journal", "inst.events")]
+    watchers = [subprocess.Popen(["./alula", "watch", watched], cwd=root,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+    results = []
+    for proc in watchers:
+        out, err = proc.communicate(timeout=12)
+        results.append((proc.returncode, out, err))
+    assert any(rc == 0 and b"finished Done" in out for rc, out, _ in results), results
+    assert all((rc == 0 and b"finished Done" in out) or
+               (rc == 1 and b"instance already owned" in err) for rc, out, err in results), results
+    frozen = [file.read_bytes() for file in records]
+    assert "finished Done" in cli("watch", watched)
+    assert frozen == [file.read_bytes() for file in records]
+    assert calls[6:] == [f"/build/abc123?key={watched}-http-{n}" for n in (1, 2)], calls
+    assert frozen[1].count(b" applied elapsed ") == 1
+    print("PASS competing watchers, one follow-up GET, read-only replay of completion")
     http.shutdown()

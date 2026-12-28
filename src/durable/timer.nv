@@ -1,0 +1,32 @@
+module alula.durable
+
+export type TimerAdmission enum
+    | TimerArmed
+    | TimerRecorded(SendResult)
+    | TimerConflict
+
+/// Under the instance lock, commit admission and absolute time in ONE record.
+/// A torn line cannot leave an admitted timer without a deadline. Old split
+/// admit/due histories remain readable. Never repair a missing legacy due by
+/// computing a later time. The old admission may already be visible.
+export fn indexed_timer(mut index OwnerIndex, dir str, name str, id str,
+    body []u8, at int) Fs -> Result[TimerAdmission, DiskError] {
+    ro path = "${dir}/${name}.journal"
+    if !safe_word(name) || !safe_word(id) || at <= 0 { return Err(fail("timer", path, "invalid timer")) }
+    match prepare(index, dir, name, id, body)? {
+        Some(AlreadyDone(r)) => return Ok(TimerRecorded(r))
+        Some(Conflict) => return Ok(TimerConflict)
+        Some(Unknown) => {
+            match indexed_due(index, dir, name, id)? {
+                Some((time, generation)) if time > 0 && generation == id => return Ok(TimerArmed)
+                _ => return Err(fail("timer", path, "missing or mismatched timer opening"))
+            }
+        }
+        None => ()
+        _ => return Err(fail("timer", path, "invalid prior admission"))
+    }
+    match append_line(index, path, "timer ${id} ${at} ${id}")? {
+        Durable => Ok(TimerArmed)
+        VisibleNotSynced(detail) => Err(fail("timer", path, detail))
+    }
+}

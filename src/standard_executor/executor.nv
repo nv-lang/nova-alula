@@ -264,7 +264,12 @@ fn save_bundle(dir str, b Bundle, pins Pins) Fs -> Result[(), str] {
 }
 
 fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result[int, str] {
-    match drive_instance(dir, id, b, fresh, true)? {
+    render_run(drive_instance(dir, id, b, fresh, true, false)?)
+}
+
+fn render_run(outcome RunOutcome) Io -> Result[int, str] {
+    match outcome {
+        SleepingRun(_) => Err("unexpected timer wait")
         CompletedRun { state, result } => { report("finished ${state}"); report(result); Ok(0) }
         RefusedRun { state, reason } => { report("finished ${state}"); Err(reason) }
         StoppedRun(detail) => { report(detail); Ok(3) }
@@ -275,8 +280,9 @@ type RunOutcome enum
     | CompletedRun { state str, result str }
     | RefusedRun { state str, reason str }
     | StoppedRun(str)
+    | SleepingRun(Wake)
 
-fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool) Fs Os Io Time -> Result[RunOutcome, str] {
+fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bool) Fs Os Io Time -> Result[RunOutcome, str] {
     ro checked = checked_bundle(b)?
     ro machine = checked.0
     ro cfg = checked.1
@@ -287,7 +293,8 @@ fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool) Fs Os Io
         ro saved = text_file("${dir}/artifact")?
         if pins.artifact_id != saved { return Err("instance artifacts changed") }
     }
-    mut run = Session { index: owner_index(), dir, id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh }
+    mut run = Session { index: owner_index(), dir, id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh,
+        poll_only, wake_at: 0, wake_id: "" }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
         mut e = if fresh {
             start_engine_pinned[AlulaState, AlulaMachine](machine, id, pins)
@@ -313,6 +320,9 @@ fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool) Fs Os Io
         while run.stop == "" && !e.is_finished() && !e.is_suspended() && steps < 128 {
             if e.pump() == 0 { break }
             steps += 1
+        }
+        if poll_only && run.wake_id != "" && run.stop != "" && !e.is_finished() {
+            return Ok(SleepingRun(Wake { request: run.wake_id, at: run.wake_at, artifact: pins.artifact_id }))
         }
         if run.stop != "" { return Ok(StoppedRun(run.stop)) }
         ro state = e.state().name
@@ -340,12 +350,12 @@ export fn execute_instance() Fs Os Io Time -> int {
     ro a = args().collect()
     if a.len() >= 2 && a[1] == "callback" { return callback_command(a) }
     if a.len() == 3 && a[2] == "--help" {
-        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
+        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID\nalula watch ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
         return 0
     }
     ro root = ".alula"
     if a[1] == "prepare" { return prepare_instance(root, a) }
-    if a[1] == "resume" {
+    if a[1] == "resume" || a[1] == "watch" {
         if a.len() != 3 || !word(a[2]) { return 2 }
         ro dir = "${root}/${a[2]}"
         match symlink_metadata(Path.posix(dir)) {
@@ -353,6 +363,7 @@ export fn execute_instance() Fs Os Io Time -> int {
             Err(_) => return error("no such instance")
         }
         if !confirm_publication(root, a[2]) { return error("cannot confirm instance publication") }
+        if a[1] == "watch" { return watch_instance(dir, a[2]) }
         ro b = match restore(dir) { Ok(x) => x, Err(e) => return error(e) }
         return locked(dir, a[2], b, false)
     }

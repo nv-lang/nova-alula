@@ -7,11 +7,14 @@ import std.os.{Proc, Os}
 import alula.process_runner.{run_granted}
 import alula.machine.{Text, value_json}
 import alula.engine.{Link, Incoming, EventKind}
-import alula.durable.{OwnerIndex, indexed_admit, indexed_due, indexed_resolve, SendResult, Capture}
+import alula.durable.{indexed_timer, OwnerIndex, indexed_admit, indexed_due, indexed_resolve, SendResult, Capture}
 import http.{Http, HttpConfig}
 import http.client.{HttpClient, RedirectPolicy}
 
-type Session { index OwnerIndex, dir str, id str, cfg Settings, environment str, answers []Incoming, done []str, stop str, fresh bool }
+type Session {
+    index OwnerIndex, dir str, id str, cfg Settings, environment str,
+    answers []Incoming, done []str, stop str, fresh bool, poll_only bool, wake_at int, wake_id str
+}
 
 fn service_link(mut run Session) -> Effect[Link] {
     effect Link {
@@ -112,16 +115,12 @@ fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> (
     if kind == TimerProvider {
         match indexed_due(run.index, run.dir, "inst", id) {
             Ok(Some((at, generation))) => {
-                if generation != id { return }
                 ro now = Time.now().unix_millis() as int
-                if now < at && run.fresh {
-                    run.stop = "waiting ${id} until ${at} - resume ${run.id}"
-                    return
+                match term_problem(id, at, generation, now) {
+                    Some(reason) => { run.stop = "refused timer term ${id}: ${reason}" }
+                    None => timer_wait(run, id, at, now)
                 }
-                if now < at { Time.sleep((at - now).to_millis()) }
-                if (Time.now().unix_millis() as int) < at { return }
-                run.stop = ""
-                finish_lookup(run, id, Applied("elapsed"), "due=${at}")
+                return
             }
             _ => ()
         }
@@ -160,6 +159,27 @@ fn reconcile(mut run Session, id str, party str, input str) Fs Os Http Time -> (
     }
 }
 
+// The recorded term is sound: the run waits for it, or — `poll_only`, or a first run that does not block — hands it
+// back to the caller. The sleep is bounded by the day of `term_problem`.
+fn timer_wait(mut run Session, id str, at int, now int) Fs Time -> () {
+    if now < at && (run.poll_only || run.fresh) {
+        if run.poll_only { run.wake_at = at; run.wake_id = id }
+        run.stop = "waiting ${id} until ${at} - resume ${run.id}"
+        return
+    }
+    if now < at { Time.sleep((at - now).to_millis()) }
+    if (Time.now().unix_millis() as int) < at { return }
+    run.stop = ""
+    finish_lookup(run, id, Applied("elapsed"), "due=${at}")
+}
+
+fn settle_refusal(mut run Session, consume p OwnerPermit, id str, reason str) Fs -> () {
+    match p.settle(SendResult.Refused(reason)) {
+        Ok(true) => enqueue(run, id, SendResult.Refused(reason))
+        _ => { run.stop = "unconfirmed result ${id}" }
+    }
+}
+
 fn interval(input str) -> int {
     ro object = match Json.parse(input) { Ok(v) => match v.object() { Some(o) => o, None => return 0 }, Err(_) => return 0 }
     ro record = match object.get("fields") { Some(f) => match f.object() { Some(o) => o, None => return 0 }, None => return 0 }
@@ -169,6 +189,20 @@ fn interval(input str) -> int {
 fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -> () {
     ro kind = provider_for(run.cfg, party)
     run.done.push(id)
+    if kind == TimerProvider {
+        match deadline(Time.now().unix_millis() as int, interval(input)) {
+            Ok(at) => {
+                match indexed_timer(run.index, run.dir, "inst", id, input.bytes(), at) {
+                    Err(e) => { run.stop = "timer admission error ${id}: ${e.detail}" }
+                    Ok(TimerConflict) => { run.stop = "conflicting request ${id}" }
+                    Ok(TimerRecorded(result)) => enqueue(run, id, result)
+                    Ok(TimerArmed) => reconcile(run, id, party, input)
+                }
+                return
+            }
+            Err(_) => () // Invalid interval follows the durable refusal path below.
+        }
+    }
     match indexed_admit(run.index, run.dir, "inst", id, input.bytes()) {
         Err(e) => { run.stop = "admission error ${id}: ${e.detail}" }
         Ok(Conflict) => { run.stop = "conflicting request ${id}" }
@@ -186,17 +220,8 @@ fn perform(mut run Session, id str, party str, input str) Fs Os Proc Http Time -
                 return
             }
             if kind == TimerProvider {
-                ro ms = interval(input)
-                if ms > 0 && ms <= 86400000 {
-                    ro at = (Time.now().unix_millis() as int) + ms
-                    ro armed = p.arm(at, id)
-                    ro _ = p.abandon()
-                    match armed {
-                        Ok(true) => reconcile(run, id, party, input)
-                        _ => { run.stop = "unconfirmed deadline ${id}" }
-                    }
-                    return
-                }
+                settle_refusal(run, p, id, "NoResult")
+                return
             }
             mut result = SendResult.Refused("NoResult")
             ro at_service = mount_index(run.cfg.services, party)
