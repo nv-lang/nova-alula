@@ -18,7 +18,7 @@ work.mkdir(mode=0o700)
 profile = work / "profile"
 profile.mkdir()
 mark = work / "mark"
-DELAY_MS = 1500
+DELAY_MS = 6000
 BOUND_S = 60
 
 
