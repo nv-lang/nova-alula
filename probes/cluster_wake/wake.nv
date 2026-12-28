@@ -1,0 +1,180 @@
+module alula_cluster.wake
+
+// TEST HOST. Одноразовый хозяин Linux для интеграционной приёмки
+// автоматического пробуждения. Не служба и не часть SDK. Ставит срок по
+// настоящим часам, спит настоящим сном и подаёт событие срока, когда часы
+// дошли. Процесс убивает родительский сценарий сигналом SIGKILL; следующий
+// процесс читает срок только из журнала через rt.timers().
+
+import std.fs.{Fs, Path, write_atomic}
+import std.os.{Os, args}
+import std.time.duration
+import std.encoding.serde.{json_encode}
+import alula_cluster.runtime.{open_local, start, signal}
+
+#impl(Serialize)
+type DeadlineInput value { ro opening str, ro deadline int }
+
+fn problem[T](r Result[T, str]) -> str => match r { Err(reason) => reason, Ok(_) => "" }
+
+fn clock() Time -> int => (Timestamp.now().unix_millis() as int)
+
+fn save(file str, text str) Fs {
+    assert(write_atomic(Path.from_bytes(file.bytes()), text.bytes()).is_ok())
+}
+
+fn park(limit int) Time {
+    mut waited = 0
+    while waited < limit { 100.to_millis().sleep(); waited += 100 }
+    assert(false)
+}
+
+const LIMIT int = 20000
+const STEP int = 20
+const INSTANCE str = "call"
+const PRODUCER str = "host"
+const KEY str = "key"
+
+// Процесс A. Срок = часы + задержка. После записи маркера процесс ждёт kill.
+fn arm(root str, kit str, mark str, delay int) Fs Random Time {
+    ro now = clock()
+    ro due = now + delay
+    assert(delay > 500 && delay < LIMIT)
+    mut rt = open_local(root).unwrap()
+    ro def = rt.register(kit, "call_deadline", []str.new(), [PRODUCER], projection: "due/Running/boundary").unwrap()
+    ro s = rt.scope(INSTANCE, 1, PRODUCER).unwrap()
+    ro input = json_encode(DeadlineInput { opening: KEY, deadline: due }).unwrap()
+    ro opened = rt.apply(s, start("begin", def, input), now).unwrap()
+    assert(opened.fresh && opened.receipt.state == "Running" && opened.receipt.revision == 1)
+    ro index = rt.timers().unwrap()
+    assert(index.len() == 1)
+    ro t = index[0]
+    assert(t.unix_ms == due && t.address == opened.receipt.address && t.id == "due/${t.address}")
+    assert(t.instance == INSTANCE && t.generation == 1 && t.producer == PRODUCER)
+    assert(rt.timer(s).unwrap().unwrap().id == t.id)
+    // Раннее событие по настоящим часам не срабатывает и не пишет запись.
+    assert(problem(rt.apply(s, t.event(), clock())) == "not_due")
+    assert(rt.history(0, 16).unwrap().rows.len() == 1)
+    save(mark, "TEST HOST armed due=${due} id=${t.id}\n")
+    println("TEST HOST arm: due=${due} delay=${delay} id=${t.id}")
+    park(LIMIT * 3)
+}
+
+// Процесс Б. Аргументов времени нет. Срок, адрес и полномочия взяты из журнала.
+fn wake(root str, kit str, mark str, plan str) Fs Random Time Io {
+    assert(plan == "expire" || plan == "answer" || plan == "cancel")
+    mut rt = open_local(root).unwrap()
+    ro index = rt.timers().unwrap()
+    assert(index.len() == 1)
+    ro t = index[0]
+    ro s = rt.scope(t.instance, t.generation, t.producer).unwrap()
+    ro again = rt.timer(s).unwrap().unwrap()
+    assert(again.id == t.id && again.unix_ms == t.unix_ms && again.address == t.address)
+    ro before = rt.history(0, 16).unwrap()
+    assert(before.rows.len() == 1 && before.rows[0].receipt.state == "Running")
+    ro tick = t.event()
+    assert(clock() < t.unix_ms)
+    mut early = 0
+    mut polls = 0
+    mut acted = false
+    mut closed = ""
+    mut first = ""
+    loop {
+        ro now = clock()
+        assert(t.unix_ms - now <= LIMIT)
+        if now >= t.unix_ms { break }
+        if plan == "expire" {
+            assert(problem(rt.apply(s, tick, now)) == "not_due")
+            early += 1
+        } else {
+            if !acted {
+                acted = true
+                ro reply = if plan == "answer" { signal("early-complete", t.address, "complete", KEY) }
+                    else { signal("early-cancel", t.address, "cancel", KEY) }
+                ro hit = rt.apply(s, reply, now).unwrap()
+                first = hit.bytes
+                assert(hit.fresh && hit.receipt.revision == 2)
+                assert(hit.receipt.state == (if plan == "answer" { "Done" } else { "Cancelling" }))
+                closed = hit.receipt.address
+                if plan == "cancel" {
+                    ro settled = rt.apply(s, signal("settled", closed, "settled", KEY), now).unwrap()
+                    assert(settled.receipt.state == "Cancelled")
+                }
+            }
+            assert(problem(rt.apply(s, tick, now)) == "stale_wait")
+        }
+        polls += 1
+        assert(polls < 4000)
+        (t.unix_ms - now).to_millis().min(STEP.to_millis()).sleep()
+    }
+    ro now = clock()
+    assert(now >= t.unix_ms && now - t.unix_ms < LIMIT)
+    mut receipt = ""
+    if plan == "expire" {
+        ro hit = rt.apply(s, tick, now).unwrap()
+        assert(hit.fresh && hit.receipt.state == "Expiring" && hit.receipt.revision == 2)
+        assert(rt.history(0, 16).unwrap().rows.len() == 2)
+        // Тот же producer, тот же адрес: вторая подача читает прежнюю квитанцию.
+        ro dup = rt.apply(s, tick, clock()).unwrap()
+        assert(!dup.fresh && !dup.permit && dup.bytes == hit.bytes)
+        assert(rt.history(0, 16).unwrap().rows.len() == 2)
+        receipt = hit.bytes
+    } else {
+        assert(problem(rt.apply(s, tick, now)) == "stale_wait")
+        // Повтор ответа или отмены возвращает прежнюю квитанцию без новой записи.
+        ro replay = rt.apply(s, if plan == "answer" { signal("early-complete", t.address, "complete", KEY) }
+            else { signal("early-cancel", t.address, "cancel", KEY) }, now).unwrap()
+        assert(!replay.fresh && !replay.permit && replay.bytes == first)
+        ro rows = rt.history(0, 16).unwrap().rows
+        assert(rows.len() == (if plan == "answer" { 2 } else { 3 }))
+        assert(rows[rows.len()-1].receipt.state == (if plan == "answer" { "Done" } else { "Cancelled" }))
+    }
+    ro rows = rt.history(0, 16).unwrap().rows
+    assert(rt.timers().unwrap().len() == 0)
+    assert(rt.shutdown())
+    save("${mark}.wake", receipt)
+    println("TEST HOST wake: plan=${plan} due=${t.unix_ms} fired_at=${now} early=${early} polls=${polls} rows=${rows.len()}")
+    println("PASS wake host: plan=${plan} lag=${now - t.unix_ms} early=${early} polls=${polls} rows=${rows.len()}")
+}
+
+// Процесс В. Аргументов времени нет. Срок закрыт, повтор с другим входом
+// конфликтует по ID, ничего не пишет, новых событий срока в журнале нет.
+fn audit(root str, kit str, mark str, plan str) Fs Random Time Io {
+    mut rt = open_local(root).unwrap()
+    assert(rt.timers().unwrap().len() == 0)
+    ro before = rt.history(0, 16).unwrap().rows
+    ro expected = if plan == "expire" { 2 } else if plan == "cancel" { 3 } else { 2 }
+    assert(before.len() == expected)
+    ro s = rt.scope(INSTANCE, 1, PRODUCER).unwrap()
+    ro address = before[0].receipt.address
+    assert(address != "")
+    mut tick = signal("due/${address}", address, "expire", "0")
+    tick.kind = "timer"
+    if plan == "expire" {
+        ro again = rt.apply(s, tick, clock())
+        assert(problem(again) == "event_id_conflict")
+        ro settled = rt.apply(s, signal("settled", before[1].receipt.address, "settled", KEY), clock()).unwrap()
+        assert(settled.fresh && settled.receipt.state == "Expired" && settled.receipt.revision == 3)
+    } else {
+        assert(problem(rt.apply(s, tick, clock())) == "stale_wait")
+        tick.input = "${clock()}"
+        assert(problem(rt.apply(s, tick, clock())) == "stale_wait")
+    }
+    ro after = rt.history(0, 16).unwrap().rows
+    for i in 0..before.len() { assert(after[i].receipt.event_id == before[i].receipt.event_id) }
+    assert(after.len() == (if plan == "expire" { 3 } else { expected }))
+    assert(rt.timers().unwrap().len() == 0)
+    assert(rt.shutdown())
+    println("PASS audit host: plan=${plan} rows_before=${before.len()} rows_after=${after.len()} timer=refused")
+}
+
+fn main() Fs Os Random Io Time {
+    ro a = args()
+    assert(a.len() >= 6)
+    println("TEST HOST alula_cluster.wake ${a[1]}")
+    if a[1] == "arm" { arm(a[2], a[3], a[4], a[5].to_int().unwrap()); return }
+    assert(a.len() == 6)
+    if a[1] == "wake" { wake(a[2], a[3], a[4], a[5]); return }
+    assert(a[1] == "audit")
+    audit(a[2], a[3], a[4], a[5])
+}
