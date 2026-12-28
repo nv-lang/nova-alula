@@ -1,0 +1,70 @@
+module alula.service_adapters
+
+import std.encoding.json.{Json, JsonValue, JsonObject}
+
+fn binding_object(v JsonValue, keys []str) -> Result[JsonObject, str] {
+    ro object = v.object().ok_or("service binding object required")?
+    if object.len() != keys.len() { return Err("invalid service binding fields") }
+    for key in keys {
+        if !object.contains(key) { return Err("invalid service binding fields") }
+    }
+    Ok(object)
+}
+
+fn binding_string(o JsonObject, key str) -> Result[str, str] {
+    o.get(key).ok_or("missing service binding field")?.str().ok_or("service binding string required")
+}
+
+fn binding_array(o JsonObject, key str) -> Result[[]JsonValue, str] {
+    o.get(key).ok_or("missing service binding field")?.array().ok_or("service binding array required")
+}
+
+fn parse_operation(raw JsonValue) -> Result[OperationBinding, str] {
+    ro o = binding_object(raw, ["operation_id", "route_id", "transport", "resources", "transport_identity"])?
+    ro transport = match binding_string(o, "transport")? {
+        "http" => Http
+        "process" => Process
+        "native" => Native
+        "mock" => Mock
+        _ => return Err("unknown service operation transport")
+    }
+    mut resources = []str.new()
+    for value in binding_array(o, "resources")? {
+        resources.push(value.str().ok_or("service resource string required")?)
+    }
+    Ok(OperationBinding {
+        operation_id: binding_string(o, "operation_id")?, route_id: binding_string(o, "route_id")?,
+        transport, resources, transport_identity: binding_string(o, "transport_identity")?,
+    })
+}
+
+fn validate_operation_bindings(bindings []OperationBinding) -> Result[(), str] {
+    mut operations = []str.new()
+    for item in bindings {
+        if !identifier(item.operation_id) || !identifier(item.route_id) || !digest_valid(item.transport_identity) || operations.contains(item.operation_id) {
+            return Err("invalid or duplicate service operation binding")
+        }
+        operations.push(item.operation_id)
+        mut resources = []str.new()
+        for resource in item.resources {
+            if resource == "" || resources.contains(resource) { return Err("invalid or duplicate service resource") }
+            resources.push(resource)
+        }
+    }
+    Ok(())
+}
+
+export fn parse_binding(text str) -> Result[ServiceBinding, str] {
+    ro json = Json.parse(text).ok().ok_or("invalid service binding JSON")?
+    ro o = binding_object(json, ["adapter_id", "adapter_version", "adapter_digest", "operations"])?
+    ro adapter_id = binding_string(o, "adapter_id")?
+    ro adapter_version = binding_string(o, "adapter_version")?
+    ro adapter_digest = binding_string(o, "adapter_digest")?
+    if !identifier(adapter_id) || !identifier(adapter_version) || !digest_valid(adapter_digest) {
+        return Err("invalid service adapter identity")
+    }
+    mut operations = []OperationBinding.new()
+    for value in binding_array(o, "operations")? { operations.push(parse_operation(value)?) }
+    validate_operation_bindings(operations)?
+    Ok(ServiceBinding { adapter_id, adapter_version, adapter_digest, operations })
+}

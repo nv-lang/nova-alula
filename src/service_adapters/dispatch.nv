@@ -1,0 +1,257 @@
+// The SDK is pure. The executor owns transport, admission, and external effects.
+module alula.service_adapters
+
+import std.text
+import std.crypto.sha256.{Sha256}
+import alula.machine.{TypeSpec, TypeDefs, TextType, Null, RecordField, Value, Text, make_record, check_value, decode_typed, parse_value}
+import alula.machine_table.{MachineDef, InputDef}
+import alula.machine_manifest.{machine_type_schema}
+import alula.machine_typed.{typed_json_decode}
+
+export type PathSegment enum
+    | Literal { value str }
+    | Segment { value str }
+
+export type Parameter { name str, value str }
+export type HttpPlan {
+    route_id str, path []PathSegment, query []Parameter, headers []Parameter, body Option[str],
+}
+
+export type WireResponse { status int, body str }
+
+export type TransportKind enum
+    | Http
+    | Process
+    | Native
+    | Mock
+
+export type OperationBinding {
+    operation_id str, route_id str, transport TransportKind, resources []str, transport_identity str,
+}
+
+export type ServiceBinding {
+    adapter_id str, adapter_version str, adapter_digest str, operations []OperationBinding,
+}
+
+/// Exactly one operation per input case, or one operation with an empty case for a non-variant input.
+export type AdapterOperation { id str, input_case str, method str, success_status int }
+
+/// Adapter output contains only operation data. The route and transport come from the binding.
+export type OperationData {
+    resource str, path []PathSegment, query []Parameter, headers []Parameter, body Option[str], arguments []str,
+}
+
+export type Adapter {
+    service_id str, id str, version str, digest str,
+    input TypeSpec, result TypeSpec, types TypeDefs, operations []AdapterOperation,
+    prepare fn(str, Value) -> Result[OperationData, str],
+    // The result text uses the machine's external answer codec. The SDK validates it against the result type.
+    decode fn(str, Value, WireResponse) -> Result[str, str],
+}
+
+export type AdapterRegistry { items []Adapter }
+
+export type BoundService {
+    adapter Adapter, bindings []OperationBinding, contract_identity str,
+    input_schema Value, declarations Value,
+}
+
+export type PreparedOperation {
+    operation_id str, route_id str, resource str, transport TransportKind, transport_identity str,
+    identity str, method str, success_status int, http HttpPlan, arguments []str, input Value,
+}
+
+fn identifier(s str) -> bool {
+    if s == "" { return false }
+    for c in s.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+fn digest_valid(s str) -> bool {
+    if s.byte_len() != 64 { return false }
+    for c in s.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+fn transport_name(kind TransportKind) -> str {
+    match kind { Http => "http", Process => "process", Native => "native", Mock => "mock" }
+}
+
+fn operation_cases(adapter Adapter) -> Result[[]str, str] {
+    match adapter.input {
+        VariantType(name) => {
+            for def in adapter.types.variants {
+                if def.name == name {
+                    mut cases = []str.new()
+                    for c in def.cases { cases.push(c.name) }
+                    return Ok(cases)
+                }
+            }
+            Err("unknown adapter input variant")
+        }
+        _ => Ok([""])
+    }
+}
+
+fn check_adapter(adapter Adapter) -> Result[(), str] {
+    if adapter.service_id == "" || !identifier(adapter.id) || !identifier(adapter.version) || !digest_valid(adapter.digest) {
+        return Err("invalid adapter identity")
+    }
+    ro cases = operation_cases(adapter)?
+    if cases.len() == 0 || cases.len() != adapter.operations.len() { return Err("incomplete adapter operation mapping") }
+    mut ids = []str.new()
+    mut mapped = []str.new()
+    for operation in adapter.operations {
+        if !identifier(operation.id) || ids.contains(operation.id) || mapped.contains(operation.input_case) || !cases.contains(operation.input_case) {
+            return Err("invalid adapter operation mapping")
+        }
+        ids.push(operation.id)
+        mapped.push(operation.input_case)
+    }
+    Ok(())
+}
+
+export fn adapter_registry(items []Adapter) -> Result[AdapterRegistry, str] {
+    mut services = []str.new()
+    for item in items {
+        check_adapter(item)?
+        if services.contains(item.service_id) { return Err("duplicate adapter registration for service") }
+        services.push(item.service_id)
+    }
+    Ok(AdapterRegistry { items })
+}
+
+export fn bind_service(registry AdapterRegistry, service_id str, input []TypeSpec, result []TypeSpec, types TypeDefs, binding ServiceBinding) -> Result[BoundService, str] {
+    for adapter in registry.items {
+        if adapter.service_id == service_id { return bind_adapter(adapter, input, result, types, binding) }
+    }
+    Err("service adapter is not registered")
+}
+
+fn bind_adapter(adapter Adapter, input []TypeSpec, result []TypeSpec, types TypeDefs, binding ServiceBinding) -> Result[BoundService, str] {
+    if binding.adapter_id != adapter.id || binding.adapter_version != adapter.version || binding.adapter_digest != adapter.digest {
+        return Err("service adapter identity mismatch")
+    }
+    if input != [adapter.input] || result != [adapter.result] { return Err("service contract types differ from adapter") }
+    ro contract_identity = check_contract(adapter, types)?
+    validate_operation_bindings(binding.operations)?
+    if adapter.operations.len() != binding.operations.len() { return Err("incomplete service operation bindings") }
+    for operation in adapter.operations {
+        operation_binding(binding.operations, operation.id)?
+    }
+    ro (input_schema, declarations) = match adapter.input {
+        RecordType(_) => (Null, Null)
+        _ => machine_type_schema(adapter.input, codec_definition(adapter.types))?
+    }
+    Ok(BoundService { adapter, bindings: binding.operations, contract_identity, input_schema, declarations })
+}
+
+// Reuse the codec the engine uses for whole-value service input.
+fn codec_definition(types TypeDefs) -> MachineDef => {
+    name: "", version: "", alula_version: "", types, constants: [], params: [],
+    input: InputDef { present: false, fields: [], invariants: [] }, data: [], parties: [],
+    request_limit: [], signals: [], definitions: [], includes: [], initial: "", error_end: "",
+    common: [], states: [], result_spec: [], end_rows: [], tools: [],
+}
+
+fn operation_binding(bindings []OperationBinding, id str) -> Result[OperationBinding, str] {
+    for binding in bindings {
+        if binding.operation_id == id { return Ok(binding) }
+    }
+    Err("missing service operation binding")
+}
+
+fn read_input(service BoundService, wire str) -> Result[Value, str] {
+    ro spec = service.adapter.input
+    ro types = service.adapter.types
+    ro value = match spec {
+        RecordType(name) => {
+            // Field-table and whole-record requests use the established Request record wrapper.
+            for record in types.records {
+                if record.name == name && record.fields.len() == 0 && wire == "" { return Ok(make_record(name, []RecordField.new())) }
+                if record.name == name && record.fields.len() == 1 && record.fields[0].spec == TextType {
+                    return Ok(make_record(name, [RecordField { name: record.fields[0].name, value: Text(wire) }]))
+                }
+            }
+            match parse_value(wire) {
+                Ok(Record { name: "Request", fields }) => make_record(name, fields)
+                _ => return Err("invalid service record request")
+            }
+        }
+        _ => typed_json_decode(wire, service.input_schema, service.declarations)?
+    }
+    match check_value(spec, value, types) {
+        Ok(_) => Ok(value)
+        Err(_) => Err("invalid typed service request")
+    }
+}
+
+export fn prepare_operation(service BoundService, wire str) -> Result[PreparedOperation, str] {
+    prepare_typed_operation(service, read_input(service, wire)?)
+}
+
+export fn prepare_typed_operation(service BoundService, input Value) -> Result[PreparedOperation, str] {
+    match check_value(service.adapter.input, input, service.adapter.types) {
+        Ok(_) => ()
+        Err(_) => return Err("invalid typed service request")
+    }
+    ro input_case = match input { Variant { type_name: _, name, fields: _ } => name, _ => "" }
+    for operation in service.adapter.operations {
+        if operation.input_case != input_case { continue }
+        ro binding = operation_binding(service.bindings, operation.id)?
+        ro data = (service.adapter.prepare)(operation.id, input)?
+        if !binding.resources.contains(data.resource) { return Err("service operation resource is forbidden") }
+        ro route_id = binding.route_id
+        ro http = HttpPlan { route_id, path: data.path, query: data.query, headers: data.headers, body: data.body }
+        ro identity = operation_identity(service, binding)
+        return Ok(PreparedOperation {
+            operation_id: operation.id, route_id, resource: data.resource, transport: binding.transport,
+            transport_identity: binding.transport_identity, identity, method: operation.method, success_status: operation.success_status,
+            http, arguments: data.arguments, input,
+        })
+    }
+    Err("service request has no adapter operation")
+}
+
+fn operation_identity(service BoundService, binding OperationBinding) -> str {
+    mut resources = binding.resources.clone()
+    resources.sort_by_of(compare_word)
+    ro identity = strings_json([
+        "alula-service-operation/1", service.adapter.service_id, service.contract_identity,
+        service.adapter.id, service.adapter.version, service.adapter.digest,
+        binding.operation_id, binding.route_id, transport_name(binding.transport), binding.transport_identity,
+        strings_json(resources).to_str(),
+    ])
+    Sha256.hash_str(identity.to_str().bytes())
+}
+
+fn checked_result(service BoundService, prepared PreparedOperation, response WireResponse) -> Result[(str, Value), str] {
+    ro binding = operation_binding(service.bindings, prepared.operation_id)?
+    if prepared.identity != operation_identity(service, binding) { return Err("prepared service binding identity mismatch") }
+    ro wire = (service.adapter.decode)(prepared.operation_id, prepared.input, response)?
+    match service.adapter.result {
+        TextType => Ok((wire, Text(wire)))
+        spec => match decode_typed(wire, spec, service.adapter.types) {
+            Ok(value) => Ok((wire, value))
+            Err(_) => Err("adapter returned an invalid typed service result")
+        }
+    }
+}
+
+/// Return the verified answer in the machine's external wire format.
+export fn decode_operation(service BoundService, prepared PreparedOperation, response WireResponse) -> Result[str, str] {
+    ro (wire, _) = checked_result(service, prepared, response)?
+    Ok(wire)
+}
+
+/// Return the same verified answer as an Alula value for embedding applications.
+export fn decode_typed_operation(service BoundService, prepared PreparedOperation, response WireResponse) -> Result[Value, str] {
+    ro (_, value) = checked_result(service, prepared, response)?
+    Ok(value)
+}
+
+export fn gitlab_implementation_digest() -> str => Sha256.hash_str(embed_str("gitlab.nv").bytes())

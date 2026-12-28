@@ -9,7 +9,7 @@ import std.encoding.json.{Json}
 import std.crypto.sha256.{Sha256}
 import std.time.duration
 import std.text
-import alula.machine.{load_host, NamedText, spec_text}
+import alula.machine.{load_host, NamedText, FieldDef, TypeSpec, VariantType, TextType, IntType, BoolType, ListType, RecordType}
 import alula.machine_table.{ServiceParty}
 import alula.machine_text.{translate_checked_with, error_text}
 import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
@@ -54,7 +54,7 @@ fn word(s str) -> bool {
 }
 
 type Bundle { tree str, registry str, config str, input str, environment str }
-type Settings { port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
+type Settings { services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
 
 fn settings(text str) -> Result[Settings, str] {
     // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
@@ -64,6 +64,7 @@ fn settings(text str) -> Result[Settings, str] {
     mut agent_hash = ""
     mut files_authority = ""
     mut files_hash = ""
+    mut services = []ServiceMount.new()
     mut seen = []str.new()
     mut port = 0
     mut route = ""
@@ -84,7 +85,10 @@ fn settings(text str) -> Result[Settings, str] {
         if seen.contains(key) { return Err("duplicate setting ${key}") }
         seen.push(key)
         ro value = line[at + 1..].trim_ascii()
-        if key == "queue_ms" || key == "stop_ms" {
+        if key.starts_with("service_") {
+            ro id = key[8..]
+            services.push(service_mount(id, value)?)
+        } else if key == "queue_ms" || key == "stop_ms" {
             ro ms = value.to_int() ?? -1
             if ms < 0 || ms > 60000 || "${ms}" != value { return Err("invalid queue or stop deadline") }
             if key == "queue_ms" {
@@ -152,7 +156,7 @@ fn settings(text str) -> Result[Settings, str] {
     if (files_authority == "") != (files_hash == "") { return Err("incomplete files binding") }
     if files_authority != "" && !files_supported() { return Err("Files binding requires Linux or Windows") }
     if (agent_port == 0) != (agent_authority == "") || (agent_port == 0) != (agent_hash == "") { return Err("incomplete agent binding") }
-    Ok(Settings { agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
+    Ok(Settings { services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
 }
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
@@ -186,36 +190,44 @@ fn restore(dir str) Fs -> Result[Bundle, str] {
     Ok(Bundle { tree, registry, config, input, environment })
 }
 
-fn http_result(m AlulaMachine, name str) -> bool {
+fn http_result(m AlulaMachine, result TypeSpec) -> bool {
+    ro name = match result { RecordType(n) => n, _ => return false }
     for record in m.def.types.records {
         if record.name != name || record.fields.len() != 2 { continue }
         mut status = false
         mut body = false
         for f in record.fields {
-            if f.name == "status" && spec_text(f.spec) == "int" { status = true }
-            if f.name == "body" && spec_text(f.spec) == "str" { body = true }
+            if f.name == "status" && f.spec == IntType { status = true }
+            if f.name == "body" && f.spec == TextType { body = true }
         }
         return status && body
     }
     false
 }
 
-fn checked_bundle(b Bundle) -> Result[(AlulaMachine, Settings), str] {
+fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
     ro host = match load_host(b.registry, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
     ro machine = match load_alula_machine(b.tree, host) { Ok(m) => m, Err(_) => return Err("invalid machine tree") }
-    ro cfg = settings(b.config)?
+    mut cfg = settings(b.config)?
     if machine.def.alula_version != "0.36" { return Err("expected a 0.36 tree") }
     for p in machine.def.parties {
         if p.kind != ServiceParty || p.parse.len() != 0 { return Err("unsupported binding ${p.id}") }
+        if mount_index(cfg.services, p.id) >= 0 {
+            register_service(cfg.services, p, machine.def.types)?
+            continue
+        }
         if p.input_fields.len() != 1 || p.result_spec.len() != 1 { return Err("unsupported service signature ${p.id}") }
         ro field = p.input_fields[0]
-        ro result = spec_text(p.result_spec[0])
-        if p.id == "process" && cfg.authority != "" && field.name == "call" && spec_text(field.spec) == "ProcessCall" && result == "ProcessResult" && process_binding(machine, cfg.queue > 0) { continue }
-        if p.id == "agent" && cfg.agent_port > 0 && field.name == "call" && spec_text(field.spec) == "AgentCall" && result == "AgentResult" && agent_binding(machine) { continue }
-        if p.id == "files" && cfg.files_authority != "" && field.name == "call" && spec_text(field.spec) == "FilesCall" && result == "FilesResult" && files_binding(machine) { continue }
-        if p.id == "timer" && cfg.timer && field.name == "interval_ms" && spec_text(field.spec) == "int" && result == "str" { continue }
-        if p.id == "http" && cfg.port > 0 && field.name == "resource" && spec_text(field.spec) == "str" && http_result(machine, result) { continue }
+        ro result = p.result_spec[0]
+        if p.id == "process" && cfg.authority != "" && field.name == "call" && field.spec == VariantType("ProcessCall") && result == VariantType("ProcessResult") && process_binding(machine, cfg.queue > 0) { continue }
+        if p.id == "agent" && cfg.agent_port > 0 && field.name == "call" && field.spec == VariantType("AgentCall") && result == VariantType("AgentResult") && agent_binding(machine) { continue }
+        if p.id == "files" && cfg.files_authority != "" && field.name == "call" && field.spec == VariantType("FilesCall") && result == VariantType("FilesResult") && files_binding(machine) { continue }
+        if p.id == "timer" && cfg.timer && field.name == "interval_ms" && field.spec == IntType && result == TextType { continue }
+        if p.id == "http" && cfg.port > 0 && field.name == "resource" && field.spec == TextType && http_result(machine, result) { continue }
         return Err("no authorized binding for ${p.id}")
+    }
+    for mount in cfg.services {
+        if mount.bound.is_none() { return Err("unused service mount ${mount.id}") }
     }
     Ok((machine, cfg))
 }
@@ -326,9 +338,14 @@ export fn execute_instance() Fs Os Io Time -> int {
     locked(dir, id, b, true)
 }
 
+fn text_field(name str) -> FieldDef => { name, spec: TextType }
+fn integer_field(name str) -> FieldDef => { name, spec: IntType }
+fn strings_field(name str) -> FieldDef => { name, spec: ListType(TextType) }
+fn flag_field(name str) -> FieldDef => { name, spec: BoolType }
+
 // Validate the entire wire shape before an effect can escape. Matching a
 // nominal type name alone would allow an incompatible registry to run code.
-fn operation_shape(m AlulaMachine, name str, form str, expected []str, count int) -> bool {
+fn operation_shape(m AlulaMachine, name str, form str, expected []FieldDef, count int) -> bool {
     for v in m.def.types.variants {
         if v.name != name { continue }
         if v.cases.len() != count { return false }
@@ -336,7 +353,7 @@ fn operation_shape(m AlulaMachine, name str, form str, expected []str, count int
             if arm.name != form { continue }
             if arm.fields.len() != expected.len() { return false }
             for f in arm.fields {
-                if !expected.contains("${f.name}:${spec_text(f.spec)}") { return false }
+                if !expected.contains(f) { return false }
             }
             return true
         }
@@ -345,19 +362,19 @@ fn operation_shape(m AlulaMachine, name str, form str, expected []str, count int
 }
 
 fn process_binding(m AlulaMachine, managed bool) -> bool {
-    ro request = ["program:str", "argv:[]str", "folder:str", "stdin:str"]
-    ro answer = ["code:int", "stdout_hex:str", "stderr_hex:str", "stdout_total:int", "stderr_total:int", "stdout_truncated:bool", "stderr_truncated:bool"]
+    ro request = [text_field("program"), strings_field("argv"), text_field("folder"), text_field("stdin")]
+    ro answer = [integer_field("code"), text_field("stdout_hex"), text_field("stderr_hex"), integer_field("stdout_total"), integer_field("stderr_total"), flag_field("stdout_truncated"), flag_field("stderr_truncated")]
     if operation_shape(m, "ProcessCall", "RunIt", request, 1) && operation_shape(m, "ProcessResult", "Completed", answer, 1) { return true }
     if !managed { return false }
     if !operation_shape(m, "ProcessCall", "RunIt", request, 5) { return false }
     if !operation_shape(m, "ProcessCall", "StartIt", request, 5) { return false }
     for op in ["StateOf", "WaitFor", "StopIt"] {
-        if !operation_shape(m, "ProcessCall", op, ["identifier:str"], 5) { return false }
+        if !operation_shape(m, "ProcessCall", op, [text_field("identifier")], 5) { return false }
     }
     if !operation_shape(m, "ProcessResult", "Completed", answer, 4) { return false }
-    if !operation_shape(m, "ProcessResult", "Started", ["identifier:str"], 4) { return false }
-    if !operation_shape(m, "ProcessResult", "Observed", ["identifier:str", "running:bool"], 4) { return false }
-    operation_shape(m, "ProcessResult", "StopRequested", ["identifier:str"], 4)
+    if !operation_shape(m, "ProcessResult", "Started", [text_field("identifier")], 4) { return false }
+    if !operation_shape(m, "ProcessResult", "Observed", [text_field("identifier"), flag_field("running")], 4) { return false }
+    operation_shape(m, "ProcessResult", "StopRequested", [text_field("identifier")], 4)
 }
 
 #cfg(os.windows)

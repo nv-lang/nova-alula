@@ -1,0 +1,128 @@
+module alula.standard_executor
+
+import std.text
+import std.encoding.json.{Json, JsonObject}
+import std.os.{Os, Proc}
+import std.time.duration
+import alula.machine.{TypeDefs}
+import alula.machine_table.{PartyDef}
+import alula.service_adapters.{BoundService, PreparedOperation, WireResponse, GitLabSnapshot}
+import alula.service_adapters.{parse_binding, adapter_registry, gitlab_stand, bind_service}
+import alula.service_adapters.{prepare_operation, decode_operation, gitlab_native}
+import alula.process_runner.{Launch, LaunchVariable, run_granted}
+import alula.durable.{SendResult}
+
+type ServiceMount { id str, directory str, pin str, bound Option[BoundService] }
+
+fn service_mount(id str, value str) -> Result[ServiceMount, str] {
+    if !word(id) || ["process", "http", "timer", "agent", "files"].contains(id) {
+        return Err("invalid or reserved service id")
+    }
+    ro pair = match Json.parse(value) { Ok(v) => v.array(), Err(_) => None }
+    ro items = match pair { Some(xs) => xs, None => return Err("expected service directory and binding pin") }
+    if items.len() != 2 { return Err("expected two service settings") }
+    ro directory = items[0].str() ?? ""
+    ro pin = items[1].str() ?? ""
+    if !absolute_location(directory) || directory.bytes().contains(0) || pin.byte_len() != 64 {
+        return Err("invalid service directory or binding pin")
+    }
+    for c in pin.chars() {
+        if !c.is_ascii_digit() && !(c >= 'a' && c <= 'f') { return Err("invalid service pin") }
+    }
+    Ok(ServiceMount { id, directory, pin, bound: None })
+}
+
+fn mount_index(mounts []ServiceMount, id str) -> int {
+    mut i = 0
+    for m in mounts {
+        if m.id == id { return i }
+        i += 1
+    }
+    -1
+}
+
+fn read_binding(m ServiceMount) Fs -> Result[str, str] {
+    ro text = text_file("${m.directory}/binding.json")?
+    if digest(text) != m.pin { return Err("service binding changed") }
+    Ok(text)
+}
+
+fn register_service(mut mounts []ServiceMount, party PartyDef, types TypeDefs) Fs -> Result[(), str] {
+    ro i = mount_index(mounts, party.id)
+    ro binding = parse_binding(read_binding(mounts[i])?)?
+    ro registry = adapter_registry([gitlab_stand(party.id)])?
+    ro bound = bind_service(registry, party.id, party.input_spec, party.result_spec, types, binding)?
+    mounts[i].bound = Some(bound)
+    Ok(())
+}
+
+fn configured_reply(input str, grant JsonObject) -> Option[WireResponse] {
+    if grant.len() != 3 || string_field(grant, "request")? != digest(input) { return None }
+    Some(WireResponse { status: grant.get("status")?.int()?, body: string_field(grant, "body")? })
+}
+
+fn snapshot_reply(plan PreparedOperation, grant JsonObject) -> Option[WireResponse] {
+    if grant.len() != 3 { return None }
+    ro row = GitLabSnapshot {
+        project: grant.get("project")?.int()?, pipeline: grant.get("pipeline")?.int()?,
+        status: string_field(grant, "status")?
+    }
+    gitlab_native(plan, [row]).ok()
+}
+
+fn service_launch(plan PreparedOperation, grant JsonObject) -> Option[Launch] {
+    if grant.len() != 3 { return None }
+    ro program = string_field(grant, "program")?
+    ro cwd = string_field(grant, "folder")?
+    ro args = grant.get("argv")?.array()?
+    if !absolute_location(program) || !absolute_location(cwd) || args.len() != plan.arguments.len() { return None }
+    if program.bytes().contains(0) || cwd.bytes().contains(0) { return None }
+    mut i = 0
+    for arg in args {
+        ro text = arg.str()?
+        if text != plan.arguments[i] || text.bytes().contains(0) { return None }
+        i += 1
+    }
+    Some(Launch {
+        program, cwd, argv: plan.arguments, environment: []LaunchVariable.new(), input: []u8.new(),
+        timeout_ms: 5000, stdout_limit: 65536, stderr_limit: 4096
+    })
+}
+
+fn dispatch_service(m ServiceMount, input str, instance str, id str) Fs Os Proc Time -> SendResult {
+    ro service = match m.bound { Some(s) => s, None => return Refused("NoResult") }
+    ro plan = match prepare_operation(service, input) { Ok(op) => op, Err(_) => return Refused("NoResult") }
+    if !word(plan.operation_id) || read_binding(m).is_err() { return Refused("NoResult") }
+    ro directory = "${m.directory}/${plan.operation_id}"
+    ro text = match text_file("${directory}/grant.json") { Ok(t) => t, Err(_) => return Refused("NoResult") }
+    if digest(text) != plan.transport_identity { return Refused("NoResult") }
+    ro grant = match Json.parse(text) { Ok(v) => v.object(), Err(_) => None }
+    ro g = match grant { Some(obj) => obj, None => return Refused("NoResult") }
+    ro reply = match plan.transport {
+        Mock => configured_reply(input, g)
+        Native => snapshot_reply(plan, g)
+        Process => {
+            ro spec = match service_launch(plan, g) { Some(s) => s, None => return Refused("NoResult") }
+            ro deadline = (Time.now().unix_millis() as int) + spec.timeout_ms
+            match run_granted(spec, directory, plan.transport_identity, "${instance}-${id}", deadline) {
+                ExitV1(code, out, err) => {
+                    if code != 0 || out.total != out.data.len() { return Lost("service-process") }
+                    ro body = match out.data.to_str() { Ok(t) => t, Err(_) => return Lost("service-encoding") }
+                    Some(WireResponse { status: plan.success_status, body })
+                }
+                Refused(reason) => return Refused(reason)
+                _ => return Lost("service-process")
+            }
+        }
+        Http => match send_https(plan, g, directory) {
+            Ok(response) => Some(response)
+            Err(false) => return Refused("NoResult")
+            Err(true) => return Lost("https-outcome")
+        }
+    }
+    ro response = match reply { Some(r) => r, None => return Refused("NoResult") }
+    match decode_operation(service, plan, response) {
+        Ok(value) => Applied(value)
+        Err(_) => Lost("unverified-response")
+    }
+}

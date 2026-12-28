@@ -1,0 +1,84 @@
+module alula.service_adapters
+
+import std.encoding.json.{JsonValue}
+import std.crypto.sha256.{Sha256}
+import alula.machine.{TypeSpec, TypeDefs, FieldDef, ServiceEntry, service_contract_types}
+
+fn compare_word(a str, b str) -> int => a.compare(b)
+
+fn strings_json(items []str) -> JsonValue {
+    mut values = []JsonValue.new()
+    for item in items { values.push(JsonValue.str(item)) }
+    JsonValue.array(values)
+}
+
+fn type_shape(spec TypeSpec) -> JsonValue {
+    match spec {
+        IntType => JsonValue.str("int")
+        IntMin(n) => JsonValue.array([JsonValue.str("int-min"), JsonValue.int(n)])
+        FloatType => JsonValue.str("float")
+        TextType => JsonValue.str("text")
+        BoolType => JsonValue.str("bool")
+        NothingType => JsonValue.str("nothing")
+        TextSet(words) => {
+            mut sorted = words.clone()
+            sorted.sort_by_of(compare_word)
+            JsonValue.array([JsonValue.str("text-set"), strings_json(sorted)])
+        }
+        IdType => JsonValue.str("id")
+        OptionalType(inner) => JsonValue.array([JsonValue.str("optional"), type_shape(inner)])
+        ListType(inner) => JsonValue.array([JsonValue.str("list"), type_shape(inner)])
+        DictType { key, value } => JsonValue.array([JsonValue.str("dict"), type_shape(key), type_shape(value)])
+        FullDictType { key, value } => JsonValue.array([JsonValue.str("full-dict"), type_shape(key), type_shape(value)])
+        TupleType(items) => {
+            mut parts = []JsonValue.new()
+            for item in items { parts.push(type_shape(item)) }
+            JsonValue.array([JsonValue.str("tuple"), JsonValue.array(parts)])
+        }
+        RecordType(name) => strings_json(["record", name])
+        VariantType(name) => strings_json(["variant", name])
+        DecodeOutcomeType(inner) => JsonValue.array([JsonValue.str("decode-outcome"), type_shape(inner)])
+    }
+}
+
+fn field_shapes(fields []FieldDef) -> []str {
+    mut result = []str.new()
+    for field in fields { result.push(JsonValue.array([JsonValue.str(field.name), type_shape(field.spec)]).to_str()) }
+    result.sort_by_of(compare_word)
+    result
+}
+
+// The type graph is finite even when declarations refer to one another. Only definitions reachable
+// from the service's input/result participate. Case and field order do not affect the wire types.
+fn contract_shape(adapter Adapter, types TypeDefs) -> Result[str, str] {
+    ro entry = ServiceEntry { id: adapter.service_id, input: adapter.input, result: adapter.result, types, places: [] }
+    mut parts = ["alula-service-contract/1", type_shape(adapter.input).to_str(), type_shape(adapter.result).to_str()]
+    for nominal in service_contract_types(entry) {
+        ro name = nominal[9..]
+        mut definitions = []str.new()
+        for record in types.records {
+            if record.name == name {
+                definitions.push(strings_json(["record", name, strings_json(field_shapes(record.fields)).to_str()]).to_str())
+            }
+        }
+        for variant in types.variants {
+            if variant.name != name { continue }
+            mut cases = []str.new()
+            mut words = []str.new()
+            for c in variant.cases { cases.push(strings_json([c.name, strings_json(field_shapes(c.fields)).to_str()]).to_str()) }
+            for w in variant.values { words.push(strings_json([w.name, w.value]).to_str()) }
+            cases.sort_by_of(compare_word)
+            words.sort_by_of(compare_word)
+            definitions.push(strings_json(["variant", name, strings_json(cases).to_str(), strings_json(words).to_str()]).to_str())
+        }
+        if definitions.len() != 1 { return Err("missing or duplicate service contract type") }
+        parts.push(definitions[0])
+    }
+    Ok(strings_json(parts).to_str())
+}
+
+fn check_contract(adapter Adapter, types TypeDefs) -> Result[str, str] {
+    ro expected = contract_shape(adapter, adapter.types)?
+    if expected != contract_shape(adapter, types)? { return Err("service contract structure differs from adapter") }
+    Ok(Sha256.hash_str(expected.bytes()))
+}

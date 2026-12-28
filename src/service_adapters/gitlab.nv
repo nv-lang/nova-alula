@@ -1,0 +1,178 @@
+// A hand-written adapter for the GitLabStand service contract.
+module alula.service_adapters
+
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import alula.machine.{TypeDefs, VariantDef, CaseDef, FieldDef, Value, RecordField, VariantType, IntType, TextType}
+
+export type GitLabSnapshot { project int, pipeline int, status str }
+
+export fn gitlab_stand(service_id str) -> Adapter {
+    ro request = VariantDef {
+        name: "GitLabRequest", values: [],
+        cases: [
+            CaseDef { name: "PipelineStatus", fields: [FieldDef { name: "project", spec: IntType }, FieldDef { name: "pipeline", spec: IntType }] },
+            CaseDef { name: "CreateIssue", fields: [FieldDef { name: "project", spec: IntType }, FieldDef { name: "title", spec: TextType }] },
+            CaseDef { name: "CloseIssue", fields: [FieldDef { name: "project", spec: IntType }, FieldDef { name: "issue", spec: IntType }] },
+        ],
+    }
+    ro result = VariantDef {
+        name: "GitLabResult", values: [],
+        cases: [
+            CaseDef { name: "Pipeline", fields: [FieldDef { name: "status", spec: TextType }] },
+            CaseDef { name: "IssueCreated", fields: [FieldDef { name: "iid", spec: IntType }] },
+            CaseDef { name: "IssueClosed", fields: [] },
+            CaseDef { name: "NotFound", fields: [] },
+            CaseDef { name: "Forbidden", fields: [] },
+        ],
+    }
+    Adapter {
+        service_id, id: "gitlab-stand", version: "1", digest: gitlab_implementation_digest(),
+        input: VariantType(request.name), result: VariantType(result.name),
+        types: TypeDefs { records: [], variants: [request, result] },
+        operations: [
+            AdapterOperation { id: "pipeline-status", input_case: "PipelineStatus", method: "GET", success_status: 200 },
+            AdapterOperation { id: "create-issue", input_case: "CreateIssue", method: "POST", success_status: 201 },
+            AdapterOperation { id: "close-issue", input_case: "CloseIssue", method: "PUT", success_status: 200 },
+        ],
+        prepare: gitlab_prepare, decode: gitlab_decode,
+    }
+}
+
+fn request_fields(operation str, value Value) -> Result[[]RecordField, str] {
+    ro expected = match operation {
+        "pipeline-status" => "PipelineStatus"
+        "create-issue" => "CreateIssue"
+        "close-issue" => "CloseIssue"
+        _ => return Err("unknown GitLab operation")
+    }
+    match value {
+        Variant { type_name: "GitLabRequest", name, fields } if name == expected => Ok(fields)
+        _ => Err("GitLab request does not match operation")
+    }
+}
+
+fn positive_field(fields []RecordField, key str) -> Result[int, str] {
+    for field in fields {
+        if field.name == key {
+            match field.value { Int(n) if n > 0 => return Ok(n), _ => break }
+        }
+    }
+    Err("invalid GitLab request identifier")
+}
+
+fn issue_title(fields []RecordField) -> Result[str, str] {
+    for field in fields {
+        if field.name == "title" {
+            match field.value {
+                Text(title) if title != "" && !title.contains("\0") => return Ok(title)
+                _ => break
+            }
+        }
+    }
+    Err("invalid GitLab issue title")
+}
+
+fn gitlab_prepare(operation str, input Value) -> Result[OperationData, str] {
+    ro fields = request_fields(operation, input)?
+    ro project = positive_field(fields, "project")?
+    ro resource = "${project}"
+    mut path = [Literal { value: "api" }, Literal { value: "v4" }, Literal { value: "projects" }, Segment { value: resource }]
+    mut arguments = [operation, resource]
+    mut body = None as Option[str]
+    if operation == "pipeline-status" {
+        ro pipeline = "${positive_field(fields, "pipeline")?}"
+        path.push(Literal { value: "pipelines" })
+        path.push(Segment { value: pipeline })
+        arguments.push(pipeline)
+    } else {
+        path.push(Literal { value: "issues" })
+        if operation == "create-issue" {
+            ro title = issue_title(fields)?
+            body = Some(single_json("title", JsonValue.str(title)))
+            arguments.push(title)
+        } else {
+            ro issue = "${positive_field(fields, "issue")?}"
+            path.push(Segment { value: issue })
+            body = Some(single_json("state_event", JsonValue.str("close")))
+            arguments.push(issue)
+        }
+    }
+    ro headers = if body == None { []Parameter.new() } else { [Parameter { name: "Content-Type", value: "application/json" }] }
+    Ok(OperationData { resource, path, query: [], headers, body, arguments })
+}
+
+fn single_json(key str, value JsonValue) -> str {
+    mut object = JsonObject.new()
+    ro old = object.insert(key, value)
+    JsonValue.object(object).to_str()
+}
+
+fn gitlab_answer(case_name str, fields str) -> str =>
+    "{\"case\":${JsonValue.str(case_name).to_str()},\"fields\":${fields}}"
+
+fn gitlab_response_object(text str) -> Result[JsonObject, str] {
+    match Json.parse(text) {
+        Ok(v) => v.object().ok_or("invalid GitLab response schema")
+        Err(_) => Err("malformed GitLab response JSON")
+    }
+}
+
+fn response_int(object JsonObject, key str) -> Result[int, str] {
+    object.get(key).ok_or("missing GitLab response identifier")?.int().ok_or("invalid GitLab response identifier")
+}
+
+fn response_text(object JsonObject, key str) -> Result[str, str] {
+    object.get(key).ok_or("missing GitLab response field")?.str().ok_or("invalid GitLab response field")
+}
+
+fn gitlab_decode(operation str, input Value, response WireResponse) -> Result[str, str] {
+    ro fields = request_fields(operation, input)?
+    if response.status == 403 { return Ok(gitlab_answer("Forbidden", "{}")) }
+    if response.status == 404 { return Ok(gitlab_answer("NotFound", "{}")) }
+    ro success_status = if operation == "create-issue" { 201 } else { 200 }
+    if response.status != success_status { return Err("unexpected GitLab response status") }
+    ro body = gitlab_response_object(response.body)?
+    ro project = positive_field(fields, "project")?
+    if response_int(body, "project_id")? != project { return Err("GitLab response project mismatch") }
+    if operation == "pipeline-status" {
+        if response_int(body, "id")? != positive_field(fields, "pipeline")? { return Err("GitLab response pipeline mismatch") }
+        ro status = response_text(body, "status")?
+        if status == "" { return Err("empty GitLab pipeline status") }
+        return Ok(gitlab_answer("Pipeline", single_json("status", JsonValue.str(status))))
+    }
+    ro iid = response_int(body, "iid")?
+    if iid <= 0 { return Err("invalid GitLab response issue identifier") }
+    if operation == "create-issue" {
+        if response_text(body, "title")? != issue_title(fields)? { return Err("GitLab response issue title mismatch") }
+        return Ok(gitlab_answer("IssueCreated", single_json("iid", JsonValue.int(iid))))
+    }
+    if iid != positive_field(fields, "issue")? || response_text(body, "state")? != "closed" {
+        return Err("GitLab response does not confirm issue closure")
+    }
+    Ok(gitlab_answer("IssueClosed", "{}"))
+}
+
+/// Native pipeline reads use an immutable snapshot supplied by the executor.
+export fn gitlab_native(prepared PreparedOperation, snapshot []GitLabSnapshot) -> Result[WireResponse, str] {
+    if prepared.transport != Native || prepared.operation_id != "pipeline-status" { return Err("unsupported native GitLab operation") }
+    ro fields = request_fields(prepared.operation_id, prepared.input)?
+    ro project = positive_field(fields, "project")?
+    ro pipeline = positive_field(fields, "pipeline")?
+    mut found = None as Option[GitLabSnapshot]
+    for row in snapshot {
+        if row.project == project && row.pipeline == pipeline {
+            if found != None { return Err("ambiguous native GitLab pipeline snapshot") }
+            found = Some(row)
+        }
+    }
+    match found {
+        None => Ok(WireResponse { status: 404, body: "" })
+        Some(row) => {
+            mut body = JsonObject.new()
+            ro a = body.insert("project_id", JsonValue.int(project))
+            ro b = body.insert("id", JsonValue.int(pipeline))
+            ro c = body.insert("status", JsonValue.str(row.status))
+            Ok(WireResponse { status: 200, body: JsonValue.object(body).to_str() })
+        }
+    }
+}

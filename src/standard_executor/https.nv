@@ -1,0 +1,71 @@
+module alula.standard_executor
+
+import std.encoding.json.{JsonObject}
+import std.net.{real_net}
+import std.text
+import alula.service_adapters.{PreparedOperation, WireResponse}
+import alula.service_https.{HttpsRoute, HttpsPlan, HttpsCredentials, execute_https}
+
+fn credentials(folder str) -> Effect[HttpsCredentials] {
+    effect HttpsCredentials {
+        resolve(reference str) -> Result[str, str] {
+            if !word(reference) { return Err("invalid reference") }
+            text_file("${folder}/${reference}.token")
+        }
+    }
+}
+
+fn approved_route(plan PreparedOperation, grant JsonObject, folder str) Fs -> Option[HttpsRoute] {
+    if grant.len() != 8 { return None }
+    ro method = string_field(grant, "method")?
+    ro route = string_field(grant, "route_id")?
+    if method != plan.method || plan.route_id != route || plan.http.route_id != route { return None }
+    ro token = string_field(grant, "credential_ref")?
+    ro ca = string_field(grant, "ca_sha256")?
+    mut roots = None as Option[[]u8]
+    if ca != "" {
+        ro pem = text_file("${folder}/ca.pem").ok()?
+        if digest(pem) != ca { return None }
+        roots = Some(pem.bytes())
+    }
+    Some(HttpsRoute {
+        id: route, host: string_field(grant, "host")?, port: grant.get("port")?.int()?,
+        peer_ip: string_field(grant, "peer_ip")?, allow_private: grant.get("allow_private")?.bool()?,
+        method, credential_ref: if token == "" { None } else { Some(token) }, roots_pem: roots,
+        connect_ms: 3000, total_ms: 10000, header_bytes: 16384, request_bytes: 65536,
+        encoded_body_bytes: 65536, decoded_body_bytes: 65536
+    })
+}
+
+// Err(true) means a remote effect cannot be excluded. Never replay it automatically.
+fn send_https(plan PreparedOperation, grant JsonObject, folder str) Fs Time -> Result[WireResponse, bool] {
+    if plan.http.headers.len() > 1 { return Err(false) }
+    for header in plan.http.headers {
+        if header.name != "Content-Type" || header.value != "application/json" || plan.http.body == None {
+            return Err(false)
+        }
+    }
+    ro route = match approved_route(plan, grant, folder) { Some(r) => r, None => return Err(false) }
+    mut path = []str.new()
+    for part in plan.http.path {
+        match part {
+            Literal { value } => path.push(value)
+            Segment { value } => path.push(value)
+        }
+    }
+    mut query = [](str, str).new()
+    for p in plan.http.query { query.push((p.name, p.value)) }
+    ro req = HttpsPlan { route_id: route.id, path, query, body: plan.http.body }
+    with Net = real_net(), HttpsCredentials = credentials(folder) {
+        match execute_https(route, req) {
+            Ok(res) => match res.body.to_str() {
+                Ok(body) => Ok(WireResponse { status: res.status, body })
+                Err(_) => Err(true)
+            }
+            Err(reason) => match reason {
+                InvalidRequest | DestinationDenied | CredentialUnavailable => Err(false)
+                _ => Err(true)
+            }
+        }
+    }
+}

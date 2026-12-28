@@ -1,0 +1,146 @@
+module alula.service_adapters
+
+import std.crypto.sha256.{Sha256}
+import alula.machine.{FieldDef, IntMin, IntType, TextType, TextSet, decode_typed, value_equal}
+
+fn stand_operation(id str, transport TransportKind, resources []str) -> OperationBinding => {
+    operation_id: id, route_id: id, transport, resources, transport_identity: Sha256.hash_str(transport_name(transport).bytes()),
+}
+
+fn stand_binding(adapter Adapter, transport TransportKind) -> ServiceBinding => {
+    adapter_id: adapter.id, adapter_version: adapter.version, adapter_digest: adapter.digest,
+    operations: [
+        stand_operation("pipeline-status", transport, ["42"]),
+        stand_operation("create-issue", transport, ["42"]),
+        stand_operation("close-issue", transport, ["42"]),
+    ],
+}
+
+fn stand_bound(transport TransportKind) -> BoundService {
+    ro adapter = gitlab_stand("gitlab")
+    ro registry = adapter_registry([adapter]).unwrap()
+    bind_service(registry, "gitlab", [adapter.input], [adapter.result], adapter.types, stand_binding(adapter, transport)).unwrap()
+}
+
+fn pipeline_request() -> str => `{"case":"PipelineStatus","fields":{"project":"42","pipeline":"123"}}`
+
+fn pipeline_response() -> WireResponse => { status: 200, body: `{"project_id":42,"id":123,"status":"success"}` }
+
+test "GitLabStand uses the same service contract and result across four transports" {
+    ro baseline = stand_bound(Http)
+    mut identities = []str.new()
+    for transport in [Http, Process, Native, Mock] {
+        ro service = stand_bound(transport)
+        assert(service.contract_identity == baseline.contract_identity)
+        ro plan = prepare_operation(service, pipeline_request()).unwrap()
+        assert(plan.transport == transport)
+        assert(plan.operation_id == "pipeline-status" && plan.resource == "42")
+        assert(!identities.contains(plan.identity))
+        identities.push(plan.identity)
+        // The statuses and bodies here are observations supplied by the executor.
+        ro response = match transport {
+            Native => gitlab_native(plan, [GitLabSnapshot { project: 42, pipeline: 123, status: "success" }]).unwrap()
+            _ => pipeline_response()
+        }
+        ro result = decode_operation(service, plan, response).unwrap()
+        assert(result == `{"case":"Pipeline","fields":{"status":"success"}}`)
+        ro value = decode_typed(result, service.adapter.result, service.adapter.types).unwrap()
+        assert(value_equal(value, decode_typed_operation(service, plan, response).unwrap()))
+    }
+}
+
+test "GitLabStand prepares the exact HTTP route and process arguments" {
+    ro service = stand_bound(Http)
+    ro plan = prepare_operation(service, pipeline_request()).unwrap()
+    assert(plan.http.route_id == "pipeline-status")
+    assert(plan.http.path == [
+        Literal { value: "api" }, Literal { value: "v4" }, Literal { value: "projects" },
+        Segment { value: "42" }, Literal { value: "pipelines" }, Segment { value: "123" },
+    ])
+    assert(plan.http.query.len() == 0 && plan.http.body == None)
+    assert(plan.arguments == ["pipeline-status", "42", "123"])
+}
+
+test "GitLabStand prepares and verifies create and close separately" {
+    ro service = stand_bound(Http)
+    ro create = prepare_operation(service, `{"case":"CreateIssue","fields":{"project":"42","title":"A \"quoted\" title"}}`).unwrap()
+    assert(create.http.body == Some(`{"title":"A \"quoted\" title"}`))
+    assert(create.arguments == ["create-issue", "42", "A \"quoted\" title"])
+    ro created = WireResponse { status: 201, body: `{"project_id":42,"iid":7,"title":"A \"quoted\" title"}` }
+    assert(decode_operation(service, create, created).unwrap() == `{"case":"IssueCreated","fields":{"iid":7}}`)
+    assert(decode_operation(service, create, WireResponse { status: 201, body: `{"project_id":42,"iid":7,"title":"other"}` }).is_err())
+    ro close = prepare_operation(service, `{"case":"CloseIssue","fields":{"project":"42","issue":"7"}}`).unwrap()
+    assert(close.arguments == ["close-issue", "42", "7"])
+    assert(close.http.body == Some(`{"state_event":"close"}`))
+    assert(decode_operation(service, close, WireResponse { status: 200, body: `{"project_id":42,"iid":7,"state":"closed"}` }).unwrap() == `{"case":"IssueClosed","fields":{}}`)
+    assert(decode_operation(service, close, WireResponse { status: 200, body: `{"project_id":42,"iid":7,"state":"opened"}` }).is_err())
+}
+
+test "service operation permissions are scoped to both the operation and the resource" {
+    ro adapter = gitlab_stand("gitlab")
+    ro registry = adapter_registry([adapter]).unwrap()
+    mut binding = stand_binding(adapter, Http)
+    binding.operations[1] = stand_operation("create-issue", Http, [])
+    ro service = bind_service(registry, "gitlab", [adapter.input], [adapter.result], adapter.types, binding).unwrap()
+    assert(prepare_operation(service, pipeline_request()).is_ok())
+    assert(prepare_operation(service, `{"case":"PipelineStatus","fields":{"project":"123","pipeline":"42"}}`).is_err())
+    assert(prepare_operation(service, `{"case":"CreateIssue","fields":{"project":"42","title":"issue"}}`).is_err())
+    assert(prepare_operation(service, `{"case":"PipelineStatus","fields":{"project":42,"pipeline":123}}`).is_err())
+    assert(prepare_operation(service, `{"case":"PipelineStatus","fields":{"project":"42","pipeline":"123","server":"attacker.invalid"}}`).is_err())
+}
+
+test "adapter registry rejects duplicate registration, incomplete mappings and stale identity" {
+    ro adapter = gitlab_stand("gitlab")
+    assert(adapter_registry([adapter, adapter]).is_err())
+    mut invalid = gitlab_stand("gitlab")
+    invalid.operations = [AdapterOperation { id: "pipeline-status", input_case: "PipelineStatus", method: "GET", success_status: 200 }]
+    assert(adapter_registry([invalid]).is_err())
+    ro registry = adapter_registry([adapter]).unwrap()
+    mut binding = stand_binding(adapter, Http)
+    binding.adapter_digest = Sha256.hash_str("different adapter".bytes())
+    assert(bind_service(registry, "gitlab", [adapter.input], [adapter.result], adapter.types, binding).is_err())
+    mut incomplete = stand_binding(adapter, Http)
+    incomplete.operations = [stand_operation("pipeline-status", Http, ["42"])]
+    assert(bind_service(registry, "gitlab", [adapter.input], [adapter.result], adapter.types, incomplete).is_err())
+    ro service = stand_bound(Http)
+    ro plan = prepare_operation(service, pipeline_request()).unwrap()
+    assert(decode_operation(stand_bound(Mock), plan, pipeline_response()).is_err())
+}
+
+test "contract checking compares types, restrictions, names and wire cases" {
+    ro adapter = gitlab_stand("gitlab")
+    ro registry = adapter_registry([adapter]).unwrap()
+    ro binding = stand_binding(adapter, Http)
+    assert(bind_service(registry, "gitlab", [TextType], [adapter.result], adapter.types, binding).is_err())
+    mut changed = gitlab_stand("gitlab").types
+    changed.variants[0].cases[0].fields[1] = FieldDef { name: "pipeline", spec: IntMin(0) }
+    assert(bind_service(registry, "gitlab", [adapter.input], [adapter.result], changed, binding).is_err())
+    changed.variants[0].cases[0].fields[1] = FieldDef { name: "pipeline_id", spec: IntType }
+    assert(bind_service(registry, "gitlab", [adapter.input], [adapter.result], changed, binding).is_err())
+    changed.variants[0].cases[0] = adapter.types.variants[0].cases[0]
+    changed.variants[1].cases[0].fields[0] = FieldDef { name: "status", spec: TextSet(["success"]) }
+    assert(bind_service(registry, "gitlab", [adapter.input], [adapter.result], changed, binding).is_err())
+}
+
+test "GitLabStand distinguishes result status, malformed data and mismatched identifiers" {
+    ro service = stand_bound(Mock)
+    ro plan = prepare_operation(service, pipeline_request()).unwrap()
+    assert(decode_operation(service, plan, WireResponse { status: 403, body: "" }).unwrap() == `{"case":"Forbidden","fields":{}}`)
+    assert(decode_operation(service, plan, WireResponse { status: 404, body: "" }).unwrap() == `{"case":"NotFound","fields":{}}`)
+    assert(decode_operation(service, plan, WireResponse { status: 200, body: "{" }).is_err())
+    assert(decode_operation(service, plan, WireResponse { status: 200, body: `{"id":42,"project_id":123,"status":"success"}` }).is_err())
+    assert(decode_operation(service, plan, WireResponse { status: 200, body: `{"id":123,"project_id":42,"status":true}` }).is_err())
+}
+
+test "service binding config validates the exact operation schema and transport pin" {
+    ro digest = gitlab_implementation_digest()
+    ro endpoint = Sha256.hash_str("endpoint".bytes())
+    ro raw = "{\"adapter_id\":\"gitlab-stand\",\"adapter_version\":\"1\",\"adapter_digest\":\"${digest}\",\"operations\":[{\"operation_id\":\"pipeline-status\",\"route_id\":\"gitlab-read\",\"transport\":\"http\",\"resources\":[\"42\"],\"transport_identity\":\"${endpoint}\"}]}"
+    ro binding = parse_binding(raw).unwrap()
+    assert(binding.adapter_digest == digest && binding.operations[0].transport_identity == endpoint)
+    assert(parse_binding(raw.replace("\"42\"", "\"42\",\"42\"")).is_err())
+    assert(parse_binding(raw.replace("\"http\"", "\"unknown\"")).is_err())
+    assert(parse_binding(raw.replace("\"route_id\"", "\"unknown_key\"")).is_err())
+    assert(parse_binding(raw.replace(endpoint, "unverified")).is_err())
+    assert(parse_binding(raw.replace("\"1\"", "\"1\",\"adapter_version\":\"1\"")).is_err())
+}
