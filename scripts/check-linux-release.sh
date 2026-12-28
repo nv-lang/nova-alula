@@ -141,6 +141,8 @@ check parties bash probes/parties036/proof.sh "$cli"
 for probe in process036 supervisor036 files036 poll036 agent036; do
     check "$probe" python3 -I "probes/$probe/proof.py" "$cli"
 done
+check timer-recovery python3 -I probes/deadline/proof.py "$cli"
+check timer-ack python3 -I probes/deadline/ack.py "$cli"
 check file-identity python3 -I probes/file_identity/proof.py "$identity"
 
 check service037-tests "$cli" test probes/service037
