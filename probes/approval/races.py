@@ -202,9 +202,13 @@ def expiry_and_lost_receipt(probe):
     expected = hashlib.sha256(
         f"lost-receipt:{FIRST}:{durable['receipt']}".encode()
     ).hexdigest().encode() + b"\n"
+    def persisted():
+        return [(probe.instance("lost-receipt") / f).read_bytes() for f in ("inst.snapshot", "inst.journal")]
+    before = persisted()
     require(receipt(probe.deliver("lost-receipt", lost)) == expected,
             "lost receipt: retry did not return the durable receipt")
     probe.deliver("lost-receipt", lost, body="reject", expected=1)
+    require(persisted() == before, "duplicate or conflicting delivery advanced the engine")
     pending = probe.issue("expired", ttl=100)
     wait_until_expired(durable, probe.record("expired", FIRST))
 
@@ -231,7 +235,7 @@ def files_under(path):
 def inspect_approval(probe, name, machine):
     snapshot = probe.root / "engine.json"
     engine = probe.engine_snapshot(name)
-    snapshot.write_text(json.dumps(engine))
+    snapshot.write_bytes((probe.instance(name) / "inst.snapshot").read_bytes())
     event = probe.root / "answer.json"
     event.write_text(json.dumps({
         "kind": "answered", "name": "answer", "request": SECOND, "input": "approve",

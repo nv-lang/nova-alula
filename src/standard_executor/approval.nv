@@ -4,9 +4,9 @@ import std.os.{Os}
 import std.time.duration
 import std.text
 import alula.callback.{CallbackKey, CallbackAccepted, issue, read_status, deliver, cancel}
-import alula.engine.{Journal, Store, resume_engine_pinned}
+import alula.engine.{Store, decode_snapshot}
 import alula.machine_run.{AlulaState, AlulaMachine}
-import alula.durable.{file_store, file_journal, take, release}
+import alula.durable.{file_store, take, release}
 
 fn approval_key(instance str, request str) -> CallbackKey {
     // Every new appeal has its own durable request ID, even on a loop.
@@ -37,9 +37,16 @@ fn active_approval(dir str, key CallbackKey) Fs Time -> Result[bool, str] {
     ro pins = bundle_pins(key.instance, bundle)
     if text_file("${dir}/artifact")? != pins.artifact_id { return Err("changed artifact") }
     ro checked = checked_bundle(bundle)?
-    with Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst") {
-        ro engine = resume_engine_pinned[AlulaState, AlulaMachine](checked.0, key.instance, pins)?
-        for req in engine.open_requests() {
+    with Store = file_store(dir, "inst") {
+        ro snapshot = match Store.load(key.instance) { Some(s) => s, None => return Err("missing snapshot") }
+        ro engine = match decode_snapshot[AlulaState, AlulaMachine](checked.0, snapshot) {
+            Some(data) => data
+            None => return Err("invalid snapshot")
+        }
+        if engine.pins.contract_id != pins.contract_id || engine.pins.artifact_id != pins.artifact_id {
+            return Err("callback snapshot identity changed")
+        }
+        for req in engine.open_requests {
             if req.id == key.request && provider_for(checked.1, req.party) == ApprovalProvider { return Ok(true) }
         }
         Ok(false)
@@ -97,6 +104,7 @@ fn callback_command(a []str) Fs Os Time Io -> int {
                 Err(reason) => error(reason)
             }
         }
-        _ => error("instance unavailable or already owned")
+        Ok(NotTaken(_, _)) => error("instance unavailable or already owned")
+        Err(_) => error("callback lock storage failure")
     }
 }
