@@ -206,7 +206,7 @@ class ValidationTests(unittest.TestCase):
 
 
 _CLI = Path(os.environ.get(
-    "ALULA_TEST_CLI", Path(__file__).resolve().parents[2] / "rc3" / "alula"
+    "ALULA_TEST_CLI", Path(__file__).resolve().parents[1] / "target" / "alula"
 )).resolve()
 
 _SOURCE = """# Machine: Probe

@@ -77,6 +77,10 @@ with os.fdopen(fd, "wb", buffering=0) as ledger:
     ledger.write((json.dumps(args) + "\\n").encode())
     os.fsync(ledger.fileno())
 if args[0] == "create-issue":
+    if Path("hold").exists():
+        Path("accepted").touch()
+        while Path("hold").exists():
+            time.sleep(0.01)
     # Give concurrent HTTP requests a window to overlap dispatch.
     time.sleep(0.25)
     if Path("lose-reply").exists():
@@ -159,7 +163,7 @@ def cli_probe(cli, fixture):
     result = run(3, "resume", "lost")
     expect("unknown" in result, result)
     fixture.expect_calls(CREATE, PIPELINE, CREATE)
-    print("PASS RC3 CLI fixture: exact argv, denied grant, argv mismatch, "
+    print("PASS CLI fixture: exact argv, denied grant, argv mismatch, "
           "and lost response without replay", flush=True)
 
 
@@ -212,7 +216,7 @@ class Host:
         # include every host file, even when the host writes access logs to stdout.
         with tempfile.TemporaryFile() as log:
             process = subprocess.Popen(
-                [self.binary, ADDRESS, str(self.port), self.token_file], cwd=self.cwd,
+                [self.binary, str(self.port), self.token_file], cwd=self.cwd,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
@@ -228,7 +232,7 @@ class Host:
                     else:
                         status(ready, 404, "authenticated readiness GET")
                         break
-                yield
+                yield process
             except Exception:
                 log.seek(0, os.SEEK_END)
                 log.seek(max(0, log.tell() - 8192))
@@ -258,8 +262,8 @@ def outcome(response, code, state, label, result=None):
         expect(payload.get("result") == result, f"{label}: expected result {result!r}, got {payload!r}")
 
 
-def finished(response, label):
-    outcome(response, 200, "finished", label, result="success")
+def finished(response, label, expected="457"):
+    outcome(response, 200, "finished", label, result=expected)
 
 
 def unknown(response, label):
@@ -316,14 +320,12 @@ def http_probe(host, fixture):
         status(host.post("parallel", CREATE_BODY + b"\n"), 409, "different bytes, same JSON")
         read_only(host, fixture, "parallel", completed)
         fixture.expect_calls(CREATE)
-        finished(host.post("positive-control", PIPELINE_BODY), "conflicting body under a fresh key")
+        finished(host.post("positive-control", PIPELINE_BODY), "conflicting body under a fresh key", "success")
         fixture.expect_calls(CREATE, PIPELINE)
         print("PASS HTTP authentication, parallel POST, cached GET, and pre-dispatch conflict", flush=True)
 
         denied = host.post("denied", DENIED_BODY)
-        if denied[0] != 403:
-            outcome(denied, 200, "finished", "denied operation")
-            expect(json.loads(denied[1]).get("result") != "success", f"denial reported success: {denied!r}")
+        outcome(denied, 422, "refused", "denied operation")
         fixture.expect_calls(CREATE, PIPELINE)
 
         fixture.lose_reply.touch()
@@ -349,6 +351,37 @@ def http_probe(host, fixture):
         unknown(host.resume("lost"), "unknown resume after restart")
         fixture.expect_calls(CREATE, PIPELINE, CREATE)
     print("PASS HTTP denial, lost response, hard restart, and explicit resume", flush=True)
+    child = fixture.calls_file.parent
+    (child / "hold").touch()
+    with host.running() as process, ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(host.post, "crash", CREATE_BODY)
+        try:
+            deadline = time.monotonic() + TIMEOUT
+            while not (child / "accepted").exists():
+                expect(time.monotonic() < deadline, "receiver failed to commit")
+                time.sleep(0.01)
+            process.kill()
+            process.wait(timeout=TIMEOUT)
+        finally:
+            (child / "hold").unlink()
+        try:
+            request.result(timeout=TIMEOUT)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("HTTP response unexpectedly received after SIGKILL")
+    with host.running():
+        unknown(host.get("crash"), "read after kill")
+        unknown(host.post("crash", CREATE_BODY), "duplicate after kill")
+        unknown(host.resume("crash"), "resume after kill")
+        fixture.expect_calls(CREATE, PIPELINE, CREATE, CREATE)
+        source = fixture.cwd / "machine.alula.md"
+        original = source.read_bytes()
+        source.write_bytes(original + b"\n")
+        status(host.post("changed", CREATE_BODY), 409, "machine digest changed")
+        source.write_bytes(original)
+        fixture.expect_calls(CREATE, PIPELINE, CREATE, CREATE)
+    print("PASS killed host after durable receiver append, one dispatch and changed source rejected")
 
 
 def executable(parser, path):

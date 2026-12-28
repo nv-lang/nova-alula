@@ -1,43 +1,57 @@
-# GitLabStand machine API proof
+# Publish one Alula machine as a local HTTP API
 
-Run from the repository root on Linux with Python 3 and the RC3 CLI.
-
-```sh
-python3 -B probes/machine_api/proof.py "$PWD/../rc3/alula" --cli-only
-python3 -B probes/machine_api/proof.py "$PWD/../rc3/alula" /abs/generated-host
-```
-
-Generate the host against [GitLabStand](../service037/gitlab.alula.md) and its
-[registry](../service037/registry.md). For Nova builds, source the pinned SDK
-environment and run the project's targeted build through the heavy slot.
+Linux, Oracle 0.1.19, Python 3. Run from a clean checkout with a built CLI.
+The generator compiles the source pair in isolation, projects its types to OpenAPI
+3.1 and emits a Nova entry point for the standard executor. Use a fresh output
+directory. Machines requiring additional libraries or custom host primitives
+are outside this profile.
 
 ```sh
-source ~/.bb-scratch/alula-0.35.2/env.sh
-nova-heavy-slot --targeted <build-command> <args>
+cli="$PWD/target/alula"
+python3 -B tools/machine_api.py --alula "$cli" \
+  --machine probes/service037/gitlab.alula.md --registry probes/service037/registry.md \
+  --out src/published_api
+nova build src/published_api/main.nv --strict-effects --toolchain clang -o "$PWD/target/machine-host"
+python3 -B probes/machine_api/proof.py "$cli" "$PWD/target/machine-host"
+ALULA_TEST_CLI="$cli" python3 -B tools/test_machine_openapi.py
 ```
 
-The proof runs the executable as `generated-host 127.0.0.1 PORT TOKEN_FILE`
-with an absolute token-file path. The file contains a raw bearer token without
-a newline. The host starts twice with the same private working directory,
-including `machine.alula.md`, `registry.md`, `executor.toml`, and the first
-process's persisted state. The proof uses SIGKILL between launches.
+The OpenAPI document is `src/published_api/openapi.json`. Distribute it separately.
+Input invariants still run inside Alula. Ambiguous top-level optional text
+results are rejected during generation. The [fixture](proof.py) creates a
+private directory with exact copies named machine.alula.md and registry.md,
+and an operator-owned [executor.toml and grants](../service037/README.md).
+Start the binary in that directory with a port and the absolute path to a
+protected file containing a raw bearer token without a trailing newline.
 
-| Request | Expected behavior |
-| --- | --- |
-| `POST /v1/instances` with CLI input JSON and `Idempotency-Key` | `200` with `status: finished` and `result: success`, or `202` with `status: unknown` when the outcome is unknown. A byte-identical POST replays saved HTTP state. Different bytes under the same key return `409` before dispatch. |
-| `GET /v1/instances/{key}` | Reads cached state. A missing key returns `404`. Repeated GETs are checked against the cached responses and persistent file paths and contents. |
-| `POST /v1/instances/{key}/resume` | Takes an empty body. A missing key returns `404`. A completed instance still succeeds and an instance with a lost reply stays unknown without reconciliation evidence. |
-| All routes with absent or incorrect bearer credentials | `401`. |
+```sh
+/path/to/machine-host 8080 /private/bearer.token
+```
 
-The process fixture logs each invocation and its exact argument vector. Eight
-parallel requests share a key and body. A conflicting request uses a second
-valid and independently granted operation, which is also submitted under a fresh
-key as a positive control. The proof also sends semantically identical JSON
-with different bytes under the existing key.
+The server listens on 127.0.0.1 and handles requests sequentially. Use a single
+trusted caller domain per directory and token. Keep grants and state inaccessible
+to untrusted processes. There is no public TLS listener, tenant isolation,
+automatic background runner or expiry of saved keys. Do not mix CLI writers
+and HTTP writers in the same directory. See [socket limits](../machine_gateway/README.md).
 
-`CloseIssue` has an exact process grant and an empty resource allowlist. The
-HTTP proof accepts either a finished non-success result or `403` for the
-denial because the denial envelope is unspecified. The argv ledger must stay
-unchanged. For reply loss, `CreateIssue` records its call and exits before
-emitting JSON. The proof then enables successful replies so any replay of the
-operation would be visible in the ledger and could change the result.
+Each request requires Authorization with the Bearer scheme.
+POST /v1/instances requires application/json and Idempotency-Key (1–64 ASCII
+letters, digits, hyphens or underscores). A request body for the example is
+
+```json
+{"request":{"$variant":"GitLabRequest","name":"PipelineStatus","fields":{"project":42,"pipeline":123}}}
+```
+
+* An exact replay returns the saved observation, including after a restart.
+  Changing input bytes or deployment under an existing key returns 409.
+* GET /v1/instances/{key} reads the saved observation. POST /v1/instances/{key}/resume
+  advances the original instance. Neither route accepts a body.
+* 200 returns a finished result. 422 reports a machine refusal. 202 reports
+  pending or unknown. Unknown needs independent evidence before resolving.
+  After a crash before any observation is saved, GET conservatively reports unknown.
+  Missing instances return 404. Invalid credentials return 401.
+
+The test counts process invocations independently of HTTP responses. It checks
+eight simultaneous submissions, exact argv, denied resources, conflicting
+requests, loss of a reply, and SIGKILL after the receiver appends to disk.
+The receiver is a local fixture. No live GitLab access is needed.

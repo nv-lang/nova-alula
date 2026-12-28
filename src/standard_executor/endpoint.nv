@@ -1,0 +1,114 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonValue}
+import std.fs.{Path, create_dir, symlink_metadata}
+import std.io.{ErrorKind}
+import std.os.{Os}
+import alula.durable.{take, release, read_opt}
+
+// A deployment has one private working directory. Keys are stable within
+// that directory, including across upgrades. The source pair is generated.
+export type PublishedMachine { source_hash str, registry_hash str, text_result bool }
+
+fn api_error(code int) -> (int, str) => (code, `{"status":"error"}`)
+
+#cfg(os.linux)
+fn cached_response(dir str) Fs -> (int, str) {
+    match read_opt("${dir}/api-response") {
+        Ok(Some(bytes)) => {
+            ro body = match bytes.to_str() { Ok(s) => s, Err(_) => return api_error(500) }
+            if body == `{"status":"refused"}` { return (422, body) }
+            if body == `{"status":"pending"}` || body == `{"status":"unknown"}` { return (202, body) }
+            if !body.starts_with(`{"status":"finished","result":`) || Json.parse(body).is_err() {
+                return api_error(500)
+            }
+            (200, body)
+        }
+        Ok(None) => (202, `{"status":"unknown"}`)
+        Err(_) => api_error(500)
+    }
+}
+
+#cfg(os.linux)
+fn advance_http(dir str, id str, b Bundle, text_result bool) Fs Os Io Time -> (int, str) {
+    // Mark the crash window before entering the shared durable executor.
+    ro uncertain = `{"status":"unknown"}`
+    if save("${dir}/api-response", uncertain).is_err() { return api_error(500) }
+    ro body = match drive_instance(dir, id, b, false, false) {
+        Ok(CompletedRun { state: _, result }) => {
+            ro encoded = if text_result { JsonValue.str(result).to_str() } else { result }
+            if Json.parse(encoded).is_err() { return api_error(500) }
+            "{\"status\":\"finished\",\"result\":${encoded}}"
+        }
+        Ok(RefusedRun { state: _, reason: _ }) => `{"status":"refused"}`
+        Ok(StoppedRun(detail)) => if detail.starts_with("unknown ") { uncertain } else { `{"status":"pending"}` }
+        Err(_) => return api_error(500)
+    }
+    if save("${dir}/api-response", body).is_err() { return api_error(500) }
+    cached_response(dir)
+}
+
+#cfg(os.linux)
+fn api_locked(spec PublishedMachine, action str, id str, body str) Fs Os Io Time -> (int, str) {
+    ro dir = ".alula/${id}"
+    ro present = match symlink_metadata(Path.posix(dir)) {
+        Ok(m) => { if !m.is_dir() { return api_error(409) }
+            true }
+        Err(e) => { if e.kind != ErrorKind.NotFound { return api_error(500) }
+            false }
+    }
+    if !present && action != "create" { return api_error(404) }
+    ro source = match text_file("machine.alula.md") { Ok(s) => s, Err(_) => return api_error(500) }
+    ro registry = match text_file("registry.md") { Ok(s) => s, Err(_) => return api_error(500) }
+    if digest(source) != spec.source_hash || digest(registry) != spec.registry_hash { return api_error(409) }
+    ro config = match text_file("executor.toml") { Ok(s) => s, Err(_) => return api_error(500) }
+    ro command = digest("api-v1:${spec.source_hash}:${spec.registry_hash}")
+    if present {
+        ro saved = match restore(dir) { Ok(b) => b, Err(_) => return api_error(500) }
+        ro input = if action == "create" { body } else { saved.input }
+        ro files = "${digest(source)}${digest(registry)}${digest(config)}${digest(input)}"
+        ro identity = digest("prepare-v1:${command}:${files}")
+        ro mark = match text_file("${dir}/prepared") { Ok(s) => s, Err(_) => return api_error(409) }
+        ro pin = bundle_pins(id, saved).artifact_id
+        if mark != "${identity} ${pin}" { return api_error(409) }
+        ro reply = cached_response(dir)
+        if action != "resume" || reply.0 != 202 { return reply }
+    } else {
+        if publish_contents(".alula", id, "machine.alula.md", source, registry, config, body, command).is_err() {
+            return api_error(500)
+        }
+    }
+    if !confirm_publication(".alula", id) { return api_error(500) }
+    match take(dir, "inst", id) {
+        Ok(Taken(consume lock)) => {
+            ro response = match restore(dir) {
+                Ok(b) => advance_http(dir, id, b, spec.text_result)
+                Err(_) => api_error(500)
+            }
+            if release(lock).is_err() { return api_error(500) }
+            response
+        }
+        _ => api_error(409)
+    }
+}
+
+#cfg(os.linux)
+export fn machine_request(spec PublishedMachine, action str, key str, body str) Fs Os Io Time -> (int, str) {
+    if !word(key) || key.byte_len() > 64 { return api_error(400) }
+    if action == "create" {
+        ro parsed = match Json.parse(body) { Ok(v) => v, Err(_) => return api_error(400) }
+        if parsed.object().is_none() { return api_error(400) }
+    } else if (action != "get" && action != "resume") || body != "" { return api_error(400) }
+    ro id = "api-${digest(key)}"
+    if action == "get" { return api_locked(spec, action, id, body) }
+    ro _ = create_dir(Path.posix(".alula"))
+    if !real_directory(".alula") { return api_error(500) }
+    match take(".alula", "prepare-${id}", id) {
+        Ok(Taken(consume lock)) => {
+            ro response = api_locked(spec, action, id, body)
+            if release(lock).is_err() { return api_error(500) }
+            response
+        }
+        _ => api_error(409)
+    }
+}
