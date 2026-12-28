@@ -141,6 +141,10 @@ check parties bash probes/parties036/proof.sh "$cli"
 for probe in process036 supervisor036 files036 poll036 agent036; do
     check "$probe" python3 -I "probes/$probe/proof.py" "$cli"
 done
+check inspect python3 -I probes/inspect/proof.py "$cli"
+check explain python3 -I probes/explain/proof.py "$cli"
+check compare-history env ALULA_CLI="$cli" python3 -I tools/test_alula_compare.py
+check verify-scenarios python3 -I tools/test_alula_verify.py "$cli"
 check invariants python3 -I probes/invariants/proof.py "$cli"
 check timer-recovery python3 -I probes/deadline/proof.py "$cli"
 check timer-ack python3 -I probes/deadline/ack.py "$cli"
@@ -151,6 +155,7 @@ check file-identity python3 -I probes/file_identity/proof.py "$identity"
 check service037-tests "$cli" test probes/service037
 check service037 python3 -I probes/service037/proof.py "$cli"
 # The HTTPS fixture imports the adjacent service proof.
+check service037-faults python3 -EsB probes/service037/faults.py "$cli"
 check service037-crash python3 -EsB probes/service037/crash.py "$cli"
 check service037-https python3 -EsB probes/service037/https_test.py "$cli"
 
@@ -168,6 +173,10 @@ run_proof() {
     fi
     bash "probes/${probe}_probe/proof.sh" "$logs/$probe"
 }
+
+check batch-build build_probe batch_recovery batch
+check batch-recovery python3 -I probes/batch_recovery/proof.py "$logs/batch"
+check batch-review python3 -I probes/batch_recovery/review.py "$logs/batch"
 
 for probe in lock admit engine executor http; do
     check "$probe-build" build_probe "${probe}_probe" "$probe"
