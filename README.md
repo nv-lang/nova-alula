@@ -23,7 +23,7 @@ chooses how to proceed. Keep that choice in one place so a policy change require
 
 ## Designing an application
 
-After v0.37.0 · [Local machine API](probes/machine_api/README.md) · [Inspect a step](probes/inspect/README.md) · [Approval callbacks](probes/approval/README.md)
+After v0.37.0 · [Local machine API](probes/machine_api/README.md) · [Inspect a step](probes/inspect/README.md) · [Approval callbacks](probes/approval/README.md) · [Local timer discovery (RU)](docs/timer-watch.ru.md)
 
 [0.37 service guide / Сервисы 0.37](probes/service037/README.md) · [0.36 integration plan](docs/alula-036.md) · [Единый проект 0.36](docs/alula-036.ru.md)
 

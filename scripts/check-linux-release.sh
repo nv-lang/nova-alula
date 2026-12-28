@@ -143,6 +143,8 @@ for probe in process036 supervisor036 files036 poll036 agent036; do
 done
 check timer-recovery python3 -I probes/deadline/proof.py "$cli"
 check timer-ack python3 -I probes/deadline/ack.py "$cli"
+check timer-scheduler python3 -I tools/test_watch_timers.py
+check timer-discovery python3 -I probes/timer_supervisor/proof.py "$cli"
 check file-identity python3 -I probes/file_identity/proof.py "$identity"
 
 check service037-tests "$cli" test probes/service037
