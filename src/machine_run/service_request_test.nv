@@ -1,0 +1,80 @@
+module alula.machine_run
+
+import alula.engine.{StepEnvironment}
+import alula.machine.{Lit, Int, Text, VariantType, RecordType, TupleType, RecordDef, FieldDef, IntType, TextType, RecordField, make_record, make_tuple, make_variant, name_ref, value_equal}
+import alula.machine_table.{InputField, find_state}
+
+test "whole service request sends the typed value directly" {
+    ro machine = ta_machine("0.36", "сбой(причина)")
+    mut ctx = new_ctx(machine, machine.initial(), ta_start())
+    mut st = machine.def.states[find_state(machine.def, "Waiting")]
+    mut party = machine.def.parties[0]
+    party.input_spec = [VariantType("Result")]
+    ro value = make_variant("Result", "Done", [RecordField { name: "code", value: Int(42) }])
+    st.inputs = [InputField { field: "", value: Lit(value), to_party: true }]
+    mut host = ScriptedHost { at: 1000, replies: machine.replies, ids: 0 }
+
+    assert(send_one(ctx, st, party, "process", 0, host).is_ok())
+    mut environment = StepEnvironment.new()
+    flush(ctx, environment)
+    assert(summary(environment.orders) == `send:process:{"case":"Done","fields":{"code":"42"}}:0`)
+}
+
+test "whole service request tuples use the typed JSON codec" {
+    ro machine = ta_machine("0.36", "сбой(причина)")
+    ro ctx = new_ctx(machine, machine.initial(), ta_start())
+    mut st = machine.def.states[find_state(machine.def, "Waiting")]
+    mut party = machine.def.parties[0]
+    party.input_spec = [TupleType([TextType, IntType])]
+    st.inputs = [InputField { field: "", value: Lit(make_tuple([Text("ls"), Int(42)])), to_party: true }]
+    mut host = ScriptedHost { at: 1000, replies: machine.replies, ids: 0 }
+
+    assert(appeal_request(ctx, st, party, host) == Ok(`["ls","42"]`))
+}
+
+test "whole service request records use the field table wire" {
+    ro machine = ta_machine("0.36", "сбой(причина)")
+    mut ctx = new_ctx(machine, machine.initial(), ta_start())
+    mut st = machine.def.states[find_state(machine.def, "Waiting")]
+    mut party = machine.def.parties[0]
+    mut host = ScriptedHost { at: 1000, replies: machine.replies, ids: 0 }
+
+    ctx.def.types.records.push(RecordDef { name: "EmptyRequest", fields: []FieldDef.new() })
+    ctx.def.types.records.push(RecordDef { name: "MultiRequest", fields: [
+        FieldDef { name: "command", spec: TextType },
+        FieldDef { name: "count", spec: IntType }
+    ] })
+    for (name, row, wire) in [
+        ("EmptyRequest", []RecordField.new(), ""),
+        ("Query", [RecordField { name: "command", value: Text("ls") }], "ls"),
+        ("MultiRequest", [RecordField { name: "command", value: Text("ls") }, RecordField { name: "count", value: Int(2) }],
+            `{"$record":"Request","fields":{"command":"ls","count":2}}`)
+    ] {
+        party.input_spec = [RecordType(name)]
+        mut table = []InputField.new()
+        for field in row { table.push(InputField { field: field.name, value: Lit(field.value), to_party: true }) }
+        st.inputs = table
+        assert(appeal_request(ctx, st, party, host) == Ok(wire))
+        st.inputs = [InputField { field: "", value: Lit(make_record(name, row)), to_party: true }]
+        assert(appeal_request(ctx, st, party, host) == Ok(wire))
+    }
+}
+
+test "whole service request faults before sending or incrementing attempts" {
+    ro machine = ta_machine("0.36", "сбой(причина)")
+    mut ctx = new_ctx(machine, machine.initial(), ta_start())
+    mut st = machine.def.states[find_state(machine.def, "Waiting")]
+    ro party = machine.def.parties[0]
+    mut host = ScriptedHost { at: 1000, replies: machine.replies, ids: 0 }
+    ro expressions = [Lit(Text("wrong type")), name_ref("unknown_request_value")]
+    for expr in expressions {
+        st.inputs = [InputField { field: "", value: expr, to_party: true }]
+        assert(send_one(ctx, st, party, "process", 0, host).is_err())
+    }
+
+    mut environment = StepEnvironment.new()
+    flush(ctx, environment)
+    assert(environment.orders.len() == 0)
+    assert(value_equal(data_get(ctx.data, party.counter), data_get(machine.initial().data, party.counter)))
+    assert(ctx.locals.len() == 0)
+}

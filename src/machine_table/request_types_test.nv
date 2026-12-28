@@ -2,7 +2,7 @@
 // variant included; what is not proven (a type the machine does not declare, an expression of an unknown type) is not an error of this check.
 module alula.machine_table
 
-import alula.machine.{load_host}
+import alula.machine.{load_host, expr_json, Registry, ServiceEntry, VariantType}
 import alula.examples.{example_journal_text}
 
 // Two pieces of the fixture as texts: a field of the payload and a literal of another type.
@@ -176,14 +176,91 @@ test "request types: an id and a set of texts are texts on the wire" {
 }
 
 fn rt_issues_with(text str, registry_text str) -> []str {
-    mut out = []str.new()
     ro reg = match load_host(registry_text, example_journal_text()) {
         Ok(r) => r
         Err(errors) => panic("the registry of the fixture is wrong: ${errors.join(" | ")}")
     }
+    rt_issues_with_registry(text, reg)
+}
+
+fn rt_issues_with_registry(text str, reg Registry) -> []str {
+    mut out = []str.new()
     match load_machine(text, reg) {
         Ok(_) => ()
         Err(list) => { for e in list { out.push(issue_text(e)) } }
     }
     out
+}
+
+fn rt_whole_variant() -> str {
+    rt_tree().replace(`"input_type":"ProcessRequest"`, `"input_type":"ProcessCall"`)
+        .replace(`,"standard:ProcessRequest"`, "")
+        .replace(`,"input":[{"name":"call","type":"ProcessCall"}]`, "")
+        .replace(`"field":"call","value"`, `"field":"","value"`)
+}
+
+fn rt_variant_registry() -> Registry {
+    ro reg = load_host(rt_registry(), example_journal_text()).unwrap()
+    ro service = reg.services[0]
+    ro entry = ServiceEntry { id: service.id, input: VariantType("ProcessCall"), result: service.result, types: service.types, places: service.places }
+    Registry { tools: reg.tools, services: [entry], journal: reg.journal }
+}
+
+test "whole request: the variant expression is decoded and its input reads are reported" {
+    ro registry = rt_variant_registry()
+    ro def = load_machine(rt_whole_variant(), registry).unwrap()
+    ro inputs = def.states[0].inputs
+    assert(inputs.len() == 1 && inputs[0].field == "" && inputs[0].to_party)
+    ro encoded = expr_json(inputs[0].value)
+    assert(encoded.contains(`"type":"ProcessCall"`) && encoded.contains(`"name":"RunIt"`))
+    ro reads = input_reads(def)
+    assert(reads.len() == 1 && reads[0].area == "inputs" && reads[0].state == 0)
+    assert(reads[0].names == ["argument", "folder", "program"])
+}
+
+test "whole request: wrong variants, cases and payloads fail static checking" {
+    ro tree = rt_whole_variant()
+    ro registry = rt_variant_registry()
+    ro wrong = tree.replace(PROGRAM_FIELD, PROGRAM_FIVE)
+    ro issues = rt_issues_with_registry(wrong, registry)
+    assert(issues.len() == 1 && issues[0].contains("$.states[0].inputs[0].value.program:"))
+    ro bad_case = rt_issues_with_registry(tree.replace(`"type":"ProcessCall","name":"RunIt"`, `"type":"ProcessCall","name":"Missing"`), registry)
+    assert(bad_case.len() == 1 && bad_case[0].contains("ProcessCall.Missing is not declared"))
+    ro other = tree.replace(`"type":"ProcessCall","name":"RunIt","fields":{"program":{"op":"field","of":{"op":"name","name":"input"},"name":"program"},"argument":{"op":"field","of":{"op":"name","name":"input"},"name":"argument"},"folder":{"op":"field","of":{"op":"name","name":"input"},"name":"folder"}}`, `"type":"ProcessResult","name":"NotStarted","fields":{"reason":{"op":"lit","value":"x"}}`)
+    ro bad_type = rt_issues_with_registry(other, registry)
+    assert(bad_type.len() == 1 && bad_type[0].contains("the field wants ProcessCall"))
+}
+
+test "whole request: a conditional payload checks both branches and validates its reads" {
+    ro tree = rt_whole_variant()
+    ro registry = rt_variant_registry()
+    ro conditional = tree.replace(PROGRAM_FIELD, `"program":{"op":"if","cond":{"op":"lit","value":true},"then":{"op":"lit","value":"sh"},"else":{"op":"lit","value":5}}`)
+    ro bad = rt_issues_with_registry(conditional, registry)
+    assert(bad.len() == 1 && bad[0].contains("$.states[0].inputs[0].value.program.else:"))
+    ro unknown = tree.replace(PROGRAM_FIELD, `"program":{"op":"field","of":{"op":"name","name":"input"},"name":"unknown"}`)
+    assert(rt_issues_with_registry(unknown, registry).len() > 0)
+}
+
+test "whole request: a record input can be supplied as an expression" {
+    ro tree = rt_tree().replace(`"field":"call","value":`, `"field":"","value":{"op":"record","type":"ProcessRequest","fields":{"call":`)
+        .replace(`}}},"reads":"party"`, `}}}}},"reads":"party"`)
+    assert(rt_ok(tree))
+    assert(rt_says(tree.replace(PROGRAM_FIELD, PROGRAM_FIVE), "$.states[0].inputs[0].value.call.program:"))
+}
+
+test "whole request: reject mixed inputs, executor reads, named tables for variants and non-service appeals" {
+    ro tree = rt_whole_variant()
+    ro registry = rt_variant_registry()
+    ro mixed = tree.replace(`"inputs":[`, `"inputs":[{"field":"extra","value":{"op":"lit","value":1}},`)
+    assert(rt_issues_with_registry(mixed, registry)[0].contains("a whole request must be the only input"))
+    ro executor = tree.replace(`"reads":"party"`, `"reads":"executor"`)
+    assert(rt_issues_with_registry(executor, registry)[0].contains("must be read by the party"))
+    ro named = tree.replace(`"field":""`, `"field":"call"`)
+    assert(rt_issues_with_registry(named, registry)[0].contains("requires a whole request"))
+    ro non_service = tree.replace(`"party":"process","inputs"`, `"party":"unknown","inputs"`)
+    mut rejected = false
+    for issue in check_machine(parse_machine(non_service).unwrap(), registry) {
+        if issue.message.contains("only allowed in an appeal to a service") { rejected = true }
+    }
+    assert(rejected)
 }

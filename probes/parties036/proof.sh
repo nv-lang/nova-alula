@@ -8,7 +8,7 @@
 #      R  the Russian stand (russian-type-name/): the same stand named in Russian throughout, the type of the variant included. It passes the check,
 #         the same 8 tests, compile -> render -> compile, its external names are those of the English stand, an unknown type is still refused.
 #         The cause (the host registry kept the written name of a type that a field named) is fixed in src/machine/host.nv.
-#      L2 a variant as the input of a service: "service input must be a declared record";
+#      L2 a field table for a variant input: "requires a whole request";
 #      L3 an id of a party with a dot: "must be lower case latin" (two bindings of one implementation are named
 #         without a dot — such a stand compiled too);
 #      L4 a condition on a row of an answer: "a row of an appeal has no condition" — the branch is a fork after it;
@@ -129,7 +129,8 @@ PY
 check "R a record written before the variant it names gives the same tree" cmp -s "$work/ru.alula.json" "$work/ru.forward.alula.json"
 mkdir -p "$work/l2"; cp "$here/process.alula.md" "$work/l2/"
 sed 's/^| process | ProcessRequest |/| process | ProcessCall |/' "$here/registry.md" > "$work/l2/registry.md"
-refused "L2 a variant as the input of a service" "$work/l2/process.alula.md" "$work/l2/registry.md" 'service input must be a declared record'
+refused "L2 a field table for a variant input" "$work/l2/process.alula.md" "$work/l2/registry.md" 'requires a whole request'
+check "L2 whole variant requests, English and Russian" python3 "$here/whole.py" "$A"
 mut l3 's/| process | process | service |/| process | process.run | service |/; s/^| process | ProcessRequest |/| process.run | ProcessRequest |/'
 refused "L3 an id of a party with a dot" "$work/l3/process.alula.md" "$work/l3/registry.md" 'the id of a party must be lower case latin'
 mut l4 's/response: Completed { code: c, output: out } |  | code = c/response: Completed { code: c, output: out } | c == 0 | code = c/'

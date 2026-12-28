@@ -69,7 +69,7 @@ What remains outside this check: an expression like `input.program + 1` (arithme
 | | What | The message |
 |---|---|---|
 | R | the Russian stand above (was: the Russian problem, `the type Обращение is not declared at 0` — fixed in the reader of the registry) | passes the check, the tests, compile -> render -> compile |
-| L2 | a variant as the input of a service | `service input must be a declared record` |
+| L2 | a field table for a variant input | `requires a whole request` |
 | L3 | an id of a party with a dot (two bindings of one implementation) | `the id of a party must be lower case latin`; such a stand compiled with `process_run` and `process_state` (the alternative of the plan; not kept) |
 | L4 | a condition on a row of an answer | `a row of an appeal has no condition` — the branch by the payload is a fork |
 | L5 | the types of the fields of the request (was: **a wrong payload of the request was not caught by the check**) — fixed in 0.36, see below | `$.states[0].inputs[0].value.program: the expression 5 is of the type int, the field wants str` |

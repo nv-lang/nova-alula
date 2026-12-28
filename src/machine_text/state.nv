@@ -538,13 +538,17 @@ fn line_form_returns(kvl TxKv, mut cx TxCx) -> Result[int, TranslateError] {
     Ok(n.text.to_int() ?? 0)
 }
 
-// `Запрос:` of an appeal (format 4.1, 4.2, 2.13, AL-39): nothing after the colon and the table of the fields of the request below. An appeal with no field of the request has no such line (AL-40).
-// Returns "table".
-fn line_appeal_request(kvl TxKv, mut cx TxCx) -> Result[str, TranslateError] {
+// A bare request key introduces a table. An inline expression supplies the whole service input.
+fn line_appeal_request(kvl TxKv, mut cx TxCx, sc TxScope) -> Result[Option[TxJ], TranslateError] {
     mut p = lex_segs(kvl.segs)?
-    if p_done(p) { return Ok("table") }
-    if value_is_empty(p) { return Err(empty_value_error(kvl, kw(cx.words, "key", "Request"), "полей запроса нет")) }
-    Err(p_fail(p, "после `${kw(cx.words, "key", "Request")}:` ничего не пишется, ниже — таблица полей запроса"))
+    if p_done(p) { return Ok(None) }
+    if !cx.v226 || (pair_get(cx.env.party_kinds, cx.env.cur_party) ?? "") != "service" {
+        if value_is_empty(p) { return Err(empty_value_error(kvl, kw(cx.words, "key", "Request"), "полей запроса нет")) }
+        return Err(p_fail(p, "выражение после `${kw(cx.words, "key", "Request")}:` допускается только у обращения к сервису"))
+    }
+    ro value = ex_expr(p, cx, sc)?
+    p_end(p)?
+    Ok(Some(jobj([kv("field", js("")), kv("value", value), kv("reads", js("party"))])))
 }
 
 // `Читает: имя, имя | все_данные` of a state that is not an appeal: the names and the mark "all". `own` is false for the key of 2.12 (its error is already made).
@@ -632,7 +636,7 @@ fn state_translate(entries []TxEntry, blk TxBlock, index int, mut cx TxCx) -> Tx
     mut edits_check = ""
     mut form_returns = 0
     mut input_at = -1
-    mut appeal_input = ""
+    mut request = None as Option[TxKv]
     mut accept_at = -1
     mut rows_at = -1
     mut sc = sc_empty()
@@ -703,9 +707,10 @@ fn state_translate(entries []TxEntry, blk TxBlock, index int, mut cx TxCx) -> Tx
                 if blk.kind == "appeal" {
                     has_reads_line = true
                     if key == "Request" {
-                        match line_appeal_request(line, cx) {
-                            Ok(how) => { appeal_input = how }
-                            Err(err) => note(cx, err)
+                        if request.is_some() {
+                            note(cx, struct_error(e.line, 1, "повторная строка `${kw(cx.words, "key", "Request")}:`"))
+                        } else {
+                            request = Some(line)
                         }
                     }
                 } else {
@@ -749,7 +754,11 @@ fn state_translate(entries []TxEntry, blk TxBlock, index int, mut cx TxCx) -> Tx
             i += line.taken
         } else if e.kind == EN_ROW {
             if is_input_header(e, cx.words) {
-                input_at = i
+                if input_at >= 0 {
+                    note(cx, struct_error(e.line, 1, "повторная таблица полей запроса"))
+                } else {
+                    input_at = i
+                }
             } else if is_accept_header(e, cx.words) {
                 accept_at = i
             } else if is_transition_header(e, cx.words) {
@@ -770,6 +779,26 @@ fn state_translate(entries []TxEntry, blk TxBlock, index int, mut cx TxCx) -> Tx
             i += 1
         }
     }
+    // The party is known regardless of its position relative to the request.
+    match request {
+        Some(line) => {
+            match line_appeal_request(line, cx, sc) {
+                Ok(Some(input)) => {
+                    if input_at >= 0 {
+                        note(cx, struct_error(entries[input_at].line, 1, "выражение запроса и таблица полей запроса не могут быть вместе"))
+                    }
+                    inputs.push(input)
+                }
+                Ok(None) => {
+                    if input_at < 0 {
+                        note(cx, struct_error(line.line, 1, "у обращения `${blk.ru}` после `${kw(cx.words, "key", "Request")}:` нет таблицы полей запроса; если полей нет, строка `${kw(cx.words, "key", "Request")}:` не пишется (Я-40)"))
+                    }
+                }
+                Err(err) => note(cx, err)
+            }
+        }
+        None => ()
+    }
     // the tables
     if input_at >= 0 {
         if blk.kind != "appeal" {
@@ -777,9 +806,7 @@ fn state_translate(entries []TxEntry, blk TxBlock, index int, mut cx TxCx) -> Tx
         } else if !has_reads_line {
             note(cx, struct_error(entries[input_at].line, 1, "перед таблицей полей запроса у обращения `${blk.ru}` пишется строка `${kw(cx.words, "key", "Request")}:` (Я-39)"))
         }
-        inputs = input_read(entries, input_at, blk.last, cx, sc)
-    } else if blk.kind == "appeal" && has_reads_line && appeal_input == "table" {
-        note(cx, struct_error(blk.line, 1, "у обращения `${blk.ru}` после `${kw(cx.words, "key", "Request")}:` нет таблицы полей запроса; если полей нет, строка `${kw(cx.words, "key", "Request")}:` не пишется (Я-40)"))
+        if inputs.len() == 0 { inputs = input_read(entries, input_at, blk.last, cx, sc) }
     }
     if accept_at >= 0 {
         accept = accept_read(entries, accept_at, blk.last, "${path}.accept", cx, sc)

@@ -181,11 +181,29 @@ fn bump_path_counter(mut ctx Ctx, counter str, element str, mut host ToolHost) -
     Ok(now + 1)
 }
 
-// The request to the party `party` (an element of the set when `element` is not the id of the party): the fields of the table "Input" that the party reads, the profile, the counter
-// of the attempts, the order to the engine and the identifier of the request in `open_requests`.
-fn send_one(mut ctx Ctx, st StateDef, party PartyDef, element str, idle_term int, mut host ToolHost) -> Result[(), Fault] {
-    ro mark = ctx.locals.len()
-    ctx.locals.push(Binding { name: "party", value: Text(element) })
+fn appeal_request(ctx Ctx, st StateDef, party PartyDef, mut host ToolHost) -> Result[str, Fault] {
+    if party.kind == ServiceParty && st.inputs.len() == 1 && st.inputs[0].field == "" && st.inputs[0].to_party {
+        if party.input_spec.len() != 1 {
+            return Err(defect_fault("type_mismatch", "the service ${party.id} has no input type"))
+        }
+        ro value = run_expr(ctx, st.inputs[0].value, host)?
+        ro spec = party.input_spec[0]
+        match check_value(spec, value, ctx.def.types) {
+            Ok(_) => ()
+            Err(e) => return Err(defect_fault("type_mismatch", "service ${party.id} request at ${e.path}: ${e.message}"))
+        }
+        match spec {
+            RecordType(_) => match value {
+                Record { name: _, fields } => {
+                    mut pairs = []ReqField.new()
+                    for f in fields { pairs.push(ReqField { name: f.name, value: f.value }) }
+                    return Ok(request_text(pairs))
+                }
+                _ => return Err(defect_fault("type_mismatch", "expected a record for the service request"))
+            }
+            _ => return encode_service_request(value, spec, ctx.def)
+        }
+    }
     mut pairs = []ReqField.new()
     mut failed = false
     mut fault = defect_fault("", "")
@@ -209,8 +227,17 @@ fn send_one(mut ctx Ctx, st StateDef, party PartyDef, element str, idle_term int
             }
         }
     }
-    pop_to(ctx, mark)
     if failed { return Err(fault) }
+    Ok(if party.kind == MachineParty { nested_request_text(ctx.def.types, party, pairs) } else { request_text(pairs) })
+}
+
+// Evaluate the request with the party binding before recording the attempt or ordering a send.
+fn send_one(mut ctx Ctx, st StateDef, party PartyDef, element str, idle_term int, mut host ToolHost) -> Result[(), Fault] {
+    ro mark = ctx.locals.len()
+    ctx.locals.push(Binding { name: "party", value: Text(element) })
+    ro request = appeal_request(ctx, st, party, host)
+    pop_to(ctx, mark)
+    ro text = request?
     mut attempt = 0
     if party.counter.contains("[*]") {
         attempt = bump_path_counter(ctx, party.counter, element, host)?
@@ -218,7 +245,6 @@ fn send_one(mut ctx Ctx, st StateDef, party PartyDef, element str, idle_term int
         // the counter of the attempts of a party grows at every send (rule 15); the elements of a set with a plain counter are counted by the engine
         attempt = bump_counter(ctx, party.counter)
     }
-    ro text = if party.kind == MachineParty { nested_request_text(ctx.def.types, party, pairs) } else { request_text(pairs) }
     plan(ctx, PSend(SendOrder { party: element, input: text, idle_term }))
     if attempt > 0 { open_add(ctx, "${element}-${attempt}") }
     Ok(())

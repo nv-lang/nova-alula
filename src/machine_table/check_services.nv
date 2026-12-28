@@ -127,20 +127,46 @@ fn with_services(def MachineDef, registry Registry) -> Result[MachineDef, []Load
     Ok(filled)
 }
 
-// The fields of the request of every appeal to a service are exactly the fields of the input of its record (AL-161); the request of a service has no field `profile`.
+// A whole request occupies the sole input entry with an empty field.
+fn whole_request(st StateDef) -> bool {
+    st.inputs.len() == 1 && st.inputs[0].field == "" && st.inputs[0].to_party
+}
+
 fn check_services(mut cx Checker) -> () {
     ro def = cx.def
     mut i = 0
     for st in def.states {
         ro path = "$.states[${i}].inputs"
         i += 1
-        if st.party == "" { continue }
         ro pi = find_party(def, st.party)
-        if pi < 0 { continue }
+        ro service = pi >= 0 && party_kind_spec(def.parties[pi].kind).contract == ContractFromService
+        mut has_empty_field = false
+        for f in st.inputs {
+            if f.field == "" { has_empty_field = true }
+        }
+        if has_empty_field {
+            if !whole_request(st) {
+                cx_issue(cx, path, "a whole request must be the only input and must be read by the party")
+            }
+            if !service || st.kind != AppealKind {
+                cx_issue(cx, path, "a whole request is only allowed in an appeal to a service")
+            }
+        }
+        if !service { continue }
         ro party = def.parties[pi]
-        if party_kind_spec(party.kind).contract != ContractFromService { continue }
-        mut want = []str.new()
-        for f in party.input_fields { want.push(f.name) }
+        if party.profile.len() > 0 { cx_issue(cx, "$.parties[${pi}].profile", "a service takes no profile override (AL-161)") }
+        if party.input_spec.len() != 1 {
+            cx_issue(cx, "$.parties[${pi}].input_type", "a service must have one input type")
+            continue
+        }
+        if has_empty_field { continue }
+        match party.input_spec[0] {
+            RecordType(_) => ()
+            _ => {
+                cx_issue(cx, path, "the input ${spec_text(party.input_spec[0])} of the service ${party.name} requires a whole request")
+                continue
+            }
+        }
         mut given = []str.new()
         for f in st.inputs {
             if !f.to_party { continue }
@@ -149,9 +175,8 @@ fn check_services(mut cx Checker) -> () {
                 cx_issue(cx, path, "the field ${f.field} of the request is not a field of the input ${spec_text(party.input_spec[0])} of the service ${party.name} (AL-161)")
             }
         }
-        if party.profile.len() > 0 { cx_issue(cx, "$.parties[${pi}].profile", "a service takes no profile override (AL-161)") }
-        for w in want {
-            if !given.contains(w) { cx_issue(cx, path, "the input ${spec_text(party.input_spec[0])} of the service ${party.name} has the field ${w} that the request of ${st.name} does not give (AL-161)") }
+        for f in party.input_fields {
+            if !given.contains(f.name) { cx_issue(cx, path, "the input ${spec_text(party.input_spec[0])} of the service ${party.name} has the field ${f.name} that the request of ${st.name} does not give (AL-161)") }
         }
     }
 }

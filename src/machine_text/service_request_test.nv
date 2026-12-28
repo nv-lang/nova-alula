@@ -1,0 +1,115 @@
+module alula.machine_text
+
+import std.text
+import alula.machine.{NamedText, ServiceEntry, ServiceTypePlace, TypeDefs, RecordDef, VariantDef, CaseDef, EnumValue, FieldDef}
+
+fn request_services() -> []ServiceEntry {
+    ro request = VariantDef {
+        name: "GitLabRequest",
+        cases: [CaseDef { name: "PipelineStatus", fields: [
+            FieldDef { name: "project", spec: IntType },
+            FieldDef { name: "pipeline", spec: IntType },
+        ] }],
+        values: []EnumValue.new(),
+    }
+    ro types = TypeDefs { records: []RecordDef.new(), variants: [request] }
+    [ServiceEntry { id: "gitlab", input: VariantType("GitLabRequest"), result: TextType, types, places: []ServiceTypePlace.new() }]
+}
+
+fn request_machine(request str) -> str => `# Машина: Pipeline
+
+- machine: Pipeline
+- revision: 1
+- alula_version: 0.36
+- language: ru
+
+## Стороны
+
+| имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик |
+|---|---|---|---|---|---|---|---|
+| gitlab | gitlab | сервис | — | — | — | — | attempts |
+
+## Состояния
+
+- Начальное состояние: Ask
+
+### Ask — обращение
+${request}
+- Сторона: gitlab
+
+| Событие | Условие | Действия | Куда |
+|---|---|---|---|
+| ответ |  |  | Done |
+| сбой(код) |  |  | Done |
+
+### Done — конец
+
+## Выход
+
+- Результат: str
+
+| конец | когда | ответ |
+|---|---|---|
+| Done | истина | Ответ("done") |
+`
+
+fn request_value() -> str => "GitLabRequest.PipelineStatus { project: 42, pipeline: 123 }"
+
+fn request_translate(source str) -> TxFull => translate_full(source, []NamedText.new(), request_services())
+
+fn request_has_error(source str, needle str) -> bool {
+    for e in request_translate(source).report.errors {
+        if e.message.contains(needle) { return true }
+    }
+    false
+}
+
+test "full service request round-trips in Russian and English" {
+    ro parsed = request_translate(request_machine("- Запрос: ${request_value()}"))
+    for e in parsed.report.errors { panic(error_text(e, "")) }
+    ro inputs = el_items(el_items(parsed.tree, "states")[0], "inputs")
+    assert(inputs.len() == 1)
+    assert(el_str(inputs[0], "field") == "")
+    assert(el_str(inputs[0], "reads") == "party")
+    for lang in ["ru", "en"] {
+        ro rendered = render_machine(parsed.report.json, lang)
+        assert(rendered.notes.len() == 0)
+        ro label = if lang == "ru" { "Запрос" } else { "Request" }
+        assert(rendered.text.contains("- ${label}: GitLabRequest.PipelineStatus"))
+        ro roundtrip = request_translate(rendered.text)
+        for e in roundtrip.report.errors { panic(error_text(e, "")) }
+        assert(el_items(el_items(roundtrip.tree, "states")[0], "inputs") == inputs)
+    }
+}
+
+test "full service request rejects mixing and duplicates" {
+    ro inline = "- Запрос: ${request_value()}"
+    ro table = "| поле запроса | выражение |\n|---|---|\n| project | 42 |"
+    assert(request_has_error(request_machine("${inline}\n\n${table}"), "не могут быть вместе"))
+    assert(request_has_error(request_machine("${table}\n\n${inline}"), "не могут быть вместе"))
+    assert(request_has_error(request_machine("${inline}\n- Запрос:"), "повторная строка"))
+    assert(request_has_error(request_machine("- Запрос:\n\n${table}\n\n${table}"), "повторная таблица"))
+}
+
+test "full service request is refused for a non-service party" {
+    ro source = tiny226_text().replace("- Запрос:\n\n| поле запроса | выражение |\n|---|---|\n| число_ходов |  |", "- Запрос: число_ходов")
+    assert(request_has_error(source, "только у обращения к сервису"))
+}
+
+test "full service request accepts an explicit optional value in English" {
+    ro service = ServiceEntry {
+        id: "gitlab", input: OptionalType(TextType), result: TextType,
+        types: TypeDefs { records: []RecordDef.new(), variants: []VariantDef.new() },
+        places: []ServiceTypePlace.new(),
+    }
+    ro first = translate_full(request_machine("- Запрос: пусто"), []NamedText.new(), [service])
+    for e in first.report.errors { panic(error_text(e, "")) }
+    ro rendered = render_machine(first.report.json, "en")
+    assert(rendered.notes.len() == 0)
+    assert(rendered.text.contains("- Request: none"))
+    ro second = translate_full(rendered.text, []NamedText.new(), [service])
+    for e in second.report.errors { panic(error_text(e, "")) }
+    ro inputs = el_items(el_items(second.tree, "states")[0], "inputs")
+    assert(inputs.len() == 1)
+    assert(el_str(inputs[0], "field") == "")
+}
