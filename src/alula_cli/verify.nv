@@ -26,12 +26,12 @@ type VEdge {
     index int, label str, transition str, rows JsonValue, orders JsonValue, report_sha str, event JsonValue, state JsonValue
 }
 
-type VExample { kind str, place str, rule int, state str, length int, path []VEdge }
+type VExample { kind str, place str, rule int, state str, length int, path []VEdge, cycle []VEdge }
 
 /// A state of the closed scenario graph: its key, the depth, the parent and the transition to it, and the states that reach it.
 type VNode { key str, depth int, parent int, edge Option[VEdge], target bool, terminal bool, back []int }
 
-type VBudgets { steps int, states int, depth int }
+type VBudgets { steps int, states int, depth int, progress bool }
 
 type VOutcome {
     machine str, cutoff []str, used_steps int, used_states int, depth_reached int, targets int, finished int, leaves int,
@@ -322,7 +322,7 @@ fn verify_trace(nodes []VNode, id int) -> []VEdge {
     path
 }
 
-fn verify_unsafe(hit (str, int), path []VEdge) -> VExample => { kind: "safety", place: hit.0, rule: hit.1, state: "", length: path.len(), path }
+fn verify_unsafe(hit (str, int), path []VEdge) -> VExample => { kind: "safety", place: hit.0, rule: hit.1, state: "", length: path.len(), path, cycle: []VEdge.new() }
 
 fn verify_field(o JsonObject, key str) -> JsonValue => o.get(key) ?? JsonValue.null()
 
@@ -384,6 +384,14 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
     ro ignored = index.insert(origin, 0)
     mut snaps = []JsonValue.new()
     snaps.push(start)
+    // Edges and their reports refer to the same traversal. Do not execute
+    // transitions again when assembling a certificate after a budget cutoff.
+    mut graph [][](int, int) = []
+    mut reports [][]VEdge = []
+    if budgets.progress {
+        graph.push([])
+        reports.push([]VEdge.new())
+    }
     mut queue = []int.new()
     queue.push(0)
     mut cutoff = []str.new()
@@ -467,10 +475,30 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
                         ro id = nodes.len()
                         nodes.push(VNode { key, depth: here_depth + 1, parent: here, edge: Some(edge), target: false, terminal: false, back: [here] })
                         ro inserted = index.insert(key, id)
+                        if budgets.progress {
+                            graph.push([])
+                            reports.push([]VEdge.new())
+                        }
                         snaps.push(after)
                         queue.push(id)
                         if nodes[id].depth > depth_reached { depth_reached = nodes[id].depth }
                     }
+                }
+            }
+            if budgets.progress {
+                // Even a successor omitted by the state budget consumes its
+                // position in the event alphabet. Never connect it to node 0.
+                reports[here].push(edge)
+                match index.get(key) {
+                    Some(id) => graph[here].push((id, i))
+                    None => ()
+                }
+                if finished && !verify_is_goal(sc, after) {
+                    mut prefix = verify_trace(nodes, here)
+                    prefix.push(edge)
+                    example = Some(VExample { kind: "unreachable", place: "", rule: 0,
+                        state: verify_name(after) ?? "", length: prefix.len(), path: prefix, cycle: []VEdge.new() })
+                    break
                 }
             }
             if finished {
@@ -489,6 +517,29 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
     for node in nodes {
         if node.target { targets += 1 }
         if node.terminal { finished_count += 1 }
+    }
+    if budgets.progress && example.is_none() {
+        mut goals = []bool.new()
+        for snap in snaps { goals.push(verify_is_goal(sc, snap)) }
+        match progress_cycle(graph, goals) {
+            Some((base, events)) => {
+                mut loop_edges = []VEdge.new()
+                mut at = base
+                for event_index in events {
+                    mut destination = -1
+                    for arc in graph[at] {
+                        if arc.1 == event_index { destination = arc.0; break }
+                    }
+                    if destination < 0 || goals[at] { return Err("invalid cycle edge") }
+                    loop_edges.push(reports[at][event_index])
+                    at = destination
+                }
+                if at != base || loop_edges.len() == 0 { return Err("invalid cycle closure") }
+                example = Some(VExample { kind: "cycle", state: verify_name(snaps[base]) ?? "", place: "", rule: 0,
+                    length: nodes[base].depth + loop_edges.len(), path: verify_trace(nodes, base), cycle: loop_edges })
+            }
+            None => ()
+        }
     }
     // CTL AG EF accept on the closed scenario graph. A possible escape is weaker than eventual progress under every fair execution.
     if sc.accept.len() > 0 && cutoff.len() == 0 && example.is_none() {
@@ -511,7 +562,7 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
         for id in 0..nodes.len() {
             if !reachable[id] {
                 example = Some(VExample {
-                    kind: "unreachable", place: "", rule: 0, state: verify_name(snaps[id]) ?? "", length: nodes[id].depth, path: verify_trace(nodes, id) })
+                    kind: "unreachable", place: "", rule: 0, state: verify_name(snaps[id]) ?? "", length: nodes[id].depth, path: verify_trace(nodes, id), cycle: []VEdge.new() })
                 break
             }
         }

@@ -1,0 +1,281 @@
+module alula.rollout
+
+fn g_stable() -> Deployment => { artifact: "old", authority: "reader" }
+fn g_candidate() -> Deployment => { artifact: "new", authority: "reader" }
+fn g_dep(artifact str, authority str) -> Deployment => { artifact, authority }
+
+fn g_policy(stable_d Deployment, candidate_d Deployment, basis_points int) -> Rollout => {
+    stable: stable_d, candidate: candidate_d, basis_points, cohort: "test",
+}
+
+fn g_passed(name str) -> Check => { name, outcome: Passed }
+fn g_check(name str, outcome GateOutcome) -> Check => { name, outcome }
+
+// A stored revision made from `from`: the shape change_rollout writes.
+fn g_revision(from Rollout, before str) -> str => "${rollout_digest(from)}:${digest(before)}"
+
+fn g_cmp(comparator str, from str, to str, histories str, scenarios str, outcome ComparisonOutcome) -> Comparison => {
+    comparator, from, to, histories, scenarios, outcome,
+}
+
+// The accepted comparison: a trusted comparator saw an improvement.
+fn g_good(from Rollout, to Rollout) -> Comparison => g_cmp("trusted-host", rollout_digest(from), rollout_digest(to), "h1", "s1", Improved)
+
+fn g_ev(revision str, comparison Comparison, checks []Check) -> GateEvidence => { revision, epoch: 7, comparison, checks }
+
+fn g_req(revision str, current Rollout, proposed Rollout, known []Deployment, trusted []str, required []str, changes []AuthorityChange, reviews []DivergenceReview) -> GateRequest => {
+    revision, current, proposed, known, trusted, required, changes, reviews, epoch: 7,
+}
+
+// The accepted step: 0 -> `basis_points` over the stored revision of the current policy.
+fn g_current() -> Rollout => g_policy(g_stable(), g_candidate(), 0)
+fn g_proposed(basis_points int) -> Rollout => g_policy(g_stable(), g_candidate(), basis_points)
+fn g_checks() -> []Check {
+    [g_passed("progress"), g_passed("scenarios")]
+}
+
+fn g_known() -> []Deployment {
+    [g_stable(), g_candidate()]
+}
+
+fn g_plain(proposed Rollout) -> GateRequest => g_req(g_revision(g_current(), ""), g_current(), proposed, g_known(), ["trusted-host"], ["scenarios"], [], [])
+fn g_ok(r GateRequest) -> GateEvidence => g_ev(r.revision, g_good(r.current, r.proposed), g_checks())
+
+fn g_same(a GateRefusal, b GateRefusal) -> bool {
+    match (a, b) {
+        (InvalidPolicy, InvalidPolicy) => true
+        (StaleRevision, StaleRevision) => true
+        (IncompleteComparison, IncompleteComparison) => true
+        (UnreviewedDivergence, UnreviewedDivergence) => true
+        (StableChanged, StableChanged) => true
+        (InvalidInventory(x), InvalidInventory(y)) => x == y
+        (StaleEvidence(x), StaleEvidence(y)) => x == y
+        (UntrustedComparison(x), UntrustedComparison(y)) => x == y
+        (ComparisonMismatch(x), ComparisonMismatch(y)) => x == y
+        (ComparisonIncomplete(x), ComparisonIncomplete(y)) => x == y
+        (UnknownCheck(x), UnknownCheck(y)) => x == y
+        (DuplicateCheck(x), DuplicateCheck(y)) => x == y
+        (MissingCheck(x), MissingCheck(y)) => x == y
+        (CheckFailed(x), CheckFailed(y)) => x == y
+        (CheckSkipped(x), CheckSkipped(y)) => x == y
+        (CheckIncomplete(x), CheckIncomplete(y)) => x == y
+        (UnknownDeployment(x), UnknownDeployment(y)) => x == y
+        (UnreviewedAuthorityChange(x), UnreviewedAuthorityChange(y)) => x == y
+        (UnapprovedAuthorityChange(x), UnapprovedAuthorityChange(y)) => x == y
+        _ => false
+    }
+}
+
+fn g_refused(r GateRequest, e GateEvidence, reason GateRefusal) -> bool {
+    match decide(r, e) {
+        Err(found) => g_same(found, reason)
+        Ok(_) => false
+    }
+}
+
+test "gate approves an exact reviewed step and binds the whole evidence" {
+    ro r = g_plain(g_proposed(500))
+    ro e = g_ok(r)
+    ro token = decide(r, e).unwrap()
+    assert(token.byte_len() == 64)
+    assert(decide(r, g_ok(r)).unwrap() == token)
+    ro reordered = g_ev(r.revision, g_good(r.current, r.proposed), [g_passed("scenarios"), g_passed("progress")])
+    assert(decide(r, reordered).unwrap() != token)
+    ro equivalent = g_ev(r.revision, g_cmp("trusted-host", rollout_digest(r.current), rollout_digest(r.proposed), "h1", "s1", Equivalent), g_checks())
+    assert(decide(r, equivalent).unwrap() != token)
+    assert(evidence_digest(e) != evidence_digest(reordered))
+    // The same revision with another required check is another decision.
+    ro more = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios", "histories"], [], [])
+    assert(g_refused(more, e, MissingCheck("histories")))
+}
+
+test "gate refuses an invalid policy and an invalid request" {
+    ro r = g_plain(g_proposed(500))
+    ro e = g_ok(r)
+    assert(g_refused(g_plain(g_policy(g_stable(), g_candidate(), -1)), e, InvalidPolicy))
+    assert(g_refused(g_plain(g_policy(g_stable(), g_candidate(), 10001)), e, InvalidPolicy))
+    assert(g_refused(g_plain(g_policy(g_stable(), g_dep("new", ""), 5)), e, InvalidPolicy))
+    assert(g_refused(g_plain(g_policy(g_dep("", "reader"), g_candidate(), 5)), e, InvalidPolicy))
+    ro empty_cohort = Rollout { stable: g_stable(), candidate: g_candidate(), basis_points: 5, cohort: "" }
+    assert(g_refused(g_plain(empty_cohort), e, InvalidPolicy))
+    // A current policy with an empty field cannot back a revision either.
+    ro bad_current = g_req(r.revision, g_policy(g_stable(), g_dep("", "x"), 0), g_proposed(5), g_known(), ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(bad_current, e, InvalidPolicy))
+    ro bad_known = g_req(r.revision, r.current, r.proposed, [g_stable(), g_candidate(), g_dep("next", "")], ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(bad_known, e, InvalidInventory("deployment")))
+    ro bad_trusted = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host", ""], ["scenarios"], [], [])
+    assert(g_refused(bad_trusted, e, InvalidInventory("comparator")))
+    ro bad_required = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios", ""], [], [])
+    assert(g_refused(bad_required, e, InvalidInventory("check")))
+    ro bad_change = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios"], [AuthorityChange { artifact: "new", from: "", to: "writer", approved: "x" }], [])
+    assert(g_refused(bad_change, e, InvalidInventory("authority change")))
+    ro bad_review = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios"], [], [DivergenceReview { evidence: "", approved: "x" }])
+    assert(g_refused(bad_review, e, InvalidInventory("divergence review")))
+}
+
+test "gate refuses creation, a foreign revision and stale evidence" {
+    ro current = g_current()
+    ro proposed = g_proposed(500)
+    // The first policy is created by an administrator only.
+    ro create = g_req("", current, proposed, g_known(), ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(create, g_ok(create), StaleRevision))
+    // A revision that does not start with the digest of current.
+    ro other = g_policy(g_stable(), g_candidate(), 250)
+    ro foreign = g_req(g_revision(other, ""), current, proposed, g_known(), ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(foreign, g_ok(foreign), StaleRevision))
+    // Evidence of another revision.
+    ro r = g_plain(proposed)
+    ro back = g_revision(current, "old")
+    assert(g_refused(r, g_ev(back, g_good(current, proposed), g_checks()), StaleEvidence(back)))
+    // Evidence of another epoch, on either side.
+    ro old_epoch = GateEvidence { revision: r.revision, epoch: 6, comparison: g_good(current, proposed), checks: g_checks() }
+    assert(g_refused(r, old_epoch, StaleEvidence("epoch 6")))
+    ro later = GateRequest { revision: r.revision, current, proposed, known: g_known(), trusted: ["trusted-host"], required: ["scenarios"], changes: [], reviews: [], epoch: 8 }
+    assert(g_refused(later, g_ok(r), StaleEvidence("epoch 7")))
+    // A rollback to an old policy keeps its old revision: the evidence of it is refused.
+    ro again_revision = g_revision(current, "x")
+    ro again_r = g_req(again_revision, current, proposed, g_known(), ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(again_r, g_ev(r.revision, g_good(current, proposed), g_checks()), StaleEvidence(r.revision)))
+}
+
+test "gate refuses an untrusted, mismatched or incomplete comparison" {
+    ro r = g_plain(g_proposed(500))
+    ro c = g_ok(r).comparison
+    ro from = rollout_digest(r.current)
+    ro to = rollout_digest(r.proposed)
+    assert(g_refused(r, g_ev(r.revision, g_cmp("", from, to, "h1", "s1", Improved), g_checks()), UntrustedComparison("")))
+    assert(g_refused(r, g_ev(r.revision, g_cmp("self", from, to, "h1", "s1", Improved), g_checks()), UntrustedComparison("self")))
+    ro none = g_req(r.revision, r.current, r.proposed, g_known(), [], ["scenarios"], [], [])
+    assert(g_refused(none, g_ok(r), UntrustedComparison("trusted-host")))
+    assert(g_refused(r, g_ev(r.revision, g_cmp("trusted-host", to, to, "h1", "s1", Improved), g_checks()), ComparisonMismatch(to)))
+    assert(g_refused(r, g_ev(r.revision, g_cmp("trusted-host", from, from, "h1", "s1", Improved), g_checks()), ComparisonMismatch(to)))
+    assert(g_refused(r, g_ev(r.revision, g_cmp("trusted-host", from, to, "", "s1", Improved), g_checks()), IncompleteComparison))
+    assert(g_refused(r, g_ev(r.revision, g_cmp("trusted-host", from, to, "h1", "", Improved), g_checks()), IncompleteComparison))
+}
+
+test "gate denies an incomplete comparison and a divergence without an exact review" {
+    ro r = g_plain(g_proposed(500))
+    ro from = rollout_digest(r.current)
+    ro to = rollout_digest(r.proposed)
+    ro incomplete = g_ev(r.revision, g_cmp("trusted-host", from, to, "h1", "s1", Incomplete("rows 3..9")), g_checks())
+    ro divergent = g_ev(r.revision, g_cmp("trusted-host", from, to, "h1", "s1", Divergent("row 7")), g_checks())
+    assert(g_refused(r, incomplete, ComparisonIncomplete("rows 3..9")))
+    assert(g_refused(r, divergent, UnreviewedDivergence))
+    // A review of other evidence does not count.
+    ro other = DivergenceReview { evidence: evidence_digest(g_ok(r)), approved: divergence_digest(evidence_digest(g_ok(r))) }
+    ro other_r = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios"], [], [other])
+    assert(g_refused(other_r, divergent, UnreviewedDivergence))
+    // The exact evidence with a wrong approval does not count.
+    ro wrong = DivergenceReview { evidence: evidence_digest(divergent), approved: "yes" }
+    ro wrong_r = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios"], [], [wrong])
+    assert(g_refused(wrong_r, divergent, UnreviewedDivergence))
+    // Incomplete is never reviewable.
+    ro exact_i = evidence_digest(incomplete)
+    ro any = DivergenceReview { evidence: exact_i, approved: divergence_digest(exact_i) }
+    ro any_r = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios"], [], [any])
+    assert(g_refused(any_r, incomplete, ComparisonIncomplete("rows 3..9")))
+    // The exact review of the exact evidence is accepted.
+    ro exact_d = evidence_digest(divergent)
+    ro review = DivergenceReview { evidence: exact_d, approved: divergence_digest(exact_d) }
+    ro reviewed = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["scenarios"], [], [review])
+    assert(decide(reviewed, divergent).is_ok())
+}
+
+test "gate denies unknown, duplicate, missing and unfinished verification" {
+    ro r = g_plain(g_proposed(500))
+    ro cmp = g_good(r.current, r.proposed)
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_passed("progress"), g_passed("scenarios"), g_passed("extra")]), UnknownCheck("extra")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_passed("progress"), g_passed("scenarios"), g_passed("progress")]), DuplicateCheck("progress")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_passed("progress")]), MissingCheck("scenarios")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_passed("scenarios")]), MissingCheck("progress")))
+    ro none []Check = []
+    assert(g_refused(r, g_ev(r.revision, cmp, none), MissingCheck("progress")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_check("progress", Failed("fault")), g_passed("scenarios")]), CheckFailed("progress")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_passed("progress"), g_check("scenarios", Skipped("row"))]), CheckSkipped("scenarios")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_check("progress", Progress(9, 10)), g_passed("scenarios")]), CheckIncomplete("progress")))
+    assert(g_refused(r, g_ev(r.revision, cmp, [g_check("progress", Progress(10, 10)), g_passed("scenarios")]), CheckIncomplete("progress")))
+    // Naming the mandatory check in `required` changes nothing: it is one check.
+    ro twice = g_req(r.revision, r.current, r.proposed, g_known(), ["trusted-host"], ["progress"], [], [])
+    ro none []Check = []
+    assert(g_refused(twice, g_ev(r.revision, cmp, none), MissingCheck("progress")))
+    assert(decide(twice, g_ev(r.revision, cmp, [g_passed("progress")])).is_ok())
+}
+
+test "gate refuses unknown deployments and unapproved authority divergences" {
+    ro current = g_policy(g_stable(), g_candidate(), 10000)
+    ro next = g_dep("new2", "writer")
+    ro promoted = g_policy(g_candidate(), next, 0)
+    ro revision = g_revision(current, "")
+    ro e = g_ev(revision, g_good(current, promoted), g_checks())
+    // Not in the reviewed inventory at all.
+    ro unknown = g_req(revision, current, promoted, g_known(), ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(unknown, e, UnknownDeployment("new2")))
+    // In the inventory with its own authority, beside another reviewed one.
+    ro wide = [g_stable(), g_candidate(), g_dep("new2", "reader"), next]
+    ro listed = g_req(revision, current, promoted, wide, ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(listed, e, UnreviewedAuthorityChange("new2")))
+    // Only another authority is listed: the proposed deployment is unknown, and
+    // an approved change record does not make it reviewed.
+    ro reader_only = [g_stable(), g_candidate(), g_dep("new2", "reader")]
+    ro base = AuthorityChange { artifact: "new2", from: "reader", to: "writer", approved: "" }
+    ro ok = AuthorityChange { artifact: "new2", from: "reader", to: "writer", approved: authority_change_digest(base) }
+    ro unlisted = g_req(revision, current, promoted, reader_only, ["trusted-host"], ["scenarios"], [ok], [])
+    assert(g_refused(unlisted, e, UnknownDeployment("new2")))
+}
+
+test "gate approves any authority drift from the current candidate even when known already lists it" {
+    ro current = g_current()
+    ro drifted = g_policy(g_stable(), g_dep("new", "writer"), 0)
+    ro revision = g_revision(current, "")
+    ro e = g_ev(revision, g_good(current, drifted), g_checks())
+    ro writer = g_dep("new", "writer")
+    ro known = [g_stable(), g_candidate(), writer]
+    ro listed = g_req(revision, current, drifted, known, ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(listed, e, UnreviewedAuthorityChange("new")))
+    ro base = AuthorityChange { artifact: "new", from: "reader", to: "writer", approved: "" }
+    ro ok = AuthorityChange { artifact: "new", from: "reader", to: "writer", approved: authority_change_digest(base) }
+    // The approval is also an inventory entry: the deployment is reviewed.
+    ro approved_r = g_req(revision, current, drifted, known, ["trusted-host"], ["scenarios"], [ok], [])
+    assert(decide(approved_r, e).is_ok())
+    // A change record without the reviewer's string is not an approval, and an
+    // approval of another artifact is not an approval of this change.
+    ro blank_r = g_req(revision, current, drifted, known, ["trusted-host"], ["scenarios"], [base], [])
+    assert(g_refused(blank_r, e, UnapprovedAuthorityChange("new")))
+    ro wrong = AuthorityChange { artifact: "old", from: "reader", to: "writer", approved: authority_change_digest(base) }
+    ro wrong_r = g_req(revision, current, drifted, known, ["trusted-host"], ["scenarios"], [wrong], [])
+    assert(g_refused(wrong_r, e, UnreviewedAuthorityChange("new")))
+    // Without the inventory entry the approval alone is not enough.
+    ro bare = g_req(revision, current, drifted, g_known(), ["trusted-host"], ["scenarios"], [ok], [])
+    assert(g_refused(bare, e, UnknownDeployment("new")))
+    // A drift of the stable deployment is held to the same rule.
+    ro moved = g_policy(g_dep("old", "admin"), g_candidate(), 0)
+    ro moved_e = g_ev(revision, g_good(current, moved), g_checks())
+    ro moved_known = [g_stable(), g_candidate(), g_dep("old", "admin")]
+    ro moved_r = g_req(revision, current, moved, moved_known, ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(moved_r, moved_e, UnreviewedAuthorityChange("old")))
+    // Several reviewed authorities of one new artifact: the proposed one is itself reviewed.
+    ro two = g_dep("next", "reader")
+    ro fresh = g_policy(g_stable(), two, 0)
+    ro fresh_known = [g_stable(), g_candidate(), two, g_dep("next", "writer")]
+    ro fresh_r = g_req(revision, current, fresh, fresh_known, ["trusted-host"], ["scenarios"], [], [])
+    assert(decide(fresh_r, g_ev(revision, g_good(current, fresh), g_checks())).is_ok())
+}
+
+test "gate refuses a stable deployment that moved without a full rollout" {
+    ro current = g_policy(g_stable(), g_candidate(), 9000)
+    ro next = g_dep("next", "reader")
+    ro promoted = g_policy(g_candidate(), next, 0)
+    ro known = [g_stable(), g_candidate(), next]
+    ro revision = g_revision(current, "")
+    ro r = g_req(revision, current, promoted, known, ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(r, g_ev(revision, g_good(current, promoted), g_checks()), StableChanged))
+    // After the whole share moved, the same promotion is accepted.
+    ro done = g_policy(g_stable(), g_candidate(), 10000)
+    ro done_revision = g_revision(done, "")
+    ro done_r = g_req(done_revision, done, promoted, known, ["trusted-host"], ["scenarios"], [], [])
+    assert(decide(done_r, g_ev(done_revision, g_good(done, promoted), g_checks())).is_ok())
+    // Swapping back before the full share is a divergence.
+    ro swapped = g_policy(g_candidate(), g_stable(), 0)
+    ro swapped_r = g_req(revision, current, swapped, known, ["trusted-host"], ["scenarios"], [], [])
+    assert(g_refused(swapped_r, g_ev(revision, g_good(current, swapped), g_checks()), StableChanged))
+}

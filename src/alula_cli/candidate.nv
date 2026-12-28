@@ -1,0 +1,88 @@
+// Host bridge for offline rollout checks. Files must be a read-only deployment
+// snapshot for the duration of a review. No caller-supplied verdict is parsed.
+module alula.alula_cli
+
+import alula.rollout.{GateEvidence, GateRequest, ComparisonOutcome, rollout_digest}
+import std.crypto.sha256.{Sha256}
+import std.encoding.json.{JsonValue}
+
+/// Artifact identities include source, registry, journal and loaded libraries.
+/// The host separately pins transport settings, grants and adapter identities.
+export type CandidateReview {
+    stable_artifact str, candidate_artifact str, history str, scenario str,
+    comparison str, verification str, divergent bool
+}
+
+fn package_identity(version CompareVersion, a Args) Fs -> Result[str, str] {
+    if version.registry_sha256 == "" || version.journal_sha256 == "" {
+        return Err("rollout history requires registry and journal pins on both versions")
+    }
+    mut pin = Sha256.hash_str("package-v1:${version.sha256}:${version.registry_sha256}:${version.journal_sha256}".bytes())
+    for lib in library_files(version.source_text, version.source, a) {
+        ro name = Sha256.hash_str(lib.name.bytes())
+        ro content = Sha256.hash_str(lib.text.bytes())
+        pin = Sha256.hash_str("${pin}:${name}:${content}".bytes())
+    }
+    Ok(pin)
+}
+
+/// Run the two checks from the same immutable directory. Incomplete history,
+/// cutoff, divergent repeated verification or a counterexample refuse review.
+/// A complete difference still requires the separate rollout gate decision.
+export fn review_candidate(stable str, candidate str, history str, scenario str,
+    steps int, states int, depth int) Fs Io -> Result[CandidateReview, str] {
+    if steps < 1 || states < 1 || depth < 0 { return Err("invalid review budget") }
+    mut pair = args_empty()
+    pair.files = [stable, candidate]
+    ro history_pin = compare_file_digest(history).ok_or("cannot read review history")?
+    ro (doc, old, updated, versions) = compare_report(pair, history)?
+    ro comparison = compare_build(doc, old, updated)
+    ro summary = compare_object(comparison, "summary")
+    if compare_count(summary, "incomplete") != 0 || compare_count(summary, "compared") < 1 {
+        return Err("rollout requires complete replay")
+    }
+    ro previous = package_identity(versions[0], pair)?
+    ro next = package_identity(versions[1], pair)?
+    mut single = args_empty()
+    single.files = [candidate]
+    ro limits = VBudgets { steps, states, depth, progress: true }
+    ro (report, code) = verify_report(single, scenario, limits, 2, false)?
+    if code != 0 { return Err("candidate progress verification did not pass") }
+    ro pins = verify_field_of(report, "sha256")
+    if verify_field_of(pins, "machine").str() != Some(versions[1].sha256) ||
+        verify_field_of(pins, "registry.md").str() != Some(versions[1].registry_sha256) ||
+        verify_field_of(pins, "journal.md").str() != Some(versions[1].journal_sha256) {
+        return Err("verification used a different machine, registry or journal")
+    }
+    ro current = compare_resolve_versions(doc, pair.files, "", compare_resolved(dir_of(history)))?
+    if compare_file_digest(history) != Some(history_pin) ||
+        package_identity(current[0], pair)? != previous || package_identity(current[1], pair)? != next {
+        return Err("deployment inputs changed during review")
+    }
+    Ok(CandidateReview {
+        stable_artifact: previous, candidate_artifact: next, history: history_pin,
+        scenario: verify_field_of(pins, "scenario").str() ?? "",
+        comparison: verify_digest(JsonValue.object(comparison)), verification: verify_digest(report),
+        divergent: compare_count(summary, "divergent") > 0
+    })
+}
+
+/// Bind an in-process review to one rollout proposal. Only the trusted host
+/// constructs reviews. The digest of a report is not an authentication token.
+export fn candidate_evidence(r GateRequest, v CandidateReview) -> Result[GateEvidence, str] {
+    if v.stable_artifact != r.current.stable.artifact || v.candidate_artifact != r.proposed.candidate.artifact {
+        return Err("unreviewed deployment")
+    }
+    if v.comparison == "" || v.verification == "" || v.history == "" || v.scenario == "" {
+        return Err("missing review identity")
+    }
+    ro outcome = if v.divergent { ComparisonOutcome.Divergent(v.comparison) } else { ComparisonOutcome.Equivalent }
+    Ok(GateEvidence {
+        revision: r.revision, epoch: r.epoch,
+        comparison: Comparison {
+            comparator: "native-v1", from: rollout_digest(r.current), to: rollout_digest(r.proposed),
+            histories: "${v.history}:${v.comparison}", scenarios: "${v.scenario}:${v.verification}", outcome
+        },
+        checks: [Check { name: "progress", outcome: GateOutcome.Passed }]
+    })
+}

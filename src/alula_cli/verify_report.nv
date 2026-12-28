@@ -8,7 +8,7 @@ import std.encoding.json.{JsonValue, JsonObject}
 import std.crypto.sha256.{Sha256}
 import alula.machine_run.{AlulaMachine}
 
-type VRun { order_sha str, reports_sha str }
+type VRun { order_sha str, reports_sha str, witness_sha str }
 
 /// The pins of the inputs: the machine, the scenario, the registry named by the option, and the registry and the journal beside the machine.
 fn verify_pins(a Args, file str, scenario_file str) Fs -> Result[JsonObject, str] {
@@ -29,22 +29,27 @@ fn verify_pins(a Args, file str, scenario_file str) Fs -> Result[JsonObject, str
     Ok(pins)
 }
 
+fn verify_edges(edges []VEdge) -> JsonValue {
+    mut path = []JsonValue.new()
+    for edge in edges {
+        // the contents of the event and the state are in the report only when they were asked for (`show_states`)
+        mut fields = [
+            ("event_index", JsonValue.int(edge.index)), ("label", JsonValue.str(edge.label)),
+            ("transition", JsonValue.str(edge.transition)), ("matched_rows", edge.rows), ("orders", edge.orders),
+            ("report_sha256", JsonValue.str(edge.report_sha))]
+        if !edge.event.is_null() { fields.push(("event", edge.event)) }
+        if !edge.state.is_null() { fields.push(("state", edge.state)) }
+        path.push(verify_obj(fields))
+    }
+    JsonValue.array(path)
+}
+
 fn verify_counterexample(example Option[VExample]) -> JsonValue {
     match example {
         None => JsonValue.null()
         Some(e) => {
-            mut path = []JsonValue.new()
-            for edge in e.path {
-                // the contents of the event and the state are in the report only when they were asked for (`show_states`)
-                mut fields = [
-                    ("event_index", JsonValue.int(edge.index)), ("label", JsonValue.str(edge.label)),
-                    ("transition", JsonValue.str(edge.transition)), ("matched_rows", edge.rows), ("orders", edge.orders),
-                    ("report_sha256", JsonValue.str(edge.report_sha))]
-                if !edge.event.is_null() { fields.push(("event", edge.event)) }
-                if !edge.state.is_null() { fields.push(("state", edge.state)) }
-                path.push(verify_obj(fields))
-            }
-            mut details = [("kind", JsonValue.str(e.kind)), ("length", JsonValue.int(e.length)), ("path", JsonValue.array(path))]
+            mut details = [("kind", JsonValue.str(e.kind)), ("length", JsonValue.int(e.length)), ("path", verify_edges(e.path))]
+            if e.kind == "cycle" { details.push(("cycle", verify_edges(e.cycle))) }
             if e.kind == "safety" {
                 details.push(("where", JsonValue.str(e.place)))
                 details.push(("rule", JsonValue.int(e.rule)))
@@ -81,19 +86,22 @@ fn verify_text(result JsonValue) -> str {
             detail = "${kind}: no path to a goal from ${verify_field_of(example, "state").str() ?? ""}"
         }
         lines.push("counterexample (${detail}), length ${verify_field_of(example, "length").int() ?? 0}")
-        for item in verify_list_of(example, "path") {
-            match item {
-                Object(edge) => {
-                    mut kinds = []str.new()
-                    for order in verify_list_of(edge, "orders") {
-                        match order {
-                            Object(o) => kinds.push(verify_field_of(o, "kind").str() ?? "")
-                            _ => ()
+        for part in ["path", "cycle"] {
+            if part == "cycle" && kind == "cycle" { lines.push("repeat from ${verify_field_of(example, "state").str() ?? ""}:") }
+            for item in verify_list_of(example, part) {
+                match item {
+                    Object(edge) => {
+                        mut kinds = []str.new()
+                        for order in verify_list_of(edge, "orders") {
+                            match order {
+                                Object(o) => kinds.push(verify_field_of(o, "kind").str() ?? "")
+                                _ => ()
+                            }
                         }
+                        lines.push("  ${verify_field_of(edge, "label").str() ?? ""}: ${verify_field_of(edge, "transition").str() ?? ""}, rows ${verify_field_of(edge, "matched_rows").to_str()}, orders [${kinds.join(", ")}]")
                     }
-                    lines.push("  ${verify_field_of(edge, "label").str() ?? ""}: ${verify_field_of(edge, "transition").str() ?? ""}, rows ${verify_field_of(edge, "matched_rows").to_str()}, orders [${kinds.join(", ")}]")
+                    _ => ()
                 }
-                _ => ()
             }
         }
     }
@@ -110,7 +118,8 @@ fn verify_once(machine AlulaMachine, scenario VScenario, budgets VBudgets, repea
     mut first Option[VOutcome] = None
     for _ in 0..repeat {
         ro outcome = verify_explore(machine, scenario, budgets, show_states)?
-        runs.push(VRun { order_sha: outcome.order_sha, reports_sha: outcome.reports_sha })
+        ro witness_sha = verify_digest(verify_counterexample(outcome.example))
+        runs.push(VRun { order_sha: outcome.order_sha, reports_sha: outcome.reports_sha, witness_sha })
         if first.is_none() { first = Some(outcome) }
     }
     match first {
@@ -139,6 +148,7 @@ fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_s
         return Err("verification inputs changed")
     }
     ro scenario = verify_scenario(scenario_text)?
+    if budgets.progress && scenario.accept.len() == 0 { return Err("--progress requires accept goals") }
     ro (outcome, runs) = verify_once(machine, scenario, budgets, repeat, show_states)?
     ro final_pins = verify_pins(a, file, scenario_file)?
     if !final_pins.equal(initial) { return Err("verification inputs changed") }
@@ -151,7 +161,7 @@ fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_s
     }
     mut identical = true
     for run in runs {
-        if run.order_sha != runs[0].order_sha || run.reports_sha != runs[0].reports_sha { identical = false }
+        if run.order_sha != runs[0].order_sha || run.reports_sha != runs[0].reports_sha || run.witness_sha != runs[0].witness_sha { identical = false }
     }
     ro counterexample = verify_counterexample(outcome.example)
     ro verdict = if !identical {
@@ -165,7 +175,9 @@ fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_s
     }
     mut run_values = []JsonValue.new()
     for run in runs {
-        run_values.push(verify_obj([("order_sha256", JsonValue.str(run.order_sha)), ("reports_sha256", JsonValue.str(run.reports_sha))]))
+        mut record = [("order_sha256", JsonValue.str(run.order_sha)), ("reports_sha256", JsonValue.str(run.reports_sha))]
+        if budgets.progress { record.push(("witness_sha256", JsonValue.str(run.witness_sha))) }
+        run_values.push(verify_obj(record))
     }
     mut cut = []JsonValue.new()
     for reason in outcome.cutoff { cut.push(JsonValue.str(reason)) }
@@ -179,6 +191,7 @@ fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_s
         ("sha256", JsonValue.object(initial)),
         ("evidence", verify_obj([("repeat", JsonValue.int(repeat)), ("identical", JsonValue.bool(identical)), ("runs", JsonValue.array(run_values))]))]
     if !identical { fields.push(("error", JsonValue.str("repeated exploration produced different evidence"))) }
+    if budgets.progress { fields.push(("progress", JsonValue.str("all_event_sequences"))) }
     ro result = verify_obj(fields)
     ro code = match verdict {
         "verified" => 0
@@ -190,12 +203,12 @@ fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_s
 }
 
 /// `alula verify <machine> --scenario <file> [--json]`: 0 verified, 1 violated, 2 inconclusive, 3 a wrong invocation, an input that cannot be read or a failed evaluation.
-fn run_verify_command(a Args, scenario_file str, steps int, states int, depth int, repeat int, show_states bool) Fs Io -> int {
+fn run_verify_command(a Args, scenario_file str, steps int, states int, depth int, repeat int, show_states bool, progress bool) Fs Io -> int {
     if steps <= 0 || states <= 0 || depth < 0 || repeat <= 0 {
         put_err("alula verify: the budgets and --repeat must be positive (--budget-depth 0 disables the limit)\n")
         return 3
     }
-    ro budgets = VBudgets { steps, states, depth }
+    ro budgets = VBudgets { steps, states, depth, progress }
     match verify_report(a, scenario_file, budgets, repeat, show_states) {
         Ok(pair) => {
             if a.json {

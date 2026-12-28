@@ -1,0 +1,328 @@
+// Automatic deployment gate over change_rollout for a trusted host.
+//
+// The manual API (change_rollout, assign_deployment) is unchanged: a human
+// administrator still approves rollout_digest(policy) by hand, and the first
+// policy of a directory is created only that way. The gate is for a trusted
+// host that changes an existing policy without a person in the loop, so it
+// refuses everything it cannot prove. Every refusal is typed: a caller must
+// treat any Err as "do not change", never fall back to change_rollout.
+//
+// Public API
+// ----------
+// GateRequest  what the trusted host asks for and vouches for. Every field is
+//              checked: no empty artifact, authority, comparator or check name.
+//   - revision: the stored revision the host read. It must start with
+//               rollout_digest(current) + ":".
+//   - current:  the policy that revision was made from.
+//   - proposed: the exact policy to store.
+//   - known:    the reviewed inventory of deployments. A deployment outside it
+//               is unknown and refused.
+//   - trusted:  identities of comparison services the host trusts.
+//   - required: names of verification checks that must have passed. The gate
+//               always adds "progress".
+//   - changes:  authority changes a reviewer approved explicitly, each with
+//               approved == authority_change_digest(change).
+//   - reviews:  divergences a reviewer approved explicitly, each with
+//               evidence == evidence_digest(evidence) and
+//               approved == divergence_digest(evidence_digest(evidence)).
+//   - epoch:    the current evidence epoch. Evidence of another epoch is stale.
+// GateEvidence  what was observed, never what is hoped for:
+//   - revision:   the revision the evidence was gathered against. It must equal
+//                 request.revision exactly (a revision embeds its predecessor,
+//                 so evidence of a rolled-back policy is still stale).
+//   - epoch:      the epoch the evidence was gathered in.
+//   - comparison: by a trusted comparator, from the digest of current to the
+//                 digest of proposed, with non-empty histories and scenarios
+//                 and a typed outcome. Incomplete is always refused. Divergent
+//                 is refused unless a review names the exact evidence digest.
+//   - checks:     outcomes; Passed is the only one that counts. Failed,
+//                 Skipped and still-running Progress are refused.
+// GateRefusal   the typed reasons, in the order the gate checks them:
+//   InvalidPolicy, InvalidInventory, StaleRevision, StaleEvidence,
+//   UntrustedComparison, ComparisonMismatch, IncompleteComparison,
+//   ComparisonIncomplete, UnreviewedDivergence, UnknownCheck, DuplicateCheck,
+//   MissingCheck, CheckFailed, CheckSkipped, CheckIncomplete,
+//   UnknownDeployment, UnreviewedAuthorityChange, UnapprovedAuthorityChange,
+//   StableChanged.
+// GateChange    Refused(reason): nothing was changed. Storage(detail): the
+//               durable layer failed or was busy; the policy may or may not
+//               have changed, read it before retrying.
+// authority_change_digest(c) -> str     the string a reviewer approves.
+// evidence_digest(e) -> str             binds the whole evidence.
+// divergence_digest(evidence) -> str    the string a reviewer approves for one
+//                                       divergent comparison.
+// decide(request, evidence) -> Result[str, GateRefusal]
+//   Pure. Ok is the review token binding revision, current, proposed and
+//   evidence.
+// gated_change(dir, previous, request, evidence) Fs Os -> Result[str, GateChange]
+//   previous must equal request.revision. Decides, then calls change_rollout
+//   with rollout_digest(proposed); that call holds the rollout lock and a
+//   previous that is no longer stored is Refused(StaleRevision). Ok is the new
+//   revision to keep.
+//
+// Limits. The gate trusts the host about the meaning of artifact, authority,
+// comparator identity, epoch and check names; it proves only their exact
+// agreement. The gate persists nothing, so staleness is by revision and epoch,
+// not by time.
+module alula.rollout
+
+import std.text
+
+export type GateOutcome enum
+    | Passed
+    | Failed(str)
+    | Skipped(str)
+    | Progress(int, int)
+
+export type Check { name str, outcome GateOutcome }
+
+/// What the comparator concluded. `Incomplete` is never accepted; `Divergent`
+/// needs an explicit review of the exact evidence digest.
+export type ComparisonOutcome enum
+    | Equivalent
+    | Improved
+    | Divergent(str)
+    | Incomplete(str)
+
+export type Comparison { comparator str, from str, to str, histories str, scenarios str, outcome ComparisonOutcome }
+
+export type GateEvidence { revision str, epoch int, comparison Comparison, checks []Check }
+
+/// A reviewer approves from -> to for one artifact. The approval string is
+/// authority_change_digest(change); a change without it is refused.
+export type AuthorityChange { artifact str, from str, to str, approved str }
+
+/// A reviewer approves one divergent comparison. `evidence` is the exact
+/// evidence_digest of the evidence compared; `approved` is its
+/// divergence_digest.
+export type DivergenceReview { evidence str, approved str }
+
+export type GateRequest {
+    revision str,
+    current Rollout,
+    proposed Rollout,
+    known []Deployment,
+    trusted []str,
+    required []str,
+    changes []AuthorityChange,
+    reviews []DivergenceReview,
+    epoch int,
+}
+
+export type GateRefusal enum
+    | InvalidPolicy
+    | InvalidInventory(str)
+    | StaleRevision
+    | StaleEvidence(str)
+    | UntrustedComparison(str)
+    | ComparisonMismatch(str)
+    | IncompleteComparison
+    | ComparisonIncomplete(str)
+    | UnreviewedDivergence
+    | UnknownCheck(str)
+    | DuplicateCheck(str)
+    | MissingCheck(str)
+    | CheckFailed(str)
+    | CheckSkipped(str)
+    | CheckIncomplete(str)
+    | UnknownDeployment(str)
+    | UnreviewedAuthorityChange(str)
+    | UnapprovedAuthorityChange(str)
+    | StableChanged
+
+export type GateChange enum
+    | Refused(GateRefusal)
+    | Storage(str)
+
+// The gate demands this check itself; a host cannot drop it.
+const mandatory str = "progress"
+
+fn same_deployment(a Deployment, b Deployment) -> bool => identity(a) == identity(b)
+fn valid_deployment(d Deployment) -> bool => d.artifact != "" && d.authority != ""
+
+fn valid_policy(p Rollout) -> bool {
+    valid_deployment(p.stable) && valid_deployment(p.candidate) && p.cohort != "" && p.basis_points >= 0 && p.basis_points <= 10000
+}
+
+fn has(items []str, item str) -> bool {
+    for x in items {
+        if x == item { return true }
+    }
+    false
+}
+
+fn has_deployment(items []Deployment, d Deployment) -> bool {
+    for k in items {
+        if same_deployment(k, d) { return true }
+    }
+    false
+}
+
+fn check_inventory(r GateRequest) -> Result[(), GateRefusal] {
+    for k in r.known {
+        if !valid_deployment(k) { return Err(InvalidInventory("deployment")) }
+    }
+    for t in r.trusted {
+        if t == "" { return Err(InvalidInventory("comparator")) }
+    }
+    for name in r.required {
+        if name == "" { return Err(InvalidInventory("check")) }
+    }
+    for c in r.changes {
+        if c.artifact == "" || c.from == "" || c.to == "" { return Err(InvalidInventory("authority change")) }
+    }
+    for v in r.reviews {
+        if v.evidence == "" || v.approved == "" { return Err(InvalidInventory("divergence review")) }
+    }
+    Ok(())
+}
+
+/// The string a reviewer approves for one authority change.
+export fn authority_change_digest(c AuthorityChange) -> str {
+    digest("authority-change-v1:${digest(c.artifact)}:${digest(c.from)}:${digest(c.to)}")
+}
+
+fn comparison_text(o ComparisonOutcome) -> str {
+    match o {
+        Equivalent => "equivalent"
+        Improved => "improved"
+        Divergent(d) => "divergent:${d}"
+        Incomplete(d) => "incomplete:${d}"
+    }
+}
+
+fn outcome_text(o GateOutcome) -> str {
+    match o {
+        Passed => "passed"
+        Failed(d) => "failed:${d}"
+        Skipped(d) => "skipped:${d}"
+        Progress(done, total) => "progress:${done}/${total}"
+    }
+}
+
+/// Binds the whole evidence: revision, epoch, comparison and every check.
+export fn evidence_digest(e GateEvidence) -> str {
+    mut parts = "gate-evidence-v1:${digest(e.revision)}:${e.epoch}:${digest(e.comparison.comparator)}:${digest(e.comparison.from)}:${digest(e.comparison.to)}:${digest(e.comparison.histories)}:${digest(e.comparison.scenarios)}:${digest(comparison_text(e.comparison.outcome))}"
+    for c in e.checks {
+        parts = "${parts}:${digest(c.name)}:${digest(outcome_text(c.outcome))}"
+    }
+    digest(parts)
+}
+
+/// The string a reviewer approves for one divergent comparison.
+export fn divergence_digest(evidence str) -> str => digest("gate-divergence-v1:${digest(evidence)}")
+
+fn check_comparison(r GateRequest, e GateEvidence) -> Result[(), GateRefusal] {
+    ro cmp = e.comparison
+    ro to = rollout_digest(r.proposed)
+    if cmp.comparator == "" || !has(r.trusted, cmp.comparator) { return Err(UntrustedComparison(cmp.comparator)) }
+    if cmp.from != rollout_digest(r.current) || cmp.to != to { return Err(ComparisonMismatch(to)) }
+    if cmp.histories == "" || cmp.scenarios == "" { return Err(IncompleteComparison) }
+    match cmp.outcome {
+        Incomplete(detail) => return Err(ComparisonIncomplete(detail))
+        Divergent(_) => {
+            ro exact = evidence_digest(e)
+            ro expected = divergence_digest(exact)
+            mut approved = false
+            for v in r.reviews {
+                if v.evidence == exact && v.approved == expected { approved = true }
+            }
+            if !approved { return Err(UnreviewedDivergence) }
+        }
+        _ => ()
+    }
+    Ok(())
+}
+
+fn check_checks(r GateRequest, e GateEvidence) -> Result[(), GateRefusal] {
+    mut names = ["${mandatory}"]
+    names.append(r.required)
+    for c in e.checks {
+        if !has(names, c.name) { return Err(UnknownCheck(c.name)) }
+    }
+    for i in 0..e.checks.len() {
+        for j in 0..i {
+            if e.checks[i].name == e.checks[j].name { return Err(DuplicateCheck(e.checks[i].name)) }
+        }
+    }
+    for name in names {
+        mut found = false
+        for c in e.checks {
+            if c.name == name {
+                found = true
+                match c.outcome {
+                    Passed => ()
+                    Failed(_) => return Err(CheckFailed(name))
+                    Skipped(_) => return Err(CheckSkipped(name))
+                    Progress(_, _) => return Err(CheckIncomplete(name))
+                }
+            }
+        }
+        if !found { return Err(MissingCheck(name)) }
+    }
+    Ok(())
+}
+
+// Authority follows the active slot even when the artifact changes.
+// A promotion carries the already admitted candidate as a whole.
+// The deployment itself must be a reviewed one, and its authority must be its
+// baseline or an explicitly approved change from that baseline.
+fn check_deployment(d Deployment, base str, r GateRequest) -> Result[(), GateRefusal] {
+    if !has_deployment(r.known, d) { return Err(UnknownDeployment(d.artifact)) }
+    if base == d.authority { return Ok(()) }
+    mut reviewed = false
+    mut approved = false
+    for c in r.changes {
+        if c.artifact == d.artifact && c.from == base && c.to == d.authority {
+            reviewed = true
+            if c.approved == authority_change_digest(c) { approved = true }
+        }
+    }
+    if !reviewed { return Err(UnreviewedAuthorityChange(d.artifact)) }
+    if !approved { return Err(UnapprovedAuthorityChange(d.artifact)) }
+    Ok(())
+}
+
+// The stable deployment stays, or becomes the candidate only after it took
+// the whole share. Anything else is a divergence nobody reviewed.
+fn check_stable(r GateRequest) -> Result[(), GateRefusal] {
+    if same_deployment(r.proposed.stable, r.current.stable) { return Ok(()) }
+    if same_deployment(r.proposed.stable, r.current.candidate) && r.current.basis_points == 10000 { return Ok(()) }
+    Err(StableChanged)
+}
+
+/// Pure decision. Ok is the review token; Err names the first failed check.
+export fn decide(r GateRequest, e GateEvidence) -> Result[str, GateRefusal] {
+    if !valid_policy(r.proposed) || !valid_policy(r.current) { return Err(InvalidPolicy) }
+    check_inventory(r)?
+    // The first policy is created by an administrator, never by the gate.
+    if r.revision == "" || !r.revision.starts_with("${rollout_digest(r.current)}:") { return Err(StaleRevision) }
+    if e.revision != r.revision { return Err(StaleEvidence(e.revision)) }
+    if e.epoch != r.epoch { return Err(StaleEvidence("epoch ${e.epoch}")) }
+    check_comparison(r, e)?
+    check_checks(r, e)?
+    ro promoted = r.current.basis_points == 10000 && same_deployment(r.proposed.stable, r.current.candidate)
+    ro stable_auth = if promoted { r.current.candidate.authority } else { r.current.stable.authority }
+    check_deployment(r.proposed.stable, stable_auth, r)?
+    check_deployment(r.proposed.candidate, r.current.candidate.authority, r)?
+    check_stable(r)?
+    Ok(digest("gate-review-v1:${digest(r.revision)}:${rollout_digest(r.current)}:${rollout_digest(r.proposed)}:${evidence_digest(e)}"))
+}
+
+/// Automatic change for a trusted host. See the header for the contract.
+export fn gated_change(dir str, previous str, r GateRequest, e GateEvidence) Fs Os -> Result[str, GateChange] {
+    if previous != r.revision { return Err(Refused(StaleRevision)) }
+    match decide(r, e) {
+        Err(reason) => return Err(Refused(reason))
+        Ok(_) => ()
+    }
+    match change_rollout(dir, previous, r.proposed, rollout_digest(r.proposed)) {
+        Ok(revision) => Ok(revision)
+        Err(reason) => {
+            if reason == "stale rollout revision" || reason == "missing rollout policy" {
+                return Err(Refused(StaleRevision))
+            }
+            Err(Storage(reason))
+        }
+    }
+}
