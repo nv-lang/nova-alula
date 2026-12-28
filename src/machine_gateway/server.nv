@@ -1,0 +1,258 @@
+module alula.machine_gateway
+
+import std.net.{Net, SocketAddr, TcpListener, TcpStream}
+import std.text
+import std.time.duration
+
+const MAX_HEAD = 16384
+const MAX_BODY = 1048576
+const READ_CHUNK = 4096
+const IO_SECONDS = 2
+const INSTANCES = "/v1/instances"
+
+type Request { method str, key str, body str }
+type RequestHead { method str, path str, headers HashMap[str, str] }
+type Rejection { status int, allowed str }
+
+fn reject(status int) -> Rejection => { status, allowed: "" }
+
+fn valid_key(key str) -> bool {
+    if key.byte_len() < 1 || key.byte_len() > 64 { return false }
+    for c in key.chars() {
+        if !c.is_ascii_lowercase() && !c.is_ascii_uppercase() &&
+            !c.is_ascii_digit() && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+fn http_token(value str) -> bool {
+    if value == "" { return false }
+    for c in value.chars() {
+        if !c.is_ascii_lowercase() && !c.is_ascii_uppercase() &&
+            !c.is_ascii_digit() && !"!#$%&'*+-.^`_|~".contains("${c}") {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_head(head str) -> Result[RequestHead, Rejection] {
+    ro lines = head.split("\r\n").collect()
+    ro parts = lines[0].split(" ").collect()
+    if parts.len() != 3 || !http_token(parts[0]) || !parts[1].starts_with("/") ||
+        (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
+        return Err(reject(400))
+    }
+    for b in parts[1].bytes() {
+        if b < 33 || b > 126 { return Err(reject(400)) }
+    }
+    mut headers = HashMap[str, str].new()
+    for i in 1..lines.len() {
+        ro line = lines[i]
+        ro sep = line.find(":") ?? -1
+        if sep < 1 { return Err(reject(400)) }
+        ro name = line[..sep].to_ascii_lower()
+        if !http_token(name) || headers.get(name).is_some() { return Err(reject(400)) }
+        ro raw = line[sep + 1..]
+        for b in raw.bytes() {
+            if (b < 32 && b != 9) || b == 127 { return Err(reject(400)) }
+        }
+        headers.insert(name, raw.trim_ascii())
+    }
+    Ok(RequestHead { method: parts[0], path: parts[1], headers })
+}
+
+fn bearer_matches(actual str, expected str) -> bool {
+    ro a = actual.bytes()
+    ro b = expected.bytes()
+    if a.len() != b.len() { return false }
+    mut diff = 0 as u8
+    for i in 0..b.len() { diff = diff | (a[i] ^ b[i]) }
+    diff == 0
+}
+
+fn body_length(value str) -> Result[int, Rejection] {
+    if value == "" { return Err(reject(400)) }
+    mut n = 0
+    for b in value.bytes() {
+        if b < 48 || b > 57 { return Err(reject(400)) }
+        // Saturate above the cap so even a very long decimal cannot overflow.
+        if n <= MAX_BODY { n = n * 10 + (b as int - 48) }
+    }
+    if n > MAX_BODY { return Err(reject(413)) }
+    Ok(n)
+}
+
+fn route(head RequestHead) -> Result[str, Rejection] {
+    mut key = ""
+    mut allowed = "POST"
+    if head.path == INSTANCES {
+        key = head.headers.get("idempotency-key") ?? ""
+    } else {
+        ro prefix = "${INSTANCES}/"
+        if !head.path.starts_with(prefix) { return Err(reject(404)) }
+        ro rest = head.path[prefix.byte_len()..]
+        if rest.ends_with("/resume") {
+            key = rest[..rest.byte_len() - "/resume".byte_len()]
+        } else {
+            key = rest
+            allowed = "GET"
+        }
+        if key.contains("/") { return Err(reject(404)) }
+    }
+    if head.method != allowed { return Err(Rejection { status: 405, allowed }) }
+    if !valid_key(key) { return Err(reject(400)) }
+    Ok(key)
+}
+
+fn read_chunk(mut conn TcpStream, count int) Net -> Result[[]u8, Rejection] {
+    match conn.read_bytes(count) {
+        Ok(bytes) => if bytes.len() == 0 { Err(reject(400)) } else { Ok(bytes) }
+        Err(_) => Err(reject(400))
+    }
+}
+
+fn read_request(mut conn TcpStream, bearer str) Net -> Result[Request, Rejection] {
+    mut bytes = []u8.new()
+    mut end = -1
+    mut scan = 0
+    while end < 0 {
+        if bytes.len() == MAX_HEAD { return Err(reject(413)) }
+        ro remaining = MAX_HEAD - bytes.len()
+        bytes.append(read_chunk(conn, if remaining < READ_CHUNK { remaining } else { READ_CHUNK })?)
+        while scan + 3 < bytes.len() {
+            if bytes[scan] == 13 && bytes[scan + 1] == 10 &&
+                bytes[scan + 2] == 13 && bytes[scan + 3] == 10 {
+                end = scan
+                break
+            }
+            scan += 1
+        }
+    }
+    ro text = match bytes[..end].to_str() {
+        Ok(s) => s
+        Err(_) => return Err(reject(400))
+    }
+    ro head = parse_head(text)?
+    if !bearer_matches(head.headers.get("authorization") ?? "", bearer) { return Err(reject(401)) }
+    if head.headers.get("transfer-encoding").is_some() || head.headers.get("expect").is_some() {
+        return Err(reject(400))
+    }
+
+    ro key = route(head)?
+    ro create = head.path == INSTANCES
+    ro length = match head.headers.get("content-length") {
+        Some(value) => body_length(value)?
+        None => if create { return Err(reject(400)) } else { 0 }
+    }
+    if create {
+        if length == 0 { return Err(reject(400)) }
+        ro media = head.headers.get("content-type") ?? ""
+        if media.to_ascii_lower() != "application/json" { return Err(reject(415)) }
+    } else if length != 0 {
+        return Err(reject(400))
+    }
+
+    ro start = end + 4
+    ro finish = start + length
+    if bytes.len() > finish { return Err(reject(400)) }
+    while bytes.len() < finish {
+        ro remaining = finish - bytes.len()
+        bytes.append(read_chunk(conn, if remaining < READ_CHUNK { remaining } else { READ_CHUNK })?)
+    }
+    ro body = match bytes[start..finish].to_str() {
+        Ok(s) => s
+        Err(_) => return Err(reject(400))
+    }
+    Ok(Request { method: head.method, key, body })
+}
+
+fn reason(status int) -> str => match status {
+    200 => "OK"
+    201 => "Created"
+    202 => "Accepted"
+    204 => "No Content"
+    205 => "Reset Content"
+    400 => "Bad Request"
+    401 => "Unauthorized"
+    403 => "Forbidden"
+    404 => "Not Found"
+    405 => "Method Not Allowed"
+    409 => "Conflict"
+    413 => "Content Too Large"
+    415 => "Unsupported Media Type"
+    422 => "Unprocessable Content"
+    429 => "Too Many Requests"
+    500 => "Internal Server Error"
+    503 => "Service Unavailable"
+    _ => ""
+}
+
+fn send_response(mut conn TcpStream, status int, body str, allowed str) Net Time -> () {
+    ro auth = if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }
+    ro allow = if allowed != "" { "Allow: ${allowed}\r\n" } else { "" }
+    ro framing = if status == 204 { "" } else { "Content-Length: ${body.byte_len()}\r\n" }
+    ro head = "HTTP/1.1 ${status} ${reason(status)}\r\nContent-Type: application/json\r\n${framing}${auth}${allow}Connection: close\r\n\r\n"
+    with Fail[TimeoutError] = |_| interrupt () {
+        supervised(timeout: IO_SECONDS.to_seconds()) {
+            if conn.write_all(head.bytes()).is_ok() && body != "" {
+                ro _ = conn.write_all(body.bytes())
+            }
+        }
+    }
+}
+
+fn exchange(mut conn TcpStream, bearer str,
+    handle fn(str, str, str) Fs Os Io Time -> (int, str)) Net Fs Os Io Time -> () {
+    mut request Result[Request, Rejection] = Err(reject(400))
+    ro completed = with Fail[TimeoutError] = |_| interrupt false {
+        supervised(timeout: IO_SECONDS.to_seconds()) {
+            request = read_request(conn, bearer)
+        }
+        true
+    }
+    if !completed { return }
+    match request {
+        Err(err) => send_response(conn, err.status, `{"status":"error"}`, err.allowed)
+        Ok(req) => {
+            ro (status, body) = handle(req.method, req.key, req.body)
+            if status < 200 || status >= 600 || (status >= 300 && status < 400) {
+                send_response(conn, 500, `{"status":"error"}`, "")
+            } else {
+                send_response(conn, status, if status == 204 || status == 205 { "" } else { body }, "")
+            }
+        }
+    }
+}
+
+/// Serve one request per connection on IPv4 loopback, synchronously.
+/// The handler gets the HTTP method, the validated key, and the original UTF-8
+/// body (nonempty for create, empty for GET and resume). GET is a read-only
+/// operation in the handler contract. The handler supplies the JSON response.
+/// Headers and create bodies are capped at 16 KiB and 1 MiB respectively.
+/// Each request read and response write has its own two-second deadline.
+export fn serve(port int, token str,
+    handle fn(str, str, str) Fs Os Io Time -> (int, str)) Net Fs Os Io Time -> Result[(), str] {
+    if port < 1 || port > 65535 { return Err("invalid gateway port") }
+    if token == "" { return Err("empty gateway bearer token") }
+    for b in token.bytes() {
+        if b < 33 || b > 126 { return Err("invalid gateway bearer token") }
+    }
+    ro bearer = "Bearer ${token}"
+    consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
+        Ok(consume value) => value
+        Err(e) => return Err("gateway bind: ${e}")
+    }
+    while true {
+        consume conn = match listener.accept() {
+            Ok(consume value) => value
+            Err(e) => {
+                listener.close()
+                return Err("gateway accept: ${e}")
+            }
+        }
+        exchange(conn, bearer, handle)
+        conn.close()
+    }
+    Ok(())
+}
