@@ -29,6 +29,10 @@ alula render  <file.alula.json> [--language ru|en] [-o <file.alula.md>] [--lenie
 alula convert <file.alula.md> --language ru|en [-o <file.alula.md>] [--no-check] [--lenient] [--force] [--registry <file>] [--journal <file>]
 alula check   <file.alula.md | file.alula.json> [--no-check] [--registry <file>] [--journal <file>]
 alula summary <file.alula.md | file.alula.json> [--no-check] [--registry <file>] [--journal <file>]
+alula inspect <machine> <snapshot.json> <event.json> [--json]
+alula explain <machine> <snapshot.json> <event.json> [--json]
+alula compare OLD NEW --history FILE [--registry FILE] [--values]
+alula verify MACHINE --scenario FILE [--registry FILE] [--json] [--show-states]
 alula run     <machine.alula.json | machine.alula.md> <name.alula.test.json> [--registry <file>] [--journal <file>]
 alula test    <folder> [-v] [--registry <file>] [--journal <file>]
 alula version
@@ -43,6 +47,10 @@ alula --help | alula <command> --help | alula help [<command>]
 | `check` | the translation and the checks of the table of a file of Alula, or the decoding and the checks of a JSON. Prints `ok` (`ok (2 warnings)`) and the code 0 when there are no errors; the errors and the warnings (P-1) go to the standard error. |
 | `summary` | the summary of a machine: the states with their kinds, the rows, the actions, the data, the parties. |
 | `run` | one test (`test/0`) on a machine (a machine that calls nested machines is refused with the code 1 and the hint to use `alula test <folder>`, because the nested machines are found in a folder; a test with the key `"standalone": true` plays the nested parties itself and is run, task 122): `ok`, or the report of the differences (the step, the part, what was expected and what came) and the code 1. The machine can be a JSON or a file of Alula. The test names its machine; another name is an error. |
+| `inspect` | Evaluate one step without dispatching orders. |
+| `explain` | Explain row selection without copying the input payload. |
+| [`compare`](../../probes/compare/README.md) | Replay pinned histories. Exit 0 for agreement, 1 for divergence, 2 for invalid input, 3 for incomplete evidence. Keep values hidden unless you may disclose them. |
+| [`verify`](../../probes/verify/README.md) | Explore a finite event alphabet. Exit 0 for verified within scope, 1 for a violation, 2 for a cutoff, 3 for an error. See `alula verify --help` for budgets. |
 | `test` | every `*.alula.test.json` of the folder (and of the folders under it) on the machine that the test names; prints a report of each test that differs and `N of M tests passed`. The machines are the `*.alula.json` files of the folder; a machine that has no JSON file is read from `*.alula.md` (the tree wins over the text: after the source changes, the tree beside it must be compiled again, or the tests go by the old tree) (`*.alula.txt`) when a test asks for it. `-v` also prints `ok <file>` for every test that passed. The code is 1 when one differs. A machine with a party of the kind `machine` (task 119) is run together with the machines it calls: they are found in the same folder by the name in the cell `вид` (a JSON file, else a file of Alula), the pair is checked first (`the nested machines do not fit: ...`, a machine that is not in the folder is `the machine X of the party Y is not in the registry`), and the steps `on` / `also` of its tests act on and compare the nested machines. A test with `"standalone": true` (task 122) is not run so: the steps play the nested parties and no nested machine is looked for in the folder. |
 | `version` | `alula 0.6.0 (Alula 2.24, machine/2)`. Since task 181 the program reads the version 2.24 only (and writes it; 2.23 since task 170; the syntax of 2.18 - 2.24 is described in `src/machine_text/README.md`): a file of 2.23 or of an older version is refused by `compile`, `convert` and `check` with "версия не известна ... читает формат 2.24", a JSON tree of another version or with the key of the former name by `render` (code 1); there is no transition period. |
 

@@ -2,27 +2,26 @@
 
 `proof.py` (Python standard library only) runs the two commands as a user does and judges their
 exit codes, JSON reports and silence about payloads. It imports nothing from `tools/`, reads no
-source of the commands and uses no fake CLI: every step is one `alula inspect` on a real machine.
+implementation files. The reference scripts invoke `alula inspect` for each step. The native CLI
+evaluates the same step in memory.
 
 ```sh
-# the reference scripts, with the inspect CLI beside the repository
+# the reference scripts with a local build
 python3 -I probes/native_analysis/proof.py --cli target/alula
-# a native executable with the same commands; it also inspects
+# the native executable runs both commands in process
 python3 -I probes/native_analysis/proof.py --native /path/to/alula
-# other command lines, given as argv prefixes
-python3 -I probes/native_analysis/proof.py --compare "alula compare" --verify "alula verify" --cli /path/to/alula
 python3 -I probes/native_analysis/proof.py --only compare_changed --only verify_closed
 ```
 
-`--cli` (or `$ALULA_CLI`) is what both tools receive as their `--cli`; the default is `target/alula`. Exit 0 when every selected check passes, 1 when one fails,
-2 when the setup cannot run. The whole suite takes about 45 seconds with the reference scripts.
+With `--native`, the runner uses the given executable directly. With the Python
+reference, `--cli` or `$ALULA_CLI` selects the inspector. It defaults to `target/alula`.
+Run on Linux with procfs mounted for the independent executable digest check.
+Exit 0 means every selected check passed, 1 means a check failed and 2 means setup failed.
 
-The commands under test:
-
-```
-compare OLD NEW --history FILE [--cli PATH] [--registry PATH] [--values]
-verify --cli PATH MACHINE --scenario FILE --json [--registry PATH] [--budget-steps N]
-        [--budget-states N] [--budget-depth N] [--timeout S] [--repeat N] [--show-states]
+```sh
+alula compare OLD NEW --history FILE [--registry PATH] [--values]
+alula verify MACHINE --scenario FILE --json [--registry PATH] [--budget-steps N]
+        [--budget-states N] [--budget-depth N] [--repeat N] [--show-states]
 ```
 
 ## Machines
@@ -77,15 +76,15 @@ the exit `done` to `Closed` stands only in `Trap`, which `Idle` reaches by `trap
   by the initial state has length 0; `order` and `row` rules.
 - Refusals (exit 3, no report): no property, both `initial` and `start`, unknown field, empty or
   duplicate label, bad event, unknown `where`, malformed JSON, missing machine or scenario,
-  missing `--cli`, unusable `--cli`, a non-positive budget, timeout or repeat.
+  zero step or state budget, zero repeat, and invalid reference-driver arguments.
+  Only the reference scripts require `--cli`. Native commands reject `--cli` and `--timeout`.
 
-Every command also runs in a directory that must be left as it was.
+The runner checks that the names in its working directory stay unchanged.
 
 ## Limits
 
-- The reference scripts define the expected exit codes and report fields; the suite checks a
-  native CLI against the same contract. A difference is a failure to look at, not automatically a
-  defect of the native side.
+- Both implementations use the same expected exit codes and report fields. The suite compares
+  selected fields. It does not require byte-identical JSON formatting.
 - `inspect` accepts any `request` in an event, so the binding of a response to an observed send
   is checked only through the history. `send_ambiguous` and `request_consumed` are not produced
   by these machines and are not covered.
@@ -95,6 +94,6 @@ Every command also runs in a directory that must be left as it was.
   budget cut-off, which is shown with `Echo` and is a limit of the model, not of the suite.
 - The privacy checks use one high-entropy reply and the prompt. Digests are unsalted; a low-entropy
   payload can be guessed from its digest, as the tools say.
-- `verify` is run with `--json` only; the text report and `--timeout` are not checked.
+- `verify` runs with `--json` in this suite. It does not measure timeout enforcement.
 - The suite does not build anything and sends nothing; it needs a working `inspect` for `.alula.md`
   sources with `examples/registry.md` and `examples/journal.md`.
