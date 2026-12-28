@@ -155,8 +155,31 @@ def contenders(probe, kinds, label):
     print(f"PASS {label}: {done} of {len(commands)} finished, one elapsed", flush=True)
 
 
+def refused_input(probe, interval):
+    """An interval outside the timer's range is refused by the invariant: no request reaches the timer."""
+    (probe.root / "input.json").write_text(json.dumps({"interval": interval}))
+    result = probe.invoke("start", MACHINE, "--registry", REGISTRY, "--config",
+                          "executor.toml", "--input", "input.json")
+    require(result.returncode == 1 and b"input rejected: invariant 0" in result.stderr,
+            f"interval {interval}: expected the invariant refusal, got "
+            f"{result.returncode}: {result.stderr.decode(errors='replace').strip()}")
+    name = result.stdout.decode().splitlines()[0].split()[1]
+    events = [json.loads(line)["event"] for line in
+              (probe.instance(name) / "inst.events").read_text().splitlines()]
+    require(events[-1]["code"] == "machine_finished", f"interval {interval}: the instance is not closed")
+    require({"code": "input_rejected", "params": {"reason": "invariant", "index": "0"}} in events,
+            f"interval {interval}: the journal does not show the invariant refusal\n"
+            + "\n".join(str(event) for event in events))
+    require(not (probe.instance(name) / "inst.journal").exists(),
+            f"interval {interval}: the timer was asked before the refusal")
+    (probe.root / "input.json").write_bytes((HERE / "input.json").read_bytes())
+
+
 with tempfile.TemporaryDirectory() as work:
     probe = Probe(str(Path(sys.argv[1]).resolve()), Path(work))
+    for interval in (0, -1, 86400001):
+        refused_input(probe, interval)
+    print("PASS zero, negative and over-a-day intervals are refused before the timer is asked", flush=True)
     contenders(probe, ["watch", "resume", "watch", "resume"], "race")
     name, at = probe.arm("overdue")
     pending = probe.state(name)

@@ -17,6 +17,8 @@ Delay { interval_ms int }
 |---|---|---|
 | interval | int | the term of the wait, in milliseconds |
 
+- Invariant: input.interval >= 1 && input.interval <= 86400000
+
 ## Data
 
 | name | type | initial | non_decreasing |

@@ -28,6 +28,23 @@ stderr_limit = 512
         p=sp.run(args,cwd=root,capture_output=True,text=True,timeout=12)
         assert p.returncode==rc,(p.returncode,p.stdout,p.stderr)
         return p.stdout
+    def refused_input(spec, reason):
+        """A start refused for its input: nothing is launched and the tree is not touched."""
+        configure(spec)
+        before=sorted(p.name for p in repo.iterdir())
+        p=sp.run(start(spec),cwd=root,capture_output=True,text=True,timeout=12)
+        assert p.returncode==1 and reason in p.stderr,(p.returncode,p.stdout,p.stderr)
+        events=[json.loads(line)['event'] for line in
+                (root/'.alula'/p.stdout.split()[1]/'inst.events').read_text().splitlines()]
+        assert events[-1]['code']=='machine_finished',events
+        assert not (root/'.alula'/p.stdout.split()[1]/'inst.journal').exists(),events
+        assert sorted(p.name for p in repo.iterdir())==before
+        return events
+    configure(grant)
+    invariant={'code':'input_rejected','params':{'reason':'invariant','index':'0'}}
+    assert invariant in refused_input(dict(grant,program=''),'input rejected: invariant 0')
+    assert invariant in refused_input(dict(grant,folder=''),'input rejected: invariant 0')
+    print('PASS empty program and empty folder refused before any launch')
     configure(grant)
     out=call(start(grant))
     print(out)
@@ -35,7 +52,9 @@ stderr_limit = 512
     key=out.split()[1]
     (repo/'other').touch()
     assert call([cli,'resume',key])==out
-    call(start(dict(grant,argv=['clean','-fd'])),1)
+    # The input passes the invariants: the grant alone refuses this argv, after the input is accepted.
+    unauthorized=sp.run(start(dict(grant,argv=['clean','-fd'])),cwd=root,capture_output=True,text=True,timeout=12)
+    assert unauthorized.returncode==1 and 'input rejected' not in unauthorized.stderr,unauthorized.stderr
     assert (repo/'untracked').exists()
     home = str(root / "nova home")
     (root / "nova home").mkdir()

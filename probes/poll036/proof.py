@@ -1,6 +1,6 @@
 """Install only the CLI and the user bundle in an empty directory."""
 from pathlib import Path
-import tempfile, subprocess, shutil, sys, threading, time
+import json, tempfile, subprocess, shutil, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 here = Path(__file__).resolve().parent
@@ -33,6 +33,27 @@ def start(rc):
                "--config", "executor.toml", "--input", "input.json", rc=rc).split()[1]
 
 
+def events_of(instance):
+    text = (root / ".alula" / instance / "inst.events").read_text()
+    return [json.loads(line)["event"] for line in text.splitlines()]
+
+
+def refused_input(spec, reason):
+    """A start refused for its input: no route is called, no request is admitted."""
+    (root / "input.json").write_text(json.dumps(spec))
+    sent = len(calls)
+    instance = cli("start", "poll.alula.md", "--registry", "registry.md",
+                   "--config", "executor.toml", "--input", "input.json", rc=1, reason=reason).split()[1]
+    events = events_of(instance)
+    assert events[-1]["code"] == "machine_finished", events
+    assert len(calls) == sent and not (root / ".alula" / instance / "inst.journal").exists()
+    return events
+
+
+def invariant(index):
+    return {"code": "input_rejected", "params": {"reason": "invariant", "index": str(index)}}
+
+
 with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as http:
     root = Path(d)
     shutil.copy2(sys.argv[1], root / "alula")
@@ -41,6 +62,23 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), P
     threading.Thread(target=http.serve_forever, daemon=True).start()
     config = root / "executor.toml"
     config.write_text(f'loopback_port = {http.server_port}\nget = "build"\nlookup = "status"\ntimer = true\n')
+    for spec, index in (({"revision": "", "interval_ms": 750}, 0),
+                        ({"revision": "abc123", "interval_ms": 86400001}, 1)):
+        assert invariant(index) in refused_input(spec, f"input rejected: invariant {index}")
+    # Zero is under the bound of the type: refused as a type, before any invariant is computed.
+    events = refused_input({"revision": "abc123", "interval_ms": 0}, "input rejected: interval_ms")
+    assert {"code": "input_rejected", "params": {"reason": "type", "field": "interval_ms"}} in events
+    assert not any(e["code"] == "input_rejected" and e["params"].get("reason") == "invariant" for e in events)
+    print("PASS empty revision and over-a-day interval refused by the invariants, zero by the type bound")
+    # A revision with a space passes every invariant and is refused by the provider itself.
+    (root / "input.json").write_text('{"revision":"a b","interval_ms":750}')
+    sent = len(calls)
+    refused = start(1)
+    assert len(calls) == sent
+    assert (root / ".alula" / refused / "inst.journal").read_text().splitlines() == [
+        "intend http-1", "admit http-1", "done http-1 refused NoResult"]
+    (root / "input.json").write_bytes((here / "input.json").read_bytes())
+    print("PASS a revision that is not a word reaches the provider and is refused there")
     outcomes = [(200, b"pending"), (200, b"passed")]
     instance = start(3)
     path = root / ".alula" / instance

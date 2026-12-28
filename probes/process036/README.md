@@ -46,6 +46,12 @@ place. The launcher checks the grant again under that lock and holds it
 through process creation. Revocation does not stop already started commands.
 Changes outside the locking protocol are not serialized.
 
+An empty `program` or `folder` is refused by an input invariant before anything
+is launched (`input rejected: invariant 0`). The rest of the restriction stays
+with the executor: both must be absolute paths without NUL, `stdin` is at most
+1 MiB, and the grant must name the same call. An input that passes the
+invariants and differs from the grant is refused at dispatch, after admission.
+
 The executor records admission and a deadline before launch. A completed
 process returns code, stdout_hex and stderr_hex, total bytes and truncation
 flags. Each retained stream is limited to 65536 bytes. The sample machine

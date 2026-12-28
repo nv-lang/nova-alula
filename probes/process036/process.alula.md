@@ -24,6 +24,8 @@ ProcessResult enum
 | folder | str | working directory |
 | stdin | str | input |
 
+- Invariant: input.program != "" && input.folder != ""
+
 ## Data
 
 | name | type | initial | non_decreasing |
