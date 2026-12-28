@@ -16,8 +16,28 @@ Old grants without lifetime are rejected. Issue a new grant, recompute
 grant_sha256 and start a new instance. Do not edit pinned instances.
 Run `python -I probes/process036/lifetime.py PATH_TO_CLI` to check both
 accepted and rejected combinations. See proof.py for config generation, start and resume.
-Command arguments are passed literally with an empty environment. Only
-bind programs, working trees and inputs trusted by the operator. This is
+Command arguments are passed literally. By default the child starts with an
+empty environment. The operator can add an optional `env` object to grant.json.
+Recompute `grant_sha256` over the resulting bytes. The machine request stays the same.
+
+```json
+{"env":{"inherit":["NOVA_HOME"],"optional":["TMPDIR"],"set":{"LANG":"C.UTF-8"}}}
+```
+
+All three sections are optional. Missing required variables block preparation.
+An unset optional variable differs from an empty string. Names use ASCII letters,
+digits and underscores, with a non-digit first character. Each name may occur
+once across the profile, ignoring case. Fixed values must be strings without NUL.
+The operator controls executable search paths and other environment-sensitive behavior.
+
+Preparation binds the names, presence and value digests to the instance artifact.
+Restore the original values before retrying a pre-launch conflict. A managed observer
+must also have matching inherited values. A completed result can be replayed after
+variables change. Values supplied in `set` live in the grant. Child output can enter
+the journal, and digests can reveal low-entropy values. Use this profile for
+non-secret configuration.
+
+Only bind programs, working trees and inputs trusted by the operator. This is
 not an OS sandbox. A program such as Git can consult files in its working tree.
 
 A cooperating revoker takes the exclusive flock on authority.lock in that

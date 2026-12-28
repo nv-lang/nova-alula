@@ -14,7 +14,7 @@ import alula.machine_table.{ServiceParty}
 import alula.machine_text.{translate_checked_with, error_text}
 import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
 import alula.engine.{Pins, Journal, Store, Link, EventKind, Incoming, start_engine_pinned, resume_engine_pinned}
-import alula.durable.{take, release, write_whole, instance_dirs, file_journal, file_store, owner_index}
+import alula.durable.{read_opt, take, release, write_whole, instance_dirs, file_journal, file_store, owner_index}
 import http.transport.{real_http}
 
 fn report(line str) Io -> () {
@@ -53,7 +53,7 @@ fn word(s str) -> bool {
     true
 }
 
-type Bundle { tree str, registry str, config str, input str }
+type Bundle { tree str, registry str, config str, input str, environment str }
 type Settings { port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
 
 fn settings(text str) -> Result[Settings, str] {
@@ -164,13 +164,13 @@ fn compile_source(source str, contents str, declarations str) -> Result[str, str
     Ok(report.json)
 }
 
-fn prepare(source str, registry str, config str, input str) Fs -> Result[Bundle, str] {
+fn prepare(source str, registry str, config str, input str) Fs Os -> Result[Bundle, str] {
     ro contents = text_file(source)?
     ro declarations = text_file(registry)?
     ro tree = compile_source(source, contents, declarations)?
     ro bindings = text_file(config)?
     ro start = text_file(input)?
-    Ok(Bundle { tree, registry: declarations, config: bindings, input: start })
+    Ok(Bundle { tree, registry: declarations, config: bindings, input: start, environment: environment_pin(bindings)? })
 }
 
 fn restore(dir str) Fs -> Result[Bundle, str] {
@@ -178,7 +178,12 @@ fn restore(dir str) Fs -> Result[Bundle, str] {
     ro registry = text_file("${dir}/registry.md")?
     ro config = text_file("${dir}/executor.toml")?
     ro input = text_file("${dir}/input.json")?
-    Ok(Bundle { tree, registry, config, input })
+    ro environment = match read_opt("${dir}/environment") {
+        Ok(None) => ""
+        Ok(Some(bytes)) => match bytes.to_str() { Ok(s) => s, Err(_) => return Err("invalid environment pin") }
+        Err(_) => return Err("cannot read environment pin")
+    }
+    Ok(Bundle { tree, registry, config, input, environment })
 }
 
 fn http_result(m AlulaMachine, name str) -> bool {
@@ -217,7 +222,8 @@ fn checked_bundle(b Bundle) -> Result[(AlulaMachine, Settings), str] {
 
 fn bundle_pins(id str, b Bundle) -> Pins {
     ro contract = digest("${digest(b.tree)}${digest(b.registry)}")
-    ro artifact = digest("local-v1:${id}:${contract}:${digest(b.config)}:${digest(b.input)}")
+    ro extra = if b.environment == "" { "" } else { ":env-v1:${digest(b.environment)}" }
+    ro artifact = digest("local-v1:${id}:${contract}:${digest(b.config)}:${digest(b.input)}${extra}")
     Pins { contract_id: contract, artifact_id: artifact }
 }
 
@@ -226,6 +232,7 @@ fn save_bundle(dir str, b Bundle, pins Pins) Fs -> Result[(), str] {
     save("${dir}/registry.md", b.registry)?
     save("${dir}/executor.toml", b.config)?
     save("${dir}/input.json", b.input)?
+    if b.environment != "" { save("${dir}/environment", b.environment)? }
     save("${dir}/artifact", pins.artifact_id)
 }
 
@@ -240,7 +247,7 @@ fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result
         ro saved = text_file("${dir}/artifact")?
         if pins.artifact_id != saved { return Err("instance artifacts changed") }
     }
-    mut run = Session { index: owner_index(), dir, id, cfg, answers: []Incoming.new(), done: []str.new(), stop: "", fresh }
+    mut run = Session { index: owner_index(), dir, id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
         mut e = if fresh {
             start_engine_pinned[AlulaState, AlulaMachine](machine, id, pins)
@@ -252,6 +259,7 @@ fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result
         }
         report("instance ${id}")
         if !e.state().started && !e.is_finished() {
+            verify_environment(b)?
             e.feed(Incoming.incoming(EventKind.Input, "start", None, b.input))
             if !e.state().started && !e.is_finished() { return Err("input was not accepted") }
         }

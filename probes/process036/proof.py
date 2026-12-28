@@ -1,4 +1,4 @@
-import hashlib, json, subprocess as sp, sys, tempfile
+import hashlib, json, os, subprocess as sp, sys, tempfile
 from pathlib import Path
 
 cli = Path(sys.argv[1]).resolve()
@@ -9,8 +9,11 @@ with tempfile.TemporaryDirectory() as tmp:
     sp.run(['git','init','-q',repo],check=True)
     (repo/'untracked').touch()
     grant = dict(program='/usr/bin/git',argv=['status','--short'],folder=str(repo),stdin='')
-    def configure(spec):
-        body = json.dumps(dict(spec, lifetime='foreground')).encode()
+    def configure(spec, env=None):
+        profile = dict(spec, lifetime='foreground')
+        if env is not None:
+            profile["env"] = env
+        body = json.dumps(profile).encode()
         (root/'grant.json').write_bytes(body)
         (root/'executor.toml').write_text(f'''authority = "{root}"
 grant_sha256 = "{hashlib.sha256(body).hexdigest()}"
@@ -34,6 +37,73 @@ stderr_limit = 512
     assert call([cli,'resume',key])==out
     call(start(dict(grant,argv=['clean','-fd'])),1)
     assert (repo/'untracked').exists()
+    home = str(root / "nova home")
+    (root / "nova home").mkdir()
+    env_check = dict(grant, program="/usr/bin/python3", argv=[
+        "-c", "import os; from pathlib import Path; "
+        "Path('env-runs').open('a').write('x'); "
+        "print(os.getenv('NOVA_HOME', 'missing')); "
+        "assert 'ALULA_PARENT_ONLY' not in os.environ",
+    ])
+    os.environ["ALULA_PARENT_ONLY"] = "parent"
+    os.environ["NOVA_HOME"] = str(root / "inherited-home")
+    configure(env_check)
+    assert call(start(env_check)).splitlines()[-1] == b"missing\n".hex()
+    configure(env_check, {"set": {"NOVA_HOME": home}})
+    received = call(start(env_check))
+    assert received.splitlines()[-1] == (home + "\n").encode().hex()
+    assert call([cli, "resume", received.split()[1]]) == received
+    grant_file = root / "grant.json"
+    changed = json.loads(grant_file.read_bytes())
+    changed["env"]["set"]["NOVA_HOME"] += "-tampered"
+    grant_file.write_text(json.dumps(changed))
+    call(start(env_check), 1)
+    for invalid in (
+        {"bad": []}, {"set": {"A": "bad\0"}}, {"set": {"A": 1}},
+        {"inherit": ["BAD=KEY"]}, {"inherit": ["9KEY"]}, {"inherit": ["VAR", "VAR"]},
+        {"inherit": ["NOVA_HOME"], "set": {"nova_home": "other"}},
+        {"optional": ["X"], "set": {"X": ""}}, {"optional": "PATH"},
+    ):
+        configure(env_check, invalid)
+        call(start(env_check), 1)
+    assert (repo / "env-runs").read_text() == "xx"
+    print("PASS pinned environment, no inheritance, tamper and invalid profiles refused")
+
+    request = dict(grant, program="/usr/bin/python3", argv=[
+        "-c", "import os; from pathlib import Path; "
+        "Path('runs').open('a').write('x'); "
+        "print(os.environ['ALULA_REQUIRED'], os.getenv('ALULA_OPTIONAL', 'absent'), os.environ['FIXED'])",
+    ])
+    os.environ.pop("ALULA_OPTIONAL", None)
+    os.environ.pop("ALULA_REQUIRED", None)
+    configure(request, {"inherit": ["ALULA_REQUIRED"], "optional": ["ALULA_OPTIONAL"],
+                        "set": {"FIXED": "fixed=value"}})
+    call(start(request), 1)
+    os.environ["ALULA_REQUIRED"] = "private-value"
+    args = start(request)
+    prepare = [cli, "prepare", args[2], "--id", "env-case", *args[3:]]
+    resume = [cli, "resume", "env-case"]
+    assert call(prepare) == ""
+    os.environ["ALULA_OPTIONAL"] = ""
+    call(prepare, 1)
+    call(resume, 1)
+    del os.environ["ALULA_OPTIONAL"]
+    os.environ["ALULA_REQUIRED"] = "changed-value"
+    conflict = sp.run(resume, cwd=root, capture_output=True, timeout=10)
+    assert conflict.returncode == 1 and b"ALULA_REQUIRED" in conflict.stderr, conflict
+    assert b"changed-value" not in conflict.stderr and not (repo / "runs").exists()
+    for path in (root / ".alula" / "env-case").iterdir():
+        if path.is_file():
+            assert b"private-value" not in path.read_bytes()
+    os.environ["ALULA_REQUIRED"] = "private-value"
+    reply = call(resume)
+    assert reply.splitlines()[-1] == b"private-value absent fixed=value\n".hex()
+    del os.environ["ALULA_REQUIRED"]
+    assert call(resume) == reply and (repo / "runs").read_text() == "x"
+    os.environ["ALULA_REQUIRED"] = "second"
+    os.environ["ALULA_OPTIONAL"] = "present"
+    assert call(start(request)).splitlines()[-1] == b"second present fixed=value\n".hex()
+    print("PASS required, optional, empty vs absent, prepare conflict, restore and completed replay")
     import time, fcntl
     spec=dict(grant,program='/usr/bin/python3',argv=['-c',
         "import time; from pathlib import Path; f=open('count','a'); f.write('x'); "
