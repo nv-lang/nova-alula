@@ -1,0 +1,190 @@
+// Проба срока на локальном Runtime. Копия tests/runtime/signals.nv расширена
+// сценарием CallDeadline; в дереве Cluster этот файл отсутствует.
+// Часы хозяина управляются тестом. Срок таймера живёт только в памяти теста.
+module alula_cluster.deadline
+
+import std.fs.{Fs}
+import std.os.{Os, args}
+import std.encoding.serde.{json_encode, json_decode}
+import alula_cluster.runtime.{Runtime, RuntimeScope, RuntimeEvent, RuntimeReceipt, open_local, start, signal}
+
+#impl(Serialize)
+type Opening value { ro opening str, ro deadline int }
+
+// То же поле, что и в signals.nv: срок не записывается в профиль.
+#impl(Serialize + Deserialize)
+type HostTimer value { ro id str, ro address str, ro due int }
+
+fn problem[T](r Result[T, str]) -> str => match r { Err(reason) => reason, Ok(_) => "" }
+
+const KEY = "deadline"
+const DUE = 100
+
+fn opening() -> str => json_encode(Opening { opening: KEY, deadline: DUE }).unwrap()
+
+// Результат записан каноническим JSON варианта, как в фикстурах политики.
+fn outcome(name str) -> str => "{\"$variant\":\"Outcome\",\"name\":\"${name}\"}"
+
+fn open_instance(mut rt Runtime, definition str, name str) -> RuntimeScope {
+    ro s = rt.scope(name, 1, "operator").unwrap()
+    ro first = rt.apply(s, start("start", definition, opening()), 10).unwrap()
+    assert(first.fresh && !first.permit)
+    ro r = first.receipt
+    assert(r.state == "Running" && r.status == "waiting" && r.wait_change == "opened")
+    assert(r.address != "" && r.disposition == "applied" && r.result == "")
+    assert(rt.status(s).unwrap().outbox.len() == 0)
+    s
+}
+
+// Сигнал «то же» применяется без смены состояния: новая квитанция, тот же адрес.
+fn same_state(mut rt Runtime, s RuntimeScope, ev RuntimeEvent, at int, address str, state str) -> RuntimeReceipt {
+    ro r = rt.apply(s, ev, at).unwrap()
+    assert(r.fresh && !r.permit)
+    assert(r.receipt.disposition == "applied" && r.receipt.wait_change == "unchanged")
+    assert(r.receipt.address == address && r.receipt.state == state && r.receipt.status == "waiting")
+    r.receipt
+}
+
+fn terminal(r RuntimeReceipt, state str, name str) {
+    assert(r.state == state && r.status == "answer" && r.code == "" && r.address == "")
+    assert(r.disposition == "applied" && r.wait_change == "closed")
+    assert(r.result == outcome(name))
+}
+
+// Срок наступил раньше ответа: граница, поздний ответ, сверка, конечный итог.
+fn deadline_first(mut rt Runtime, definition str) {
+    ro s = open_instance(rt, definition, "deadline-first")
+    ro addr = rt.status(s).unwrap().receipt.address
+    ro timer = HostTimer { id: "due/1", address: addr, due: DUE }
+    ro saved = json_encode(timer).unwrap()
+    ro tick = signal(timer.id, timer.address, "expire", "${timer.due}")
+    // За момент до границы срок не наступает.
+    same_state(rt, s, signal("due-0", addr, "expire", "${DUE-1}"), DUE-1, addr, "Running")
+    assert(rt.status(s).unwrap().receipt.revision == 2)
+    // На самой границе — истечение и новый адрес ожидания.
+    ro due = json_decode[HostTimer](saved).unwrap()
+    ro expiring = rt.apply(s, signal(due.id, due.address, "expire", "${due.due}"), due.due).unwrap()
+    assert(expiring.fresh && !expiring.permit && expiring.receipt.state == "Expiring")
+    assert(expiring.receipt.status == "waiting" && expiring.receipt.disposition == "applied")
+    assert(expiring.receipt.wait_change == "opened" && expiring.receipt.address != "")
+    assert(expiring.receipt.address != addr)
+    // Старый адрес больше не принимается.
+    assert(problem(rt.apply(s, signal("stale", addr, "complete", KEY), due.due+1)) == "stale_wait")
+    assert(rt.status(s).unwrap().receipt.revision == expiring.receipt.revision)
+    assert(rt.lookup(s, signal("stale", addr, "complete", KEY)).unwrap().is_none())
+    // Поздний ответ по действующему адресу игнорируется: срок уже решён.
+    same_state(rt, s, signal("late", expiring.receipt.address, "complete", KEY), due.due+2, expiring.receipt.address, "Expiring")
+    // Повтор срабатывания читает квитанцию, без нового шага и без допуска.
+    ro again = rt.apply(s, tick, due.due+3).unwrap()
+    assert(!again.fresh && !again.permit && again.bytes == expiring.bytes)
+    assert(problem(rt.apply(s, signal(due.id, addr, "expire", "${DUE+1}"), due.due+4)) == "event_id_conflict")
+    // Сверка завершает истечение; её повтор тоже читает ту же квитанцию.
+    ro ack = signal("ack/1", expiring.receipt.address, "settled", KEY)
+    ro expired = rt.apply(s, ack, due.due+5).unwrap()
+    terminal(expired.receipt, "Expired", "TimedOut")
+    ro repeated = rt.apply(s, ack, due.due+6).unwrap()
+    assert(!repeated.fresh && !repeated.permit && repeated.bytes == expired.bytes)
+    // После конца адрес ожидания пуст: любой сигнал отклоняется до исполнения машины.
+    for action in ["complete", "cancel", "expire", "settled"] {
+        assert(problem(rt.apply(s, signal("after-${action}", addr, action, KEY), due.due+7)) == "stale_wait")
+        assert(problem(rt.apply(s, signal("after-${action}", expiring.receipt.address, action, KEY), due.due+7)) == "stale_wait")
+    }
+    assert(rt.lookup(s, signal("after-complete", addr, "complete", KEY)).unwrap().is_none())
+    println("PASS deadline first: before=same_state due=Expiring stale_address=stale_wait late=same_state duplicate=read settled=TimedOut closed=stale_wait")
+}
+
+// Ответ пришёл раньше срока: срок больше ничего не решает.
+fn answer_first(mut rt Runtime, definition str) {
+    ro s = open_instance(rt, definition, "answer-first")
+    ro addr = rt.status(s).unwrap().receipt.address
+    ro complete = signal("complete/1", addr, "complete", KEY)
+    ro done = rt.apply(s, complete, DUE-1).unwrap()
+    assert(done.fresh && !done.permit)
+    terminal(done.receipt, "Done", "Success")
+    ro repeated = rt.apply(s, complete, DUE-1).unwrap()
+    assert(!repeated.fresh && !repeated.permit && repeated.bytes == done.bytes)
+    assert(problem(rt.apply(s, signal("due/2", addr, "expire", "${DUE}"), DUE)) == "stale_wait")
+    assert(problem(rt.apply(s, signal("cancel/2", addr, "cancel", KEY), DUE)) == "stale_wait")
+    assert(rt.status(s).unwrap().receipt.revision == done.receipt.revision)
+    println("PASS answer first: complete=Done duplicate=read due=stale_wait cancel=stale_wait")
+}
+
+// Отмена пришла раньше срока: поздний ответ и срок ничего не решают.
+fn cancel_first(mut rt Runtime, definition str) {
+    ro s = open_instance(rt, definition, "cancel-first")
+    ro addr = rt.status(s).unwrap().receipt.address
+    ro cancelling = rt.apply(s, signal("cancel/3", addr, "cancel", KEY), 20).unwrap()
+    assert(cancelling.fresh && !cancelling.permit && cancelling.receipt.state == "Cancelling")
+    assert(cancelling.receipt.status == "waiting" && cancelling.receipt.address != addr)
+    ro here = cancelling.receipt.address
+    same_state(rt, s, signal("late", here, "complete", KEY), 21, here, "Cancelling")
+    same_state(rt, s, signal("due/3", here, "expire", "${DUE}"), DUE, here, "Cancelling")
+    ro cancelled = rt.apply(s, signal("ack/3", here, "settled", KEY), DUE+1).unwrap()
+    terminal(cancelled.receipt, "Cancelled", "Revoked")
+    println("PASS cancel first: cancel=Cancelling late=same_state due=same_state settled=Revoked")
+}
+
+// Подготовка у прежнего владельца после повторного открытия профиля.
+fn stale_owner(definition str, profile str) {
+    mut rt = open_local(profile).unwrap()
+    ro first = open_instance(rt, definition, "stale-owner")
+    ro addr = rt.status(first).unwrap().receipt.address
+    ro timer = HostTimer { id: "due/4", address: addr, due: DUE }
+    ro saved = json_encode(timer).unwrap()
+    ro tick = signal(timer.id, timer.address, "expire", "${timer.due}")
+    ro stale = rt.prepare(first, tick, timer.due).unwrap()
+    assert(rt.shutdown())
+    assert(problem(rt.prepare(first, tick, timer.due)) == "stale_owner")
+    mut next = open_local(profile).unwrap()
+    assert(problem(next.status(first)) == "stale_owner")
+    assert(problem(next.commit(stale)) == "stale_owner")
+    ro s = next.scope("stale-owner", 1, "operator").unwrap()
+    ro row = next.status(s).unwrap()
+    assert(row.receipt.state == "Running" && row.receipt.revision == 1)
+    // Адрес ожидания пережил смену владельца; срок — только в памяти теста.
+    ro due = json_decode[HostTimer](saved).unwrap()
+    assert(row.receipt.address == due.address)
+    ro fired = next.apply(s, signal(due.id, due.address, "expire", "${due.due}"), due.due).unwrap()
+    assert(fired.fresh && fired.receipt.state == "Expiring" && fired.receipt.revision == 2)
+    assert(next.shutdown())
+    println("PASS stale owner: prepare=stale_owner status=stale_owner commit=stale_owner address=preserved due=memory")
+}
+
+// Две подготовки на одну ревизию: фиксируется одна, вторая уступает.
+fn compare_and_set(mut rt Runtime, definition str) {
+    ro s = open_instance(rt, definition, "cas")
+    ro addr = rt.status(s).unwrap().receipt.address
+    ro winning = rt.prepare(s, signal("due/5", addr, "expire", "${DUE}"), DUE).unwrap()
+    ro racing = rt.prepare(s, signal("cancel/5", addr, "cancel", KEY), DUE).unwrap()
+    assert(rt.status(s).unwrap().receipt.revision == 1)
+    ro sent = rt.commit(winning).unwrap()
+    assert(sent.fresh && !sent.permit && sent.receipt.state == "Expiring" && sent.receipt.revision == 2)
+    assert(problem(rt.commit(racing)) == "revision_conflict")
+    assert(rt.status(s).unwrap().receipt.revision == 2)
+    assert(rt.status(s).unwrap().receipt.state == "Expiring")
+    ro lost = signal("cancel/5", addr, "cancel", KEY)
+    assert(rt.lookup(s, lost).unwrap().is_none())
+    assert(problem(rt.apply(s, lost, DUE+1)) == "stale_wait")
+    println("PASS compare and set: winner=Expiring loser=revision_conflict loser=unread stale=stale_wait")
+}
+
+fn main() Fs Os Random Io {
+    ro a = args()
+    if a.len() == 3 {
+        ro dir = a[1]
+        ro profile = a[2]
+        mut rt = open_local(profile).unwrap()
+        ro definition = rt.register(dir, "call_deadline", []str.new(), ["host"]).unwrap()
+        deadline_first(rt, definition)
+        answer_first(rt, definition)
+        cancel_first(rt, definition)
+        compare_and_set(rt, definition)
+        assert(rt.shutdown())
+        // Последний сценарий сам открывает профиль заново и закрывает его.
+        stale_owner(definition, profile)
+        println("PASS deadline probe")
+    } else {
+        println("usage: deadline <kit> <profile>")
+        return
+    }
+}
