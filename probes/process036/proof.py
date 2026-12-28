@@ -109,6 +109,8 @@ stderr_limit = 512
         "import time; from pathlib import Path; f=open('count','a'); f.write('x'); "
         "f.close(); Path('ready').touch(); time.sleep(3)"])
     configure(spec)
+    store = root / ".alula"
+    previous = {d for d in store.iterdir() if d.is_dir()}
     p=sp.Popen(start(spec),cwd=root,stdout=sp.PIPE,stderr=sp.PIPE,text=True)
     try:
         until=time.monotonic()+4
@@ -125,7 +127,12 @@ stderr_limit = 512
         if p.poll() is None:
             p.kill()
             p.wait(timeout=3)
-    instance=next(d.name for d in (root/'.alula').iterdir() if 'admit process-1' in (d/'inst.journal').read_text() and 'done process-1' not in (d/'inst.journal').read_text())
+    created = {d for d in store.iterdir() if d.is_dir()} - previous
+    assert len(created) == 1, created
+    directory = created.pop()
+    journal = (directory / "inst.journal").read_text().splitlines()
+    assert journal.count("admit process-1") == 1 and "done process-1" not in journal, journal
+    instance = directory.name
     configure(spec)
     for _ in range(2):
         assert 'unknown process-1' in call([cli,'resume',instance],3)
