@@ -1,0 +1,150 @@
+module alula.callback
+import std.prelude.effects.{real_random}
+
+import std.encoding.hex.{Hex}
+import std.encoding.json.{Json}
+import std.fs.{Path, create_dir, remove_dir_all, write_text}
+import alula.durable.{read_opt}
+
+fn scratch() Fs -> str {
+    ro suffix = with Random = real_random() { Hex.encode(Random.bytes(16)) }
+    ro dir = "/tmp/alula-callback-${suffix}"
+    create_dir(Path.posix(dir)).unwrap()
+    dir
+}
+
+fn cleanup(dir str) Fs -> () {
+    remove_dir_all(Path.posix(dir)).unwrap()
+}
+
+fn key(attempt int) -> CallbackKey => { instance: "../i", request: "job/é", attempt }
+
+fn validate_number(bytes []u8) -> Result[CallbackAccepted, str] {
+    ro json = match Json.parse(bytes.to_str_lossy()) {
+        Ok(j) => j
+        Err(_) => return Err("invalid JSON")
+    }
+    ro n = match json.int() { Some(n) => n, None => return Err("expected integer") }
+    Ok(CallbackAccepted { payload: "${n}", receipt: "received ${n}" })
+}
+
+fn must_not_validate(bytes []u8) -> Result[CallbackAccepted, str] {
+    panic("validator called for a delivery that cannot accept")
+}
+
+fn error_of[T](result Result[T, CallbackError]) -> CallbackError {
+    match result { Err(e) => e, Ok(_) => panic("expected callback error") }
+}
+
+fn check_saved(value CallbackAccepted) -> () {
+    assert(value.payload == "42")
+    assert(value.receipt == "received 42")
+}
+
+#cfg(!os.windows)
+test "issue stores only a digest, validates the first body, and recovers the receipt and payload from disk" {
+    ro dir = scratch()
+    ro k = key(1)
+    assert(read_status(dir, k, 1).unwrap() is StatusMissing)
+    ro token = issue(dir, k, 100, 1).unwrap()
+    assert(token.bytes().len() == 64)
+    match read_status(dir, k, 1).unwrap() {
+        StatusPending(expiry) => assert(expiry == 100)
+        _ => panic("expected pending")
+    }
+    assert(error_of(issue(dir, k, 110, 1)) is AlreadyIssued)
+    ro path = path_for(dir, k).unwrap()
+    ro raw = read_opt(path).unwrap().unwrap().to_str_lossy()
+    assert(!(raw.find(token) is Some))
+    assert(decode_entry(raw.bytes()).unwrap().digest != token)
+    ro wrong = CallbackKey { instance: "other", request: k.request, attempt: k.attempt }
+    assert(deliver(dir, wrong, token, "42".bytes(), 2, must_not_validate).unwrap() is InvalidToken)
+    ro wrong_request = CallbackKey { instance: k.instance, request: "other", attempt: k.attempt }
+    assert(deliver(dir, wrong_request, token, "42".bytes(), 2, must_not_validate).unwrap() is InvalidToken)
+    assert(deliver(dir, key(2), token, "42".bytes(), 2, must_not_validate).unwrap() is InvalidToken)
+    assert(deliver(dir, k, "bad", "42".bytes(), 2, must_not_validate).unwrap() is InvalidToken)
+    assert(deliver(dir, k, token, "[]".bytes(), 2, validate_number).unwrap() is InvalidBody)
+    match deliver(dir, k, token, "42".bytes(), 2, validate_number).unwrap() {
+        Accepted(value) => check_saved(value)
+        _ => panic("expected accepted")
+    }
+    // A temp file stranded by a process that died before publishing is ignored.
+    write_text(Path.posix("${path}.callback.tmp"), "partial").unwrap()
+    match read_status(dir, k, 1000).unwrap() {
+        StatusCompleted(value) => check_saved(value)
+        _ => panic("expected durable accepted payload")
+    }
+    match deliver(dir, k, token, "42".bytes(), 3, must_not_validate).unwrap() {
+        Duplicate(value) => check_saved(value)
+        _ => panic("expected durable duplicate receipt")
+    }
+    assert(deliver(dir, k, token, " 42".bytes(), 3, must_not_validate).unwrap() is Conflict)
+    assert(deliver(dir, k, token, "42".bytes(), 100, must_not_validate).unwrap() is DeliveryExpired)
+    assert(cancel(dir, k, 101).unwrap() is StatusCompleted)
+    cleanup(dir)
+}
+
+#cfg(!os.windows)
+test "expiry, cancellation and supersession are durable and do not validate late bodies" {
+    ro dir = scratch()
+    ro k1 = key(1)
+    ro k2 = key(2)
+    ro k3 = key(3)
+    assert(error_of(issue(dir, k1, 1, 1)) is InvalidExpiry)
+    ro first = issue(dir, k1, 10, 1).unwrap()
+    assert(deliver(dir, k1, first, "42".bytes(), 10, must_not_validate).unwrap() is DeliveryExpired)
+    assert(read_status(dir, k1, 2).unwrap() is StatusExpired)
+    ro second = issue(dir, k2, 20, 2).unwrap()
+    assert(first != second)
+    assert(read_status(dir, k1, 3).unwrap() is StatusStale)
+    assert(deliver(dir, k1, first, "42".bytes(), 3, must_not_validate).unwrap() is DeliveryStale)
+    assert(deliver(dir, k2, first, "42".bytes(), 3, must_not_validate).unwrap() is InvalidToken)
+    assert(error_of(issue(dir, k1, 20, 3)) is StaleAttempt)
+    assert(cancel(dir, k3, 3).unwrap() is StatusMissing)
+    assert(cancel(dir, k2, 3).unwrap() is StatusCancelled)
+    assert(cancel(dir, k2, 4).unwrap() is StatusCancelled)
+    assert(deliver(dir, k2, second, "42".bytes(), 4, must_not_validate).unwrap() is DeliveryCancelled)
+    assert(error_of(issue(dir, k2, 20, 4)) is AlreadyIssued)
+    cleanup(dir)
+}
+
+#cfg(!os.windows)
+test "corrupt state fails closed for both reads and writes" {
+    ro dir = scratch()
+    ro k = key(1)
+    write_text(Path.posix(path_for(dir, k).unwrap()), "{").unwrap()
+    assert(error_of(read_status(dir, k, 1)) is Storage)
+    assert(error_of(issue(dir, k, 10, 1)) is Storage)
+    cleanup(dir)
+}
+
+#cfg(!os.windows)
+test "simultaneous deliveries accept once and agree on the receipt" {
+    ro dir = scratch()
+    ro k = key(1)
+    ro token = issue(dir, k, 100, 1).unwrap()
+    ro start = Channel[bool].new(2)
+    ro result = Channel[CallbackDelivery].new(2)
+    supervised {
+        for i in 0..2 {
+            spawn {
+                ro _ = start.rx.recv()
+                ro delivery = deliver(dir, key(1), token, "42".bytes(), 2, validate_number).unwrap()
+                ro _ = result.tx.send(delivery)
+            }
+        }
+        ro _ = start.tx.send(true)
+        ro _ = start.tx.send(true)
+        mut accepted = 0
+        mut duplicates = 0
+        for i in 0..2 {
+            match result.rx.recv().unwrap() {
+                Accepted(value) => { accepted += 1; check_saved(value) }
+                Duplicate(value) => { duplicates += 1; check_saved(value) }
+                _ => panic("unexpected concurrent delivery result")
+            }
+        }
+        assert(accepted == 1 && duplicates == 1)
+    }
+    cleanup(dir)
+}

@@ -1,0 +1,136 @@
+module alula.callback
+
+import std.crypto.sha256.{Sha256}
+import std.encoding.json.{Json, JsonObject, JsonValue}
+import alula.durable.{DiskError, read_opt, sync_folder, write_whole, Durable, VisibleNotSynced}
+
+type Stage enum
+    | Open
+    | Revoked
+    | TimedOut
+    | Stored(str, CallbackAccepted)
+
+type Entry { attempt int, expires_at int, digest str, stage Stage }
+
+fn path_for(dir str, key CallbackKey) -> Result[str, CallbackError] {
+    if dir == "" || key.instance == "" || key.request == "" || key.attempt < 0 {
+        return Err(InvalidKey)
+    }
+    // Length framing makes the pair unambiguous. Neither ID is used as a path.
+    ro name = Sha256.hash_str("${key.instance.bytes().len()}:${key.instance}${key.request}".bytes())
+    Ok("${dir}/callback-${name}.json")
+}
+
+#cfg(!os.windows)
+extern "C" fn flock(fd int, operation int) -> int
+
+#cfg(!os.windows)
+fn lock_file(path str) Fs -> Result[int, CallbackError] {
+    ro fd = Fs.open("${path}.lock".bytes(), 1 | 16, 0o600)
+    if fd < 0 { return Err(Storage("callback lock open failed: ${0 - fd}")) }
+    if flock(fd, 2) != 0 {
+        ro _ = Fs.close(fd)
+        return Err(Storage("callback lock acquisition failed"))
+    }
+    Ok(fd)
+}
+
+#cfg(os.windows)
+fn lock_file(path str) Fs -> Result[int, CallbackError] {
+    Err(Storage("callback storage requires POSIX file locking"))
+}
+
+// Each operation opens its own descriptor. The stable lock file must stay in
+// place, including between restarts. Closing the descriptor releases the lock.
+fn with_entry[T](dir str, key CallbackKey, action fn(str) Fs -> Result[T, CallbackError]) Fs -> Result[T, CallbackError] {
+    ro path = match path_for(dir, key) { Ok(p) => p, Err(e) => return Err(e) }
+    ro fd = match lock_file(path) { Ok(f) => f, Err(e) => return Err(e) }
+    ro result = action(path)
+    if Fs.close(fd) != 0 { return Err(Storage("callback lock close failed")) }
+    result
+}
+
+fn disk_error(e DiskError) -> CallbackError => Storage("${e.op}: ${e.detail}")
+
+fn save_entry(path str, e Entry) Fs -> Result[(), CallbackError] {
+    mut o = JsonObject.new()
+    ro _ = o.insert("version", JsonValue.int(1))
+    ro _ = o.insert("attempt", JsonValue.int(e.attempt))
+    ro _ = o.insert("expires_at", JsonValue.int(e.expires_at))
+    ro _ = o.insert("digest", JsonValue.str(e.digest))
+    ro stage = match e.stage {
+        Open => "open"
+        Revoked => "cancelled"
+        TimedOut => "expired"
+        Stored(body_digest, accepted) => {
+            ro _ = o.insert("body_digest", JsonValue.str(body_digest))
+            ro _ = o.insert("payload", JsonValue.str(accepted.payload))
+            ro _ = o.insert("receipt", JsonValue.str(accepted.receipt))
+            "accepted"
+        }
+    }
+    ro _ = o.insert("stage", JsonValue.str(stage))
+    match write_whole(path, JsonValue.object(o).to_str().bytes(), "callback") {
+        Ok(Durable) => Ok(())
+        Ok(VisibleNotSynced(detail)) => Err(Storage(detail))
+        Err(e) => Err(disk_error(e))
+    }
+}
+
+fn number(o JsonObject, key str) -> Option[int] {
+    match o.get(key) { Some(v) => v.int(), None => None }
+}
+
+fn string(o JsonObject, key str) -> Option[str] {
+    match o.get(key) { Some(v) => v.str(), None => None }
+}
+
+fn valid_digest(s str) -> bool {
+    if s.bytes().len() != 64 { return false }
+    for c in s.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn decode_entry(data []u8) -> Option[Entry] {
+    ro v = match Json.parse(data.to_str_lossy()) { Ok(v) => v, Err(_) => return None }
+    ro o = match v.object() { Some(o) => o, None => return None }
+    if (number(o, "version") ?? 0) != 1 { return None }
+    ro attempt = number(o, "attempt") ?? -1
+    ro expires_at = number(o, "expires_at") ?? -1
+    ro digest = string(o, "digest") ?? ""
+    if attempt < 0 || expires_at < 0 || !valid_digest(digest) { return None }
+    ro stage = match (string(o, "stage") ?? "") {
+        "open" => Open
+        "cancelled" => Revoked
+        "expired" => TimedOut
+        "accepted" => {
+            ro body_digest = string(o, "body_digest") ?? ""
+            if !valid_digest(body_digest) { return None }
+            ro payload = match string(o, "payload") { Some(s) => s, None => return None }
+            ro receipt = match string(o, "receipt") { Some(s) => s, None => return None }
+            Stored(body_digest, CallbackAccepted { payload, receipt })
+        }
+        _ => return None
+    }
+    Some(Entry { attempt, expires_at, digest, stage })
+}
+
+fn load_entry(path str) Fs -> Result[Option[Entry], CallbackError] {
+    match read_opt(path) {
+        Ok(None) => Ok(None)
+        Err(e) => Err(disk_error(e))
+        Ok(Some(data)) => {
+            ro entry = match decode_entry(data) {
+                Some(e) => e
+                None => return Err(Storage("invalid callback record"))
+            }
+            // Recover a rename whose directory sync failed or was interrupted.
+            match sync_folder(path) {
+                Ok(()) => Ok(Some(entry))
+                Err(e) => Err(disk_error(e))
+            }
+        }
+    }
+}

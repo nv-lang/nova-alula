@@ -1,0 +1,156 @@
+module alula.callback
+import std.prelude.effects.{real_random}
+
+import std.crypto.sha256.{Sha256}
+import std.encoding.hex.{Hex}
+
+/// A request's attempts are ordered by the host. A higher attempt supersedes
+/// the current attempt for the same instance and request.
+export type CallbackKey { instance str, request str, attempt int }
+
+/// Serialized typed payload for resumption and the receipt for the sender.
+export type CallbackAccepted { payload str, receipt str }
+
+export type CallbackStatus enum
+    | StatusMissing
+    | StatusPending(int)
+    | StatusCompleted(CallbackAccepted)
+    | StatusExpired
+    | StatusCancelled
+    | StatusStale
+
+export type CallbackDelivery enum
+    | Accepted(CallbackAccepted)
+    | Duplicate(CallbackAccepted)
+    | Conflict
+    | InvalidToken
+    | InvalidBody(str)
+    | DeliveryExpired
+    | DeliveryCancelled
+    | DeliveryStale
+
+export type CallbackError enum
+    | Storage(str)
+    | InvalidKey
+    | InvalidExpiry
+    | AlreadyIssued
+    | StaleAttempt
+
+/// Issue a single bearer token for this attempt. The host supplies an existing
+/// private storage directory on a POSIX filesystem supporting flock and fsync,
+/// and trusted Unix milliseconds for now and expiry. Treat the token as a
+/// secret. If issuance is interrupted before the caller obtains the token,
+/// recover by issuing a higher attempt.
+export fn issue(dir str, key CallbackKey, expires_at int, now int) Fs -> Result[str, CallbackError] {
+    if now < 0 || expires_at <= now { return Err(InvalidExpiry) }
+    with_entry(dir, key, |path| issue_locked(path, key, expires_at))
+}
+
+fn issue_locked(path str, key CallbackKey, expires_at int) Fs -> Result[str, CallbackError] {
+    match load_entry(path) {
+        Err(e) => return Err(e)
+        Ok(Some(e)) => {
+            if key.attempt < e.attempt { return Err(StaleAttempt) }
+            if key.attempt == e.attempt { return Err(AlreadyIssued) }
+        }
+        Ok(None) => ()
+    }
+    ro entropy = with Random = real_random() { Random.bytes(32) }
+    ro token = Hex.encode(entropy)
+    ro entry = Entry { attempt: key.attempt, expires_at, digest: Sha256.hash_str(token.bytes()), stage: Open }
+    match save_entry(path, entry) { Ok(()) => Ok(token), Err(e) => Err(e) }
+}
+
+/// Read the current attempt from durable storage. Completed payloads remain
+/// readable after expiry. Pending carries the expiry in Unix milliseconds.
+export fn read_status(dir str, key CallbackKey, now int) Fs -> Result[CallbackStatus, CallbackError] {
+    with_entry(dir, key, |path| status_locked(path, key, now, false))
+}
+
+/// Close a pending attempt. Repeating cancel returns its durable status.
+export fn cancel(dir str, key CallbackKey, now int) Fs -> Result[CallbackStatus, CallbackError] {
+    with_entry(dir, key, |path| status_locked(path, key, now, true))
+}
+
+fn status_locked(path str, key CallbackKey, now int, cancelling bool) Fs -> Result[CallbackStatus, CallbackError] {
+    ro e = match load_entry(path) {
+        Ok(Some(e)) => e
+        Ok(None) => return Ok(StatusMissing)
+        Err(e) => return Err(e)
+    }
+    if key.attempt < e.attempt { return Ok(StatusStale) }
+    if key.attempt > e.attempt { return Ok(StatusMissing) }
+    match e.stage {
+        Stored(_, accepted) => Ok(StatusCompleted(accepted))
+        Revoked => Ok(StatusCancelled)
+        TimedOut => Ok(StatusExpired)
+        Open => {
+            if now >= e.expires_at {
+                return update_status(path, e, TimedOut, StatusExpired)
+            }
+            if cancelling { return update_status(path, e, Revoked, StatusCancelled) }
+            Ok(StatusPending(e.expires_at))
+        }
+    }
+}
+
+fn update_status(path str, e Entry, stage Stage, status CallbackStatus) Fs -> Result[CallbackStatus, CallbackError] {
+    ro next = Entry { attempt: e.attempt, expires_at: e.expires_at, digest: e.digest, stage }
+    match save_entry(path, next) { Ok(()) => Ok(status), Err(err) => Err(err) }
+}
+
+/// The validator decodes and checks the raw body and produces the payload and
+/// receipt to persist. It runs under the file lock and must be side-effect free
+/// and non-reentrant. Before expiry, a duplicate returns the saved receipt
+/// and payload based on the digest of the original body bytes.
+export fn deliver(dir str, key CallbackKey, token str, body []u8, now int,
+    validate fn([]u8) -> Result[CallbackAccepted, str]) Fs -> Result[CallbackDelivery, CallbackError] {
+    if !valid_digest(token) { return Ok(InvalidToken) }
+    with_entry(dir, key, |path| deliver_locked(path, key, token, body, now, validate))
+}
+
+fn digest_equal(a str, b str) -> bool {
+    ro left = a.bytes()
+    ro right = b.bytes()
+    mut diff = 0 as u8
+    for i in 0..64 { diff = diff | (left[i] ^ right[i]) }
+    diff == 0
+}
+
+fn deliver_locked(path str, key CallbackKey, token str, body []u8, now int,
+    validate fn([]u8) -> Result[CallbackAccepted, str]) Fs -> Result[CallbackDelivery, CallbackError] {
+    ro e = match load_entry(path) {
+        Ok(Some(e)) => e
+        Ok(None) => return Ok(InvalidToken)
+        Err(e) => return Err(e)
+    }
+    if key.attempt < e.attempt { return Ok(DeliveryStale) }
+    if key.attempt != e.attempt || !digest_equal(Sha256.hash_str(token.bytes()), e.digest) {
+        return Ok(InvalidToken)
+    }
+    if e.stage is Revoked { return Ok(DeliveryCancelled) }
+    if e.stage is TimedOut { return Ok(DeliveryExpired) }
+    if now >= e.expires_at {
+        if e.stage is Open {
+            match update_status(path, e, TimedOut, StatusExpired) {
+                Ok(_) => ()
+                Err(err) => return Err(err)
+            }
+        }
+        return Ok(DeliveryExpired)
+    }
+    ro body_digest = Sha256.hash_str(body)
+    match e.stage {
+        Stored(saved_digest, accepted) => {
+            if saved_digest == body_digest { return Ok(Duplicate(accepted)) }
+            return Ok(Conflict)
+        }
+        _ => ()
+    }
+    ro accepted = match validate(body) {
+        Ok(a) => a
+        Err(reason) => return Ok(InvalidBody(reason))
+    }
+    ro next = Entry { attempt: e.attempt, expires_at: e.expires_at, digest: e.digest, stage: Stored(body_digest, accepted) }
+    match save_entry(path, next) { Ok(()) => Ok(Accepted(accepted)), Err(err) => Err(err) }
+}
