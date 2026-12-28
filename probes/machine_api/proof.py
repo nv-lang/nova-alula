@@ -168,11 +168,11 @@ def cli_probe(cli, fixture):
 
 
 class Host:
-    def __init__(self, binary, cwd):
+    def __init__(self, binary, cwd, *, token_name="token"):
         self.binary = binary
         self.cwd = cwd
         self.token = secrets.token_hex(24)
-        self.token_file = cwd / "token"
+        self.token_file = cwd / token_name
         with os.fdopen(os.open(self.token_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
                        "w", encoding="ascii") as stream:
             stream.write(self.token)

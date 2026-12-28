@@ -55,3 +55,16 @@ The test counts process invocations independently of HTTP responses. It checks
 eight simultaneous submissions, exact argv, denied resources, conflicting
 requests, loss of a reply, and SIGKILL after the receiver appends to disk.
 The receiver is a local fixture. No live GitLab access is needed.
+
+Run the independent recovery probe against the same CLI and generated host:
+
+```sh
+python3 -B probes/machine_api/recovery.py ../api-cli ../generated-host
+```
+
+The probe publishes operator receipts after the local receiver records a call
+and loses its reply. It checks each receipt field, read-only GET with a valid
+receipt available, explicit reconciliation across host restarts, and a second
+host process contending for the same key. Deployment checks cover source,
+registry, and executor config byte changes. The executor config is pinned per
+prepared key, so a fresh key can use a valid changed config.
