@@ -1,4 +1,4 @@
-import hashlib, json, subprocess as sp, sys, tempfile
+import hashlib, json, os, subprocess as sp, sys, tempfile
 from pathlib import Path
 
 cli = Path(sys.argv[1]).resolve()
@@ -9,8 +9,11 @@ with tempfile.TemporaryDirectory() as tmp:
     sp.run(['git','init','-q',repo],check=True)
     (repo/'untracked').touch()
     grant = dict(program='/usr/bin/git',argv=['status','--short'],folder=str(repo),stdin='')
-    def configure(spec):
-        body = json.dumps(dict(spec, lifetime='foreground')).encode()
+    def configure(spec, env=None):
+        profile = dict(spec, lifetime='foreground')
+        if env is not None:
+            profile["env"] = env
+        body = json.dumps(profile).encode()
         (root/'grant.json').write_bytes(body)
         (root/'executor.toml').write_text(f'''authority = "{root}"
 grant_sha256 = "{hashlib.sha256(body).hexdigest()}"
@@ -34,6 +37,35 @@ stderr_limit = 512
     assert call([cli,'resume',key])==out
     call(start(dict(grant,argv=['clean','-fd'])),1)
     assert (repo/'untracked').exists()
+    home = str(root / "nova home")
+    (root / "nova home").mkdir()
+    env_check = dict(grant, program="/usr/bin/python3", argv=[
+        "-c", "import os; from pathlib import Path; "
+        "Path('env-runs').open('a').write('x'); "
+        "print(os.getenv('NOVA_HOME', 'missing')); "
+        "assert 'ALULA_PARENT_ONLY' not in os.environ",
+    ])
+    os.environ["ALULA_PARENT_ONLY"] = "parent"
+    os.environ["NOVA_HOME"] = str(root / "inherited-home")
+    configure(env_check)
+    assert call(start(env_check)).splitlines()[-1] == b"missing\n".hex()
+    configure(env_check, {"NOVA_HOME": home})
+    received = call(start(env_check))
+    assert received.splitlines()[-1] == (home + "\n").encode().hex()
+    assert call([cli, "resume", received.split()[1]]) == received
+    grant_file = root / "grant.json"
+    changed = json.loads(grant_file.read_bytes())
+    changed["env"]["NOVA_HOME"] += "-tampered"
+    grant_file.write_text(json.dumps(changed))
+    call(start(env_check), 1)
+    for invalid in (
+        {}, {"NOVA_HOME": "relative"}, {"NOVA_HOME": home + "\0"},
+        {"NOVA_HOME": home, "PATH": "/bin"}, {"PATH": "/bin"},
+    ):
+        configure(env_check, invalid)
+        call(start(env_check), 1)
+    assert (repo / "env-runs").read_text() == "xx"
+    print("PASS pinned NOVA_HOME, no inheritance, tamper and invalid profiles refused")
     import time, fcntl
     spec=dict(grant,program='/usr/bin/python3',argv=['-c',
         "import time; from pathlib import Path; f=open('count','a'); f.write('x'); "

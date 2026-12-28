@@ -16,7 +16,14 @@ Old grants without lifetime are rejected. Issue a new grant, recompute
 grant_sha256 and start a new instance. Do not edit pinned instances.
 Run `python -I probes/process036/lifetime.py PATH_TO_CLI` to check both
 accepted and rejected combinations. See proof.py for config generation, start and resume.
-Command arguments are passed literally with an empty environment. Only
+Command arguments are passed literally. By default the child starts with an
+empty environment. The operator may add `"env": {"NOVA_HOME": "/absolute/cache"}`
+to grant.json and pin the SHA-256 of the resulting bytes. The executor clears
+the inherited environment and sets only this variable. The path must be
+absolute, at most 4096 bytes, and free of NUL bytes. The machine request stays
+the same. Use a package home controlled by the operator.
+
+Only
 bind programs, working trees and inputs trusted by the operator. This is
 not an OS sandbox. A program such as Git can consult files in its working tree.
 
