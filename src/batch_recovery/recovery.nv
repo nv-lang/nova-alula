@@ -1,0 +1,128 @@
+module alula.batch_recovery
+
+// The host supplies the original batch in its pinned order. Intent is an
+// opaque, nonempty identity for the operation the host will dispatch.
+export type BatchItem { key str, intent str }
+
+// The host attests that the last attempt was refused before any send, and
+// that the durable fence prevents that owner and all earlier epochs from
+// sending for this item. Both epochs are positive and in the same scope.
+export type PreSendRefusal { prior_owner_epoch int, fenced_through_epoch int }
+
+export type BatchState[T] enum
+    | Pending
+    | Finished(T)
+    | RefusedBeforeSend(PreSendRefusal)
+    | Unknown
+
+// Attempts counts reservations, including the attempt described by state.
+// Pending has zero reservations. Every other state has at least one.
+export type BatchSnapshot[T] { key str, intent str, attempts int, state BatchState[T] }
+
+// The attempt limit includes the initial attempt. In-flight slots include
+// outstanding reservations in the same concurrency scope as this plan.
+export type BatchLimits { max_attempts int, max_concurrency int, in_flight int }
+
+export type BatchDisposition[T] enum
+    | Ready(int)
+    | Deferred(int)
+    | KeepFinished(T)
+    | KeepUnknown
+    | AttemptsExhausted
+
+export type BatchDecision[T] { key str, intent str, disposition BatchDisposition[T] }
+export type BatchPlan[T] { decisions []BatchDecision[T] }
+
+export type BatchPlanError enum
+    | InvalidMaxAttempts
+    | InvalidMaxConcurrency
+    | InvalidInFlight
+    | EmptyKey(int)
+    | EmptyIntent(int)
+    | DuplicateItemKey(str)
+    | UnexpectedSnapshotKey(str)
+    | DuplicateSnapshotKey(str)
+    | MissingSnapshot(str)
+    | IntentMismatch(str)
+    | InvalidAttempts(str)
+    | InvalidFence(str)
+
+// Ready and Deferred carry the next one-based attempt number. Before using
+// Ready, the host must atomically revalidate the snapshot and fence, reserve
+// the attempt and a concurrency slot, and grant a fresh owner epoch beyond
+// the fence for retries. Concurrent or repeated plans share capacity only
+// through those host reservations.
+export fn plan_batch_recovery[T](items []BatchItem, snapshots []BatchSnapshot[T], limits BatchLimits) -> Result[BatchPlan[T], BatchPlanError] {
+    if limits.max_attempts < 1 { return Err(InvalidMaxAttempts) }
+    if limits.max_concurrency < 1 { return Err(InvalidMaxConcurrency) }
+    if limits.in_flight < 0 || limits.in_flight > limits.max_concurrency { return Err(InvalidInFlight) }
+
+    mut keys = HashMap[str, bool].new(cap: items.len())
+    for i in 0..items.len() {
+        ro item = items[i]
+        if item.key == "" { return Err(EmptyKey(i)) }
+        if item.intent == "" { return Err(EmptyIntent(i)) }
+        if keys.get(item.key).is_some() { return Err(DuplicateItemKey(item.key)) }
+        keys.insert(item.key, true)
+    }
+
+    mut by_key = HashMap[str, int].new(cap: snapshots.len())
+    for i in 0..snapshots.len() {
+        ro key = snapshots[i].key
+        if keys.get(key).is_none() { return Err(UnexpectedSnapshotKey(key)) }
+        if by_key.get(key).is_some() { return Err(DuplicateSnapshotKey(key)) }
+        by_key.insert(key, i)
+    }
+
+    mut remaining = limits.max_concurrency - limits.in_flight
+    mut decisions = []BatchDecision[T].new()
+    for item in items {
+        ro at = match by_key.get(item.key) {
+            Some(index) => index
+            None => return Err(MissingSnapshot(item.key))
+        }
+        ro snapshot = snapshots[at]
+        if snapshot.intent != item.intent { return Err(IntentMismatch(item.key)) }
+
+        ro pending = match snapshot.state { Pending => true, _ => false }
+        if (pending && snapshot.attempts != 0) || (!pending && snapshot.attempts < 1) {
+            return Err(InvalidAttempts(item.key))
+        }
+        match snapshot.state {
+            RefusedBeforeSend(proof) => {
+                if proof.prior_owner_epoch < 1 || proof.fenced_through_epoch < proof.prior_owner_epoch {
+                    return Err(InvalidFence(item.key))
+                }
+            }
+            _ => ()
+        }
+
+        ro disposition = match snapshot.state {
+            Finished(result) => {
+                ro finished BatchDisposition[T] = KeepFinished(result)
+                finished
+            }
+            Unknown => {
+                ro unknown BatchDisposition[T] = KeepUnknown
+                unknown
+            }
+            Pending | RefusedBeforeSend(_) => {
+                if snapshot.attempts >= limits.max_attempts {
+                    ro exhausted BatchDisposition[T] = AttemptsExhausted
+                    exhausted
+                } else if remaining == 0 {
+                    ro deferred BatchDisposition[T] = Deferred(snapshot.attempts + 1)
+                    deferred
+                } else {
+                    remaining = remaining - 1
+                    ro ready BatchDisposition[T] = Ready(snapshot.attempts + 1)
+                    ready
+                }
+            }
+        }
+        ro decision BatchDecision[T] = { key: item.key, intent: item.intent, disposition }
+        decisions.push(decision)
+    }
+    ro plan BatchPlan[T] = { decisions }
+    Ok(plan)
+}

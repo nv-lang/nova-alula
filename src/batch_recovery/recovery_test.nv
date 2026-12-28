@@ -1,0 +1,87 @@
+module alula.batch_recovery
+
+type TestReceipt { id int }
+
+fn item(key str) -> BatchItem => { key, intent: "intent-${key}" }
+
+fn snapshot(key str, attempts int, state BatchState[TestReceipt]) -> BatchSnapshot[TestReceipt] => {
+    key, intent: "intent-${key}", attempts, state,
+}
+
+fn limits(attempts int, concurrency int, in_flight int) -> BatchLimits => {
+    max_attempts: attempts, max_concurrency: concurrency, in_flight,
+}
+
+fn refusal(owner int, fenced int) -> BatchState[TestReceipt] {
+    RefusedBeforeSend(PreSendRefusal { prior_owner_epoch: owner, fenced_through_epoch: fenced })
+}
+
+test "batch recovery preserves pinned order and spends slots only on eligible items" {
+    ro items = [item("done"), item("retry"), item("unknown"), item("fresh"), item("spent"), item("later")]
+    ro snapshots = [
+        snapshot("later", 0, Pending),
+        snapshot("fresh", 0, Pending),
+        snapshot("unknown", 1, Unknown),
+        snapshot("spent", 3, refusal(9, 9)),
+        snapshot("done", 4, Finished(TestReceipt { id: 17 })),
+        snapshot("retry", 1, refusal(4, 6)),
+    ]
+    ro plan = plan_batch_recovery[TestReceipt](items, snapshots, limits(3, 3, 1)).unwrap()
+    assert(plan.decisions.len() == items.len())
+    for i in 0..items.len() {
+        assert(plan.decisions[i].key == items[i].key)
+        assert(plan.decisions[i].intent == items[i].intent)
+    }
+    assert(match plan.decisions[0].disposition { KeepFinished(receipt) => receipt.id == 17, _ => false })
+    assert(match plan.decisions[1].disposition { Ready(2) => true, _ => false })
+    assert(match plan.decisions[2].disposition { KeepUnknown => true, _ => false })
+    assert(match plan.decisions[3].disposition { Ready(1) => true, _ => false })
+    assert(match plan.decisions[4].disposition { AttemptsExhausted => true, _ => false })
+    assert(match plan.decisions[5].disposition { Deferred(1) => true, _ => false })
+}
+
+test "batch recovery defers all eligible items at capacity and allows an empty batch" {
+    ro waiting = snapshot("waiting", 1, refusal(2, 2))
+    ro plan = plan_batch_recovery[TestReceipt]([item("waiting")], [waiting], limits(2, 1, 1)).unwrap()
+    assert(match plan.decisions[0].disposition { Deferred(2) => true, _ => false })
+    ro empty = []BatchSnapshot[TestReceipt].new()
+    assert(plan_batch_recovery[TestReceipt]([], empty, limits(1, 1, 0)).unwrap().decisions.len() == 0)
+}
+
+test "batch recovery rejects invalid limits" {
+    ro rows = [snapshot("a", 0, Pending)]
+    ro items = [item("a")]
+    assert(match plan_batch_recovery[TestReceipt](items, rows, limits(0, 1, 0)) { Err(InvalidMaxAttempts) => true, _ => false })
+    assert(match plan_batch_recovery[TestReceipt](items, rows, limits(1, 0, 0)) { Err(InvalidMaxConcurrency) => true, _ => false })
+    assert(match plan_batch_recovery[TestReceipt](items, rows, limits(1, 1, -1)) { Err(InvalidInFlight) => true, _ => false })
+    assert(match plan_batch_recovery[TestReceipt](items, rows, limits(1, 1, 2)) { Err(InvalidInFlight) => true, _ => false })
+}
+
+test "batch recovery validates the pinned item and snapshot identities" {
+    ro policy = limits(2, 2, 0)
+    ro a = item("a")
+    ro row = snapshot("a", 0, Pending)
+    ro empty_intent = BatchItem { key: "a", intent: "" }
+    ro wrong_intent = BatchItem { key: "a", intent: "changed" }
+    ro empty = []BatchSnapshot[TestReceipt].new()
+    assert(match plan_batch_recovery[TestReceipt]([a, item("")], [row], policy) { Err(EmptyKey(1)) => true, _ => false })
+    assert(match plan_batch_recovery[TestReceipt]([empty_intent], [row], policy) { Err(EmptyIntent(0)) => true, _ => false })
+    assert(match plan_batch_recovery[TestReceipt]([a, a], [row], policy) { Err(DuplicateItemKey(key)) => key == "a", _ => false })
+    assert(match plan_batch_recovery[TestReceipt]([a], [row, row], policy) { Err(DuplicateSnapshotKey(key)) => key == "a", _ => false })
+    assert(match plan_batch_recovery[TestReceipt]([a], empty, policy) { Err(MissingSnapshot(key)) => key == "a", _ => false })
+    assert(match plan_batch_recovery[TestReceipt]([], [row], policy) { Err(UnexpectedSnapshotKey(key)) => key == "a", _ => false })
+    assert(match plan_batch_recovery[TestReceipt]([wrong_intent], [row], policy) { Err(IntentMismatch(key)) => key == "a", _ => false })
+}
+
+test "batch recovery rejects inconsistent attempts and unfenced refusals" {
+    ro policy = limits(2, 1, 0)
+    ro items = [item("a")]
+    for row in [snapshot("a", 1, Pending), snapshot("a", 0, Unknown),
+                snapshot("a", -1, Finished(TestReceipt { id: 17 })), snapshot("a", 0, refusal(1, 1))] {
+        assert(match plan_batch_recovery[TestReceipt](items, [row], policy) { Err(InvalidAttempts(key)) => key == "a", _ => false })
+    }
+    for proof in [refusal(0, 1), refusal(4, 3)] {
+        ro row = snapshot("a", 2, proof)
+        assert(match plan_batch_recovery[TestReceipt](items, [row], policy) { Err(InvalidFence(key)) => key == "a", _ => false })
+    }
+}
