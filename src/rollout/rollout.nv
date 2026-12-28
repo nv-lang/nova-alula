@@ -1,0 +1,120 @@
+// Local rollout host. One existing private directory per deployment alias.
+// The caller supplies verified immutable artifacts and current grant identities.
+module alula.rollout
+
+import std.text
+import std.os.{Os}
+import std.crypto.sha256.{Sha256}
+import alula.durable.{take, release, write_whole, read_opt, sync_folder}
+
+export type Deployment { artifact str, authority str }
+export type Rollout { stable Deployment, candidate Deployment, basis_points int, cohort str }
+export type Assignment { deployment Deployment, replay bool }
+
+fn digest(text str) -> str => Sha256.hash_str(text.bytes())
+fn identity(d Deployment) -> str => digest("deployment-v1:${digest(d.artifact)}:${digest(d.authority)}")
+fn valid(d Deployment) -> bool => d.artifact != "" && d.authority != ""
+
+/// A trusted reviewer approves this exact policy after comparing histories,
+/// grants and verification reports. A digest alone does not grant authority.
+export fn rollout_digest(p Rollout) -> str {
+    digest("rollout-v1:${identity(p.stable)}:${identity(p.candidate)}:${p.basis_points}:${digest(p.cohort)}")
+}
+
+// First four bytes of SHA-256. Increasing the fraction preserves every
+// previous candidate bucket for the same cohort.
+fn bucket(cohort str, key str) -> int {
+    ro hex = digest("bucket-v1:${digest(cohort)}:${digest(key)}").bytes()
+    mut n = 0
+    for i in 0..8 {
+        ro c = hex[i] as int
+        n = n * 16 + (if c >= 97 { c - 87 } else { c - 48 })
+    }
+    n % 10000
+}
+
+fn persist(path str, data str) Fs -> Result[(), str] {
+    match write_whole(path, data.bytes(), "pending") {
+        Ok(Durable) => Ok(())
+        _ => Err("rollout persistence uncertain")
+    }
+}
+
+// Revision includes the previous revision, preventing ABA on rollback.
+fn change_locked(path str, previous str, p Rollout, approved str) Fs -> Result[str, str] {
+    if !valid(p.stable) || !valid(p.candidate) || p.cohort == "" || p.basis_points < 0 || p.basis_points > 10000 {
+        return Err("invalid rollout policy")
+    }
+    ro pin = rollout_digest(p)
+    if approved != pin { return Err("policy review required") }
+    match read_opt(path) {
+        Ok(None) => { if previous != "" { return Err("missing rollout policy") } }
+        Ok(Some(saved)) => {
+            if previous == "" || saved != previous.bytes() { return Err("stale rollout revision") }
+        }
+        Err(_) => return Err("cannot read rollout policy")
+    }
+    ro revision = "${pin}:${digest(previous)}"
+    persist(path, revision)?
+    Ok(revision)
+}
+
+/// Only a trusted administrator may change policy. Empty previous means create.
+export fn change_rollout(dir str, previous str, p Rollout, approved str) Fs Os -> Result[str, str] {
+    match take(dir, "rollout", "change") {
+        Ok(Taken(consume lock)) => {
+            ro result = change_locked("${dir}/policy", previous, p, approved)
+            if release(lock).is_err() { return Err("rollout unlock failed") }
+            result
+        }
+        _ => Err("rollout unavailable or busy")
+    }
+}
+
+fn assign_locked(dir str, key str, intent str, p Rollout, revision str, available []Deployment) Fs -> Result[Assignment, str] {
+    ro path = "${dir}/assignment-${digest(key)}"
+    ro prefix = "key-v1:${digest(key)}:${digest(intent)}:"
+    match read_opt(path) {
+        Ok(Some(saved)) => {
+            for d in available {
+                if valid(d) && saved == "${prefix}${identity(d)}".bytes() {
+                    if sync_folder(path).is_err() { return Err("assignment sync failed") }
+                    return Ok(Assignment { deployment: d, replay: true })
+                }
+            }
+            return Err("intent conflict or pinned deployment unavailable")
+        }
+        Ok(None) => ()
+        Err(_) => return Err("cannot read assignment")
+    }
+    match read_opt("${dir}/policy") {
+        Ok(Some(bytes)) => {
+            if !revision.starts_with("${rollout_digest(p)}:") || bytes != revision.bytes() {
+                return Err("stale rollout revision")
+            }
+        }
+        _ => return Err("missing or unreadable rollout policy")
+    }
+    ro chosen = if bucket(p.cohort, key) < p.basis_points { p.candidate } else { p.stable }
+    for d in available {
+        if identity(d) == identity(chosen) {
+            persist(path, "${prefix}${identity(d)}")?
+            return Ok(Assignment { deployment: d, replay: false })
+        }
+    }
+    Err("selected deployment unavailable")
+}
+
+/// Bind the logical opening before any executor call. Always use the same
+/// instance ID and idempotent prepare/resume, even when replay is false.
+export fn assign_deployment(dir str, key str, intent str, p Rollout, revision str, available []Deployment) Fs Os -> Result[Assignment, str] {
+    if key == "" || intent == "" { return Err("missing key or intent") }
+    match take(dir, "rollout", "assign") {
+        Ok(Taken(consume lock)) => {
+            ro result = assign_locked(dir, key, intent, p, revision, available)
+            if release(lock).is_err() { return Err("rollout unlock failed") }
+            result
+        }
+        _ => Err("rollout unavailable or busy")
+    }
+}
