@@ -1,0 +1,76 @@
+module alula.service_https
+
+fn test_route() -> HttpsRoute => {
+    id: "pipeline", host: "gitlab.example", port: 443, peer_ip: "8.8.8.8", allow_private: false,
+    method: "GET", credential_ref: Some("gitlab"), roots_pem: None,
+    connect_ms: 500, total_ms: 1000, header_bytes: 4096, request_bytes: 128,
+    encoded_body_bytes: 4096, decoded_body_bytes: 4096
+}
+
+test "HTTPS path and query encode each component independently" {
+    ro plan = HttpsPlan { route_id: "pipeline", path: ["api", "projects", "42", "pipelines", "123", "a/b ?#%é"],
+        query: [("search&x", "a+b =/"), ("search&x", "")], body: None }
+    ro exact = "/api/projects/42/pipelines/123/a%2Fb%20%3F%23%25%C3%A9?search%26x=a%2Bb%20%3D%2F&search%26x="
+    assert(request_target(plan, exact.byte_len()).unwrap() == exact)
+    assert(request_target(plan, exact.byte_len() - 1).is_err())
+}
+
+test "HTTPS rejects empty and dot segments" {
+    for segment in ["", ".", ".."] {
+        ro plan = HttpsPlan { route_id: "pipeline", path: ["api", segment], query: [], body: None }
+        assert(request_target(plan, 100).is_err())
+    }
+    ro plan = HttpsPlan { route_id: "pipeline", path: ["%2e"], query: [], body: None }
+    assert(request_target(plan, 20).unwrap() == "/%252e")
+}
+
+test "HTTPS approves canonical public IPv4 and gates special ranges" {
+    mut route = test_route()
+    assert(approved_peer(route).unwrap().to_str() == "8.8.8.8:443")
+    for address in ["127.0.0.1", "10.1.0.1", "169.254.169.254", "100.64.0.1", "192.168.11.3",
+        "198.18.1.2", "203.0.113.1", "0.0.0.0", "224.1.2.3", "::ffff:8.8.8.8", "008.8.8.8", "8.8.8.8:443"] {
+        route.peer_ip = address
+        assert(approved_peer(route).is_err())
+    }
+    route.peer_ip = "127.0.0.1"
+    route.allow_private = true
+    assert(approved_peer(route).is_ok())
+    for name in ["gitlab.example/path", "other@gitlab.example", "gitlab.example:443", "-gitlab.example", "example..net"] {
+        route.host = name
+        assert(approved_peer(route).is_err())
+    }
+}
+
+test "HTTPS policy rejection precedes credential lookup" {
+    mut route = test_route()
+    ro plan = HttpsPlan { route_id: "pipeline", path: ["api"], query: [], body: None }
+    ro credentials = effect HttpsCredentials {
+        resolve(reference) -> Result[str, str] { panic("credential lookup on rejected request") }
+    }
+    with HttpsCredentials = credentials {
+        route.peer_ip = "127.0.0.1"
+        assert(match execute_https(route, plan) { Err(DestinationDenied) => true, _ => false })
+        route.allow_private = true
+        route.id = "different"
+        assert(match execute_https(route, plan) { Err(InvalidRequest) => true, _ => false })
+    }
+}
+
+test "HTTPS credential errors are redacted and header controls are rejected" {
+    ro route = test_route()
+    ro invalid = effect HttpsCredentials {
+        resolve(reference) -> Result[str, str] {
+            assert(reference == "gitlab")
+            Ok("test-secret\r\nHost: elsewhere")
+        }
+    }
+    with HttpsCredentials = invalid {
+        assert(match credential(route) { Err(CredentialUnavailable) => true, _ => false })
+    }
+    ro failed = effect HttpsCredentials {
+        resolve(reference) -> Result[str, str] { Err("test-secret") }
+    }
+    with HttpsCredentials = failed {
+        assert(match credential(route) { Err(CredentialUnavailable) => true, _ => false })
+    }
+}

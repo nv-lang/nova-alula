@@ -1,0 +1,77 @@
+module https_probe
+
+import std.encoding.json.{Json}
+import std.fs.{Path, read}
+import std.io.{stdout}
+import std.os.{args, env}
+import std.text
+import alula.service_https.{execute_https, HttpsCredentials, HttpsError, HttpsPlan, HttpsRoute}
+
+fn say(text str) Io -> () {
+    mut output = stdout()
+    ro _ = output.write("${text}\n".bytes())
+}
+
+fn error_name(error HttpsError) -> str {
+    match error {
+        InvalidRequest => "invalid-request"
+        DestinationDenied => "destination-denied"
+        CredentialUnavailable => "credential-unavailable"
+        ConnectFailed => "connect-failed"
+        TlsFailed => "tls-failed"
+        TimedOut => "timed-out"
+        ResponseLimit => "response-limit"
+        InvalidResponse => "invalid-response"
+        UnsupportedEncoding => "unsupported-encoding"
+        TransportLost => "transport-lost"
+    }
+}
+
+fn main() Io Fs Os Net Time -> () {
+    ro a = args().collect()
+    if a.len() != 8 { panic("usage: https_probe HOST PEER_IPV4 PORT ROOT_PEM_OR_SYSTEM public|private CASE auth|anonymous") }
+    ro roots = if a[4] == "system" { None } else {
+        match read(Path.posix(a[4])) {
+            Ok(pem) => Some(pem)
+            Err(_) => { say("error roots"); return }
+        }
+    }
+    ro action = a[6]
+    ro private = a[5] == "private"
+    ro port = a[3].to_int().unwrap()
+    ro route = HttpsRoute { id: "fixture", host: a[1], peer_ip: a[2], port, allow_private: private,
+        method: if action == "post" { "POST" } else { "GET" },
+        roots_pem: roots, credential_ref: if a[7] == "auth" { Some("fixture-token") } else { None },
+        connect_ms: 1000, total_ms: if action == "slow" { 1000 } else { 3500 },
+        header_bytes: 4096, request_bytes: 128,
+        encoded_body_bytes: if action == "encoded" { 16 } else { 4096 },
+        decoded_body_bytes: if action == "decoded" { 16 } else { 4096 } }
+    ro path = if action == "path" { ["api", "v4", "projects", "42", "pipelines", "123", "a/b é"] }
+        else { [action] }
+    ro plan = HttpsPlan {
+        route_id: if action == "denied-route" { "different" } else { "fixture" },
+        path, query: if action == "path" { [("q&x", "a+b =/")] } else { [] },
+        body: if action == "post" { Some("{\"value\":42}") } else { None }
+    }
+    with HttpsCredentials = effect HttpsCredentials {
+        resolve(reference) -> Result[str, str] {
+            if reference != "fixture-token" { return Err("unavailable") }
+            match env("ALULA_HTTPS_PROBE_TOKEN") { Some(value) => Ok(value), None => Err("unavailable") }
+        }
+    } {
+        match execute_https(route, plan) {
+            Err(error) => say("error ${error_name(error)}")
+            Ok(response) => {
+                if response.status == 200 {
+                    match response.body.to_str() {
+                        Ok(text) => {
+                            if Json.parse(text).is_err() { say("error malformed-json"); return }
+                        }
+                        Err(_) => { say("error malformed-utf8"); return }
+                    }
+                }
+                say("status ${response.status}")
+            }
+        }
+    }
+}

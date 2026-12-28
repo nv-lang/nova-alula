@@ -1,0 +1,252 @@
+module alula.service_https
+
+import std.net.{SocketAddr}
+import std.text
+import std.time.duration
+import http.{Http, HttpConfig, HttpError, Method}
+import http.client.{HttpClient, RedirectPolicy}
+
+/// Operator-owned policy. The approved numeric peer is also the address dialed.
+/// A custom CA bundle, when present, replaces system roots for this route.
+export type HttpsRoute {
+    id str, host str, port int, peer_ip str, allow_private bool, method str,
+    credential_ref Option[str], roots_pem Option[[]u8],
+    connect_ms int, total_ms int, header_bytes int, request_bytes int,
+    encoded_body_bytes int, decoded_body_bytes int
+}
+
+/// Adapter-owned data. Path items and query names/values are unescaped.
+export type HttpsPlan { route_id str, path []str, query [](str, str), body Option[str] }
+export type HttpsResponse { status int, body []u8 }
+
+/// Provider errors, URLs, response headers, and request data are never emitted
+/// through this error channel.
+export type HttpsError enum
+    | InvalidRequest | DestinationDenied | CredentialUnavailable
+    | ConnectFailed | TlsFailed | TimedOut | ResponseLimit | InvalidResponse
+    | UnsupportedEncoding | TransportLost
+
+export type HttpsCredentials effect {
+    fn resolve(reference str) -> Result[str, str]
+}
+
+fn ascii_letter(n int) -> bool => (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+fn ascii_digit(n int) -> bool => n >= 48 && n <= 57
+
+fn valid_hostname(host str) -> bool {
+    if host.byte_len() > 253 { return false }
+    mut has_letter = false
+    for label in host.split(".") {
+        ro bytes = label.bytes()
+        if bytes.len() == 0 || bytes.len() > 63 { return false }
+        if bytes[0] == 45 as u8 || bytes[bytes.len() - 1] == 45 as u8 { return false }
+        for byte in bytes {
+            ro n = byte as int
+            if ascii_letter(n) { has_letter = true }
+            else if !ascii_digit(n) && n != 45 { return false }
+        }
+    }
+    has_letter
+}
+
+fn public_ipv4(a int, b int, c int) -> bool =>
+    a > 0 && a < 224 && a != 10 && a != 127 &&
+    !(a == 100 && b >= 64 && b <= 127) &&
+    !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) &&
+    !(a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2)) ||
+        (b == 88 && c == 99))) &&
+    !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) &&
+    !(a == 203 && b == 0 && c == 113)
+
+fn approved_peer(route HttpsRoute) -> Result[SocketAddr, HttpsError] {
+    if !valid_hostname(route.host) || route.port < 1 || route.port > 65535 {
+        return Err(HttpsError.DestinationDenied)
+    }
+    ro parts = route.peer_ip.split(".").collect()
+    if parts.len() != 4 { return Err(HttpsError.DestinationDenied) }
+    mut octets = []int.new()
+    for part in parts {
+        ro n = match part.to_int() { Ok(v) => v, Err(_) => return Err(HttpsError.DestinationDenied) }
+        if n < 0 || n > 255 || "${n}" != part { return Err(HttpsError.DestinationDenied) }
+        octets.push(n)
+    }
+    ro a = octets[0]
+    ro b = octets[1]
+    ro c = octets[2]
+    ro d = octets[3]
+    if a == 0 || a >= 224 || (!route.allow_private && !public_ipv4(a, b, c)) {
+        return Err(HttpsError.DestinationDenied)
+    }
+    Ok(SocketAddr.v4(a as u8, b as u8, c as u8, d as u8, route.port))
+}
+
+fn hex_digit(n int) -> char {
+    ro digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+    digits[n]
+}
+
+fn escape_component(mut buf StringBuilder, part str) -> () {
+    for byte in part.bytes() {
+        ro n = byte as int
+        if ascii_letter(n) || ascii_digit(n) || n == 45 || n == 46 || n == 95 || n == 126 {
+            buf.append(n.to_char().unwrap())
+        } else {
+            buf.append('%')
+            buf.append(hex_digit(n / 16))
+            buf.append(hex_digit(n % 16))
+        }
+    }
+}
+
+fn write_target(mut buf StringBuilder, plan HttpsPlan, cap int) -> Result[(), HttpsError] {
+    mut size = 0
+    if plan.path.len() == 0 { buf.append('/'); size = 1 }
+    for part in plan.path {
+        if part == "" || part == "." || part == ".." || part.byte_len() > cap - size {
+            return Err(HttpsError.InvalidRequest)
+        }
+        buf.append('/')
+        escape_component(buf, part)
+        size = buf.byte_len()
+        if size > cap { return Err(HttpsError.InvalidRequest) }
+    }
+    mut delimiter = '?'
+    for pair in plan.query {
+        ro (name, value) = pair
+        if name == "" || name.byte_len() > cap - size || value.byte_len() > cap - size {
+            return Err(HttpsError.InvalidRequest)
+        }
+        buf.append(delimiter)
+        escape_component(buf, name)
+        buf.append('=')
+        escape_component(buf, value)
+        delimiter = '&'
+        size = buf.byte_len()
+        if size > cap { return Err(HttpsError.InvalidRequest) }
+    }
+    Ok(())
+}
+
+fn request_target(plan HttpsPlan, cap int) -> Result[str, HttpsError] {
+    consume buf = StringBuilder.new()
+    ro result = write_target(buf, plan, cap)
+    ro target = buf.into_str()
+    result?
+    Ok(target)
+}
+
+fn credential(route HttpsRoute) HttpsCredentials -> Result[Option[str], HttpsError] {
+    match route.credential_ref {
+        None => Ok(None)
+        Some(reference) => {
+            if reference == "" { return Err(HttpsError.CredentialUnavailable) }
+            ro token = match HttpsCredentials.resolve(reference) {
+                Ok(value) => value
+                Err(_) => return Err(HttpsError.CredentialUnavailable)
+            }
+            if token == "" || token.byte_len() > 4096 { return Err(HttpsError.CredentialUnavailable) }
+            for byte in token.bytes() {
+                if byte <= 32 as u8 || byte >= 127 as u8 { return Err(HttpsError.CredentialUnavailable) }
+            }
+            Ok(Some(token))
+        }
+    }
+}
+
+fn response_error(e HttpError) -> HttpsError {
+    match e.kind {
+        Connect => HttpsError.ConnectFailed
+        Tls => HttpsError.TlsFailed
+        Timeout => HttpsError.TimedOut
+        BodyTooLarge => HttpsError.ResponseLimit
+        Protocol(detail) => if detail == "response headers exceed limit" { HttpsError.ResponseLimit } else { HttpsError.InvalidResponse }
+        Blocked(_) => HttpsError.DestinationDenied
+        _ => HttpsError.TransportLost
+    }
+}
+
+/// Call after resource authorization and durable admission. One request is
+/// attempted. In particular, a timeout or transport loss is not retry evidence.
+export fn execute_https(route HttpsRoute, plan HttpsPlan) HttpsCredentials Net Time -> Result[HttpsResponse, HttpsError] {
+    ro peer = approved_peer(route)?
+    if route.id == "" || route.id != plan.route_id || route.header_bytes < 1 ||
+        route.header_bytes > 1048576 || route.request_bytes < 0 || route.request_bytes > 67108864 ||
+        route.encoded_body_bytes < 0 || route.encoded_body_bytes > 67108864 ||
+        route.decoded_body_bytes < 0 || route.decoded_body_bytes > 67108864 ||
+        route.connect_ms < 1 || route.total_ms < route.connect_ms || route.total_ms > 2147483647 {
+        return Err(HttpsError.InvalidRequest)
+    }
+    ro method = match route.method {
+        "GET" => Method.Get
+        "POST" => Method.Post
+        "PUT" => Method.Put
+        "PATCH" => Method.Patch
+        "DELETE" => Method.Delete
+        "HEAD" => Method.Head
+        _ => return Err(HttpsError.InvalidRequest)
+    }
+    match plan.body {
+        Some(body) => {
+            if body.byte_len() > route.request_bytes || route.method == "GET" || route.method == "HEAD" {
+                return Err(HttpsError.InvalidRequest)
+            }
+        }
+        None => ()
+    }
+    ro target = request_target(plan, route.header_bytes)?
+    ro deadline = Monotonic.now() + route.total_ms.to_millis()
+    mut config = HttpConfig.new()
+    config.header_bytes = route.header_bytes
+    config.encoded_body_bytes = route.encoded_body_bytes
+    config.decoded_body_bytes = route.decoded_body_bytes
+    config.connect_timeout = route.connect_ms.to_millis()
+    config.total_timeout = route.total_ms.to_millis()
+    config.deadline = Some(deadline)
+    ro host = route.host.to_ascii_lower()
+    ro origin = "https://${host}:${route.port}"
+    mut builder = HttpClient.builder()
+    ro _ = builder.config(config)
+    ro _ = builder.allowed_origins([origin])
+    ro _ = builder.redirect(RedirectPolicy.NoFollow)
+    ro _ = builder.no_decompress()
+    ro client = match builder.into_client() {
+        Ok(value) => value
+        Err(_) => return Err(HttpsError.InvalidRequest)
+    }
+    mut request = client.request(method, "${origin}${target}")
+    ro _ = request.header("Accept-Encoding", "identity")
+    match plan.body {
+        Some(body) => {
+            ro _ = request.header("Content-Type", "application/json")
+            ro _ = request.body(body.bytes())
+        }
+        None => ()
+    }
+    match credential(route)? {
+        Some(token) => { ro _ = request.bearer_auth(token) }
+        None => ()
+    }
+    if Monotonic.now().compare(deadline) >= 0 { return Err(HttpsError.TimedOut) }
+    with Http = pinned_http(host, peer, route.roots_pem) {
+        match request.send() {
+            Err(e) => Err(response_error(e))
+            Ok(consume response) => {
+                ro status = response.status().code()
+                ro encodings = response.headers().get_all("content-encoding")
+                ro body = match response.into_bytes() {
+                    Ok(bytes) => bytes
+                    Err(e) => return Err(response_error(e))
+                }
+                for encoding in encodings {
+                    match encoding.to_str() {
+                        Ok(value) => if value.trim_ascii().to_ascii_lower() != "identity" {
+                            return Err(HttpsError.UnsupportedEncoding)
+                        }
+                        Err(_) => return Err(HttpsError.UnsupportedEncoding)
+                    }
+                }
+                Ok(HttpsResponse { status, body })
+            }
+        }
+    }
+}

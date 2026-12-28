@@ -1,0 +1,98 @@
+module alula.service_https
+
+import std.net.{TcpStream, SocketAddr}
+import http.{Http, HttpConfig, HttpError, ErrorKind}
+import http.client.{ResponseFramer}
+import tls.{ClientConfig, TlsStream, VerificationMode}
+
+fn pinned_http(name str, peer SocketAddr, roots Option[[]u8]) -> Effect[Http] => effect Http {
+    send(host, port, secure, request, config) -> Result[[]u8, HttpError] {
+        if !secure || host != name || port != peer.port() {
+            return Err(HttpError.new(ErrorKind.Blocked("HTTPS destination mismatch")))
+        }
+        bounded_exchange(peer, name, roots, request, config)
+    }
+}
+
+fn bounded_exchange(peer SocketAddr, name str, roots Option[[]u8],
+    request []u8, config HttpConfig) Net Time -> Result[[]u8, HttpError] {
+    ro end = match config.deadline {
+        Some(value) => value
+        None => Monotonic.now() + config.total_timeout
+    }
+    mut response Result[[]u8, HttpError] = Err(HttpError.new(ErrorKind.Canceled))
+    ro status = with Fail[TimeoutError] = |_error| interrupt 0 {
+        ro result = supervised(cancel: config.cancel) {
+            supervised(deadline: end) {
+                response = exchange(peer, name, roots, request, config)
+            }
+        }
+        match result { Finished(_) => 1, Aborted(_) => 2 }
+    }
+    if status == 0 || Monotonic.now().compare(end) >= 0 {
+        return Err(HttpError.new(ErrorKind.Timeout))
+    }
+    if status == 2 { return Err(HttpError.new(ErrorKind.Canceled)) }
+    response
+}
+
+fn connect(peer SocketAddr, config ClientConfig) Net -> Result[TlsStream, HttpError] {
+    consume stream = match TcpStream.connect(peer) {
+        Ok(consume value) => value
+        Err(_) => return Err(HttpError.new(ErrorKind.Connect))
+    }
+    ro actual = stream.peer_addr()
+    if !actual.is_v4() || actual.ip() != peer.ip() || actual.port() != peer.port() {
+        stream.close()
+        return Err(HttpError.new(ErrorKind.Blocked("connected peer mismatch")))
+    }
+    match TlsStream.connect(stream, config) {
+        Ok(consume value) => Ok(value)
+        Err(_) => Err(HttpError.new(ErrorKind.Tls))
+    }
+}
+
+fn exchange(peer SocketAddr, name str, roots Option[[]u8], request []u8, config HttpConfig) Net -> Result[[]u8, HttpError] {
+    mut tls = ClientConfig.new(name)
+    ro _ = tls.alpn_protocols(["http/1.1"])
+    match roots {
+        Some(pem) => { ro _ = tls.verification(VerificationMode.CustomRoots(pem)) }
+        None => ()
+    }
+
+    ro (tx, rx) = Channel[Result[TlsStream, HttpError]].new(1)
+    supervised(timeout: config.connect_timeout) {
+        ro sent = tx.try_send(connect(peer, tls))
+        assert(sent)
+    }
+    tx.close()
+    consume stream = match rx.try_recv() {
+        Some(Ok(consume value)) => value
+        Some(Err(e)) => return Err(e)
+        None => return Err(HttpError.new(ErrorKind.Timeout))
+    }
+    ro result = exchange_http(stream, request, config)
+    stream.close()
+    result
+}
+
+fn exchange_http(mut stream TlsStream, request []u8, config HttpConfig) Net -> Result[[]u8, HttpError] {
+    // The pinned client serializes a validated method followed by one space.
+    ro head = request.len() >= 5 && request[0] == 72 as u8 && request[1] == 69 as u8 &&
+        request[2] == 65 as u8 && request[3] == 68 as u8 && request[4] == 32 as u8
+    if stream.write_all(request).is_err() { return Err(HttpError.new(ErrorKind.Closed)) }
+    mut frame = ResponseFramer.new(head, config.header_bytes, config.encoded_body_bytes, config.decoded_body_bytes)
+    while !frame.complete() {
+        match stream.read_bytes(4096) {
+            Ok(bytes) => {
+                if bytes.len() == 0 {
+                    if frame.finish_eof().is_err() { return Err(HttpError.new(ErrorKind.Closed)) }
+                } else {
+                    frame.feed(bytes)?
+                }
+            }
+            Err(_) => return Err(HttpError.new(ErrorKind.Closed))
+        }
+    }
+    Ok(frame.bytes())
+}
