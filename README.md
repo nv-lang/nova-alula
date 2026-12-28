@@ -21,7 +21,7 @@ chooses how to proceed. Keep that choice in one place so a policy change require
 
 ## Designing an application
 
-[0.36 integration plan](docs/alula-036.md) · [Единый проект 0.36](docs/alula-036.ru.md)
+[0.37 service guide / Сервисы 0.37](probes/service037/README.md) · [0.36 integration plan](docs/alula-036.md) · [Единый проект 0.36](docs/alula-036.ru.md)
 
 **Acceptance criterion.** Once the required operations are registered and available, adding a scenario should require no host code changes. Try a second application with the same host. Configure permissions and resources separately for each application.
 
