@@ -53,7 +53,7 @@ printf '%s\n' "a9663167eb46efaeb51f1fcfe9c5d99b52ccf53e93040676a71809e6b1e35892 
     nova --version
     "$ALULA" --version
     sha256sum "$archive" "$ALULA" docs/tasks/cluster-contract.ru.md "$here/proof.sh" \
-        "$here/release-037.patch" "$here/deadline.nv"
+        "$root/probes/cluster_contract/release-037.patch" "$here/deadline.nv"
 } >"$out/inputs.log"
 
 mkdir "$out/cluster"
@@ -62,8 +62,8 @@ tar -xf "$archive" -C "$cluster"
 (
     cd "$cluster"
     git init -q
-    git apply "$here/release-037.patch"
-    git apply --numstat "$here/release-037.patch" >"$out/release-037.stat"
+    git apply "$root/probes/cluster_contract/release-037.patch"
+    git apply --numstat "$root/probes/cluster_contract/release-037.patch" >"$out/release-037.stat"
 )
 [[ $(wc -l <"$out/release-037.stat") == 4 ]]
 
@@ -75,8 +75,6 @@ cp "$cluster/sdk/"{nova.toml,nova.lock.toml} "$stage/sdk/"
 cp -R "$cluster/sdk/src/"{runtime,mail} "$stage/sdk/src/"
 cp "$cluster/tests/runtime/held.nv" "$stage/sdk/src/runtime/"
 cp "$cluster/tests/runtime/signals.nv" "$here/deadline.nv" "$stage/sdk/src/"
-# The same patch as probes/cluster_contract, carried here so the probe is self-contained.
-cmp "$here/release-037.patch" "$root/probes/cluster_contract/release-037.patch"
 grep -Fxq "commit = \"$release\"" "$stage/sdk/nova.lock.toml"
 kit() {
     local dir=$1 stem=$2
@@ -125,7 +123,7 @@ expect sdk-deadline \
 # The timer is the test's memory only: the profile keeps no due field, and a
 # timer ID appears only inside the event of the entry that consumed it.
 [[ $(ls "$stage/profile-deadline" | grep -c '^entry-') == 16 ]]
-! grep -q '"due"' "$stage/profile-deadline/"*/record
+if grep -q '"due"' "$stage/profile-deadline/"*/record; then exit 1; fi
 [[ $(grep -l '"id":"due/4"' "$stage/profile-deadline/"entry-*/record | wc -l) == 1 ]]
 cut -c66- "$stage/profile-deadline"/entry-*/record | jq -se '
     [.[] | select(.receipt.instance=="stale-owner")] | length == 2 and
@@ -155,25 +153,27 @@ has policy-mutant '2 of 3 tests passed'
 has policy-mutant '  - step 2 (feed): state: expected Expiring, got Running'
 
 # Mutation controls: each relaxed SDK check must break exactly one assertion.
+ulimit -c 0
 mutate() {
-    local name=$1 from=$2 to=$3
-    local dir="$stage/$name"
-    rm -rf -- "$dir"
+    local name=$1 source=$2 from=$3 to=$4 rc=0
+    local dir="$stage/sdk-$name"
+    mkdir "$stage/profile-$name"
     cp -R "$stage/sdk" "$dir"
-    grep -Fq -- "$from" "$dir/src/runtime/$5"
-    sed -i "s|$from|$to|" "$dir/src/runtime/$5"
-    (cd "$dir" && run "$name-build" nova_build "src/$6" -o "$stage/$name")
-    rc=0
+    python3 - "$dir/src/runtime/$source" "$from" "$to" <<'PY'
+from pathlib import Path
+import sys
+path, old, new = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+text = path.read_text()
+if text.count(old) != 1:
+    raise SystemExit("expected one matching condition")
+path.write_text(text.replace(old, new))
+PY
+    (cd "$dir" && run "$name-build" nova_build src/deadline.nv -o "$stage/$name")
     run "$name" "$stage/$name" "$stage/kit-deadline" "$stage/profile-$name" || rc=$?
-    [[ $rc != 0 ]]
-    has "$name" "panic: deadline.nv"
+    [[ $rc == 101 ]]
 }
-# No address comparison: the stale-address signal is no longer refused.
-mutate mutant-address 'if address == "" || ev.address != address { return Err("stale_wait") }' \
-    'if address == "" { return Err("stale_wait") }' prepare.nv prepare.nv
-grep -Eq 'assert failed: problem\(rt.apply\(s, signal\("stale", addr, "complete", KEY\)' "$out/mutant-address.log"
-# No closed-owner refusal in commit: the proposal of the old owner is accepted.
-mutate mutant-owner 'if plan.epoch != @epoch || @fd < 0 { return Err("stale_owner") }' \
-    'if plan.epoch != @epoch { return Err("stale_owner") }' log.nv log.nv
-grep -Eq 'assert failed: problem\(next.commit\(stale\)\) == "stale_owner"' "$out/mutant-owner.log"
-printf 'PASS local cluster deadline controls (%s)\n' "$out"
+mutate mutant-address prepare.nv 'if address == "" || ev.address != address {' 'if address == "" {'
+grep -Fq 'assert failed: problem(rt.apply(s, signal("stale", addr, "complete", KEY)' "$out/mutant-address.log"
+mutate mutant-owner log.nv 'if plan.epoch != @epoch || @fd < 0 {' 'if @fd < 0 {'
+grep -Fq 'assert failed: problem(next.commit(stale)) == "stale_owner"' "$out/mutant-owner.log"
+echo "PASS local cluster deadline controls ($out)"
