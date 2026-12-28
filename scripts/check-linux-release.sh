@@ -35,7 +35,7 @@ check() {
     "$@" > "$logs/$name.log" 2>&1 || rc=$?
     printf '%s\t%s\n' "$name" "$rc" >> "$logs/results.tsv"
     if (( rc != 0 )); then
-        printf 'FAIL %s (%s) вЂ” %s\n' "$name" "$rc" "$logs/$name.log"
+        printf 'FAIL %s (%s) — %s\n' "$name" "$rc" "$logs/$name.log"
         failed=1
     else
         printf 'PASS %s\n' "$name"

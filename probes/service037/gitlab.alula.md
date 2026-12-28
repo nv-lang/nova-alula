@@ -30,19 +30,19 @@ GitLabResult enum
 
 | name | type | initial | non_decreasing |
 |---|---|---|---|
-| output | str | "" | вЂ” |
+| output | str | "" | — |
 
 ## Parties
 
 | name | id | kind | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
-| gitlab | gitlab | service | вЂ” | вЂ” | вЂ” | вЂ” | attempts |
+| gitlab | gitlab | service | — | — | — | — | attempts |
 
 ## States
 
 - Initial state: Send
 
-### Send вЂ” appeal
+### Send — appeal
 - Party: gitlab
 - Request: input.request
 
@@ -55,9 +55,9 @@ GitLabResult enum
 | response: NotFound |  | | Failed |
 | failure(reason) |  | | Failed |
 
-### Done вЂ” end
+### Done — end
 
-### Failed вЂ” end
+### Failed — end
 
 ## Output
 
