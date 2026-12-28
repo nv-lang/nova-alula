@@ -1,0 +1,64 @@
+// invariant_probe.nv - the concrete evaluator of the invariants of the input of a machine (task 191): the invariants of one candidate input are computed in the
+// order of `start_machine`, with its reading of the input and its scope. Nothing of the world is touched: no tool reaches a host (the host refuses every tool), no
+// order is given, the machine and its state are not changed.
+module alula.machine_run
+
+import std.text
+import alula.engine.{Incoming, EventKind, JournalParam, Planned}
+import alula.machine.{NoHost}
+
+/// The invariants of the input `input` (the text of the start event) of the machine `m`, in the order of the start.
+/// `Ok(-1)`: the input reads and every invariant holds. `Ok(i)`: the invariant `i` (from 0) is false — the input is rejected in the normal way.
+/// `Err("fault INDEX ...")`: the reading of the input succeeded and the computation of the invariant INDEX failed (a division by zero, a type mismatch,
+/// an unknown name, a tool); what follows the index is the diagnostic. Any other `Err` is an input that does not read (not JSON, a field is missing or of
+/// another type) or what the probe does not compute.
+export fn probe_invariants(m AlulaMachine, input str) -> Result[int, str] {
+    ro event = Incoming.incoming(EventKind.Input, "start", None, input)
+    mut ctx = new_ctx(m, m.initial(), event)
+    mut host = NoHost { unused: 0 }
+    ro read = read_input(ctx, input, host)
+    match read {
+        None => Err("invalid input: ${rejection_text(ctx)}")
+        Some(value) => {
+            mut with_input = input_scope_ctx(ctx, value)
+            mut index = 0
+            for inv in m.def.input.invariants {
+                ro v = match run_expr(with_input, inv, host) {
+                    Ok(x) => x
+                    Err(f) => return Err("fault ${index} ${fault_text(f)}")
+                }
+                ro ok = match want_bool(v) {
+                    Ok(b) => b
+                    Err(f) => return Err("fault ${index} ${fault_text(f)}")
+                }
+                if !ok { return Ok(index) }
+                index += 1
+            }
+            Ok(-1)
+        }
+    }
+}
+
+// The refusal that `read_input` wrote into the context, as one line: the code of the note and its parameters.
+fn rejection_text(ctx Ctx) -> str {
+    mut out = ""
+    for p in ctx.planned {
+        match p {
+            PNote(e) => { out = "${e.code}${params_text(e.params)}" }
+            _ => ()
+        }
+    }
+    out
+}
+
+fn params_text(params []JournalParam) -> str {
+    mut out = ""
+    for p in params { out = "${out} ${p.name}=${p.value}" }
+    out
+}
+
+// The fault as the start would journal it: the kind and the message of a defect, the code and the reason of a machine error.
+fn fault_text(f Fault) -> str {
+    if f.defect { return "${f.kind}: ${f.message}" }
+    "${f.code}${params_text(f.params)}"
+}

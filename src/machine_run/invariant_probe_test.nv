@@ -1,0 +1,165 @@
+// invariant_probe_test.nv - the concrete evaluator of the invariants of the input (task 191): the same reading, scope, order and short circuit as the
+// start of the machine; the outcomes of #191 kept apart — a false condition, a fault of the computation, an input that does not read.
+module alula.machine_run
+
+import std.text
+import alula.machine.{value_json, text_of_file}
+import alula.engine.{EventKind}
+import alula.examples.{sample_registry, machine_files}
+
+const OWN_INVARIANTS = `"invariants":[{"op":"<=","left":{"op":"name","name":"start"},"right":{"op":"lit","value":100}}]`
+
+fn lit(n int) -> str => `{"op":"lit","value":${n}}`
+
+fn lit_text(t str) -> str => `{"op":"lit","value":"${t}"}`
+
+// The text of the refusal of the probe; the outcome must be an `Err`.
+fn fault_of(r Result[int, str]) -> str {
+    match r {
+        Err(e) => e
+        Ok(i) => panic("the probe passed: ${i}")
+    }
+}
+
+fn name_of(n str) -> str => `{"op":"name","name":"${n}"}`
+
+fn binary(op str, l str, r str) -> str => `{"op":"${op}","left":${l},"right":${r}}`
+
+// The machine `calc` of the examples with other invariants of its input (the fields `start: int>=0`, `label: str`).
+fn probed(invariants []str) -> AlulaMachine {
+    ro source = text_of_file(machine_files(), "calc.alula.json")
+    assert(source.contains(OWN_INVARIANTS))
+    mut joined = ""
+    mut first = true
+    for i in invariants {
+        if !first { joined = "${joined}," }
+        first = false
+        joined = "${joined}${i}"
+    }
+    ro text = source.replace(OWN_INVARIANTS, `"invariants":[${joined}]`)
+    match load_alula_machine(text, sample_registry()) {
+        Ok(m) => m
+        Err(e) => panic("the machine does not load: ${e}")
+    }
+}
+
+fn probe_text(m AlulaMachine, input str) -> str {
+    match probe_invariants(m, input) {
+        Ok(i) => "ok ${i}"
+        Err(e) => "err ${e}"
+    }
+}
+
+fn start_event(input str) -> Incoming => Incoming.incoming(EventKind.Input, "start", None, input)
+
+test "ip 191 a division by zero on n = 0 is a fault of the invariant that names the index" {
+    ro m = probed([binary(">", binary("/", lit(10), name_of("start")), lit(0))])
+    ro r = probe_invariants(m, `{"start":0,"label":"a"}`)
+    assert(fault_of(r).starts_with("fault 0 "))
+    assert(probe_invariants(m, `{"start":5,"label":"a"}`) == Ok(-1))
+}
+
+test "ip 191 a false invariant is the normal rejection with its index; the first false one wins" {
+    ro m = probed([binary("==", name_of("start"), lit(0)), binary("==", name_of("label"), lit_text("b")), binary("==", name_of("start"), lit(7))])
+    assert(probe_invariants(m, `{"start":5,"label":"a"}`) == Ok(0))
+    assert(probe_invariants(m, `{"start":0,"label":"c"}`) == Ok(1))
+    // all three hold only for start = 0 and label "b"
+    assert(probe_invariants(m, `{"start":0,"label":"b"}`) == Ok(2))
+    ro all = probed([binary("==", name_of("start"), lit(0)), binary("==", name_of("label"), lit_text("b"))])
+    assert(probe_invariants(all, `{"start":0,"label":"b"}`) == Ok(-1))
+}
+
+test "ip 191 the order is kept: a guard first rejects zero normally, the swapped order gives the fault" {
+    ro guard = binary("!=", name_of("start"), lit(0))
+    ro division = binary(">", binary("/", lit(10), name_of("start")), lit(0))
+    ro guarded = probed([guard, division])
+    assert(probe_invariants(guarded, `{"start":0,"label":"a"}`) == Ok(0))
+    ro swapped = probed([division, guard])
+    assert(fault_of(probe_invariants(swapped, `{"start":0,"label":"a"}`)).starts_with("fault 0 "))
+    // a fault in the second invariant is reported as the second, and is not reached when the first rejects
+    ro later = probed([guard, binary("/", lit(1), binary("-", name_of("start"), name_of("start")))])
+    assert(fault_of(probe_invariants(later, `{"start":3,"label":"a"}`)).starts_with("fault 1 "))
+    assert(probe_invariants(later, `{"start":0,"label":"a"}`) == Ok(0))
+}
+
+test "ip 191 the short circuit of `and` and `or` is the one of the start" {
+    // `and` with a false left side and `or` with a true one do not compute the right side: a division by zero there is not reached
+    ro division = binary("/", lit(10), name_of("start"))
+    ro zero = binary("==", name_of("start"), lit(0))
+    ro not_zero = binary("!=", name_of("start"), lit(0))
+    // `start != 0 && 10 / start > 0`: zero is the normal rejection (the left side is false, the right is not computed), the rest holds
+    ro guarded = probed([binary("and", not_zero, binary(">", division, lit(0)))])
+    assert(probe_invariants(guarded, `{"start":0,"label":"a"}`) == Ok(0))
+    assert(probe_invariants(guarded, `{"start":5,"label":"a"}`) == Ok(-1))
+    // `start == 0 || 10 / start > 0`: zero holds by the left side, the right is not computed
+    ro either = probed([binary("or", zero, binary(">", division, lit(0)))])
+    assert(probe_invariants(either, `{"start":0,"label":"a"}`) == Ok(-1))
+    assert(probe_invariants(either, `{"start":5,"label":"a"}`) == Ok(-1))
+    // the swapped sides compute the division first: zero is a fault of the invariant (the order of the task, criterion 2, inside one expression)
+    ro inverted = probed([binary("and", binary(">", division, lit(0)), not_zero)])
+    assert(fault_of(probe_invariants(inverted, `{"start":0,"label":"a"}`)).starts_with("fault 0 "))
+    assert(probe_invariants(inverted, `{"start":5,"label":"a"}`) == Ok(-1))
+}
+
+test "ip 191 a condition that is not bool is a fault; an unknown name is refused by the table" {
+    ro m = probed([binary("+", name_of("start"), lit(1))])
+    assert(fault_of(probe_invariants(m, `{"start":5,"label":"a"}`)).starts_with("fault 0 "))
+    // a name that is not in the scope does not reach the probe: the table does not load with it (its static check)
+}
+
+test "ip 191 an input that does not read is not a fault of an invariant" {
+    ro m = probed([binary(">", binary("/", lit(10), name_of("start")), lit(0))])
+    assert(fault_of(probe_invariants(m, `not json`)).starts_with("invalid input: input_rejected reason=json"))
+    assert(fault_of(probe_invariants(m, `[1,2]`)).starts_with("invalid input: input_rejected reason=json"))
+    assert(fault_of(probe_invariants(m, `{"label":"a"}`)).starts_with("invalid input: input_rejected reason=missing field=start"))
+    assert(fault_of(probe_invariants(m, `{"start":"five","label":"a"}`)).starts_with("invalid input: input_rejected reason=type field=start"))
+    // the invariant does not run on an input that did not read: the division is never reached
+    assert(probe_text(probed([binary("/", lit(10), name_of("start"))]), `{"start":0}`) == "err invalid input: input_rejected reason=missing field=label")
+}
+
+test "ip 191 the probe agrees with the start of the machine on every outcome" {
+    ro guard = binary("!=", name_of("start"), lit(0))
+    ro division = binary(">", binary("/", lit(10), name_of("start")), lit(0))
+    ro m = probed([guard, division, binary("<=", name_of("start"), lit(100))])
+    // the start rejects zero in the normal way: the machine is not started, the journal says why
+    ro rejected = run1(m, m.initial(), start_event(`{"start":0,"label":"a"}`))
+    assert(!rejected.moved)
+    assert(summary(rejected.orders).contains("input_rejected"))
+    assert(summary(rejected.orders).contains("index=0"))
+    assert(probe_invariants(m, `{"start":0,"label":"a"}`) == Ok(0))
+    // a start that passes runs the machine: the probe says that it passes
+    ro accepted = run1(m, m.initial(), start_event(`{"start":7,"label":"a"}`))
+    assert(accepted.moved)
+    assert(probe_invariants(m, `{"start":7,"label":"a"}`) == Ok(-1))
+    // an unreadable input: the start refuses before the invariants, so does the probe
+    ro unreadable = run1(m, m.initial(), start_event(`{"start":"seven","label":"a"}`))
+    assert(summary(unreadable.orders).contains("input_rejected"))
+    assert(fault_of(probe_invariants(m, `{"start":"seven","label":"a"}`)).starts_with("invalid input"))
+}
+
+test "ip 191 the probe changes nothing: the machine, its state and the orders of a later step are the same" {
+    ro m = probed([binary("<=", name_of("start"), lit(100))])
+    ro before = m.initial()
+    ro encoded = value_json(before.data)
+    mut replies = m.replies.clone()
+    assert(probe_invariants(m, `{"start":42,"label":"a"}`) == Ok(-1))
+    assert(value_json(before.data) == encoded)
+    assert(m.replies.len() == replies.len())
+    ro step = run1(m, before, start_event(`{"start":42,"label":"a"}`))
+    assert(step.moved)
+}
+
+test "ip 191 a machine whose input has no invariants passes; an absent input of the table is the empty record" {
+    ro m = probed([])
+    assert(probe_invariants(m, `{"start":1000,"label":"a"}`) == Ok(-1))
+    assert(fault_of(probe_invariants(m, `{"start":0}`)).starts_with("invalid input"))
+}
+
+
+test "ip 191 an overflow of the computation is a fault of its invariant" {
+    // start * MAX overflows for start > 1; the fault names the invariant, the reason is the one of the start
+    ro big = `{"op":"lit","value":9223372036854775807}`
+    ro m = probed([binary("<", lit(0), binary("*", name_of("start"), big))])
+    assert(probe_text(m, `{"start":2,"label":"a"}`) == "err fault 0 machine_error reason=overflow")
+    assert(probe_invariants(m, `{"start":1,"label":"a"}`) == Ok(-1))
+}

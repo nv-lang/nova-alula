@@ -1,0 +1,263 @@
+// Task 191. Only a complete finite product or a total scalar fragment is proof.
+// Every reported fault must come from the runtime evaluator on a typed input.
+module alula.alula_cli
+
+import std.text
+import alula.machine.{TypeSpec, Expr, Value, FieldDef, Text, value_json, Registry}
+import alula.machine_run.{AlulaMachine, load_alula_machine, probe_invariants}
+
+const SAMPLE_LIMIT int = 256
+const LOW_INT int = -9223372036854775807 - 1
+const HIGH_INT int = 9223372036854775807
+
+type Samples { values []str, exhaustive bool }
+
+fn add_boundary(mut values []str, n int, low int) {
+    ro text = "${n}"
+    if n >= low && !values.contains(text) && values.len() < SAMPLE_LIMIT { values.push(text) }
+}
+
+fn collect_limits(e Expr, mut limits []int) {
+    if limits.len() >= 48 { return }
+    match e {
+        Lit(Int(n)) => { if !limits.contains(n) { limits.push(n) } }
+        Binary { op, left, right } => { collect_limits(left, limits); collect_limits(right, limits) }
+        Not(x) => collect_limits(x, limits)
+        Negate(Lit(Int(n))) => { if n != LOW_INT { limits.push(-n) } }
+        IfElse { cond, then_branch, else_branch } => {
+            collect_limits(cond, limits)
+            collect_limits(then_branch, limits)
+            collect_limits(else_branch, limits)
+        }
+        _ => ()
+    }
+}
+
+fn integer_samples(low int, limits []int) -> Samples {
+    mut values = []str.new()
+    for n in [0, 1, -1, low, HIGH_INT] { add_boundary(values, n, low) }
+    for n in limits {
+        add_boundary(values, n, low)
+        if n > LOW_INT { add_boundary(values, n - 1, low) }
+        if n < HIGH_INT { add_boundary(values, n + 1, low) }
+    }
+    Samples { values, exhaustive: false }
+}
+
+fn field_samples(t TypeSpec, limits []int) -> Samples {
+    match t {
+        IntType => integer_samples(LOW_INT, limits)
+        IntMin(n) => integer_samples(n, limits)
+        BoolType => Samples { values: ["false", "true"], exhaustive: true }
+        TextType => Samples { values: [`""`, `"a"`], exhaustive: false }
+        TextSet(names) => {
+            mut values = []str.new()
+            for s in names {
+                if values.len() == SAMPLE_LIMIT { break }
+                values.push(value_json(Text(s)))
+            }
+            Samples { values, exhaustive: names.len() == values.len() }
+        }
+        FloatType => Samples { values: ["0.0", "1.0", "-1.0"], exhaustive: false }
+        OptionalType(inner) => {
+            ro base = field_samples(inner, limits)
+            mut values = ["null"]
+            for v in base.values { values.push(v) }
+            Samples { values, exhaustive: false }
+        }
+        ListType(inner) => {
+            mut values = ["[]"]
+            for v in field_samples(inner, limits).values {
+                values.push("[${v}]")
+                values.push("[${v},${v}]")
+                if values.len() >= 9 { break }
+            }
+            Samples { values, exhaustive: false }
+        }
+        DictType { key, value } => Samples { values: [`{"$dict":[]}`], exhaustive: false }
+        _ => Samples { values: []str.new(), exhaustive: false }
+    }
+}
+
+// Enumerate small products. For large ones cover every field in isolation first.
+fn input_samples(fields []FieldDef, limits []int) -> Samples {
+    mut sets = []Samples.new()
+    mut size = 1
+    mut complete = true
+    for f in fields {
+        ro samples = field_samples(f.spec, limits)
+        if samples.values.len() == 0 { return Samples { values: []str.new(), exhaustive: false } }
+        sets.push(samples)
+        if !samples.exhaustive { complete = false }
+        if size <= SAMPLE_LIMIT { size *= samples.values.len() }
+    }
+    mut values = []str.new()
+    mut offset = 0
+    while offset < size && offset < SAMPLE_LIMIT {
+        mut parts = []str.new()
+        mut index = offset
+        mut i = 0
+        for f in fields {
+            ro choices = sets[i].values
+            mut pos = 0
+            if size <= SAMPLE_LIMIT {
+                pos = index % choices.len()
+                index = index / choices.len()
+            } else if index > 0 {
+                if index < choices.len() { pos = index; index = 0 }
+                else { index -= choices.len() - 1 }
+            }
+            parts.push("${value_json(Text(f.name))}:${choices[pos]}")
+            i += 1
+        }
+        if size > SAMPLE_LIMIT && index > 0 { break }
+        values.push("{${parts.join(",")}}")
+        offset += 1
+    }
+    Samples { values, exhaustive: complete && size <= SAMPLE_LIMIT }
+}
+
+fn integer_name(e Expr, fields []FieldDef) -> str {
+    ro field = match e {
+        FieldOf { target: Name("input"), name } => name
+        Name(_) => ""
+        _ => ""
+    }
+    for f in fields {
+        if f.name == field {
+            match f.spec { IntType => return field, IntMin(_) => return field, _ => return "" }
+        }
+    }
+    ""
+}
+
+// Facts apply only to a successful prefix and to the appropriate lazy branch.
+fn excludes_zero(e Expr, fields []FieldDef, truth bool) -> str {
+    match e {
+        Binary { op, left, right: Lit(Int(0)) } => {
+            ro excludes = match op {
+                Ne => truth
+                Eq => !truth
+                Gt => truth
+                Lt => truth
+                Le => !truth
+                Ge => !truth
+                _ => false
+            }
+            if excludes { return integer_name(left, fields) }
+        }
+        _ => ()
+    }
+    ""
+}
+
+fn total_scalar(e Expr, fields []FieldDef, nonzero []str) -> bool {
+    match e {
+        Lit(Bool(_)) => true
+        Binary { op, left, right } => {
+            match op {
+                And => total_lazy(left, right, fields, nonzero, true)
+                Or => total_lazy(left, right, fields, nonzero, false)
+                Eq => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
+                Ne => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
+                Le => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
+                Ge => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
+                Lt => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
+                Gt => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
+                _ => false
+            }
+        }
+        Not(x) => total_scalar(x, fields, nonzero)
+        _ => false
+    }
+}
+
+fn numeric_total(e Expr, fields []FieldDef, nonzero []str) -> bool {
+    match e {
+        Lit(Int(_)) => true
+        Binary { op: Div, left, right } => safe_ratio(left, right, fields, nonzero)
+        Binary { op: Mod, left, right } => safe_ratio(left, right, fields, nonzero)
+        _ => integer_name(e, fields) != ""
+    }
+}
+
+fn total_lazy(left Expr, right Expr, fields []FieldDef, nonzero []str, truth bool) -> bool {
+    if !total_scalar(left, fields, nonzero) { return false }
+    mut branch = nonzero.clone()
+    ro name = excludes_zero(left, fields, truth)
+    if name != "" { branch.push(name) }
+    total_scalar(right, fields, branch)
+}
+
+fn safe_ratio(left Expr, right Expr, fields []FieldDef, nonzero []str) -> bool {
+    // MIN / -1 and MIN % -1 must not be certified by a nonzero test alone.
+    match left {
+        Lit(Int(n)) if n != LOW_INT => nonzero.contains(integer_name(right, fields))
+        _ => false
+    }
+}
+
+// A rejected input covers its failing condition, but none of the suffix.
+fn assess_invariants(m AlulaMachine, file str, checked CmdResult) -> CmdResult {
+    ro input = m.def.input
+    ro count = input.invariants.len()
+    if count == 0 { return done(checked.out, checked.err, checked.code) }
+    mut limits = []int.new()
+    mut hits = []int.new()
+    mut errors = []str.new()
+    for e in input.invariants {
+        hits.push(0)
+        errors.push("")
+        collect_limits(e, limits)
+    }
+    ro cases = input_samples(input.fields, limits)
+    mut complete = cases.exhaustive
+    for sample in cases.values {
+        match probe_invariants(m, sample) {
+            Ok(last) => {
+                for i in 0..count {
+                    if last >= 0 && i > last { break }
+                    hits[i] += 1
+                }
+            }
+            Err(detail) => {
+                complete = false
+                for i in 0..count {
+                    if detail.starts_with("fault ${i} ") {
+                        for j in 0..(i + 1) { hits[j] += 1 }
+                        if !detail.contains("no host") && errors[i] == "" {
+                            errors[i] = "${detail} input=${sample}"
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    mut nonzero = []str.new()
+    mut lines = []str.new()
+    mut failed = false
+    for i in 0..count {
+        ro e = input.invariants[i]
+        mut status = "unproven"
+        if errors[i] != "" {
+            status = "error ${errors[i]}"
+            failed = true
+        } else if hits[i] == 0 {
+            status = if complete { "unreachable" } else { "unproven (not reached)" }
+        } else if complete || total_scalar(e, input.fields, nonzero) {
+            status = "safe"
+        }
+        lines.push("${file}: $.input.invariants[${i}] ${status} checked=${hits[i]}")
+        ro fact = excludes_zero(e, input.fields, true)
+        if fact != "" { nonzero.push(fact) }
+    }
+    done(if failed { "" } else { checked.out }, "${checked.err}${lines_text(lines)}", if failed { 1 } else { 0 })
+}
+
+fn check_inputs(tree str, file str, registry Registry, checked CmdResult) -> CmdResult {
+    match load_alula_machine(tree, registry) {
+        Ok(m) => assess_invariants(m, file, checked)
+        Err(_) => done(checked.out, "${checked.err}${file}: input invariants unproven (runtime unavailable)\n", checked.code)
+    }
+}
