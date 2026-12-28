@@ -1,0 +1,150 @@
+// An isolated machine step over a serialized snapshot and one incoming event.
+module alula.machine_run
+
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import alula.engine.{Incoming, EventKind}
+
+/// Decode the Incoming envelope used by inspect. Optional metadata defaults to zero or empty.
+export fn inspect_event(text str) -> Result[Incoming, str] {
+    ro parsed = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return Err("expected one JSON event object")
+    }
+    ro o = parsed.object().ok_or("expected one JSON event object")?
+    ro kind = match inspect_event_text(o, "kind", "")? {
+        "input" => EventKind.Input
+        "progress" => EventKind.Progress
+        "answered" => EventKind.Answered
+        "refused" => EventKind.Refused
+        "expired" => EventKind.Expired
+        _ => return Err("kind must be input, progress, answered, refused, or expired")
+    }
+    ro name = inspect_event_text(o, "name", "")?
+    if name == "" { return Err("name must be a nonempty string") }
+    ro request = match o.get("request") {
+        None => None
+        Some(v) => if v.is_null() { None } else {
+            ro id = v.str().ok_or("request must be a string or null")?
+            if id == "" { return Err("request must be nonempty when supplied") }
+            Some(id)
+        }
+    }
+    Ok(Incoming {
+        kind, name, request, input: inspect_event_text(o, "input", "")?,
+        id: inspect_event_text(o, "id", "")?, trace: inspect_event_text(o, "trace", "")?,
+        step: inspect_event_int(o, "step")?, at: inspect_event_int(o, "at")?
+    })
+}
+
+fn inspect_event_text(o JsonObject, key str, fallback str) -> Result[str, str] {
+    match o.get(key) {
+        None => Ok(fallback)
+        Some(v) => v.str().ok_or("${key} must be a string")
+    }
+}
+
+fn inspect_event_int(o JsonObject, key str) -> Result[int, str] {
+    match o.get(key) {
+        None => Ok(0)
+        Some(v) => {
+            ro n = v.int().ok_or("${key} must be a nonnegative integer")?
+            if n < 0 { return Err("${key} must be a nonnegative integer") }
+            Ok(n)
+        }
+    }
+}
+
+/// Accept the machine state directly or as the state object of a current engine snapshot.
+export fn AlulaMachine @inspect_snapshot(text str) -> Option[AlulaState] {
+    ro parsed = match Json.parse(text) { Ok(v) => v, Err(_) => return None }
+    ro o = parsed.object()?
+    ro state = o.get("state")?
+    if state.object().is_some() { return @decode_state(state.to_str()) }
+    @decode_state(text)
+}
+
+fn inspect_order(kind str) -> JsonObject {
+    mut o = JsonObject.new()
+    jput(o, "kind", JsonValue.str(kind))
+    o
+}
+
+fn inspect_planned(p Planned) -> JsonValue {
+    mut o = JsonObject.new()
+    match p {
+        PNote(e) => {
+            o = inspect_order("journal")
+            jput(o, "code", JsonValue.str(e.code))
+            mut params = []JsonValue.new()
+            for item in e.params {
+                mut field = JsonObject.new()
+                jput(field, "name", JsonValue.str(item.name))
+                jput(field, "value", JsonValue.str(item.value))
+                params.push(JsonValue.object(field))
+            }
+            jput(o, "params", JsonValue.array(params))
+        }
+        PSend(s) => {
+            o = inspect_order("send")
+            jput(o, "party", JsonValue.str(s.party))
+            jput(o, "input", JsonValue.str(s.input))
+            jput(o, "idle_term", JsonValue.int(s.idle_term))
+        }
+        PCancel(c) => {
+            o = inspect_order("cancel")
+            jput(o, "party", JsonValue.str(c.party))
+        }
+        PFinish(c) => {
+            o = inspect_order("finish")
+            ro failure = match c.failure {
+                Some(code) => JsonValue.str(code.name())
+                None => JsonValue.null()
+            }
+            jput(o, "failure", failure)
+            jput(o, "text", JsonValue.str(c.text))
+        }
+        PPass(s) => {
+            o = inspect_order("signal")
+            jput(o, "request", JsonValue.str(s.request))
+            jput(o, "signal", JsonValue.str(s.signal))
+        }
+    }
+    JsonValue.object(o)
+}
+
+/// Evaluate exactly one machine step with the deterministic scripted host and return its report.
+export fn AlulaMachine @inspect_step(current AlulaState, event Incoming) -> JsonObject {
+    ro before = inspect_state_json(@encode_state(current))
+    mut replies = @replies.clone()
+    mut host = ScriptedHost { at: event.at, replies, ids: 0 }
+    ro ctx = evaluate_step(@, current, event, host)
+    ro next = result_of(ctx, current).state_value()
+    ro after = match next {
+        Some(state) => inspect_state_json(@encode_state(state))
+        None => before
+    }
+
+    mut rows = []JsonValue.new()
+    for row in ctx.taken { rows.push(JsonValue.str(row)) }
+    mut orders = []JsonValue.new()
+    if ctx.form_refused {
+        mut refusal = inspect_order("refusal")
+        jput(refusal, "code", JsonValue.str("FormNotFixed"))
+        orders.push(JsonValue.object(refusal))
+    }
+    for p in ctx.planned { orders.push(inspect_planned(p)) }
+    if next.is_some() { orders.push(JsonValue.object(inspect_order("save"))) }
+
+    mut report = JsonObject.new()
+    jput(report, "machine", JsonValue.str(@name()))
+    jput(report, "transition", JsonValue.str(if next.is_some() { "go" } else { "stay" }))
+    jput(report, "before", before)
+    jput(report, "after", after)
+    jput(report, "matched_rows", JsonValue.array(rows))
+    jput(report, "planned_orders", JsonValue.array(orders))
+    report
+}
+
+fn inspect_state_json(text str) -> JsonValue {
+    match Json.parse(text) { Ok(v) => v, Err(_) => JsonValue.str(text) }
+}

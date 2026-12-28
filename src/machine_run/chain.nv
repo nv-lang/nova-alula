@@ -5,7 +5,7 @@ import std.text
 import std.encoding.json.{Json, JsonValue, JsonObject}
 import alula.engine.{Incoming, EventKind, Environment, Transition, SendOrder, CancelOrder, FailCode, JournalParam, journal_event, param, Go, Stay}
 import alula.machine.{Value, Null, Int, Text, List, Record, record_get, RecordField, Binding, ToolHost, TypeSpec, TypeDefs, RecordType, OptionalType, Lit, value_json, value_to_json, value_from_json, make_record, check_value, normalize_at, enum_value}
-import alula.machine_table.{ALULA_VERSION, StateDef, Goto, PartyDef, MachineDef, LValue, KeyStep, FieldStep, MachineParty, ServiceParty, party_kind_spec, find_state, find_party, find_data}
+import alula.machine_table.{StateDef, Goto, PartyDef, MachineDef, LValue, KeyStep, FieldStep, MachineParty, ServiceParty, party_kind_spec, find_state, find_party, find_data}
 import alula.machine_table.{ToState}
 
 // ---- the request of an appeal ------------------------------------------------------------------------------------------------
@@ -906,95 +906,4 @@ export fn AlulaMachine @retry_original_service(current AlulaState, event Incomin
     ctx.fired = true
     flush(ctx, environment)
     Ok(result_of(ctx, current))
-}
-
-/// One step of a machine that is data (see the top of this file). Reads only its arguments; gives its orders to the environment; the
-/// tools of the machine go to the host.
-export fn alula_step(machine AlulaMachine, current AlulaState, event Incoming, mut environment Environment, mut host ToolHost) -> Transition[AlulaState] {
-    mut ctx = new_ctx(machine, current, event)
-    if !current.started {
-        if event.kind == EventKind.Input && event.name == "start" {
-            ctx.event = EventVal { kind: EvInput, name: "start", id: event.id, request: "", party: "", fields: []RecordField.new(), value: Null, reason: "" }
-            match start_machine(ctx, event, host) {
-                Ok(u) => ()
-                Err(f) => handle_fault(ctx, f, host)
-            }
-        } else {
-            ignore_event(ctx, event.name)
-        }
-        flush(ctx, environment)
-        return result_of(ctx, current)
-    }
-    // rule 14 (task 123): the outcome of an open request that comes while the state does not wait for it (the pause) is kept, not dropped
-    if (event.kind == EventKind.Answered || event.kind == EventKind.Refused) && request_text_of(event.request) != "" && request_is_open(ctx, request_text_of(event.request)) && !state_awaits(ctx, request_text_of(event.request)) {
-        hold_answer(ctx, event)
-        flush(ctx, environment)
-        return result_of(ctx, current)
-    }
-    match read_event(ctx, event) {
-        ReadUnknown => {
-            note(ctx, "event_unknown", [param("name", event.name)])
-            flush(ctx, environment)
-            Stay
-        }
-        ReadMalformed => {
-            // 0.36: an answer of a typed service that does not read as the result of the service is not of the form (the format, section 1 "Сбой разбора"): the answer is not taken
-            // (no "On accept", nothing is written as an accepted answer) and the request closes once as a failure FormNotFixed — the engine closes it as a refusal, not as answered;
-            // the step of the machine is the step of that failure (a code outside the list of the state comes to the machine as NoResult, 4.3)
-            if typed_service_answer(ctx, event) {
-                ro rid = request_text_of(event.request)
-                ro from_party = request_party_of(event.request)
-                ro refused = as_form_not_fixed(EventVal { kind: EvAnswer, name: event.name, id: event.id, request: rid, party: from_party, fields: []RecordField.new(), value: Null, reason: "" })
-                run_ready(ctx, current, refused, environment, host, true)
-                return result_of(ctx, current)
-            }
-            note(ctx, "event_malformed", [param("name", event.name)])
-            flush(ctx, environment)
-            Stay
-        }
-        ReadReady(ev) => {
-            run_ready(ctx, current, ev, environment, host, false)
-            result_of(ctx, current)
-        }
-    }
-}
-
-// An unreadable service result enters the step as a failure. A service parser may also
-// refuse during run_event. Preserve that cause for the engine even if a row handles
-// it as NoResult. A host defect does not set this flag.
-fn run_ready(mut ctx Ctx, current AlulaState, ev EventVal, mut environment Environment, mut host ToolHost, unreadable bool) -> () {
-    ctx.event = ev
-    ctx.form_refused = unreadable
-    // the outcome of a request closes it in the machine: its id leaves `open_requests` (the datum is kept only by a machine that holds it)
-    if ev.request != "" && is_answer_kind(ev.kind) { open_remove(ctx, ev.request) }
-    ro before = ctx.data
-    ro run = run_event(ctx, host)
-    if ctx.form_refused { environment.order_refusal(FailCode.FormNotFixed) }
-    match run {
-        Ok(u) => {
-            match replay_held(ctx, host) {
-                Ok(v) => ()
-                Err(f) => handle_fault(ctx, f, host)
-            }
-            match check_bounds(ctx, before, host) {
-                Ok(v) => ()
-                Err(f) => handle_fault(ctx, f, host)
-            }
-        }
-        Err(f) => handle_fault(ctx, f, host)
-    }
-    flush(ctx, environment)
-}
-
-// Is the event an answer that the appeal of a typed service (0.36) of the machine waits for? The engine has checked that the request is open (a reply to a request that is
-// not open is discarded before the step), and an answer that the state does not wait for is held before it is read; so here: the version, the kind of the event, the appeal
-// and its party. Only such an answer is refused as not of the form when it does not read; the other parties and the trees of the former versions keep `event_malformed`.
-// Is the appeal a request to a typed service in a tree of 0.36?
-fn typed_service_state(def MachineDef, st StateDef, pi int) -> bool => (def.alula_version == ALULA_VERSION || def.alula_version == "0.36") && st.kind == AppealKind && pi >= 0 && def.parties[pi].kind == ServiceParty
-
-fn typed_service_answer(ctx Ctx, event Incoming) -> bool {
-    if event.kind != EventKind.Answered || request_text_of(event.request) == "" { return false }
-    ro si = find_state(ctx.def, ctx.name)
-    if si < 0 { return false }
-    typed_service_state(ctx.def, ctx.def.states[si], find_party(ctx.def, ctx.def.states[si].party))
 }

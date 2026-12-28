@@ -1,0 +1,57 @@
+module alula.alula_cli
+
+import std.fs.{Fs}
+import std.text
+import std.encoding.json.{JsonValue, JsonObject}
+import alula.machine_run.{inspect_event}
+
+fn run_inspect_command(a Args) Fs Io -> int {
+    ro file = a.files[0]
+    if is_former_name(file) { return usage_error("inspect", former_name_message(file)) }
+    ro machine_text = read_file(file) ?? return usage_error("inspect", "cannot read ${file}")
+    ro snapshot = read_file(a.files[1]) ?? return usage_error("inspect", "cannot read ${a.files[1]}")
+    ro event_text = read_file(a.files[2]) ?? return usage_error("inspect", "cannot read ${a.files[2]}")
+    ro event = match inspect_event(event_text) {
+        Ok(v) => v
+        Err(m) => return inspect_file_error(a.files[2], m)
+    }
+    ro (registry, warnings) = match host_of("inspect", a, dir_of(file)) {
+        Ok(rw) => rw
+        Err(m) => return usage_error("inspect", m)
+    }
+    show_host_warnings(warnings)
+    ro machine = match machine_of_file(machine_text, file, registry, library_files(machine_text, file, a)) {
+        Ok(v) => v
+        Err(m) => { put_err("${m}\n"); return 1 }
+    }
+    ro state = machine.inspect_snapshot(snapshot) ?? return inspect_file_error(a.files[1], "invalid snapshot for ${machine.name()}")
+    ro report = machine.inspect_step(state, event)
+    if a.json {
+        stdout_binary()
+        put_out("${JsonValue.object(report).to_str()}\n")
+    } else {
+        put_out(inspect_report_text(report))
+    }
+    0
+}
+
+fn inspect_file_error(file str, message str) Io -> int {
+    put_err("${file}:1:1: inspect: ${message}\n")
+    1
+}
+
+fn inspect_report_text(report JsonObject) -> str {
+    ro machine = (report.get("machine") ?? JsonValue.null()).str() ?? ""
+    ro transition = (report.get("transition") ?? JsonValue.null()).str() ?? ""
+    ro before = (report.get("before") ?? JsonValue.null()).to_str()
+    ro after = (report.get("after") ?? JsonValue.null()).to_str()
+    ro rows = (report.get("matched_rows") ?? JsonValue.null()).array() ?? []JsonValue.new()
+    ro orders = (report.get("planned_orders") ?? JsonValue.null()).array() ?? []JsonValue.new()
+    mut lines = ["Machine ${machine} (${transition})", "Before  ${before}", "After   ${after}", "Matched rows"]
+    if rows.len() == 0 { lines.push("  (none)") }
+    for row in rows { lines.push("  ${row.str() ?? ""}") }
+    lines.push("Planned orders")
+    if orders.len() == 0 { lines.push("  (none)") }
+    for order in orders { lines.push("  ${order.to_str()}") }
+    "${lines.join("\n")}\n"
+}
