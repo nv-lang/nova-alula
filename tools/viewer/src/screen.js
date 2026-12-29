@@ -232,6 +232,13 @@ function receive(next){
   const key=JSON.stringify(next)
   put('mode',live?'В эфире':'Автономно')
   if(stamp===key)return
+  const report=next?describeRun(next):{title:'Источник недоступен',description:'Дождитесь подтверждения связи с экземпляром.'}
+  overviewTitle.textContent=report.title
+  const first=report.description.indexOf('. ')
+  const boundary=next?.history?.events?.length?report.description.indexOf('. ',first+2):first
+  overviewText.textContent=boundary<0?report.description:report.description.slice(0,boundary+1)
+  moreText.textContent=boundary<0?'':report.description.slice(boundary+2)
+  moreInfo.hidden=!moreText.textContent
   if(!next){
     chart?.destroy();chart=null;model=null;stamp=null;selection=null
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
@@ -275,6 +282,53 @@ portrait.addEventListener('change',()=>{if(model){
   chart?.fit()
 }})
 mountExplanation()
+const overviewPanel=document.createElement('section')
+overviewPanel.className='card overview-panel'
+$('workspace').before(overviewPanel)
+const overviewTitle=document.createElement('strong'),overviewText=document.createElement('p')
+const openDoc=document.createElement('button'),pickDoc=document.createElement('input')
+openDoc.textContent='Открыть файл машины'
+pickDoc.type='file';pickDoc.accept='.md';pickDoc.hidden=true
+openDoc.onclick=()=>pickDoc.click()
+const moreInfo=document.createElement('details'),moreLabel=document.createElement('summary'),moreText=document.createElement('p')
+moreLabel.textContent='Что подтверждено и чего мы не знаем'
+moreInfo.append(moreLabel,moreText)
+overviewPanel.append(overviewTitle,overviewText,moreInfo)
+const navigation=document.createElement('nav')
+navigation.setAttribute('aria-label','Разделы просмотра')
+overviewPanel.append(navigation)
+for(const [key,label] of [['workspace','Исполнение'],['timeline','История'],['xp','Диагностика']]){
+ const jump=document.createElement('button')
+ jump.textContent=label
+ jump.onclick=()=>{
+   const section=$(key)
+   section.tabIndex=-1
+   section.focus({preventScroll:true})
+   section.scrollIntoView({block:'start'})
+ }
+ navigation.append(jump)
+}
+navigation.append(openDoc,pickDoc)
+const dialog=document.createElement('dialog'),closeDoc=document.createElement('button'),localDoc=document.createElement('div')
+dialog.className='local-reader'
+closeDoc.textContent='Вернуться к запуску'
+closeDoc.onclick=()=>dialog.close()
+const warning=document.createElement('p')
+warning.textContent='Локальный файл · события открытого запуска сюда не переносятся.'
+dialog.append(closeDoc,warning,localDoc);document.body.append(dialog)
+let disposeDoc
+dialog.onclose=()=>{if(typeof disposeDoc==='function')disposeDoc();disposeDoc=null;localDoc.replaceChildren();openDoc.focus()}
+pickDoc.onchange=async()=>{
+ const file=pickDoc.files[0];pickDoc.value=''
+ if(!file)return
+ dialog.showModal()
+ const target=document.createElement('div');localDoc.replaceChildren(target)
+ try{
+ if(file.size>4194304){target.textContent='Файл больше 4 МиБ';return}
+ const source=await file.text()
+ if(target.isConnected)disposeDoc=mountReader(target,source,file.name)
+ }catch{target.textContent='?? ??????? ????????? ????????'}
+}
 receive(initial)
 async function poll(){
   try{

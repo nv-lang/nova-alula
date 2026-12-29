@@ -7,11 +7,12 @@ import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 
-const here=new URL('.',import.meta.url).pathname
+import {fileURLToPath} from 'node:url'
+const here=fileURLToPath(new URL('.',import.meta.url))
 const binary=process.argv[2]||process.env.CHROMIUM
 assert.ok(binary,'usage: node screen.test.mjs /absolute/chrome')
 const css=readFileSync(join(here,'src','screen.css'),'utf8')
-const app=readFileSync(join(here,'src','screen.js'),'utf8')
+const app=['reader.js','brief.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
 const host=readFileSync(join(here,'src','viewer.nv'),'utf8')
 
 // The HTML skeleton mirrors panel() in viewer.nv; the NovaUI graph client is replaced by a stub.
@@ -130,10 +131,41 @@ try{
   const {targetId}=await call('Target.createTarget',{url:'about:blank'})
   ;({sessionId}=await call('Target.attachToTarget',{targetId,flatten:true}))
   await call('Runtime.enable')
+  if(process.argv[3]){
+    const {pathToFileURL}=await import('node:url')
+    await visit(pathToFileURL(process.argv[3]).href)
+    await call('DOM.enable')
+    const {root}=await call('DOM.getDocument')
+    const {nodeId}=await call('DOM.querySelector',{nodeId:root.nodeId,selector:'.overview-panel input'})
+    await call('DOM.setFileInputFiles',{nodeId,files:[join(here,'../../examples/batch.alula.md')]})
+    await until(()=>evaluate("!!document.querySelector('dialog table')"),'batch tables')
+    const clickTab=i=>evaluate("document.querySelectorAll('dialog nav button')["+i+"].click()")
+    await clickTab(1)
+    assert.ok(await evaluate("document.querySelectorAll('dialog table').length>0"))
+    await clickTab(2)
+    await until(()=>evaluate("!!document.querySelector('dialog svg [data-kind=edge]')"),'batch graph')
+    await evaluate("document.querySelector('dialog svg [data-kind=edge]').dispatchEvent(new MouseEvent('click',{bubbles:true}))")
+    await until(()=>evaluate("!!document.querySelector('dialog [data-line][style]')"),'edge to source')
+    await evaluate("document.querySelector('dialog').close()")
+    console.log('Batch reader PASS')
+  }
   await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'},{name:'forced-colors',value:'active'}]})
   let views=0
   for(const width of [1360,360]){
     await call('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:width===360})
+    await open(withReport(report('match')))
+    const before=await text('status')
+    await evaluate(`(()=>{
+      const input=document.querySelector('.overview-panel input')
+      const files=new DataTransfer()
+      files.items.add(new File(['# Machine: LocalProbe\\n\\n### Start — operation\\n\\n| Actions | To |\\n|---|---|\\n| <img src=x> | Done |'],'local.alula.md'))
+      input.files=files.files
+      input.dispatchEvent(new Event('change'))
+    })()`)
+    await until(()=>evaluate("document.querySelector('dialog[open]')?.textContent.includes('LocalProbe')"),'local document')
+    assert.equal(await evaluate("document.querySelectorAll('dialog img').length"),0)
+    await evaluate("document.querySelector('dialog').close()")
+    assert.equal(await text('status'),before)
     for(const status of Object.keys(names)){
       await open(withReport(report(status)))
       assert.equal(await text('xp-status'),'Сверка: '+names[status],width+' '+status)
