@@ -12,6 +12,10 @@
 в корне каталога. Проверено на кандидате Oracle 0.1.20 5db229992ce0bf50fc57a0b05fd23e5eecdf7950
 с Clang. CLI для исполнения машин собирается отдельно с Oracle 0.1.19
 по корневому oracle.pin. Этот компилятор ещё не разбирает #attr в NovaUI.
+Для сборки просмотрщика откройте отдельное окружение с Oracle 0.1.20 первым
+в PATH. Не наследуйте NOVA_STD_PATH, NOVA_CG_INCLUDE, NOVA_RT_DIR,
+NOVA_GC_LIB_DIR и NOVA_GC_INCLUDE_DIR из setup-env.sh версии 0.1.19.
+Смешение версий воспроизводит E_BOUND_UNKNOWN для Iter в std/collections/vec.
 
 Для повторяемой установки распакуйте nova195-touch-sdk.tar в отдельный
 каталог SDK. SHA-256 исходного архива
