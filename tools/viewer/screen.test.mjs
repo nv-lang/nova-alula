@@ -145,7 +145,8 @@ try{
         'Ask#1 ✓|выбрана','Ask#2|пропущена, условие не вычислялось','Ask#3|пропущена, условие не вычислялось'])
       assert.equal(await evaluate('document.querySelectorAll(".xp-checks li.chosen").length'),1)
       const xp=await text('xp')
-      const bounds=await evaluate('[...document.querySelectorAll(".xp-bounds li")].map(li=>li.textContent)')
+      const [identity,...bounds]=await evaluate('[...document.querySelectorAll(".xp-bounds li")].map(li=>li.textContent)')
+      assert.equal(identity,'Отпечаток дерева в отчёте отсутствует. Точное совпадение дерева не проверено.')
       if(status==='not_recorded'){
         assert.deepEqual(bounds,['Выбор строки этим не доказан: тот же результат мог получиться другим путём.'])
         assert.match(xp,/Записи состояния для сверки нет/)
@@ -215,7 +216,7 @@ try{
   await open(withReport(report('weird')))
   assert.equal(await text('xp-status'),'Сверка: Статус неизвестен: weird')
   assert.match(await text('xp-verdict'),/не распознан/)
-  assert.equal(await evaluate('document.querySelector(".xp-bounds").children.length'),0)
+  assert.equal(await text('xp-bounds'),'Отпечаток дерева в отчёте отсутствует. Точное совпадение дерева не проверено.')
   await open(withReport(report('match',1,{verification:{status:'match',scope:'after_state',proves_row:true}})))
   assert.match(await text('xp-bounds'),/противоречит формату/)
   await open(withReport({step:'1',side:'old'}))
