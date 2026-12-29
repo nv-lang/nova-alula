@@ -1,0 +1,437 @@
+// recover_test.nv - task 183: `alula recover` over a real private folder (the lock of the batch is a kernel lock, so
+// the file system is the real one under /tmp): the manifest is fixed field by field; --init starts the batch and
+// records the input; --plan only reads and refuses a changed input; --apply writes the intentions to the queue and
+// declares nothing finished without a receipt, never replaces a record and follows no link; a stale plan is refused
+// before the queue; a refusal recorded before the send with its proof gives a second attempt, an empty one does not;
+// a reconciliation takes exact receipts only, without a repeat of an unknown outcome.
+module alula.alula_cli
+
+import std.text
+import std.os.{Os, env, remove_env, pid}
+import std.fs.{create_dir_all, Path, write, write_text, remove_file, remove_dir_all, try_exists, read_dir, symlink}
+import alula.durable.{read_opt}
+import alula.batch_host.{attempt_identity}
+import std.io.{IoCapture, mock_io}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import std.crypto.sha256.{Sha256}
+
+type RecoverRan { code int, out str, err str }
+
+fn recover_scratch(name str) Fs Os -> str {
+    ro dir = "/tmp/alula-recover-test-${pid()}-${name}"
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+// The files of the folder and of its subfolders with their sizes, sorted: what "only reads" keeps the same.
+fn recover_dir_list(dir str) Fs -> str {
+    mut names = []str.new()
+    recover_scan(dir, names)
+    names.sort()
+    names.join("\n")
+}
+
+fn recover_scan(folder str, mut names []str) Fs -> () {
+    for entry in read_dir(Path.posix(folder)).unwrap() {
+        ro name = entry.name_str().unwrap()
+        if name.ends_with(".owner") { continue }
+        ro path = "${folder}/${name}"
+        if entry.is_dir() { recover_scan(path, names) } else { names.push("${path} ${recover_size(path)}") }
+    }
+}
+
+fn recover_size(path str) Fs -> int {
+    match read_opt(path) {
+        Ok(Some(data)) => data.len()
+        _ => -1
+    }
+}
+
+fn recover_gone(dir str) Fs -> () {
+    ro _ = remove_dir_all(Path.posix(dir))
+}
+
+// The command in this process over the real file system; the output and the errors are captured.
+fn recover_run(args []str) Fs Os -> RecoverRan {
+    mut cap = IoCapture.new([]u8.new())
+    mut code = -1
+    with Io = mock_io(cap) {
+        code = recover_command(args)
+    }
+    RecoverRan { code, out: cap.out_bytes().to_str_lossy(), err: cap.err_bytes().to_str_lossy() }
+}
+
+fn recover_granted(authority str) Os -> () {
+    ro _ = env(AUTHORITY_ENV, authority).unwrap()
+}
+
+fn recover_not_granted() Os -> () {
+    ro _ = remove_env(AUTHORITY_ENV).unwrap()
+}
+
+// The manifest of three items, as the probe of the batch host: two refusals before the send and one lost reply.
+fn recover_manifest_text(extra str) -> str {
+    ro base = "{\"batch\":\"release-1\",\"items\":[{\"key\":\"97\",\"intent\":\"work-97\"},{\"key\":\"98\",\"intent\":\"work-98\"},{\"key\":\"99\",\"intent\":\"work-99\"}],\"limit\":2,\"width\":3,\"scope\":\"grant-1\",\"owner\":\"owner-1\",\"revision\":1,\"authority\":\"auth-1\""
+    "${base}${extra}}"
+}
+
+fn recover_put_manifest(dir str, text str) Fs -> () {
+    ro _ = write_text(Path.posix("${dir}/manifest.json"), text)
+}
+
+fn recover_fixture(name str, extra str) Fs Os -> str {
+    ro dir = recover_scratch(name)
+    recover_put_manifest(dir, recover_manifest_text(extra))
+    dir
+}
+
+fn recover_fingerprint(out str) -> str {
+    ro lines = out.split("\n").collect()
+    ro first = lines[0]
+    first[12..]
+}
+
+fn recover_text(path str) Fs -> str {
+    match read_opt(path).unwrap() {
+        Some(data) => data.to_str_lossy()
+        None => "<none>"
+    }
+}
+
+fn recover_there(path str) Fs -> bool {
+    match try_exists(Path.posix(path)) {
+        Ok(there) => there
+        Err(_) => false
+    }
+}
+
+// The identity of the attempt `number` of `key`, by the API of the batch host.
+fn recover_identity_of(dir str, key str, number int) Fs -> str {
+    ro m = recover_manifest(dir).unwrap()
+    attempt_identity(m.batch, m.items, m.limit, m.width, key, number).unwrap()
+}
+
+// --init on the fixture: the batch is started, and the command says so.
+fn recover_start(dir str) Fs Os -> () {
+    recover_ok(recover_run(["--init", dir]), 0, "started ${dir}\n", "the init")
+}
+
+fn recover_outbox_count(dir str) Fs -> int {
+    match read_dir(Path.posix("${dir}/outbox")) {
+        Ok(entries) => entries.len()
+        Err(_) => -1
+    }
+}
+
+fn recover_receipt(dir str, key str, intent str, number int, identity str, receipt str, result str) Fs -> () {
+    ro text = "{\"attempt\":${number},\"identity\":\"${identity}\",\"intent\":\"${intent}\",\"key\":\"${key}\",\"receipt\":\"${receipt}\",\"result\":\"${result}\"}"
+    ro _ = create_dir_all(Path.posix("${dir}/receipts"))
+    ro _ = write_text(Path.posix("${dir}/receipts/${identity}.json"), text)
+}
+
+fn recover_zeros() -> str {
+    mut text = ""
+    while text.byte_len() < 64 { text += "0" }
+    text
+}
+
+// A run is as wanted: the code, and the text on its stream (the output for 0 and 1, the error for 2 and 3).
+fn recover_ok(r RecoverRan, code int, needle str, why str) Fs -> () {
+    ro where = if code >= 2 { r.err } else { r.out }
+    if r.code != code || !where.contains(needle) || (code >= 2 && !r.err.starts_with("alula recover: ")) {
+        ro _ = write_text(Path.posix("/tmp/alula-recover-fail.txt"), "WHY ${why}\nCODE ${r.code} (wanted ${code})\nNEEDLE ${needle}\nOUT\n${r.out}\nERR\n${r.err}\n")
+        panic("${why}: the code is ${r.code}, wanted ${code}: look at /tmp/alula-recover-fail.txt")
+    }
+}
+
+// The arguments: one mode, the fingerprint of 64 digits, the folder, the help.
+test "recover v1 arguments" {
+    ro dir = recover_scratch("args")
+    recover_ok(recover_run(["--plan"]), 2, "", "no folder")
+    recover_ok(recover_run(["--plan", dir, "--plan", dir]), 2, "", "two modes")
+    recover_ok(recover_run(["--plan", dir, "extra"]), 2, "", "one word too many")
+    recover_ok(recover_run(["--apply", dir, "not-a-fingerprint"]), 2, "", "the fingerprint")
+    recover_ok(recover_run(["--plan", dir, "--force"]), 2, "", "an unknown option")
+    recover_ok(recover_run(["--plan", dir, "--json", "--json"]), 2, "", "a repeated --json")
+    recover_ok(recover_run(["--plan", "${dir}/no-such-folder"]), 2, "", "a folder that is not there")
+    recover_ok(recover_run(["--reconcile", dir]), 2, "cannot read ${dir}/manifest.json", "no manifest")
+    recover_ok(recover_run(["--init", dir]), 2, "cannot read ${dir}/manifest.json", "an init without a manifest")
+    recover_put_manifest(dir, recover_manifest_text(""))
+    recover_ok(recover_run(["--plan", dir]), 3, "the batch is not started: run --init first", "a plan of a folder that is not started")
+    if recover_there("${dir}/batch.lock") { panic("a plan of a folder that is not started changed the folder") }
+    ro started = recover_run(["--init", dir])
+    recover_ok(started, 0, "started ${dir}\n", "the init")
+    recover_ok(recover_run(["--init", dir, "--json"]), 0, "\"command\":\"init\",\"dir\":\"${dir}\",\"input\":\"", "the init in JSON")
+    recover_ok(recover_run(["--init", dir, "--plan", dir]), 2, "", "init and plan together")
+    ro help = recover_run(["--help"])
+    recover_ok(help, 0, "alula recover --apply DIR FINGERPRINT", "the help")
+    if help.out != recover_run(["-h"]).out { panic("the help differs") }
+    recover_gone(dir)
+}
+
+// The manifest: exactly the eight fields, each one of its kind; a key is one word and does not repeat.
+test "recover v2 manifest is fixed" {
+    ro dir = recover_scratch("manifest")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"revision\":1,", ""))
+    recover_ok(recover_run(["--plan", dir]), 2, "the field revision is missing", "a missing field")
+    recover_put_manifest(dir, recover_manifest_text(",\"note\":1"))
+    recover_ok(recover_run(["--plan", dir]), 2, "only the fields", "a ninth field")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"limit\":2", "\"limit\":0"))
+    recover_ok(recover_run(["--plan", dir]), 2, "limit is less than 1", "a zero limit")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"width\":3", "\"width\":\"3\""))
+    recover_ok(recover_run(["--plan", dir]), 2, "width is not a whole number", "a width that is a text")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"scope\":\"grant-1\"", "\"scope\":\"\""))
+    recover_ok(recover_run(["--plan", dir]), 2, "are not empty", "an empty scope")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"items\":[", "\"items\":[{\"key\":\"98\",\"intent\":\"work-98\"},"))
+    recover_ok(recover_run(["--plan", dir]), 2, "the key \"98\" repeats", "a repeated key")
+    for (bad, needle) in [("9 9", "has a space"), ("../99", "has a"), ("..", "is a dot"), ("a/b", "has a"), ("a\\b", "has a")] {
+        recover_put_manifest(dir, recover_manifest_text("").replace("{\"key\":\"99\",\"intent\":\"work-99\"}", "{\"key\":\"${bad}\",\"intent\":\"work-99\"}"))
+        recover_ok(recover_run(["--init", dir]), 2, needle, "the key ${bad}")
+    }
+    recover_put_manifest(dir, recover_manifest_text("").replace("{\"key\":\"99\",\"intent\":\"work-99\"}", "{\"key\":\"99\",\"intent\":\"work-99\",\"note\":1}"))
+    recover_ok(recover_run(["--plan", dir]), 2, "exactly the fields key and intent", "an item with a third field")
+    recover_put_manifest(dir, "{\"batch\":\"release-1\",\"items\":[],\"limit\":2,\"width\":3,\"scope\":\"g\",\"owner\":\"o\",\"revision\":1,\"authority\":\"a\"}")
+    recover_ok(recover_run(["--plan", dir]), 2, "items is empty", "no items")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"authority\":\"auth-1\"", "\"authority\":\"\""))
+    recover_ok(recover_run(["--plan", dir]), 2, "are not empty", "an empty authority")
+    if recover_there("${dir}/batch.journal") { panic("a wrong manifest started the batch") }
+    recover_gone(dir)
+}
+
+// --init starts the batch; --plan only reads: the folder is the same before and after, the queue is empty, and a
+// second plan has the same fingerprint.
+test "recover v3 init starts, plan only reads" {
+    ro dir = recover_fixture("plan", "")
+    recover_start(dir)
+    if recover_outbox_count(dir) != 0 { panic("an init put an intention into the queue") }
+    ro journal = recover_text("${dir}/batch.journal")
+    if journal.split("\n").collect().len() != 4 { panic("the journal has not three intentions: ${journal}") }
+    ro m = recover_manifest(dir).unwrap()
+    if recover_text("${dir}/batch.input") != "${Sha256.hash_str(read_opt("${dir}/manifest.json").unwrap().unwrap())}\n" { panic("the input record is not the digest of the raw bytes") }
+    if m.items.len() != 3 { panic("the fixture") }
+    if !recover_there("${dir}/batch.${recover_identity_of(dir, "99", 1)}.body") { panic("the body of the first attempt is not there") }
+    ro before = recover_dir_list(dir)
+    ro first = recover_run(["--plan", dir])
+    recover_ok(first, 0, "fingerprint ", "the plan")
+    if recover_fingerprint(first.out).byte_len() != 64 { panic("the fingerprint is not 64 digits: ${first.out}") }
+    recover_ok(first, 0, "plan 97 ready 1\nplan 98 ready 1\nplan 99 ready 1\nsummary finished=0 pending=0 unknown=0 refused=0 ready=3 deferred=0 exhausted=0 admitted=0\n", "the lines")
+    ro second = recover_run(["--plan", dir, "--json"])
+    recover_ok(second, 0, "\"fingerprint\":\"${recover_fingerprint(first.out)}\"", "the same fingerprint")
+    recover_ok(second, 0, "{\"attempt\":1,\"attempts\":0,\"disposition\":\"ready\",\"intent\":\"work-97\",\"key\":\"97\",\"result\":\"\"}", "the JSON item")
+    recover_ok(second, 0, "\"summary\":{\"admitted\":0,\"deferred\":0,\"exhausted\":0,\"finished\":0,\"pending\":0,\"ready\":3,\"refused\":0,\"unknown\":0}", "the JSON summary")
+    if recover_dir_list(dir) != before { panic("a plan changed the folder:\n${before}\n${recover_dir_list(dir)}") }
+    // the trusted input is checked under the lock by every mode, even when its meaning is the same
+    recover_put_manifest(dir, "${recover_manifest_text("")}\n")
+    recover_ok(recover_run(["--plan", dir]), 3, "manifest.json changed since --init", "a changed input, plan")
+    recover_put_manifest(dir, recover_manifest_text("").replace("\"revision\":1", "\"revision\":2"))
+    recover_ok(recover_run(["--reconcile", dir]), 3, "manifest.json changed since --init", "a changed input, reconcile")
+    recover_granted("auth-1")
+    recover_ok(recover_run(["--apply", dir, recover_fingerprint(first.out)]), 3, "manifest.json changed since --init", "a changed input, apply")
+    recover_not_granted()
+    if recover_outbox_count(dir) != 0 { panic("a refused apply wrote the queue") }
+    recover_gone(dir)
+}
+
+// An apply without the granted authority sends nothing; with it every ready attempt is admitted and written to the
+// queue, and nothing is finished without a receipt. A plan of other inputs is stale before the queue.
+test "recover v4 apply queues and refuses stale plans" {
+    ro dir = recover_fixture("apply", "")
+    recover_start(dir)
+    ro plan = recover_fingerprint(recover_run(["--plan", dir]).out)
+    recover_not_granted()
+    recover_ok(recover_run(["--apply", dir, plan]), 3, "authority not granted", "no authority")
+    recover_granted("auth-2")
+    recover_ok(recover_run(["--apply", dir, plan]), 3, "authority not granted", "another authority")
+    if recover_outbox_count(dir) != 0 { panic("an apply without the authority touched the queue") }
+    recover_granted("auth-1")
+    ro applied = recover_run(["--apply", dir, plan])
+    recover_ok(applied, 1, "applied 97 1 unknown\napplied 98 1 unknown\napplied 99 1 unknown\n", "the applied lines")
+    recover_ok(applied, 1, "finished=0 pending=0 unknown=3 refused=0 ready=0 deferred=0 exhausted=0 admitted=3\n", "the applied summary")
+    if recover_outbox_count(dir) != 3 { panic("the queue has not three intentions: ${recover_outbox_count(dir)}") }
+    ro id = recover_identity_of(dir, "97", 1)
+    ro record = recover_text("${dir}/outbox/${id}.json")
+    ro fields = Json.parse(record).unwrap().object().unwrap()
+    if fields.len() != 9 || !(fields.get("identity") ?? JsonValue.null()).is_str() { panic("the record has not nine fields: ${record}") }
+    recover_ok(RecoverRan { code: 0, out: record, err: "" }, 0, "\"attempt\":1,\"authority\":\"auth-1\",\"batch\":\"release-1\",\"identity\":\"${id}\",\"intent\":\"work-97\",\"key\":\"97\",\"owner\":\"owner-1\",\"revision\":1,\"scope\":\"grant-1\"", "the record")
+    // the same plan again: the journal changed, so the old review is stale and nothing is repeated
+    recover_ok(recover_run(["--apply", dir, plan]), 3, "stale batch review", "a repeated apply")
+    if recover_outbox_count(dir) != 3 { panic("a repeated apply wrote the queue again") }
+    // a fresh plan has nothing ready: the unknown outcomes wait for a reconciliation
+    ro next = recover_run(["--plan", dir])
+    recover_ok(next, 0, "plan 97 unknown\nplan 98 unknown\nplan 99 unknown\n", "nothing is ready")
+    recover_ok(recover_run(["--apply", dir, recover_fingerprint(next.out)]), 1, "unknown=3 refused=0 ready=0 deferred=0 exhausted=0 admitted=0\n", "an apply of the fresh plan")
+    if recover_outbox_count(dir) != 3 { panic("an apply without ready items wrote the queue") }
+    // a foreign fingerprint is stale before the queue
+    recover_ok(recover_run(["--apply", dir, recover_zeros()]), 3, "stale batch review", "a foreign fingerprint")
+    if recover_outbox_count(dir) != 3 { panic("a stale apply wrote the queue") }
+    recover_not_granted()
+    recover_gone(dir)
+}
+
+// A refusal recorded before the send is not put into the queue and leaves the next attempt to the next plan; a
+// reconciliation takes the exact receipts only and never repeats an unknown outcome.
+test "recover v5 refused before send and exact receipts" {
+    ro dir = recover_fixture("refused", "")
+    recover_start(dir)
+    ro _ = create_dir_all(Path.posix("${dir}/refused"))
+    ro _ = write_text(Path.posix("${dir}/refused/97"), "closed-before-send\n")
+    ro plan = recover_fingerprint(recover_run(["--plan", dir]).out)
+    recover_granted("auth-1")
+    ro applied = recover_run(["--apply", dir, plan])
+    recover_ok(applied, 1, "applied 97 1 refused\napplied 98 1 unknown\napplied 99 1 unknown\n", "the refusal")
+    // `admitted` counts the attempts given to the adapter; the refused one never reaches the queue
+    recover_ok(applied, 1, "unknown=2 refused=1 ready=0 deferred=0 exhausted=0 admitted=3\n", "two intentions")
+    if recover_there("${dir}/outbox/${recover_identity_of(dir, "97", 1)}.json") { panic("a refused attempt is in the queue") }
+    // a receipt of another intent is rejected; the item stays unknown
+    recover_receipt(dir, "98", "work-98", 1, recover_identity_of(dir, "98", 1), "receiver-98", "accepted-98")
+    recover_receipt(dir, "99", "another-99", 1, recover_identity_of(dir, "99", 1), "receiver-99", "accepted-99")
+    ro reconciled = recover_run(["--reconcile", dir])
+    recover_ok(reconciled, 1, "reconciled 97 1 refused\nreconciled 98 1 finished accepted-98\nreconciled 99 1 unknown\n", "the reconciliation")
+    if !reconciled.err.contains("alula recover: note: 99 receipt rejected: the intent is not the intent of the attempt\n") { panic("the rejected receipt has no note: ${reconciled.err}") }
+    recover_ok(reconciled, 1, "finished=1 pending=0 unknown=1 refused=1 ready=0 deferred=0 exhausted=0 admitted=0\n", "one finished")
+    if recover_outbox_count(dir) != 2 { panic("a reconciliation wrote the queue") }
+    ro again = recover_run(["--reconcile", dir])
+    recover_ok(again, 1, "reconciled 99 1 unknown\n", "the unknown stays unknown")
+    if recover_outbox_count(dir) != 2 { panic("a repeated reconciliation wrote the queue") }
+    // the new plan gives the refused item its second attempt, and the unknown one nothing
+    ro next = recover_run(["--plan", dir])
+    recover_ok(next, 0, "plan 97 ready 2\nplan 98 finished accepted-98\nplan 99 unknown\n", "the next plan")
+    // the refusal is lifted before the second plan is applied
+    ro _ = remove_file(Path.posix("${dir}/refused/97"))
+    ro second = recover_run(["--apply", dir, recover_fingerprint(next.out)])
+    recover_ok(second, 1, "applied 97 2 unknown\napplied 98 1 finished accepted-98\napplied 99 1 unknown\n", "the second attempt")
+    if !recover_there("${dir}/outbox/${recover_identity_of(dir, "97", 2)}.json") { panic("the second attempt is not in the queue") }
+    if recover_outbox_count(dir) != 3 { panic("the unknown item was repeated: ${recover_outbox_count(dir)}") }
+    // the exact receipts finish the batch
+    recover_receipt(dir, "97", "work-97", 2, recover_identity_of(dir, "97", 2), "receiver-97", "accepted-97")
+    recover_receipt(dir, "99", "work-99", 1, recover_identity_of(dir, "99", 1), "receiver-99", "accepted-99")
+    ro done = recover_run(["--reconcile", dir])
+    recover_ok(done, 0, "reconciled 97 2 finished accepted-97\nreconciled 98 1 finished accepted-98\nreconciled 99 1 finished accepted-99\n", "finished")
+    recover_ok(done, 0, "finished=3 pending=0 unknown=0 refused=0 ready=0 deferred=0 exhausted=0 admitted=0\n", "all finished")
+    if recover_run(["--plan", dir]).code != 0 { panic("a finished batch has no plan") }
+    recover_not_granted()
+    recover_gone(dir)
+}
+
+// A refusal kept for the last attempt is exhausted; the limit is the limit across plans. An apply on a folder
+// that was never planned is refused, and a busy batch is refused too.
+test "recover v6 exhausted and not started" {
+    ro dir = recover_fixture("exhausted", "")
+    recover_start(dir)
+    ro _ = create_dir_all(Path.posix("${dir}/refused"))
+    ro _ = write_text(Path.posix("${dir}/refused/98"), "closed-before-send\n")
+    recover_granted("auth-1")
+    ro first = recover_fingerprint(recover_run(["--plan", dir]).out)
+    recover_run(["--apply", dir, first])
+    recover_receipt(dir, "97", "work-97", 1, recover_identity_of(dir, "97", 1), "r", "accepted-97")
+    recover_receipt(dir, "99", "work-99", 1, recover_identity_of(dir, "99", 1), "r", "accepted-99")
+    recover_run(["--reconcile", dir])
+    ro plan = recover_run(["--plan", dir])
+    recover_ok(plan, 0, "plan 98 ready 2\n", "the second attempt")
+    ro second = recover_run(["--apply", dir, recover_fingerprint(plan.out)])
+    recover_ok(second, 1, "applied 97 1 finished accepted-97\napplied 98 2 exhausted\napplied 99 1 finished accepted-99\n", "exhausted")
+    recover_ok(second, 1, "exhausted=1 admitted=1\n", "one more intention")
+    ro fresh = recover_scratch("fresh")
+    recover_put_manifest(fresh, recover_manifest_text(""))
+    recover_ok(recover_run(["--apply", fresh, recover_zeros()]), 3, "not started", "an apply of a folder without an init")
+    recover_ok(recover_run(["--reconcile", fresh]), 3, "not started", "a reconciliation of a folder without an init")
+    recover_ok(recover_run(["--plan", fresh]), 3, "not started", "a plan of a folder without an init")
+    if recover_there("${fresh}/batch.lock") { panic("a plan of a folder without an init changed the folder") }
+    if recover_there("${fresh}/outbox/${recover_identity_of(fresh, "97", 1)}.json") { panic("an unplanned apply wrote the queue") }
+    recover_not_granted()
+    recover_gone(dir)
+    recover_gone(fresh)
+}
+
+// The queue is never replaced and follows no link: a record that is there stays as it is (other bytes leave the
+// attempt unknown), a link in place of a record is not followed, and an empty refusal proves nothing.
+test "recover v7 the queue is never replaced" {
+    ro dir = recover_fixture("queue", "")
+    recover_start(dir)
+    ro plan = recover_fingerprint(recover_run(["--plan", dir]).out)
+    recover_granted("auth-1")
+    ro id97 = recover_identity_of(dir, "97", 1)
+    ro id98 = recover_identity_of(dir, "98", 1)
+    ro _ = create_dir_all(Path.posix("${dir}/outbox"))
+    ro _ = write_text(Path.posix("${dir}/outbox/${id97}.json"), "forged")
+    ro _ = write_text(Path.posix("${dir}/elsewhere"), "kept")
+    ro _ = symlink(Path.posix("${dir}/elsewhere"), Path.posix("${dir}/outbox/${id98}.json"))
+    // an empty refusal for 99: no proof, so the attempt is unknown and not queued
+    ro _ = create_dir_all(Path.posix("${dir}/refused"))
+    ro _ = write_text(Path.posix("${dir}/refused/99"), "  \n")
+    ro applied = recover_run(["--apply", dir, plan])
+    recover_ok(applied, 1, "applied 97 1 unknown\napplied 98 1 unknown\napplied 99 1 unknown\n", "all unknown")
+    recover_ok(applied, 1, "unknown=3 refused=0 ready=0 deferred=0 exhausted=0 admitted=3\n", "no refusal")
+    if recover_text("${dir}/outbox/${id97}.json") != "forged" { panic("a foreign record was replaced") }
+    if recover_text("${dir}/elsewhere") != "kept" { panic("a link was followed") }
+    recover_not_granted()
+    recover_gone(dir)
+}
+
+// The folder of the queue behind a link is not used: nothing is written through the link.
+test "recover v8 the folder of the queue is not a link" {
+    ro dir = recover_fixture("link", "")
+    recover_start(dir)
+    ro other = recover_scratch("link-target")
+    ro _ = remove_dir_all(Path.posix("${dir}/outbox"))
+    match symlink(Path.posix(other), Path.posix("${dir}/outbox")) {
+        Ok(()) => ()
+        Err(e) => panic("the link is not made: ${e}")
+    }
+    ro plan = recover_fingerprint(recover_run(["--plan", dir]).out)
+    recover_granted("auth-1")
+    recover_ok(recover_run(["--apply", dir, plan]), 1, "unknown=3 refused=0 ready=0 deferred=0 exhausted=0 admitted=3\n", "unknown through the link")
+    if recover_is_link("${dir}/outbox") == false { panic("the folder of the queue is not a link") }
+    ro entries = read_dir(Path.posix(other)).unwrap()
+    if entries.len() != 0 { panic("a record went through the link: ${entries.len()}") }
+    recover_not_granted()
+    recover_gone(dir)
+    recover_gone(other)
+}
+
+// The check under the lock binds three digests: the bytes the manifest was parsed from, the record of the batch and
+// the bytes on the disk. A digest of other bytes is refused even when the disk and the record agree; a refusal that
+// is not text proves nothing.
+test "recover v9 the check binds the parsed bytes" {
+    ro dir = recover_fixture("digest", "")
+    recover_start(dir)
+    ro (m, digest) = recover_read_manifest(dir).unwrap()
+    match recover_check_input(dir, digest) {
+        Ok(()) => ()
+        Err(reason) => panic("the digest of the parsed bytes is refused: ${reason}")
+    }
+    // an older digest A while the disk and the record are B: refused
+    match recover_check_input(dir, recover_hash("A")) {
+        Err(reason) => if reason != "manifest.json changed since --init" { panic("another reason: ${reason}") }
+        Ok(()) => panic("a digest of other bytes passed")
+    }
+    // the parsed bytes and the record agree, the disk does not: refused
+    recover_put_manifest(dir, recover_manifest_text("").replace("grant-1", "grant-2"))
+    match recover_read_manifest(dir) {
+        Ok((_, other)) => {
+            if other == digest { panic("the fixture did not change") }
+            match recover_check_input(dir, digest) {
+                Err(reason) => if reason != "manifest.json changed since --init" { panic("another reason: ${reason}") }
+                Ok(()) => panic("a changed disk passed")
+            }
+        }
+        Err(reason) => panic("the manifest is not read: ${reason}")
+    }
+    recover_put_manifest(dir, recover_manifest_text(""))
+    // a refusal that is not UTF-8 text is no proof: the attempt is unknown and not queued
+    ro _ = create_dir_all(Path.posix("${dir}/refused"))
+    mut bad = []u8.new()
+    bad.push(255)
+    bad.push(254)
+    bad.push(10)
+    ro _ = write(Path.posix("${dir}/refused/97"), bad)
+    ro plan = recover_fingerprint(recover_run(["--plan", dir]).out)
+    recover_granted("auth-1")
+    ro applied = recover_run(["--apply", dir, plan])
+    recover_ok(applied, 1, "applied 97 1 unknown\n", "not text")
+    recover_ok(applied, 1, "unknown=3 refused=0 ready=0 deferred=0 exhausted=0 admitted=3\n", "no refusal")
+    if recover_there("${dir}/outbox/${recover_identity_of(dir, "97", 1)}.json") { panic("an unproven refusal is a refusal") }
+    if m.items.len() != 3 { panic("the fixture") }
+    recover_not_granted()
+    recover_gone(dir)
+}

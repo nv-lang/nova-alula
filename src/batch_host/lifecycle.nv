@@ -1,0 +1,213 @@
+module alula.batch_host
+
+import alula.batch_recovery.{BatchItem, BatchSnapshot, BatchState}
+import alula.durable.{take, take_for_review, release, write_whole, read_opt, owner_index}
+
+// `check` in the functions below is what a command verifies under the lock of the batch before the wave goes on:
+// `Err` stops the wave before any dispatch (the trusted input changed, the batch is not the one that was started).
+
+// The life of a batch around its waves, for the command of the program (`alula recover`): to start a batch without
+// dispatching anything, to reconcile it by exact receipts without a dispatch, and to name the identity of an attempt
+// to the party that reads the queue. The same pin, the same items, the same lock and the same journal as the waves.
+
+fn check_items(items []BatchItem) -> Result[(), str] {
+    mut keys = HashMap[str, bool].new(cap: items.len())
+    for item in items {
+        if item.key == "" || item.intent == "" || keys.get(item.key).is_some() { return Err("invalid batch item") }
+        keys.insert(item.key, true)
+    }
+    Ok(())
+}
+
+/// The identity of the attempt `number` of the item `key`: what the queue, the journal and a receipt name. It is
+/// derived from the batch, its items in their order and the limits, as every wave derives it; `Err` when the key is
+/// not an item, the batch is invalid or the number is not an attempt.
+export fn attempt_identity(batch str, items []BatchItem, limit int, width int, key str, number int) -> Result[str, str] {
+    if batch == "" || limit < 1 || width < 1 || number < 1 || number > limit { return Err("invalid batch limits") }
+    check_items(items)?
+    ro pin = identify(batch, items, limit, width)
+    for item in items {
+        if item.key == key { return Ok(attempt_for(pin, item, number).identity) }
+    }
+    Err("invalid batch item")
+}
+
+// A batch without a journal gets the intention of the first attempt of every item: `intend` is the step before any
+// admission, so nothing can be sent on it, and the review has a whole journal to read. The bodies are written first;
+// the whole journal is published by one write, so a stop on the way leaves no half journal. A journal that is there
+// (under the lock) is not touched.
+fn intend_first(dir str, pin str, items []BatchItem) Fs -> Result[(), str] {
+    ro journal = "${dir}/batch.journal"
+    match read_opt(journal) {
+        Ok(Some(_)) => return Ok(())
+        Ok(None) => ()
+        Err(_) => return Err("cannot read batch journal")
+    }
+    mut lines = []u8.new()
+    for item in items {
+        ro id = attempt_for(pin, item, 1).identity
+        match write_whole("${dir}/batch.${id}.body", item.intent.bytes(), "body") {
+            Ok(Durable) => ()
+            _ => return Err("cannot persist batch body")
+        }
+        for b in "intend ${id}\n".bytes() { lines.push(b) }
+    }
+    match write_whole(journal, lines, "journal") {
+        Ok(Durable) => Ok(())
+        _ => Err("cannot persist batch journal")
+    }
+}
+
+/// Start a local batch, or learn that it is started: the pin of the batch goes to its manifest, `record` (a digest
+/// of the trusted input, one line) goes to `batch.input`, and a batch without a journal gets the first intentions.
+/// Nothing is admitted and nothing is sent. A started batch with another pin or another record is a conflict. The
+/// lock is the lock of the waves.
+export fn start_wave(dir str, batch str, items []BatchItem, limit int, width int, record str) Fs Os -> Result[(), str] {
+    if record == "" { return Err("invalid batch record") }
+    if batch == "" || limit < 1 || width < 1 { return Err("invalid batch limits") }
+    check_items(items)?
+    ro pin = identify(batch, items, limit, width)
+    match take(dir, "batch", "start") {
+        Ok(Taken(consume lock)) => {
+            ro answer = match check_manifest(dir, pin) {
+                Ok(()) => match recorded(dir, record) {
+                    Ok(()) => intend_first(dir, pin, items)
+                    Err(reason) => Err(reason)
+                }
+                Err(reason) => Err(reason)
+            }
+            if release(lock).is_err() { return Err("batch lock release failed") }
+            answer
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}
+
+// `batch.input` is the digest of the trusted input of the command (`manifest.json`), written once under the lock:
+// every later wave compares the input with it before anything else.
+fn recorded(dir str, record str) Fs -> Result[(), str] {
+    ro path = "${dir}/batch.input"
+    match read_opt(path) {
+        Ok(Some(saved)) => {
+            if saved.to_str_lossy().trim_ascii() == record { return Ok(()) }
+            return Err("batch input changed")
+        }
+        Ok(None) => ()
+        Err(_) => return Err("cannot read batch input")
+    }
+    match write_whole(path, "${record}\n".bytes(), "input") {
+        Ok(Durable) => Ok(())
+        _ => Err("cannot persist batch input")
+    }
+}
+
+// Is the batch started here (its record is there)? A read before the lock, so that a folder that was never
+// started is named as such and not as busy; the check under the lock repeats it.
+fn batch_started(dir str) Fs -> bool {
+    match read_opt("${dir}/batch.input") {
+        Ok(Some(_)) => true
+        _ => false
+    }
+}
+
+fn rows_of(snapshots []BatchSnapshot[str]) -> []WaveItem {
+    mut rows = []WaveItem.new()
+    for item in snapshots {
+        ro status = match item.state {
+            Pending => QueuedItem
+            Finished(result) => CompletedItem(result)
+            RefusedBeforeSend(proof) => BlockedItem(proof)
+            BatchUnknown => UnconfirmedItem
+        }
+        rows.push(WaveItem { key: item.key, intent: item.intent, attempts: item.attempts, state: status })
+    }
+    rows
+}
+
+/// Reconcile a started local batch without a dispatch: under the lock of the waves every item is observed as before
+/// a wave, and an unknown outcome is resolved only by the exact confirmation `lookup` finds for that attempt. A
+/// pending item is left pending, an unknown one without a confirmation stays unknown: nothing is admitted, nothing
+/// is repeated and nothing is sent. `sent_to_adapter` is empty.
+export fn reconcile_wave(dir str, batch str, items []BatchItem, limit int, width int, check fn() Fs -> Result[(), str],
+    confirm fn(Attempt) Fs -> Option[Confirmation]) Fs Os -> Result[BatchRun, str] {
+    if batch == "" || limit < 1 || width < 1 { return Err("invalid batch limits") }
+    check_items(items)?
+    ro pin = identify(batch, items, limit, width)
+    if !batch_started(dir) { return Err("the batch is not started: run --init first") }
+    match take(dir, "batch", "reconcile") {
+        Ok(Taken(consume lock)) => {
+            ro answer = match check_manifest(dir, pin) {
+                Ok(()) => match check() {
+                    Err(reason) => Err(reason)
+                    Ok(()) => {
+                    mut index = owner_index()
+                    mut snapshots = []BatchSnapshot[str].new()
+                    mut failed = ""
+                    for item in items {
+                        match snapshot_item(index, dir, pin, item, limit, confirm) {
+                            Ok(row) => snapshots.push(row)
+                            Err(reason) => { failed = reason; break }
+                        }
+                    }
+                    if failed != "" { Err(failed) } else { Ok(BatchRun { snapshot: rows_of(snapshots), sent_to_adapter: []Attempt.new() }) }
+                    }
+                }
+                Err(reason) => Err(reason)
+            }
+            if release(lock).is_err() { return Err("batch lock release failed") }
+            answer
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}
+
+// The review of `review.nv` with a check under its lock: the same lock, the same refusals, and the check before
+// anything is read for the decisions.
+fn review_checked(dir str, batch str, items []BatchItem, limit int, width int, scope str, check fn() Fs -> Result[(), str]) Fs Os -> Result[WaveReview, str] {
+    if batch == "" || limit < 1 || width < 1 || scope == "" { return Err("invalid batch limits") }
+    check_items(items)?
+    ro pin = identify(batch, items, limit, width)
+    if !batch_started(dir) { return Err("the batch is not started: run --init first") }
+    match take_for_review(dir, "batch") {
+        Ok(Taken(consume lock)) => {
+            ro result = match check() {
+                Err(reason) => Err(reason)
+                Ok(()) => review_locked(dir, pin, scope, items, limit, width)
+            }
+            if lock.abandon().is_err() { return Err("batch lock release failed") }
+            result
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}
+
+/// `preview_wave` with the check under the review lock. No files are created or changed.
+export fn preview_wave_checked(dir str, batch str, items []BatchItem, limit int, width int, scope str, check fn() Fs -> Result[(), str]) Fs Os -> Result[WaveReview, str] => review_checked(dir, batch, items, limit, width, scope, check)
+
+/// `apply_wave` with the check under the exclusive lock: the check, the review, the comparison of the fingerprint
+/// and the dispatch are one hold of the lock.
+export fn apply_wave_checked(dir str, batch str, items []BatchItem, limit int, width int, scope str, expected str,
+    check fn() Fs -> Result[(), str], dispatch fn(Attempt) Fs -> DispatchOutcome) Fs Os -> Result[BatchRun, str] {
+    if expected == "" { return Err("invalid batch review") }
+    if !batch_started(dir) { return Err("the batch is not started: run --init first") }
+    ro review = match review_checked(dir, batch, items, limit, width, scope, check) {
+        Ok(r) => r
+        Err(reason) => return Err(reason)
+    }
+    if review.fingerprint != expected { return Err("stale batch review") }
+    match take(dir, "batch", "apply") {
+        Ok(Taken(consume lock)) => {
+            ro result = match review_locked(dir, identify(batch, items, limit, width), scope, items, limit, width) {
+                Ok(again) if again.fingerprint == expected => match check() {
+                    Err(reason) => Err(reason)
+                    Ok(()) => wave(dir, identify(batch, items, limit, width), items, limit, width, dispatch, no_lookup)
+                }
+                Ok(_) => Err("stale batch review")
+                Err(reason) => Err(reason)
+            }
+            if release(lock).is_err() { return Err("batch lock release failed") }
+            result
+        }
+        _ => Err("batch unavailable or busy")
+    }
+}

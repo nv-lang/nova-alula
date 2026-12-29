@@ -1,0 +1,626 @@
+// recover.nv - task 183: `alula recover`, the recovery of a local batch over the SDK of the batch host (`preview_wave`,
+// `apply_wave` of src/batch_host). The dispatcher of the program calls `recover_command` with the words after `recover`.
+//
+// The trusted input is `DIR/manifest.json`: the batch, its items in their order, the limits, the scope, the owner, the
+// revision and the authority, and nothing else. `--init` starts the batch and records the digest of that file in
+// `DIR/batch.input`; every later wave, under the lock of the batch, compares the file with the record before
+// anything else. Every field is bound into the plan too: the batch, the items and the limits make the pin of the
+// batch host, a digest of each of the scope, the owner, the revision and the authority makes the review scope; the
+// fingerprint covers the journal, so a plan of other inputs is stale and is refused before any dispatch. `--plan`
+// only reads.
+//
+// The adapter is a queue of files, not a program: a dispatch writes the intention of the attempt to `DIR/outbox/`
+// under the lock of the batch and sends nothing from here. An existing record is never replaced. An item is
+// finished only by an exact receipt of the receiver in `DIR/receipts/` (the identity, the key, the intent and the
+// number of the attempt are checked); without it the attempt stays unknown and is never repeated by `--apply` or
+// `--reconcile`. `DIR/refused/<key>` is a refusal recorded before the send with its proof: the attempt is not put
+// into the queue and counts as refused, so the next plan may allow another attempt; an empty refusal proves
+// nothing and leaves the attempt unknown. A fingerprint is not a credential: `--apply` also asks for the authority
+// of the manifest in the environment (`ALULA_RECOVER_AUTHORITY`).
+module alula.alula_cli
+
+// ORACLE-WORKAROUND(32): `import std.text` is needed in `nova build` for `[]str.join`; drop the import when item 32 is fixed
+import std.text
+import std.os.{Os, env}
+import std.fs.{Path, create_dir_all, canonicalize, metadata, symlink_metadata}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import std.crypto.sha256.{Sha256}
+import alula.batch_host.{WaveReview, preview_wave_checked, apply_wave_checked, start_wave, reconcile_wave, attempt_identity, Attempt, Confirmation, DispatchOutcome, BatchRun, WaveStatus}
+import alula.durable.{read_opt, write_whole, Written}
+
+
+const AUTHORITY_ENV = "ALULA_RECOVER_AUTHORITY"
+
+/// The trusted manifest of the batch: exactly the eight fields of `DIR/manifest.json`.
+export type RecoverManifest { batch str, items []BatchItem, limit int, width int, scope str, owner str, revision int, authority str }
+
+type RecoverArgs { mode str, dir str, fingerprint str, json bool }
+
+/// One line of the report: the key of the item, its attempts so far (0 when the plan does not say), the disposition
+/// (`ready`, `deferred`, `finished`, `unknown`, `exhausted`, `pending`, `refused`), the next attempt for `ready` and
+/// `deferred`, and the result of a finished item.
+type RecoverRow { key str, intent str, attempts int, attempt int, disposition str, result str }
+
+type RecoverSummary { finished int, pending int, unknown int, refused int, ready int, deferred int, exhausted int, admitted int }
+
+type ReceiptCheck enum
+    | ReceiptOk(str, str)
+    | ReceiptNone
+    | ReceiptBad(str)
+
+fn recover_help_text() -> str {
+    ro lines = [
+        "usage: alula recover --init DIR [--json]",
+        "       alula recover --plan DIR [--json]",
+        "       alula recover --apply DIR FINGERPRINT [--json]",
+        "       alula recover --reconcile DIR [--json]",
+        "",
+        "Recover a batch of a local party (task 183). DIR is one private folder of the batch and holds the",
+        "trusted manifest.json with exactly the fields batch, items (key, intent), limit, width, scope, owner,",
+        "revision, authority.",
+        "",
+        "  --init DIR               start the batch with this manifest.json (its digest is recorded); nothing is",
+        "                           admitted. The other modes refuse a changed manifest.json.",
+        "  --plan DIR               show what the batch would do and its fingerprint; only a read, nothing is sent",
+        "  --apply DIR FINGERPRINT  admit the ready attempts of that exact plan. Each intention is written to",
+        "                           DIR/outbox/ under the lock and never replaced; nothing is sent from here.",
+        "                           Requires ALULA_RECOVER_AUTHORITY equal to the authority of the manifest.",
+        "  --reconcile DIR          record the exact receipts of DIR/receipts/; nothing is sent and no attempt is",
+        "                           repeated: an unknown outcome without a receipt stays unknown.",
+        "  --json                   one JSON object instead of the lines",
+        "",
+        "Exit codes: 0 all items finished (a plan or an init is done); 1 items are not finished; 2 wrong use or",
+        "manifest; 3 refused or failed (not started, changed input, stale plan, busy, authority, disk)."
+    ]
+    "${lines.join("\n")}\n"
+}
+
+fn recover_hash(text str) -> str => Sha256.hash_str(text.bytes())
+
+// The scope of the review: a fixed digest of every field of the manifest that is not in the pin, in one line.
+fn recover_scope_text(m RecoverManifest) -> str => "${recover_hash(m.authority)}:${recover_hash(m.owner)}:${m.revision}:${recover_hash(m.scope)}"
+
+// Under the lock, before every wave: the manifest on the disk is the one the manifest `m` was parsed from. Three
+// must be one: the digest of the parsed bytes, the record of the batch, and the digest of the bytes that are on the
+// disk now (the raw bytes, no lossy reading).
+fn recover_check_input(dir str, parsed str) Fs -> Result[(), str] {
+    ro record = match read_opt("${dir}/batch.input") {
+        Ok(Some(saved)) => saved.to_str_lossy().trim_ascii()
+        Ok(None) => return Err("the batch is not started: run --init first")
+        Err(_) => return Err("cannot read batch input")
+    }
+    if record != parsed { return Err("manifest.json changed since --init") }
+    match read_opt("${dir}/manifest.json") {
+        Ok(Some(data)) => {
+            ro now = Sha256.hash_str(data)
+            if now == record { Ok(()) } else { Err("manifest.json changed since --init") }
+        }
+        _ => Err("cannot read ${dir}/manifest.json")
+    }
+}
+
+fn recover_is_hex64(text str) -> bool {
+    if text.byte_len() != 64 { return false }
+    for b in text.bytes() {
+        ro digit = b >= 48 && b <= 57
+        ro small = b >= 97 && b <= 102
+        if !(digit || small) { return false }
+    }
+    true
+}
+
+// A key names a file of a refusal: one plain word, no separator, no dot alone.
+fn recover_key_ok(key str) -> bool {
+    if key == "." || key == ".." { return false }
+    for b in key.bytes() {
+        if b <= 32 || b == 127 || b == 47 || b == 92 { return false }
+    }
+    true
+}
+
+fn recover_parse(args []str) -> Result[RecoverArgs, str] {
+    mut mode = ""
+    mut json = false
+    mut positional = []str.new()
+    for word in args {
+        if word == "--init" || word == "--plan" || word == "--apply" || word == "--reconcile" {
+            if mode != "" { return Err("one of --init, --plan, --apply, --reconcile") }
+            mode = word[2..]
+        } else if word == "--json" {
+            if json { return Err("duplicate option --json") }
+            json = true
+        } else if is_option(word) {
+            return Err("unknown option ${word}")
+        } else {
+            positional.push(word)
+        }
+    }
+    if mode == "" { return Err("expected --init DIR, --plan DIR, --apply DIR FINGERPRINT or --reconcile DIR") }
+    ro wanted = if mode == "apply" { 2 } else { 1 }
+    if positional.len() != wanted { return Err("expected --${mode} DIR${if mode == "apply" { " FINGERPRINT" } else { "" }}") }
+    ro fingerprint = if mode == "apply" { positional[1] } else { "" }
+    if mode == "apply" && !recover_is_hex64(fingerprint) { return Err("the fingerprint is not 64 hexadecimal digits") }
+    Ok(RecoverArgs { mode, dir: positional[0], fingerprint, json })
+}
+
+fn recover_canon_dir(dir str) Fs -> Result[str, str] {
+    ro path = Path.posix(dir)
+    match metadata(path) {
+        Ok(look) => { if !look.is_dir() { return Err("${dir} is not a folder") } }
+        Err(_) => return Err("cannot read the folder ${dir}")
+    }
+    match canonicalize(path) {
+        Err(_) => Err("cannot read the folder ${dir}")
+        Ok(full) => match full.to_str() {
+            Some(text) => Ok(text)
+            None => Err("${dir} is not a path in UTF-8 text")
+        }
+    }
+}
+
+// A text field of an object.
+fn recover_text_field(o JsonObject, key str) -> Result[str, str] {
+    match (o.get(key) ?? JsonValue.null()).str() {
+        Some(text) => Ok(text)
+        None => Err("${key} is not a text")
+    }
+}
+
+fn recover_positive(o JsonObject, key str) -> Result[int, str] {
+    match (o.get(key) ?? JsonValue.null()).int() {
+        Some(n) => if n >= 1 { Ok(n) } else { Err("${key} is less than 1") }
+        None => Err("${key} is not a whole number")
+    }
+}
+
+/// The trusted manifest of `dir` and the digest of the very bytes it was read from (the record of the input is
+/// bound to what was checked, not to a second read): exactly the eight fields, every one checked.
+fn recover_read_manifest(dir str) Fs -> Result[(RecoverManifest, str), str] {
+    ro path = "${dir}/manifest.json"
+    ro bytes = match read_opt(path) {
+        Ok(Some(data)) => data
+        Ok(None) => return Err("cannot read ${path}")
+        Err(_) => return Err("cannot read ${path}")
+    }
+    // the raw bytes: what the record of the batch is compared with, byte for byte
+    ro digest = Sha256.hash_str(bytes)
+    ro text = match bytes.to_str() {
+        Ok(t) => t
+        Err(_) => return Err("${path} is not UTF-8 text")
+    }
+    ro root = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return Err("${path} is not JSON")
+    }
+    ro o = match root.object() {
+        Some(fields) => fields
+        None => return Err("${path}: the root is not an object")
+    }
+    ro names = ["batch", "items", "limit", "width", "scope", "owner", "revision", "authority"]
+    for name in names {
+        if !o.contains(name) { return Err("${path}: the field ${name} is missing") }
+    }
+    if o.len() != names.len() { return Err("${path}: only the fields batch, items, limit, width, scope, owner, revision, authority are allowed") }
+    ro batch = recover_text_field(o, "batch")?
+    ro scope = recover_text_field(o, "scope")?
+    ro owner = recover_text_field(o, "owner")?
+    ro authority = recover_text_field(o, "authority")?
+    if batch == "" || scope == "" || owner == "" || authority == "" { return Err("${path}: batch, scope, owner and authority are not empty") }
+    ro limit = recover_positive(o, "limit")?
+    ro width = recover_positive(o, "width")?
+    ro revision = recover_positive(o, "revision")?
+    ro raw_items = match (o.get("items") ?? JsonValue.null()).array() {
+        Some(list) => list
+        None => return Err("${path}: items is not a list")
+    }
+    if raw_items.len() == 0 { return Err("${path}: items is empty") }
+    mut items = []BatchItem.new()
+    for raw in raw_items {
+        ro fields = match raw.object() {
+            Some(f) => f
+            None => return Err("${path}: an item is not an object")
+        }
+        if fields.len() != 2 || !fields.contains("key") || !fields.contains("intent") { return Err("${path}: an item has exactly the fields key and intent") }
+        ro key = recover_text_field(fields, "key")?
+        ro intent = recover_text_field(fields, "intent")?
+        if key == "" || intent == "" { return Err("${path}: the key and the intent of an item are not empty") }
+        if !recover_key_ok(key) { return Err("${path}: the key \"${key}\" has a space, a separator, a control character or is a dot") }
+        for item in items {
+            if item.key == key { return Err("${path}: the key \"${key}\" repeats") }
+        }
+        items.push(BatchItem { key, intent })
+    }
+    Ok((RecoverManifest { batch, items, limit, width, scope, owner, revision, authority }, digest))
+}
+
+// The manifest alone.
+fn recover_manifest(dir str) Fs -> Result[RecoverManifest, str] {
+    match recover_read_manifest(dir) {
+        Ok((m, _)) => Ok(m)
+        Err(reason) => Err(reason)
+    }
+}
+
+// The receipt of one attempt: exact in the identity (the name of the file too), the key, the intent and the number.
+fn recover_receipt(dir str, item BatchItem, number int, identity str) Fs -> ReceiptCheck {
+    ro path = "${dir}/receipts/${identity}.json"
+    ro bytes = match read_opt(path) {
+        Ok(None) => return ReceiptNone
+        Ok(Some(data)) => data
+        Err(_) => return ReceiptBad("cannot read the receipt")
+    }
+    ro text = match bytes.to_str() {
+        Ok(t) => t
+        Err(_) => return ReceiptBad("the receipt is not UTF-8 text")
+    }
+    ro root = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return ReceiptBad("the receipt is not JSON")
+    }
+    ro o = match root.object() {
+        Some(fields) => fields
+        None => return ReceiptBad("the receipt is not an object")
+    }
+    ro names = ["identity", "key", "intent", "attempt", "receipt", "result"]
+    for name in names {
+        if !o.contains(name) { return ReceiptBad("the field ${name} is missing") }
+    }
+    if o.len() != names.len() { return ReceiptBad("exactly the fields identity, key, intent, attempt, receipt, result are allowed") }
+    ro shown = match recover_text_field(o, "identity") {
+        Ok(v) => v
+        Err(reason) => return ReceiptBad(reason)
+    }
+    if shown != identity { return ReceiptBad("the identity is not the identity of the attempt") }
+    ro key = match recover_text_field(o, "key") {
+        Ok(v) => v
+        Err(reason) => return ReceiptBad(reason)
+    }
+    if key != item.key { return ReceiptBad("the key is not the key of the item") }
+    ro intent = match recover_text_field(o, "intent") {
+        Ok(v) => v
+        Err(reason) => return ReceiptBad(reason)
+    }
+    if intent != item.intent { return ReceiptBad("the intent is not the intent of the attempt") }
+    match (o.get("attempt") ?? JsonValue.null()).int() {
+        Some(n) => { if n != number { return ReceiptBad("the attempt is not the number of the attempt") } }
+        None => return ReceiptBad("attempt is not a whole number")
+    }
+    ro receipt = match recover_text_field(o, "receipt") {
+        Ok(v) => v
+        Err(reason) => return ReceiptBad(reason)
+    }
+    if receipt == "" { return ReceiptBad("the receipt is empty") }
+    ro result = match recover_text_field(o, "result") {
+        Ok(v) => v
+        Err(reason) => return ReceiptBad(reason)
+    }
+    if result == "" { return ReceiptBad("the result is empty") }
+    if result.contains("\n") { return ReceiptBad("the result has an end of line") }
+    ReceiptOk(result, receipt)
+}
+
+// The intention of the attempt as the queue holds it: nine fields, nothing else.
+fn recover_outbox_record(m RecoverManifest, a Attempt) -> str {
+    mut o = JsonObject.new()
+    o.insert("attempt", JsonValue.int(a.number))
+    o.insert("authority", JsonValue.str(m.authority))
+    o.insert("batch", JsonValue.str(m.batch))
+    o.insert("identity", JsonValue.str(a.identity))
+    o.insert("intent", JsonValue.str(a.item.intent))
+    o.insert("key", JsonValue.str(a.item.key))
+    o.insert("owner", JsonValue.str(m.owner))
+    o.insert("revision", JsonValue.int(m.revision))
+    o.insert("scope", JsonValue.str(m.scope))
+    JsonValue.object(o).to_str()
+}
+
+// Is the path a symbolic link? `false` when there is nothing there or it cannot be read; the caller decides on a
+// read error by its own read.
+fn recover_is_link(path str) Fs -> bool {
+    // the canonical path is the path itself when nothing on the way is a link; `path` is built from a canonical folder
+    match canonicalize(Path.posix(path)) {
+        Ok(full) => match full.to_str() {
+            Some(text) => text != path
+            None => true
+        }
+        Err(_) => false
+    }
+}
+
+/// The adapter of the queue, called by `apply_wave` under the lock of the batch after the admission. It runs nothing
+/// and sends nothing. A refusal recorded before the send with a proof is `NoSend`; without a proof it is uncertain,
+/// for nothing proves that nothing was or will be sent. The intention goes to `outbox/` whole and synced; a record
+/// that is there is never replaced (the same bytes are the same intention, other bytes or a link are uncertain), and
+/// only an exact receipt that is already there is a confirmation. Everything else is uncertain: a record that is
+/// visible without the certainty of its bytes may be read by a sender, so it is never a refusal.
+fn recover_dispatch(dir str, m RecoverManifest, a Attempt) Fs -> DispatchOutcome {
+    if !recover_is_hex64(a.identity) { return NoSend("identity-not-a-digest") }
+    match read_opt("${dir}/refused/${a.item.key}") {
+        Ok(Some(data)) => {
+            // a refusal that is not text, or an empty one, is no proof: nothing is invented from it
+            ro proof = match data.to_str() {
+                Ok(proof_text) => proof_text.trim_ascii()
+                Err(_) => return Uncertain
+            }
+            return if proof == "" { Uncertain } else { NoSend(proof) }
+        }
+        Err(_) => return Uncertain
+        Ok(None) => ()
+    }
+    if recover_is_link("${dir}/outbox") { return Uncertain }
+    ro _ = create_dir_all(Path.posix("${dir}/outbox"))
+    ro path = "${dir}/outbox/${a.identity}.json"
+    ro record = recover_outbox_record(m, a)
+    ro written = match symlink_metadata(Path.posix(path)) {
+        Ok(_) => {
+            if recover_is_link(path) { return Uncertain }
+            match read_opt(path) {
+                Ok(Some(held)) => held == record.bytes()
+                _ => false
+            }
+        }
+        Err(_) => match write_whole(path, record.bytes(), "outbox") {
+            Ok(Durable) => true
+            Ok(VisibleNotSynced(_)) => return Uncertain
+            Err(e) => return match read_opt(path) {
+                Ok(Some(_)) => Uncertain
+                _ => NoSend("outbox-not-recorded-${e.op}")
+            }
+        }
+    }
+    if !written { return Uncertain }
+    match recover_receipt(dir, a.item, a.number, a.identity) {
+        ReceiptOk(result, _) => Confirmed(result)
+        _ => Uncertain
+    }
+}
+
+fn recover_rows_plan(review WaveReview) -> []RecoverRow {
+    mut rows = []RecoverRow.new()
+    for d in review.plan.decisions {
+        ro (disposition, attempt, result) = match d.disposition {
+            Ready(n) => ("ready", n, "")
+            Deferred(n) => ("deferred", n, "")
+            KeepFinished(value) => ("finished", 0, value)
+            KeepUnknown => ("unknown", 0, "")
+            AttemptsExhausted => ("exhausted", 0, "")
+        }
+        rows.push(RecoverRow { key: d.key, intent: d.intent, attempts: review.attempts[rows.len()], attempt, disposition, result })
+    }
+    rows
+}
+
+// `refused` with the last attempt spent is `exhausted`, as the next plan says.
+fn recover_rows_run(run BatchRun, limit int) -> []RecoverRow {
+    mut rows = []RecoverRow.new()
+    for item in run.snapshot {
+        ro (disposition, result) = match item.state {
+            QueuedItem => ("pending", "")
+            CompletedItem(value) => ("finished", value)
+            BlockedItem(_) => (if item.attempts >= limit { "exhausted" } else { "refused" }, "")
+            UnconfirmedItem => ("unknown", "")
+        }
+        rows.push(RecoverRow { key: item.key, intent: item.intent, attempts: item.attempts, attempt: 0, disposition, result })
+    }
+    rows
+}
+
+fn recover_count(rows []RecoverRow, admitted int) -> RecoverSummary {
+    mut s = RecoverSummary { finished: 0, pending: 0, unknown: 0, refused: 0, ready: 0, deferred: 0, exhausted: 0, admitted }
+    for row in rows {
+        match row.disposition {
+            "finished" => { s.finished += 1 }
+            "pending" => { s.pending += 1 }
+            "unknown" => { s.unknown += 1 }
+            "refused" => { s.refused += 1 }
+            "ready" => { s.ready += 1 }
+            "deferred" => { s.deferred += 1 }
+            _ => { s.exhausted += 1 }
+        }
+    }
+    s
+}
+
+fn recover_summary_text(s RecoverSummary) -> str => "summary finished=${s.finished} pending=${s.pending} unknown=${s.unknown} refused=${s.refused} ready=${s.ready} deferred=${s.deferred} exhausted=${s.exhausted} admitted=${s.admitted}\n"
+
+fn recover_print_text(mode str, fingerprint str, rows []RecoverRow, s RecoverSummary) Io -> () {
+    put_out("fingerprint ${fingerprint}\n")
+    ro label = match mode {
+        "plan" => "plan"
+        "apply" => "applied"
+        _ => "reconciled"
+    }
+    for row in rows {
+        ro tail = match row.disposition {
+            "ready" | "deferred" => "${row.disposition} ${row.attempt}"
+            "finished" => if mode == "plan" { "finished ${row.result}" } else { "${row.attempts} finished ${row.result}" }
+            _ => if mode == "plan" { row.disposition } else { "${row.attempts} ${row.disposition}" }
+        }
+        put_out("${label} ${row.key} ${tail}\n")
+    }
+    put_out(recover_summary_text(s))
+}
+
+fn recover_print_json(mode str, dir str, fingerprint str, rows []RecoverRow, s RecoverSummary) Io -> () {
+    mut o = JsonObject.new()
+    o.insert("admitted", JsonValue.int(s.admitted))
+    o.insert("command", JsonValue.str(mode))
+    o.insert("dir", JsonValue.str(dir))
+    o.insert("fingerprint", JsonValue.str(fingerprint))
+    mut list = []JsonValue.new()
+    for row in rows {
+        mut entry = JsonObject.new()
+        entry.insert("attempt", JsonValue.int(row.attempt))
+        entry.insert("attempts", JsonValue.int(row.attempts))
+        entry.insert("disposition", JsonValue.str(row.disposition))
+        entry.insert("intent", JsonValue.str(row.intent))
+        entry.insert("key", JsonValue.str(row.key))
+        entry.insert("result", JsonValue.str(row.result))
+        list.push(JsonValue.object(entry))
+    }
+    o.insert("items", JsonValue.array(list))
+    mut summary = JsonObject.new()
+    summary.insert("admitted", JsonValue.int(s.admitted))
+    summary.insert("deferred", JsonValue.int(s.deferred))
+    summary.insert("exhausted", JsonValue.int(s.exhausted))
+    summary.insert("finished", JsonValue.int(s.finished))
+    summary.insert("pending", JsonValue.int(s.pending))
+    summary.insert("ready", JsonValue.int(s.ready))
+    summary.insert("refused", JsonValue.int(s.refused))
+    summary.insert("unknown", JsonValue.int(s.unknown))
+    o.insert("summary", JsonValue.object(summary))
+    put_out("${JsonValue.object(o).to_str()}\n")
+}
+
+// The report: the lines or the JSON object; the code is 0 when every item is finished, else 1 (a plan is shown with 0).
+fn recover_report(mode str, dir str, fingerprint str, rows []RecoverRow, admitted int, json bool) Io -> int {
+    ro s = recover_count(rows, admitted)
+    if json {
+        recover_print_json(mode, dir, fingerprint, rows, s)
+    } else {
+        recover_print_text(mode, fingerprint, rows, s)
+    }
+    if s.finished == rows.len() { return 0 }
+    1
+}
+
+fn recover_fail(reason str) Io -> int {
+    put_err("alula recover: ${reason}\n")
+    3
+}
+
+// The check every wave makes under the lock of the batch.
+// The check of the waves: the digest of the bytes `m` was parsed from goes under the lock with them.
+fn recover_check(dir str, parsed str) Fs -> fn() Fs -> Result[(), str] {
+    fn() Fs -> Result[(), str] => recover_check_input(dir, parsed)
+}
+
+// The confirmation of an unknown attempt for the reconciliation: the exact receipt of that attempt, nothing else.
+fn recover_confirm(dir str) Fs -> fn(Attempt) Fs -> Option[Confirmation] {
+    fn(a Attempt) Fs -> Option[Confirmation] {
+        match recover_receipt(dir, a.item, a.number, a.identity) {
+            ReceiptOk(result, receipt) => Some(Confirmation { identity: a.identity, result, receipt })
+            _ => None
+        }
+    }
+}
+
+// The notes of the receipts that were there and were not exact.
+fn recover_receipt_notes(dir str, m RecoverManifest) Fs -> []str {
+    mut notes = []str.new()
+    for item in m.items {
+        mut number = 1
+        while number <= m.limit {
+            match attempt_identity(m.batch, m.items, m.limit, m.width, item.key, number) {
+                Err(_) => break
+                Ok(identity) => match recover_receipt(dir, item, number, identity) {
+                    ReceiptBad(reason) => notes.push("${item.key} receipt rejected: ${reason}")
+                    _ => ()
+                }
+            }
+            number += 1
+        }
+    }
+    notes
+}
+
+// The folders of the queue and of the receipts, made by --init and by nothing else.
+fn recover_make_folders(dir str) Fs -> Result[(), str] {
+    for name in ["outbox", "receipts"] {
+        if recover_is_link("${dir}/${name}") { return Err("${dir}/${name} is a link") }
+        match create_dir_all(Path.posix("${dir}/${name}")) {
+            Ok(()) => ()
+            Err(_) => return Err("cannot make the folder ${dir}/${name}")
+        }
+    }
+    Ok(())
+}
+
+// --init: the batch is started with this input; nothing is admitted.
+fn recover_init(dir str, m RecoverManifest, digest str, a RecoverArgs) Fs Os Io -> int {
+    match recover_make_folders(dir) {
+        Ok(()) => ()
+        Err(reason) => return recover_fail(reason)
+    }
+    match start_wave(dir, m.batch, m.items, m.limit, m.width, digest) {
+        Ok(()) => ()
+        Err(reason) => return recover_fail(reason)
+    }
+    if a.json {
+        mut o = JsonObject.new()
+        o.insert("command", JsonValue.str("init"))
+        o.insert("dir", JsonValue.str(dir))
+        o.insert("input", JsonValue.str(digest))
+        put_out("${JsonValue.object(o).to_str()}\n")
+    } else {
+        put_out("started ${dir}\n")
+    }
+    0
+}
+
+// --plan: only a read, under the review lock.
+fn recover_plan(dir str, m RecoverManifest, digest str, a RecoverArgs) Fs Os Io -> int {
+    ro review = match preview_wave_checked(dir, m.batch, m.items, m.limit, m.width, recover_scope_text(m), recover_check(dir, digest)) {
+        Ok(r) => r
+        Err(reason) => return recover_fail(reason)
+    }
+    // a plan is a plan: its code is 0 whatever it says
+    ro _ = recover_report("plan", dir, review.fingerprint, recover_rows_plan(review), 0, a.json)
+    0
+}
+
+// --apply: the authority of the manifest must be granted in the environment; then the SDK recomputes the review
+// under its lock, compares the fingerprint and dispatches the ready attempts to the queue.
+fn recover_apply(dir str, m RecoverManifest, digest str, a RecoverArgs) Fs Os Io -> int {
+    match env(AUTHORITY_ENV) {
+        Some(granted) => {
+            if granted != m.authority { return recover_fail("authority not granted: ${AUTHORITY_ENV} is not the authority of the manifest") }
+        }
+        None => return recover_fail("authority not granted: ${AUTHORITY_ENV} is not set")
+    }
+    ro run = match apply_wave_checked(dir, m.batch, m.items, m.limit, m.width, recover_scope_text(m), a.fingerprint, recover_check(dir, digest), |at| recover_dispatch(dir, m, at)) {
+        Ok(r) => r
+        Err(reason) => return recover_fail(reason)
+    }
+    recover_report("apply", dir, a.fingerprint, recover_rows_run(run, m.limit), run.sent_to_adapter.len(), a.json)
+}
+
+// --reconcile: under the lock the exact receipts are recorded; nothing is sent and no attempt is made. The
+// fingerprint of the report is the review after the reconciliation, ready for a new --apply.
+fn recover_reconcile(dir str, m RecoverManifest, digest str, a RecoverArgs) Fs Os Io -> int {
+    ro run = match reconcile_wave(dir, m.batch, m.items, m.limit, m.width, recover_check(dir, digest), recover_confirm(dir)) {
+        Ok(r) => r
+        Err(reason) => return recover_fail(reason)
+    }
+    for note in recover_receipt_notes(dir, m) { put_err("alula recover: note: ${note}\n") }
+    ro review = match preview_wave_checked(dir, m.batch, m.items, m.limit, m.width, recover_scope_text(m), recover_check(dir, digest)) {
+        Ok(r) => r
+        Err(reason) => return recover_fail(reason)
+    }
+    recover_report("reconcile", dir, review.fingerprint, recover_rows_run(run, m.limit), 0, a.json)
+}
+
+/// `alula recover`: the words after `recover`. 0 every item is finished (a plan or an init), 1 items are not
+/// finished, 2 a wrong use, 3 refused or failed before or during the dispatch.
+export fn recover_command(args []str) Fs Os Io -> int {
+    if args.contains("--help") || args.contains("-h") {
+        put_out(recover_help_text())
+        return 0
+    }
+    ro a = match recover_parse(args) {
+        Ok(parsed) => parsed
+        Err(reason) => return usage_error("recover", reason)
+    }
+    ro dir = match recover_canon_dir(a.dir) {
+        Ok(d) => d
+        Err(reason) => return usage_error("recover", reason)
+    }
+    ro (m, digest) = match recover_read_manifest(dir) {
+        Ok(read) => read
+        Err(reason) => return usage_error("recover", reason)
+    }
+    if a.mode == "init" { return recover_init(dir, m, digest, a) }
+    if a.mode == "plan" { return recover_plan(dir, m, digest, a) }
+    if a.mode == "apply" { return recover_apply(dir, m, digest, a) }
+    recover_reconcile(dir, m, digest, a)
+}
