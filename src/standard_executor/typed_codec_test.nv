@@ -1,0 +1,252 @@
+// typed_codec_test.nv - the strict typed wire of a service party: scalars, records, variants, lists, nesting and
+// bounds through the codec of the engine; an input or a reply of another shape is refused.
+
+module alula.standard_executor
+
+import std.text
+import alula.machine.{TypeSpec, TypeDefs, RecordDef, VariantDef, CaseDef, FieldDef, EnumValue, IntType, IntMin, FloatType, TextType, BoolType, TextSet, IdType, NothingType, OptionalType, ListType, DictType, FullDictType, TupleType, RecordType, VariantType}
+import std.encoding.json.{JsonValue}
+import alula.machine.{Text, Null, Int, decode_typed, normalize_at, value_equal, RecordDef}
+import alula.machine_manifest.{type_schema_for}
+import alula.machine_typed.{typed_json_decode}
+import alula.machine_table.{PartyDef, ServiceParty}
+
+fn fd(name str, spec TypeSpec) -> FieldDef => { name, spec }
+
+fn tc_types_line_fields() -> []FieldDef => [fd("count", IntMin(1)), fd("price", FloatType), fd("note", OptionalType(TextType)), fd("on", BoolType), fd("id", IdType), fd("nothing", NothingType), fd("mode", TextSet(["fast", "slow"])), fd("tags", ListType(TextType)), fd("pairs", DictType { key: TextType, value: IntType }), fd("all", FullDictType { key: VariantType("Mode"), value: IntType }), fd("mix", TupleType([TextType, IntType])), fd("inner", RecordType("Empty"))]
+
+// the fields of Line inside a variant: a record party gives its request text, the strict profile is read for the other types
+fn box(fields str) -> str => `{"case":"Line","fields":${fields}}`
+
+fn tc_types() -> TypeDefs => {
+    records: [
+        RecordDef { name: "Query", fields: [fd("command", TextType)] },
+        RecordDef { name: "Empty", fields: []FieldDef.new() },
+        RecordDef { name: "Multi", fields: [fd("command", TextType), fd("count", IntType)] },
+        RecordDef { name: "Flag", fields: [fd("mode", TextSet(["fast", "slow"]))] },
+        RecordDef { name: "Key", fields: [fd("id", IdType)] },
+        RecordDef { name: "Flag", fields: [fd("mode", TextSet(["fast", "slow"]))] },
+        RecordDef { name: "Key", fields: [fd("id", IdType)] },
+        RecordDef { name: "Line", fields: tc_types_line_fields() },
+        RecordDef { name: "Unused", fields: [fd("x", IntMin(-1))] },
+    ],
+    variants: [
+        VariantDef { name: "Box", cases: [CaseDef { name: "Line", fields: tc_types_line_fields() }], values: []EnumValue.new() },
+        VariantDef { name: "Result", cases: [CaseDef { name: "Done", fields: [fd("code", IntType)] }, CaseDef { name: "Alive", fields: []FieldDef.new() }], values: []EnumValue.new() },
+        VariantDef { name: "Mode", cases: [CaseDef { name: "A", fields: []FieldDef.new() }, CaseDef { name: "B", fields: []FieldDef.new() }], values: [EnumValue { name: "A", value: "on" }, EnumValue { name: "B", value: "off" }] },
+    ],
+}
+
+fn tc_types_node() -> TypeDefs => {
+    records: [RecordDef { name: "Node", fields: [fd("next", OptionalType(RecordType("Node")))] }],
+    variants: []
+}
+
+fn tc_party(input TypeSpec, result TypeSpec) -> PartyDef => {
+    name: "process", id: "process", kind: ServiceParty, profile: [], signals: [], progress: [],
+    setting: "", nested: "", input_spec: [input], input_fields: [], callee_types: [], result_spec: [result], parse: [], counter: "",
+    contract_types: []
+}
+
+fn ti(p PartyDef, wire str) -> str {
+    match typed_input(p, tc_types(), wire) { Ok(t) => t, Err(e) => "ERR: ${e}" }
+}
+
+fn tr(p PartyDef, wire str) -> str {
+    match typed_result(p, tc_types(), wire) { Ok(t) => t, Err(e) => "ERR: ${e}" }
+}
+
+test "typed input: scalars, records and variants take the shape of the type" {
+    assert(ti(tc_party(TextType, TextType), `"ls"`) == `"ls"`)
+    assert(ti(tc_party(IntMin(1), IntType), `"7"`) == `"7"`)
+    assert(ti(tc_party(BoolType, BoolType), `true`) == `true`)
+    assert(ti(tc_party(TextSet(["fast", "slow"]), TextType), `"fast"`) == `"fast"`)
+    assert(ti(tc_party(TupleType([TextType, IntType]), TextType), `["ls","42"]`) == `["ls","42"]`)
+    // a one-text record takes its request text as it is (see the test of the request texts)
+    assert(ti(tc_party(RecordType("Query"), TextType), `ls`) == `{"command":"ls"}`)
+    assert(ti(tc_party(RecordType("Empty"), TextType), "") == `{}`)
+    assert(ti(tc_party(VariantType("Result"), TextType), `{"case":"Done","fields":{"code":"42"}}`) == `{"case":"Done","fields":{"code":"42"}}`)
+    assert(ti(tc_party(VariantType("Result"), TextType), `{"case":"Alive","fields":{}}`) == `{"case":"Alive","fields":{}}`)
+}
+
+test "typed input: nesting, lists, optionals, maps and bounds" {
+    ro p = tc_party(VariantType("Box"), TextType)
+    assert(ti(p, box(`{"count":"3","price":1.5,"note":{"some":"n"},"on":false,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"slow","tags":["a","b"],"pairs":[["k","1"]],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`)) == `{"case":"Line","fields":{"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"count":"3","id":"123e4567-e89b-12d3-a456-426614174000","inner":{},"mix":["m","2"],"mode":"slow","note":{"some":"n"},"nothing":null,"on":false,"pairs":[["k","1"]],"price":1.5,"tags":["a","b"]}}`)
+    assert(ti(p, box(`{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`)) == `{"case":"Line","fields":{"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"count":"3","id":"123e4567-e89b-12d3-a456-426614174000","inner":{},"mix":["m","2"],"mode":"fast","note":{"none":true},"nothing":null,"on":true,"pairs":[],"price":0.0,"tags":[]}}`)
+    assert(ti(tc_party(ListType(RecordType("Query")), TextType), `[{"command":"a"},{"command":"b"}]`) == `[{"command":"a"},{"command":"b"}]`)
+    assert(ti(tc_party(OptionalType(ListType(IntType)), TextType), `{"some":["1","2"]}`) == `{"some":["1","2"]}`)
+    assert(ti(tc_party(OptionalType(ListType(IntType)), TextType), `{"none":true}`) == `{"none":true}`)
+}
+
+test "typed input: a wire of another shape or outside the bounds is refused" {
+    ro line = tc_party(VariantType("Box"), TextType)
+    for bad in [
+        `{"count":"0","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":3,"price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":1},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":null,"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":1,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"quick","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[1],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":{"k":1},"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[{"case":"A","fields":{}},"1"],"mix":["m","2"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m"],"inner":{}}`,
+        `{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{},"extra":1}`,
+        `{"case":"Line","fields":{{"count":"3","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}}}`,
+        `{}`,
+        `{"case":"Other","fields":{}}`,
+    ] {
+        assert(ti(line, bad).starts_with("ERR: "))
+    }
+    for (spec, bad) in [
+        (TextType, `ls`),
+        (TextType, `1`),
+        (IntMin(1), `0`),
+        (BoolType, `1`),
+        (VariantType("Result"), `{"case":"Done","fields":{}}`),
+        (VariantType("Result"), `{"case":"Gone","fields":{}}`),
+        (VariantType("Result"), `{"$variant":"Result","name":"Alive"}`),
+        (VariantType("Result"), `{"case":"Line","fields":{}}`),
+        (VariantType("Mode"), `{"case":"B","fields":{"x":1}}`),
+        (VariantType("Mode"), `"off"`),
+        (RecordType("Empty"), `x`),
+        (TupleType([TextType, IntType]), `[1,"ls"]`),
+        (TupleType([TextType, IntType]), `["ls","42","1"]`),
+    ] {
+        assert(ti(tc_party(spec, TextType), bad).starts_with("ERR: "))
+    }
+    // a party of the field table or of two types has no typed wire
+    mut flat = tc_party(TextType, TextType)
+    flat.input_spec = []
+    assert(ti(flat, `"ls"`).starts_with("ERR: "))
+    // a type the manifest has no codec for
+    assert(ti(tc_party(DecodeOutcomeType(TextType), TextType), `{"none":true}`).starts_with("ERR: "))
+}
+
+test "typed result: the adapter result becomes the standard answer of the external codec" {
+    // a result `строка` is the text itself; a set of words and an id are JSON strings
+    assert(tr(tc_party(TextType, TextType), `{"result":"ok"}`) == `ok`)
+    assert(tr(tc_party(TextType, TextSet(["ok", "no"])), `{"result":"ok"}`) == `"ok"`)
+    assert(tr(tc_party(TextType, IdType), `{"result":"123e4567-e89b-12d3-a456-426614174000"}`) == `"123e4567-e89b-12d3-a456-426614174000"`)
+    assert(tr(tc_party(TextType, BoolType), `{"result":false}`) == `false`)
+    assert(tr(tc_party(TextType, NothingType), `{"result":null}`) == `null`)
+    // an int is a JSON number, a tuple an array, a record an object by its fields, a variant case/fields, an enum its word
+    assert(tr(tc_party(TextType, IntMin(1)), `{"result":"7"}`) == `7`)
+    assert(tr(tc_party(TextType, TupleType([TextType, IntType])), `{"result":["ls","42"]}`) == `["ls",42]`)
+    assert(tr(tc_party(TextType, RecordType("Query")), `{"result":{"command":"ls"}}`) == `{"command":"ls"}`)
+    assert(tr(tc_party(TextType, RecordType("Empty")), `{"result":{}}`) == `{}`)
+    assert(tr(tc_party(TextType, VariantType("Result")), `{"result":{"case":"Done","fields":{"code":"42"}}}`) == `{"case":"Done","fields":{"code":42}}`)
+    assert(tr(tc_party(TextType, VariantType("Result")), `{"result":{"case":"Alive","fields":{}}}`) == `{"case":"Alive","fields":{}}`)
+    assert(tr(tc_party(TextType, VariantType("Mode")), `{"result":{"case":"B","fields":{}}}`) == `"off"`)
+    // optionals, lists, dicts by pairs, a full dict keyed by the words of the enum
+    assert(tr(tc_party(TextType, ListType(RecordType("Query"))), `{"result":[{"command":"a"}]}`) == `[{"command":"a"}]`)
+    assert(tr(tc_party(TextType, OptionalType(IntType)), `{"result":{"some":"1"}}`) == `{"some":1}`)
+    assert(tr(tc_party(TextType, OptionalType(IntType)), `{"result":{"none":true}}`) == `{"none":true}`)
+    assert(tr(tc_party(TextType, DictType { key: TextType, value: IntType }), `{"result":[["k","1"]]}`) == `[["k",1]]`)
+    assert(tr(tc_party(TextType, FullDictType { key: VariantType("Mode"), value: IntType }), `{"result":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]]}`) == `[["on",1],["off",2]]`)
+    assert(tr(tc_party(TextType, DictType { key: VariantType("Mode"), value: IntType }), `{"result":[[{"case":"B","fields":{}},"5"]]}`) == `[["off",5]]`)
+}
+
+test "typed result: a nested result reads back by decode_typed into the same value" {
+    // the adapter gives the typed profile; the answer is the external codec; decode_typed(text) is the value again
+    ro p = tc_party(TextType, VariantType("Box"))
+    ro fm = `[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]]`
+    ro fields = `"count":"3","price":1.5,"note":{"some":"n"},"on":false,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"slow","tags":["a","b"],"pairs":[["k","1"]],"all":${fm},"mix":["m","2"],"inner":{}`
+    ro text = tr(p, `{"result":{"case":"Line","fields":{${fields}}}}`)
+    assert(text == `{"case":"Line","fields":{"all":[["on",1],["off",2]],"count":3,"id":"123e4567-e89b-12d3-a456-426614174000","inner":{},"mix":["m",2],"mode":"slow","note":{"some":"n"},"nothing":null,"on":false,"pairs":[["k",1]],"price":1.5,"tags":["a","b"]}}`)
+    ro value = decode_typed(text, VariantType("Box"), tc_types()).ok() ?? Null
+    // the same value the profile codec reads from the `result` of the adapter
+    ro (schema, declarations) = type_schema_for(VariantType("Box"), contract_types(VariantType("Box"), VariantType("Box"), tc_types())).ok() ?? (Null, Null)
+    ro direct = typed_json_decode(`{"case":"Line","fields":{${fields}}}`, schema, declarations).ok() ?? Int(-1)
+    assert(value_equal(normalize_at(VariantType("Box"), value, tc_types()), normalize_at(VariantType("Box"), direct, tc_types())))
+    // a list of optional records, nested three deep, reads back too
+    ro deep_spec = ListType(OptionalType(RecordType("Node")))
+    ro deep = typed_result(tc_party(TextType, deep_spec), tc_types_node(), `{"result":[{"some":{"next":{"some":{"next":{"none":true}}}}},{"none":true}]}`).ok() ?? ""
+    assert(deep == `[{"some":{"next":{"some":{"next":{"none":true}}}}},{"none":true}]`)
+    assert(decode_typed(deep, deep_spec, tc_types_node()).is_ok())
+    // the text of the external codec is never the internal wire
+    assert(tr(tc_party(TextType, RecordType("Query")), `{"result":{"command":"ls"}}`) != `{"$record":"Query","fields":{"command":"ls"}}`)
+}
+
+test "typed result: a reply of another shape or outside the bounds is refused" {
+    for bad in [``, `not json`, `null`, `[]`, `"ok"`, `{}`, `{"error":"x"}`, `{"result":"ok","extra":1}`, `{"result":"ok","Result":1}`, `{"Result":"ok"}`] {
+        assert(tr(tc_party(TextType, TextType), bad) == "ERR: invalid adapter reply")
+    }
+    assert(tr(tc_party(TextType, TextType), `{"result":{"ok":true}}`) == "ERR: invalid typed service result")
+    for (spec, bad) in [
+        (TextType, `{"result":1}`), (TextSet(["ok", "no"]), `{"result":"maybe"}`), (IntMin(1), `{"result":"0"}`), (IntMin(1), `{"result":1}`),
+        (BoolType, `{"result":"true"}`), (TupleType([TextType, IntType]), `{"result":[1,"ls"]}`),
+        (RecordType("Query"), `{"result":{"command":"ls","x":1}}`), (VariantType("Result"), `{"result":{"case":"Gone","fields":{}}}`),
+        (VariantType("Mode"), `{"result":[{"case":"A","fields":{}}]}`), (FullDictType { key: VariantType("Mode"), value: IntType }, `{"result":[[{"case":"A","fields":{}},"1"]]}`),
+        (OptionalType(IntType), `{"result":null}`), (OptionalType(IntType), `{"result":{"none":1}}`),
+    ] {
+        assert(tr(tc_party(TextType, spec), bad).starts_with("ERR: "))
+    }
+    mut flat = tc_party(TextType, TextType)
+    flat.result_spec = []
+    assert(tr(flat, `{"result":"ok"}`).starts_with("ERR: "))
+}
+
+test "contract types: only what the two types of the party reach" {
+    ro own = contract_types(RecordType("Query"), VariantType("Result"), tc_types())
+    assert(own.records.len() == 1 && own.records[0].name == "Query")
+    assert(own.variants.len() == 1 && own.variants[0].name == "Result")
+    // a bound the manifest refuses in a type the service does not use does not matter
+    ro full = contract_types(ListType(OptionalType(VariantType("Box"))), FullDictType { key: VariantType("Mode"), value: IntType }, tc_types())
+    // Box copies the fields of Line, so Line itself is not reached
+    assert(full.records.len() == 1 && full.variants.len() == 2)
+    ro item = box(`{"count":"1","price":0.0,"note":{"none":true},"on":true,"id":"123e4567-e89b-12d3-a456-426614174000","nothing":null,"mode":"fast","tags":[],"pairs":[],"all":[[{"case":"A","fields":{}},"1"],[{"case":"B","fields":{}},"2"]],"mix":["m","2"],"inner":{}}`)
+    assert(ti(tc_party(ListType(OptionalType(VariantType("Box"))), TextType), `[{"some":${item}}]`).starts_with(`[{"some":{"case":"Line","fields":{"all":`))
+    // a recursive declaration closes over itself and still ends
+    mut rec = tc_types()
+    rec.records.push(RecordDef { name: "Node", fields: [fd("next", OptionalType(RecordType("Node")))] })
+    ro node = contract_types(RecordType("Node"), TextType, rec)
+    assert(node.records.len() == 1 && node.records[0].name == "Node")
+    assert(ti(tc_party(RecordType("Node"), TextType), `x`) == "ERR: invalid typed service request")
+    assert(ti(tc_party(RecordType("Query"), TextType), `{"command":"ls"}`) == `{"command":"{\"command\":\"ls\"}"}`)
+}
+
+test "typed wire: the request texts of the machine, int 255 and a wrong bool" {
+    // the three texts a machine writes for a record party, with the whole types of the machine given as they are
+    // (the set holds a record the service does not reach and whose bound the manifest refuses)
+    assert(ti(tc_party(RecordType("Query"), RecordType("Query")), `ls`) == `{"command":"ls"}`)
+    assert(ti(tc_party(RecordType("Empty"), RecordType("Empty")), "") == `{}`)
+    // a multi-field record takes only the wrapper: a typed JSON, a bare text and a wrapper with an unknown field are refused
+    for bad in [`{"$record":"Request","fields":{"command":"ls","x":1}}`, `{"$record":"Other","fields":{"command":"ls"}}`, `{}`, `{"command":"ls","count":"2"}`, `{"$record":"Request","fields":{"command":"ls","count":"2"}}`] {
+        assert(ti(tc_party(RecordType("Multi"), RecordType("Multi")), bad) == "ERR: invalid typed service request")
+    }
+    assert(ti(tc_party(RecordType("Multi"), RecordType("Multi")), `{"$record":"Request","fields":{"count":2,"command":"ls"}}`) == `{"command":"ls","count":"2"}`)
+    assert(ti(tc_party(RecordType("Empty"), RecordType("Empty")), `x`) == "ERR: invalid typed service request")
+    // 255 is inside i64 and every bound up to it, and outside a bound above it; the answer is the same number
+    assert(ti(tc_party(IntType, IntMin(0)), `"255"`) == `"255"`)
+    assert(ti(tc_party(IntMin(255), IntMin(1)), `"255"`) == `"255"`)
+    assert(ti(tc_party(IntMin(256), IntMin(1)), `"255"`) == "ERR: invalid typed service request")
+    assert(ti(tc_party(IntMin(1), IntMin(1)), `255`) == "ERR: invalid typed service request")
+    assert(ti(tc_party(IntMin(1), IntMin(1)), `"0255"`) == "ERR: invalid typed service request")
+    assert(tr(tc_party(IntType, IntMin(1)), `{"result":"255"}`) == `255`)
+    assert(tr(tc_party(IntType, IntMin(256)), `{"result":"255"}`) == "ERR: invalid typed service result")
+    assert(tr(tc_party(IntType, IntMin(1)), `{"result":255}`) == "ERR: invalid typed service result")
+    // a bool is only the JSON true / false
+    assert(tr(tc_party(BoolType, BoolType), `{"result":false}`) == `false`)
+    for bad in [`{"result":"false"}`, `{"result":0}`, `{"result":1}`, `{"result":null}`, `{"result":{"some":true}}`] {
+        assert(tr(tc_party(BoolType, BoolType), bad) == "ERR: invalid typed service result")
+    }
+    for bad in [`"true"`, `1`, `null`, `{"none":true}`] {
+        assert(ti(tc_party(BoolType, BoolType), bad) == "ERR: invalid typed service request")
+    }
+}
+
+test "typed input: a one-text record keeps its request text as it is" {
+    ro p = tc_party(RecordType("Query"), RecordType("Query"))
+    // a text that looks like a field table, like typed JSON, like a wrapper, like the empty record or like a refused shape is the field, never `ls`
+    for text in [`{command:ls}`, `{"command":"ls"}`, `{"$record":"Request","fields":{"command":"ls"}}`, ``, ` `, `{}`, `{"command":"ls","x":1}`] {
+        assert(ti(p, text) == `{"command":${JsonValue.str(text).to_str()}}`)
+    }
+    assert(ti(p, `{command:ls}`) == `{"command":"{command:ls}"}`)
+    assert(ti(p, `{"command":"ls"}`) == `{"command":"{\"command\":\"ls\"}"}`)
+    assert(ti(p, ``) == `{"command":""}`)
+    // the result of the same record is still read by the codec only
+    assert(tr(p, `{"result":{"command":"ls"}}`) == `{"command":"ls"}`)
+    assert(tr(p, `{"result":"ls"}`) == "ERR: invalid typed service result")
+}

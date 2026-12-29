@@ -1,0 +1,96 @@
+module alula.standard_executor
+
+import std.text
+import std.encoding.json.{Json}
+import std.os.{Os, Proc}
+import std.time.duration
+import alula.machine.{TypeDefs, Text, value_json}
+import alula.machine_table.{PartyDef}
+import alula.process_runner.{Launch, LaunchVariable, run_granted}
+import alula.durable.{SendResult}
+
+// The operator controls the executable, argv and registry. Machine values
+// cross the process boundary only in the typed stdin envelope.
+type TypedAdapter { party PartyDef, types TypeDefs, program str, folder str, args []str, timeout int }
+type TypedInvocation { key str, body str }
+
+fn bind_typed(m ServiceMount, p PartyDef, types TypeDefs, registry_sha str) Fs -> Result[TypedAdapter, str] {
+    if p.input_spec.len() != 1 || p.result_spec.len() != 1 { return Err("expected typed service signature") }
+    ro raw = text_file("${m.directory}/grant.json")?
+    if raw.byte_len() > 65536 || digest(raw) != m.pin { return Err("typed grant changed") }
+    ro parsed = match Json.parse(raw) { Ok(j) => j.object(), Err(_) => None }
+    ro g = match parsed { Some(obj) => obj, None => return Err("invalid typed grant") }
+    if g.len() != 6 || (string_field(g, "service") ?? "") != m.id ||
+        (string_field(g, "registry_sha256") ?? "") != registry_sha {
+        return Err("typed contract mismatch")
+    }
+    ro program = string_field(g, "program") ?? ""
+    ro folder = string_field(g, "folder") ?? ""
+    if !absolute_location(program) || !absolute_location(folder) || program.bytes().contains(0) || folder.bytes().contains(0) {
+        return Err("invalid typed process location")
+    }
+    ro timeout = match g.get("timeout_ms") { Some(v) => v.int() ?? 0, None => 0 }
+    if timeout < 1 || timeout > 86400000 { return Err("invalid typed timeout") }
+    ro values = match g.get("argv") { Some(v) => v.array(), None => None }
+    mut args = []str.new()
+    match values {
+        None => return Err("expected fixed argv")
+        Some(xs) => {
+            for x in xs {
+                ro arg = match x.str() { Some(s) => s, None => return Err("expected string argument") }
+                if arg.bytes().contains(0) { return Err("invalid argument") }
+                args.push(arg)
+            }
+        }
+    }
+    Ok(TypedAdapter { party: p, types, program, folder, args, timeout })
+}
+
+fn typed_invocation(m ServiceMount, dir str, instance str, id str, input str) Fs -> Option[TypedInvocation] {
+    ro a = m.adapter?
+    ro artifact = text_file("${dir}/artifact").ok()?
+    ro payload = typed_input(a.party, a.types, input).ok()?
+    ro fingerprint = digest(input)
+    ro key = digest("typed-v1:${digest(instance)}:${digest(id)}:${digest(m.id)}:${artifact}:${m.pin}:${fingerprint}")
+    ro body = "{\"version\":1,\"key\":\"${key}\",\"service\":${value_json(Text(m.id))},\"instance\":${value_json(Text(instance))},\"request\":${value_json(Text(id))},\"artifact\":\"${artifact}\",\"input_sha256\":\"${fingerprint}\",\"input\":${payload}}"
+    Some(TypedInvocation { key, body })
+}
+
+fn typed_answer(a TypedAdapter, key str, text str) -> Option[str] {
+    if text.byte_len() > 262144 { return None }
+    ro envelope = Json.parse(text).ok()?.object()?
+    if envelope.len() != 2 || string_field(envelope, "key")? != key { return None }
+    typed_result(a.party, a.types, string_field(envelope, "response")?).ok()
+}
+
+fn typed_receipt(m ServiceMount, dir str, instance str, id str, input str) Fs -> Option[(str, str)] {
+    ro call = typed_invocation(m, dir, instance, id, input)?
+    ro text = text_file("${m.directory}/receipts/${call.key}.json").ok()?
+    ro answer = typed_answer(m.adapter?, call.key, text)?
+    Some((answer, "typed=${digest(text)}"))
+}
+
+fn dispatch_typed(m ServiceMount, dir str, instance str, id str, input str) Fs Os Proc Time -> SendResult {
+    ro a = match m.adapter { Some(item) => item, None => return Refused("NoResult") }
+    ro call = match typed_invocation(m, dir, instance, id, input) {
+        Some(request) => request
+        None => return Refused("NoResult")
+    }
+    ro spec = Launch {
+        program: a.program, cwd: a.folder, argv: a.args, environment: []LaunchVariable.new(),
+        input: call.body.bytes(), timeout_ms: a.timeout, stdout_limit: 262144, stderr_limit: 4096
+    }
+    ro deadline = (Time.now().unix_millis() as int) + a.timeout
+    match run_granted(spec, m.directory, m.pin, call.key, deadline) {
+        ExitV1(code, out, err) => {
+            if code != 0 || out.total != out.data.len() { return Lost("typed-process") }
+            ro body = match out.data.to_str() { Ok(t) => t, Err(_) => return Lost("typed-encoding") }
+            match typed_answer(a, call.key, body) {
+                Some(answer) => Applied(answer)
+                None => Lost("typed-response")
+            }
+        }
+        Refused(reason) => Refused(reason)
+        _ => Lost("typed-process")
+    }
+}

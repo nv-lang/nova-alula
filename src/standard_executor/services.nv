@@ -12,9 +12,9 @@ import alula.service_adapters.{prepare_operation, decode_operation, gitlab_nativ
 import alula.process_runner.{Launch, LaunchVariable, run_granted}
 import alula.durable.{SendResult}
 
-type ServiceMount { id str, directory str, pin str, bound Option[BoundService] }
+type ServiceMount { id str, directory str, pin str, bound Option[BoundService], typed bool, adapter Option[TypedAdapter] }
 
-fn service_mount(id str, value str) -> Result[ServiceMount, str] {
+fn service_mount(id str, value str, typed bool) -> Result[ServiceMount, str] {
     if !word(id) || builtin(id) != Unbound {
         return Err("invalid or reserved service id")
     }
@@ -29,7 +29,7 @@ fn service_mount(id str, value str) -> Result[ServiceMount, str] {
     for c in pin.chars() {
         if !c.is_ascii_digit() && !(c >= 'a' && c <= 'f') { return Err("invalid service pin") }
     }
-    Ok(ServiceMount { id, directory, pin, bound: None })
+    Ok(ServiceMount { id, directory, pin, bound: None, typed, adapter: None })
 }
 
 fn mount_index(mounts []ServiceMount, id str) -> int {
@@ -47,8 +47,13 @@ fn read_binding(m ServiceMount) Fs -> Result[str, str] {
     Ok(text)
 }
 
-fn register_service(mut mounts []ServiceMount, party PartyDef, types TypeDefs) Fs -> Result[(), str] {
+fn register_service(mut mounts []ServiceMount, party PartyDef, types TypeDefs, registry_sha str) Fs -> Result[(), str] {
     ro i = mount_index(mounts, party.id)
+    if mounts[i].typed {
+        ro adapter = bind_typed(mounts[i], party, types, registry_sha)?
+        mounts[i].adapter = Some(adapter)
+        return Ok(())
+    }
     ro binding = parse_binding(read_binding(mounts[i])?)?
     ro registry = adapter_registry([gitlab_stand(party.id)])?
     for op in binding.operations {
@@ -92,7 +97,8 @@ fn service_launch(plan PreparedOperation, grant JsonObject) -> Option[Launch] {
     })
 }
 
-fn dispatch_service(m ServiceMount, input str, instance str, id str) Fs Os Proc Time -> SendResult {
+fn dispatch_service(m ServiceMount, dir str, input str, instance str, id str) Fs Os Proc Time -> SendResult {
+    if m.typed { return dispatch_typed(m, dir, instance, id, input) }
     ro service = match m.bound { Some(s) => s, None => return Refused("NoResult") }
     ro plan = match prepare_operation(service, input) { Ok(op) => op, Err(_) => return Refused("NoResult") }
     if !word(plan.operation_id) || read_binding(m).is_err() { return Refused("NoResult") }
@@ -133,6 +139,7 @@ fn dispatch_service(m ServiceMount, input str, instance str, id str) Fs Os Proc 
 // Only an operator-owned reconciler may publish receipts here. Never use
 // files supplied by the machine or the external process as evidence.
 fn verified_receipt(m ServiceMount, dir str, instance str, id str, input str) Fs -> Option[(str, str)] {
+    if m.typed { return typed_receipt(m, dir, instance, id, input) }
     ro service = m.bound?
     ro plan = prepare_operation(service, input).ok()?
     ro _ = read_binding(m).ok()?

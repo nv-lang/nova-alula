@@ -1,0 +1,285 @@
+// typed_codec.nv - the strict typed wire of a service party: the input of `Order.send` to the JSON of the external
+// adapter, and the JSON `result` of the adapter to the standard answer text (`Applied`). The existing engine codec does
+// the work (`machine_type_schema` and `alula.machine_typed`); this file only names the two borders and keeps the old
+// service path (`dispatch_service`) as it was.
+
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import alula.machine.{TypeSpec, TypeDefs, RecordDef, VariantDef, FieldDef, RecordField, Value, Null, Int, Float, Bool, Text, List, Dict, Record, Variant, SomeV, make_record, check_value, normalize_at, parse_value, decode_typed, value_equal, enum_word, is_enum_type}
+import alula.machine_table.{PartyDef}
+import alula.machine_manifest.{type_schema_for}
+import alula.machine_typed.{typed_json_decode, typed_json_encode}
+
+// The text of the request of a field-table party is not a typed wire: it keeps the old path.
+fn whole_spec(specs []TypeSpec, what str) -> Result[TypeSpec, str] {
+    if specs.len() != 1 { return Err("${what} of the party is not one whole type") }
+    Ok(specs[0])
+}
+
+fn spec_names(spec TypeSpec, mut names []str) -> () {
+    match spec {
+        RecordType(_) | VariantType(_) => {
+            ro name = match spec { RecordType(n) => n, VariantType(n) => n, _ => "" }
+            if !names.contains(name) { names.push(name) }
+        }
+        OptionalType(inner) => spec_names(inner, names)
+        ListType(inner) => spec_names(inner, names)
+        DictType { key, value } => { spec_names(key, names); spec_names(value, names) }
+        FullDictType { key, value } => { spec_names(key, names); spec_names(value, names) }
+        TupleType(items) => for item in items { spec_names(item, names) }
+        _ => ()
+    }
+}
+
+/// Only the records and variants reachable from the two types of the party: the codec checks the whole table of
+/// declarations before it reads a value, so a type of the machine the service does not use must not be in it.
+export fn contract_types(input TypeSpec, result TypeSpec, types TypeDefs) -> TypeDefs {
+    mut names = []str.new()
+    spec_names(input, names)
+    spec_names(result, names)
+    mut at = 0
+    while at < names.len() {
+        ro name = names[at]
+        at += 1
+        for r in types.records {
+            if r.name == name { for f in r.fields { spec_names(f.spec, names) } }
+        }
+        for v in types.variants {
+            if v.name == name { for c in v.cases { for f in c.fields { spec_names(f.spec, names) } } }
+        }
+    }
+    mut records = []RecordDef.new()
+    for r in types.records {
+        if names.contains(r.name) { records.push(r) }
+    }
+    mut variants = []VariantDef.new()
+    for v in types.variants {
+        if names.contains(v.name) { variants.push(v) }
+    }
+    TypeDefs { records, variants }
+}
+
+
+fn schema_of(spec TypeSpec, types TypeDefs, what str) -> Result[(Value, Value), str] {
+    match type_schema_for(spec, types) {
+        Ok(parts) => Ok(parts)
+        Err(e) => Err("${what} type has no codec: ${e}")
+    }
+}
+
+// The request text of a record party (the field-table wire), in the order of the old path: an empty record is "",
+// the text of a record of one text field (a text, a set of words, an id) is the whole text as it is (even when it looks
+// like JSON), the rest is the wrapper `{"$record":"Request","fields":{...}}` with the names of the record. A record
+// party has no other input.
+fn request_text(name str, types TypeDefs, wire str) -> Option[Value] {
+    for record in types.records {
+        if record.name != name { continue }
+        if record.fields.len() == 0 && wire == "" { return Some(make_record(name, []RecordField.new())) }
+        // the one field is a text: a text, a set of words and an id are all a `Text` on the wire (`request_text` of the machine)
+        if record.fields.len() == 1 && text_like(record.fields[0].spec) {
+            return Some(make_record(name, [RecordField { name: record.fields[0].name, value: Text(wire) }]))
+        }
+        match parse_value(wire) {
+            Ok(Record { name: "Request", fields }) => return Some(make_record(name, fields))
+            _ => return None
+        }
+    }
+    None
+}
+
+fn checked(spec TypeSpec, value Value, types TypeDefs, what str) -> Result[Value, str] {
+    match check_value(spec, value, types) {
+        Ok(_) => Ok(normalize_at(spec, value, types))
+        Err(_) => Err("invalid typed service ${what}")
+    }
+}
+
+/// The input of `Order.send` of a service party to the strict JSON for the adapter. The wire is the typed JSON of the
+/// service input (what the machine writes by the codec of the engine), or the request text of a record party; it is
+/// checked by the type and written again by the codec, so the adapter gets exactly the declared shape.
+export fn typed_input(p PartyDef, types TypeDefs, wire str) -> Result[str, str] {
+    ro spec = whole_spec(p.input_spec, "input")?
+    ro own = contract_types(spec, spec, types)
+    ro (schema, declarations) = schema_of(spec, own, "input")?
+    // a record party gives its request text only; every other type gives the typed JSON of the codec
+    ro value = match spec {
+        RecordType(name) => request_text(name, own, wire).ok_or("invalid typed service request")?
+        _ => match typed_json_decode(wire, schema, declarations) {
+            Ok(v) => v
+            Err(_) => return Err("invalid typed service request")
+        }
+    }
+    ro value = checked(spec, value, own, "request")?
+    match typed_json_encode(value, schema, declarations) {
+        Ok(text) => Ok(text)
+        Err(_) => Err("invalid typed service request")
+    }
+}
+
+// A type whose values are a text on the wire.
+fn text_like(spec TypeSpec) -> bool => spec == TextType || spec == IdType || (match spec { TextSet(_) => true, _ => false })
+
+// The text of a value of an enumeration in the external codec: its word (P-7) when it has one, else the name of the case.
+fn enum_text(types TypeDefs, type_name str, case_name str) -> str => enum_word(types, type_name, case_name) ?? case_name
+
+fn put(mut o JsonObject, key str, value JsonValue) -> () {
+    ro replaced = o.insert(key, value)
+}
+
+// The value (checked and normalized) as the external codec writes it (the codec of the answer of a party, `decode_typed`):
+// a record is an object by the names of its fields, a tuple is an array, a variant with fields is `{"case","fields"}`,
+// a value of an enumeration is its word, an optional is `{"none":true}` / `{"some":v}`, a dict is an array of the pairs,
+// an int is a JSON number; a text, a set of words and an id are JSON strings.
+fn external_json(spec TypeSpec, v Value, types TypeDefs) -> Result[JsonValue, str] {
+    match spec {
+        IntType | IntMin(_) => match v { Int(n) => Ok(JsonValue.int(n)), _ => Err("invalid typed service result") }
+        FloatType => match v { Float(x) => Ok(JsonValue.num(x)), _ => Err("invalid typed service result") }
+        TextType | TextSet(_) | IdType => match v { Text(t) => Ok(JsonValue.str(t)), _ => Err("invalid typed service result") }
+        BoolType => match v { Bool(b) => Ok(JsonValue.bool(b)), _ => Err("invalid typed service result") }
+        NothingType => match v { Null => Ok(JsonValue.null()), _ => Err("invalid typed service result") }
+        OptionalType(inner) => match v {
+            Null => {
+                mut o = JsonObject.new()
+                put(o, "none", JsonValue.bool(true))
+                Ok(JsonValue.object(o))
+            }
+            SomeV(item) => {
+                mut o = JsonObject.new()
+                put(o, "some", external_json(inner, item, types)?)
+                Ok(JsonValue.object(o))
+            }
+            _ => Err("invalid typed service result")
+        }
+        ListType(inner) => match v {
+            List(items) => {
+                mut out = []JsonValue.new()
+                for item in items { out.push(external_json(inner, item, types)?) }
+                Ok(JsonValue.array(out))
+            }
+            _ => Err("invalid typed service result")
+        }
+        DictType { key, value } => match v {
+            Dict(entries) => {
+                mut out = []JsonValue.new()
+                for e in entries.entries() {
+                    out.push(JsonValue.array([external_json(key, e.key, types)?, external_json(value, e.value, types)?]))
+                }
+                Ok(JsonValue.array(out))
+            }
+            _ => Err("invalid typed service result")
+        }
+        FullDictType { key, value } => match v {
+            Dict(entries) => {
+                mut out = []JsonValue.new()
+                for e in entries.entries() {
+                    out.push(JsonValue.array([external_json(key, e.key, types)?, external_json(value, e.value, types)?]))
+                }
+                Ok(JsonValue.array(out))
+            }
+            _ => Err("invalid typed service result")
+        }
+        TupleType(items) => match v {
+            Record { name: "", fields } => {
+                if fields.len() != items.len() { return Err("invalid typed service result") }
+                mut out = []JsonValue.new()
+                mut i = 0
+                for f in fields {
+                    out.push(external_json(items[i], f.value, types)?)
+                    i += 1
+                }
+                Ok(JsonValue.array(out))
+            }
+            _ => Err("invalid typed service result")
+        }
+        RecordType(_) => match v {
+            Record { name: _, fields } => {
+                mut o = JsonObject.new()
+                for f in fields { put(o, f.name, external_json(field_spec(types, spec, f.name)?, f.value, types)?) }
+                Ok(JsonValue.object(o))
+            }
+            _ => Err("invalid typed service result")
+        }
+        VariantType(type_name) => match v {
+            Variant { type_name: _, name, fields } => {
+                if is_enum_type(types, type_name) { return Ok(JsonValue.str(enum_text(types, type_name, name))) }
+                mut o = JsonObject.new()
+                put(o, "case", JsonValue.str(name))
+                mut fo = JsonObject.new()
+                for f in fields { put(fo, f.name, external_json(case_field_spec(types, type_name, name, f.name)?, f.value, types)?) }
+                put(o, "fields", JsonValue.object(fo))
+                Ok(JsonValue.object(o))
+            }
+            _ => Err("invalid typed service result")
+        }
+        _ => Err("invalid typed service result")
+    }
+}
+
+// The declared type of a field of a record and of a case of a variant.
+fn field_spec(types TypeDefs, spec TypeSpec, field str) -> Result[TypeSpec, str] {
+    ro name = match spec { RecordType(n) => n, _ => return Err("invalid typed service result") }
+    for r in types.records {
+        if r.name == name { for f in r.fields { if f.name == field { return Ok(f.spec) } } }
+    }
+    Err("invalid typed service result")
+}
+
+fn case_field_spec(types TypeDefs, type_name str, case_name str, field str) -> Result[TypeSpec, str] {
+    for v in types.variants {
+        if v.name == type_name {
+            for c in v.cases {
+                if c.name == case_name { for f in c.fields { if f.name == field { return Ok(f.spec) } } }
+            }
+        }
+    }
+    Err("invalid typed service result")
+}
+
+// The standard answer text of the machine, in the external codec of a service party (`agent_answer_value`): a result
+// `строка` is the text itself, the rest is JSON read by `decode_typed`. The text is read back and compared with the
+// value before it is given out.
+fn answer_text(spec TypeSpec, value Value, types TypeDefs) -> Result[str, str] {
+    if spec == TextType {
+        match value { Text(s) => return Ok(s), _ => return Err("invalid typed service result") }
+    }
+    ro j = external_json(spec, value, types)?
+    ro text = j.to_str()
+    match decode_typed(text, spec, types) {
+        Ok(back) => if value_equal(normalize_at(spec, back, types), value) { Ok(text) } else { Err("invalid typed service result") }
+        Err(_) => Err("invalid typed service result")
+    }
+}
+
+// The JSON of the `result` field of the adapter reply; a reply of another shape is `None`.
+fn result_json(wire str) -> Option[JsonValue] {
+    ro v = match Json.parse(wire) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    ro reply = match v.object() {
+        Some(o) => o
+        None => return None
+    }
+    if reply.len() != 1 || !reply.contains("result") { return None }
+    reply.get("result")
+}
+
+/// The JSON reply of the external adapter to the standard answer text for `Applied`. The reply is exactly one object
+/// `{"result":...}` whose `result` is the typed JSON of the service result; a reply of another shape, an unknown key,
+/// a value of another type or outside its bounds is refused. The answer is what a service party reads
+/// (`agent_answer_value`): a result `строка` is the text itself, the rest is the external codec (`decode_typed`).
+export fn typed_result(p PartyDef, types TypeDefs, wire str) -> Result[str, str] {
+    ro spec = whole_spec(p.result_spec, "result")?
+    ro own = contract_types(spec, spec, types)
+    ro (schema, declarations) = schema_of(spec, own, "result")?
+    ro result = match result_json(wire) {
+        Some(v) => v
+        None => return Err("invalid adapter reply")
+    }
+    ro value = match typed_json_decode(result.to_str(), schema, declarations) {
+        Ok(v) => v
+        Err(_) => return Err("invalid typed service result")
+    }
+    answer_text(spec, checked(spec, value, own, "result")?, own)
+}
