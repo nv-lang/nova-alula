@@ -1,0 +1,124 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject}
+import std.fs.{Path, read}
+import alula.process_snapshot.{snapshot_verify}
+import std.text
+import std.crypto.sha256.{Sha256}
+
+// The pinned grant file is one exact invocation, or a manifest that names
+// several. Every entry still binds one program, cwd, argv, stdin and lifetime.
+export type NamedGrant { name str, grant JsonObject }
+export type GrantFile { manifest bool, grants []NamedGrant }
+
+fn hex_digest(value str) -> bool {
+    if value.byte_len() != 64 { return false }
+    for c in value.chars() {
+        if !c.is_ascii_digit() && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn manifest_grant(name str, g JsonObject) -> Result[NamedGrant, str] {
+    if !word(name) || name.byte_len() > 64 { return Err("invalid grant name") }
+    for key in ["program", "program_sha256", "argv", "folder", "stdin", "lifetime", "snapshot_id"] {
+        if !g.contains(key) { return Err("incomplete grant ${name}") }
+    }
+    if g.len() != (if g.contains("env") { 8 } else { 7 }) { return Err("invalid grant ${name}") }
+    for key in ["folder", "program"] {
+        ro path = string_field(g, key) ?? ""
+        if !path.starts_with("/") || path.bytes().contains(0) { return Err("invalid grant path ${name}") }
+    }
+    ro input = match string_field(g, "stdin") { Some(s) => s, None => return Err("invalid stdin") }
+    if input.byte_len() > 1048576 { return Err("invalid stdin") }
+    ro args = match g.get("argv") {
+        Some(v) => match v.array() { Some(items) => items, None => return Err("invalid argv") }
+        None => return Err("missing argv")
+    }
+    for arg in args {
+        match arg.str() {
+            Some(s) => if s.bytes().contains(0) { return Err("invalid argument") }
+            None => return Err("invalid argument")
+        }
+    }
+    if !hex_digest(string_field(g, "program_sha256") ?? "") || !hex_digest(string_field(g, "snapshot_id") ?? "") {
+        return Err("invalid grant digest ${name}")
+    }
+    if string_field(g, "lifetime") != Some("foreground") { return Err("manifest grants are foreground") }
+    Ok(NamedGrant { name, grant: g })
+}
+
+fn manifest_of(raw str) -> Result[GrantFile, str] {
+    ro parsed = match Json.parse(raw) { Ok(v) => match v.object() { Some(o) => o, None => return Err("invalid process grant") }, Err(_) => return Err("invalid process grant") }
+    if !parsed.contains("grants") {
+        // A single grant is validated where it is launched, as before.
+        return Ok(GrantFile { manifest: false, grants: []NamedGrant.new() })
+    }
+    ro entries = match parsed.get("grants") { Some(v) => match v.object() { Some(o) => o, None => return Err("invalid grant manifest") }, None => return Err("invalid grant manifest") }
+    if parsed.len() != 2 || match parsed.get("version") { Some(v) => (v.int() ?? -1) != 1, None => true } { return Err("invalid grant manifest") }
+    if entries.len() == 0 || entries.len() > 64 { return Err("invalid grant manifest size") }
+    mut grants = []NamedGrant.new()
+    for (name, value) in entries {
+        ro g = match value.object() { Some(o) => o, None => return Err("invalid grant ${name}") }
+        grants.push(manifest_grant(name, g)?)
+    }
+    Ok(GrantFile { manifest: true, grants })
+}
+
+export fn load_grants(raw str) -> Result[GrantFile, str] => manifest_of(raw)
+
+// A request under a manifest names its grant and repeats the exact invocation.
+// The four legacy fields alone never select a manifest entry.
+fn select_grant(text str, form str, file GrantFile) -> Result[int, str] {
+    match selected(text, form, file) {
+        Some(i) => Ok(i)
+        None => Err("no named grant for request")
+    }
+}
+
+fn selected(text str, form str, file GrantFile) -> Option[int] {
+    ro call = Json.parse(text).ok()?.object()?.get("fields")?.object()?.get("call")?.object()?
+    if string_field(call, "$variant")? != "ProcessCall" || string_field(call, "name")? != form { return None }
+    ro fields = call.get("fields")?.object()?
+    if !file.manifest { return if fields.len() == 4 { Some(0) } else { None } }
+    if fields.len() != 5 { return None }
+    ro wanted = string_field(fields, "grant")?
+    mut i = 0
+    for entry in file.grants {
+        if entry.name == wanted { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+export fn program_digest(path str) Fs -> Result[str, str] {
+    match read(Path.posix(path)) {
+        Ok(data) => Ok(Sha256.hash_str(data))
+        Err(_) => Err("cannot read program")
+    }
+}
+
+// Every entry is re-read from disk. The executor binds the program bytes and
+// the snapshot at preparation, before each launch and before a resumed launch.
+export fn verify_entry(entry NamedGrant) Fs -> Result[(), str] {
+    match entry_parts(entry) {
+        None => Err("incomplete grant ${entry.name}")
+        Some((program, folder, snapshot, pinned)) => {
+            ro actual = program_digest(program)?
+            if actual != pinned { return Err("program changed ${entry.name}") }
+            match snapshot_verify(folder, program, snapshot) {
+                Ok(()) => Ok(())
+                Err(reason) => Err("snapshot drift ${entry.name}: ${reason}")
+            }
+        }
+    }
+}
+
+fn entry_parts(entry NamedGrant) -> Option[(str, str, str, str)] {
+    Some((string_field(entry.grant, "program")?, string_field(entry.grant, "folder")?, string_field(entry.grant, "snapshot_id")?, string_field(entry.grant, "program_sha256")?))
+}
+
+export fn verify_manifest(file GrantFile) Fs -> Result[(), str] {
+    for entry in file.grants { verify_entry(entry)? }
+    Ok(())
+}

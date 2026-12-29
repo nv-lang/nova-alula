@@ -222,6 +222,7 @@ fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
     ro host = match load_host(b.registry, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
     ro machine = match load_alula_machine(b.tree, host) { Ok(m) => m, Err(_) => return Err("invalid machine tree") }
     mut cfg = settings(b.config)?
+    if cfg.queue > 0 && manifest_mode(cfg)? { return Err("manifest grants require the foreground profile") }
     if machine.def.alula_version != "0.38" && machine.def.alula_version != "0.37" && machine.def.alula_version != "0.36" {
         return Err("expected a 0.38, 0.37 or 0.36 tree")
     }
@@ -235,7 +236,7 @@ fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
         ro field = p.input_fields[0]
         ro result = p.result_spec[0]
         ro kind = provider_for(cfg, p.id)
-        if kind == ProcessProvider && cfg.authority != "" && field.name == "call" && field.spec == VariantType("ProcessCall") && result == VariantType("ProcessResult") && process_binding(machine, cfg.queue > 0) { continue }
+        if kind == ProcessProvider && cfg.authority != "" && field.name == "call" && field.spec == VariantType("ProcessCall") && result == VariantType("ProcessResult") && process_binding(machine, cfg.queue > 0, manifest_mode(cfg)?) { continue }
         if kind == AgentProvider && cfg.agent_port > 0 && field.name == "call" && field.spec == VariantType("AgentCall") && result == VariantType("AgentResult") && agent_binding(machine) { continue }
         if kind == FilesProvider && cfg.files_authority != "" && field.name == "call" && field.spec == VariantType("FilesCall") && result == VariantType("FilesResult") && files_binding(machine) { continue }
         if kind == ApprovalProvider && field.name == "subject" && field.spec == TextType && result == TextType { continue }
@@ -405,12 +406,24 @@ fn operation_shape(m AlulaMachine, name str, form str, expected []FieldDef, coun
     false
 }
 
-fn process_binding(m AlulaMachine, managed bool) -> bool {
-    ro request = [text_field("program"), strings_field("argv"), text_field("folder"), text_field("stdin")]
+// The pinned file decides the wire shape: a manifest grants only foreground
+// requests that name their grant; one grant keeps the four-field request.
+fn manifest_mode(cfg Settings) Fs -> Result[bool, str] {
+    if cfg.authority == "" { return Ok(false) }
+    ro raw = text_file("${cfg.authority}/grant.json")?
+    if digest(raw) != cfg.grant { return Err("process grant changed") }
+    Ok(load_grants(raw)?.manifest)
+}
+
+fn process_binding(m AlulaMachine, managed bool, manifest bool) -> bool {
+    ro legacy = [text_field("program"), strings_field("argv"), text_field("folder"), text_field("stdin")]
+    ro request = if manifest {
+        [text_field("grant"), text_field("program"), strings_field("argv"), text_field("folder"), text_field("stdin")]
+    } else { legacy }
     ro answer = [integer_field("code"), text_field("stdout_hex"), text_field("stderr_hex"), integer_field("stdout_total"), integer_field("stderr_total"), flag_field("stdout_truncated"), flag_field("stderr_truncated")]
     if operation_shape(m, "ProcessCall", "RunIt", request, 1) && operation_shape(m, "ProcessResult", "Completed", answer, 1) { return true }
-    if !managed { return false }
-    if !operation_shape(m, "ProcessCall", "RunIt", request, 5) { return false }
+    if !managed || manifest { return false }
+    if !operation_shape(m, "ProcessCall", "RunIt", legacy, 5) { return false }
     if !operation_shape(m, "ProcessCall", "StartIt", request, 5) { return false }
     for op in ["StateOf", "WaitFor", "StopIt"] {
         if !operation_shape(m, "ProcessCall", op, [text_field("identifier")], 5) { return false }

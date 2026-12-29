@@ -14,14 +14,17 @@ fn string_field(o JsonObject, key str) -> Option[str] {
 fn launch_of(text str, cfg Settings, form str, pinned str) Fs Os -> Option[Launch] {
     ro raw = match text_file("${cfg.authority}/grant.json") { Ok(s) => s, Err(_) => return None }
     if digest(raw) != cfg.grant { return None }
-    ro grant = match Json.parse(raw) { Ok(v) => v.object()?, Err(_) => return None }
+    ro file = load_grants(raw).ok()?
+    ro at = match select_grant(text, form, file) { Ok(i) => i, Err(_) => return None }
+    ro grant = if file.manifest { file.grants[at].grant } else { match Json.parse(raw) { Ok(v) => v.object()?, Err(_) => return None } }
     ro request = match Json.parse(text) { Ok(v) => v.object()?, Err(_) => return None }
     ro call = request.get("fields")?.object()?.get("call")?.object()?
     if string_field(call, "$variant")? != "ProcessCall" || string_field(call, "name")? != form { return None }
     ro fields = call.get("fields")?.object()?
-    if fields.len() != 4 { return None }
-    ro resolved = match resolve_environment(grant) { Ok(e) => e, Err(_) => return None }
-    if resolved.pin != pinned { return None }
+    ro resolved = match resolve_environment(grant, if file.manifest { 2 } else { 0 }) { Ok(e) => e, Err(_) => return None }
+    // Under a manifest the pin covers every named entry.
+    ro expected = if file.manifest { manifest_pin_with(file, at, resolved.pin).ok()? } else { resolved.pin }
+    if expected != pinned { return None }
     // Lifetime belongs to the operator's pinned grant, never to the machine.
     // Recheck here at submission and in the observer before OS handoff.
     ro lifetime = string_field(grant, "lifetime")?
@@ -38,6 +41,8 @@ fn launch_of(text str, cfg Settings, form str, pinned str) Fs Os -> Option[Launc
     ro input = string_field(fields, "stdin")?
     if !absolute_location(program) || !absolute_location(folder) || input.byte_len() > 1048576 { return None }
     if program.bytes().contains(0) || folder.bytes().contains(0) { return None }
+    // Drift in the program bytes or the working tree refuses before any launch.
+    if file.manifest && verify_entry(file.grants[at]).is_err() { return None }
     mut argv = []str.new()
     for arg in fields.get("argv")?.array()? {
         ro item = arg.str()?

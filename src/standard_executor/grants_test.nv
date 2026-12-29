@@ -1,0 +1,65 @@
+module alula.standard_executor
+
+import alula.process_snapshot.{snapshot_verify}
+
+fn fixture_grant_json() -> str {
+    `{"program":"/usr/bin/git","program_sha256":"${"ab".repeat(32)}","argv":["diff","--check","HEAD"],"folder":"/repo","stdin":"","lifetime":"foreground","snapshot_id":"${"cd".repeat(32)}"}`
+}
+
+test "grant file: one invocation stays single, a manifest names exact entries" {
+    ro single = load_grants(`{"program":"/bin/true","argv":[],"folder":"/","stdin":"","lifetime":"foreground"}`).unwrap()
+    assert(!single.manifest && single.grants.len() == 0)
+    ro raw = `{"version":1,"grants":{"diff-check":${fixture_grant_json()},"status":${fixture_grant_json()}}}`
+    ro file = load_grants(raw).unwrap()
+    assert(file.manifest && file.grants.len() == 2)
+    assert(file.grants[0].name == "diff-check" && file.grants[1].name == "status")
+    assert(string_field(file.grants[1].grant, "program").unwrap() == "/usr/bin/git")
+}
+
+test "grant file: malformed manifests and incomplete entries are refused" {
+    ro good = fixture_grant_json()
+    for bad in [
+        "not json",
+        "[]",
+        `{"version":2,"grants":{"d":${good}}}`,
+        `{"version":"1","grants":{"d":${good}}}`,
+        `{"version":1,"grants":{}}`,
+        `{"version":1,"grants":[]}`,
+        `{"version":1,"grants":{"d":${good}},"extra":1}`,
+        `{"version":1,"grants":{"bad name":${good}}}`,
+        `{"version":1,"grants":{"d":"x"}}`,
+        `{"version":1,"grants":{"d":${good.replace("foreground", "managed")}}}`,
+        `{"version":1,"grants":{"d":${good.replace("\"cdcd", "\"CDcd")}}}`,
+        `{"version":1,"grants":{"d":${good.replace("\"snapshot_id\":\"", "\"other\":\"")}}}`,
+        `{"version":1,"grants":{"d":${good.replace("\"program_sha256\":\"", "\"other\":\"")}}}`,
+        `{"version":1,"grants":{"d":${good.replace("\"lifetime\":\"foreground\",", "")}}}`
+    ] {
+        assert(load_grants(bad).is_err())
+    }
+    ro sized = `{"version":1,"grants":{"d":${good},"env":${good.replace("\"lifetime\"", "\"env\":{},\"lifetime\"")}}}`
+    assert(load_grants(sized).is_ok())
+}
+
+test "grant selection: a manifest request names one entry, the legacy shape never does" {
+    ro raw = `{"version":1,"grants":{"diff-check":${fixture_grant_json()},"status":${fixture_grant_json()}}}`
+    ro file = load_grants(raw).unwrap()
+    ro fields = "\"program\":\"/usr/bin/git\",\"argv\":[\"diff\",\"--check\",\"HEAD\"],\"folder\":\"/repo\",\"stdin\":\"\""
+    ro named = `{"fields":{"call":{"$variant":"ProcessCall","name":"RunIt","fields":{"grant":"diff-check",${fields}}}}}`
+    assert(select_grant(named, "RunIt", file).unwrap() == 0)
+    assert(select_grant(named, "StartIt", file).is_err())
+    assert(select_grant(named.replace("diff-check", "clean"), "RunIt", file).is_err())
+    assert(select_grant(named.replace("\"grant\":\"diff-check\",", ""), "RunIt", file).is_err())
+    assert(select_grant(named.replace("\"diff\",\"--check\",\"HEAD\"", "\"clean\",\"-fd\""), "RunIt", file).unwrap() == 0)
+    assert(select_grant("not json", "RunIt", file).is_err())
+    ro single = load_grants(`{"program":"/bin/true","argv":[],"folder":"/","stdin":"","lifetime":"foreground"}`).unwrap()
+    ro legacy = `{"fields":{"call":{"$variant":"ProcessCall","name":"RunIt","fields":{${fields}}}}}`
+    assert(select_grant(legacy, "RunIt", single).unwrap() == 0)
+    assert(select_grant(named, "RunIt", single).is_err())
+}
+
+test "snapshot identity: the program and the pinned id are both checked" {
+    ro missing = snapshot_verify("/nonexistent-grant-probe", "/usr/bin/git", "ab".repeat(32))
+    assert(missing.is_err())
+    // The digest is validated before any disk access.
+    assert(hex_digest("ab".repeat(32)) && !hex_digest("AB".repeat(32)) && !hex_digest("ab".repeat(31)) && !hex_digest("g".repeat(64)))
+}

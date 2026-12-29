@@ -20,13 +20,15 @@ fn valid_variable(name str) -> bool {
 
 // The grant digest binds the policy and order. The pin distinguishes unset from empty.
 // Use portable, case-insensitively unique names even on case-sensitive hosts.
-fn resolve_environment(grant JsonObject) Os -> Result[LaunchEnvironment, str] {
+// `extra` counts the manifest-only keys: program_sha256 and snapshot_id.
+fn resolve_environment(grant JsonObject, extra int) Os -> Result[LaunchEnvironment, str] {
     mut variables = []LaunchVariable.new()
     if !grant.contains("env") {
-        if grant.len() != 5 { return Err("invalid process grant") }
+        if grant.len() != 5 + extra { return Err("invalid process grant") }
         return Ok(LaunchEnvironment { variables, pin: "" })
     }
-    if grant.len() != 6 { return Err("invalid process grant") }
+    if grant.len() != 6 + extra { return Err("invalid process grant") }
+
     ro profile = match grant.get("env") {
         Some(v) => match v.object() { Some(x) => x, None => return Err("invalid environment profile") }
         None => return Err("invalid environment profile")
@@ -76,11 +78,17 @@ fn environment_pin(config str) Fs Os -> Result[str, str] {
     if cfg.authority == "" { return Ok("") }
     ro raw = text_file("${cfg.authority}/grant.json")?
     if digest(raw) != cfg.grant { return Err("process grant changed") }
+    ro file = load_grants(raw)?
+    if file.manifest {
+        // Refuse drifted programs and trees before an instance exists.
+        verify_manifest(file)?
+        return manifest_pin(file)
+    }
     ro grant = match Json.parse(raw) {
         Ok(v) => match v.object() { Some(x) => x, None => return Err("invalid process grant") }
         Err(_) => return Err("invalid process grant")
     }
-    ro resolved = resolve_environment(grant)?
+    ro resolved = resolve_environment(grant, 0)?
     Ok(resolved.pin)
 }
 
@@ -96,4 +104,22 @@ fn verify_environment(b Bundle) Fs Os -> Result[(), str] {
         }
     }
     Err("environment changed")
+}
+
+// A manifest entry always adds program_sha256 and snapshot_id.
+
+// A manifest with no environment profile pins nothing, like a single grant.
+fn manifest_pin(file GrantFile) Os -> Result[str, str] {
+    manifest_pin_with(file, -1, "")
+}
+
+fn manifest_pin_with(file GrantFile, selected int, selected_pin str) Os -> Result[str, str] {
+    mut text = ""
+    mut i = 0
+    for entry in file.grants {
+        ro pin = if i == selected { selected_pin } else { resolve_environment(entry.grant, 2)?.pin }
+        if entry.grant.contains("env") { text = "${text}${entry.name}:${pin};" }
+        i += 1
+    }
+    Ok(text)
 }
