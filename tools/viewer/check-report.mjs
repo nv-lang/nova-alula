@@ -1,6 +1,7 @@
 // Run from the Alula root with Node 24, a real CLI and a compiled viewer.
 import {openBrowser} from './browser.mjs'
 import {pathToFileURL} from 'node:url'
+import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {once} from 'node:events'
@@ -111,7 +112,12 @@ try {
     console.log(status, 'offline/live OK')
   }
   run(viewer,[machine,'--report',raw],1)
-  for (const patch of [{machine:'Other'}, {version:2}, {matched_rows:['Ask#999']},
+  const tree = readFileSync(machine, 'utf8')
+  const treeHash = createHash('sha256').update(tree).digest('hex')
+  const pin = tree_sha256 => ({versions:{old:{...data.versions.old, tree_sha256}}})
+  writeFileSync(report, JSON.stringify({...data, ...pin(treeHash)}))
+  run(viewer,[machine,'--report',report])
+  for (const patch of [pin(createHash('sha256').update(tree.slice(0,-1)).digest('hex')), pin('0'.repeat(64)), pin(null), {machine:'Other'}, {version:2}, {matched_rows:['Ask#999']},
     {verification:{...data.verification, compared_steps:[0,0]}},
     {verification:{...data.verification, status:'mismatch'}},
     {verification:{...data.verification, source:'recorded'}},
