@@ -7,7 +7,7 @@ import std.io.{IoCapture, mock_io}
 import std.os.{MockOs, mock_os}
 import std.encoding.json.{JsonValue, JsonObject, Json}
 import std.crypto.sha256.{Sha256}
-import alula.machine.{NamedText}
+import alula.machine.{NamedText, load_host_report}
 
 const RETRY = embed_str("../../examples/retry.alula.md")
 const REGISTRY = embed_str("../../examples/registry.md")
@@ -360,4 +360,113 @@ test "compare distinguishes absent keys from explicit null even inside arrays" {
     assert(!compare_equal(a, b))
     assert(!compare_equal(b, a))
     assert(compare_equal(a, Json.parse(`[{"a":null}]`).unwrap()))
+}
+
+// ---- the digest of the tree (the optional pin `versions.<side>.tree_sha256`) ----
+
+fn ct_hex64(text str) -> bool {
+    if text.byte_len() != 64 { return false }
+    for c in text.bytes() { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+
+// The compiled tree of a text of Alula beside the host, and the machine of a JSON text: what `compare` and `explain` load, in the same way.
+fn ct_tree(text str, file str) -> (str, str) {
+    mut os = MockOs.new()
+    mut fs = MemFs.new()
+    mut cap = IoCapture.new([]u8.new())
+    mut out = ("", "")
+    with Os = mock_os(os), Fs = mock_fs(fs), Io = mock_io(cap) {
+        for f in ct_files(text, text, "{}") {
+            make_parents(f.name)
+            ro written = write_text(Path.posix(f.name), f.text)
+        }
+        ro (registry, warnings) = load_host_report(REGISTRY, JOURNAL).unwrap()
+        ro libs = library_files(text, file, args_empty())
+        ro (machine, tree) = machine_and_tree_of_file(text, file, registry, libs).unwrap()
+        ro (json_machine, json_tree) = machine_and_tree_of_file(tree, "/work/retry.alula.json", registry, []NamedText.new()).unwrap()
+        out = (tree, json_tree)
+    }
+    out
+}
+
+fn ct_tree_pin(mut pin JsonObject, digest str) -> JsonObject {
+    pin.insert("tree_sha256", JsonValue.str(digest))
+    pin
+}
+
+test "compare preserves legacy output and reports an explicit tree pin" {
+    ro (tree, json_tree) = ct_tree(RETRY, "/work/retry.alula.md")
+    // the tree of a JSON file is the file itself; the tree of a file of Alula is what `alula compile` writes, without the final newline
+    assert(json_tree == tree)
+    ro path = ct_history(ct_events(), ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_pin("retry-new.alula.md", RETRY.replace("Idle term: 5000", "Idle term: 6000"))), JsonObject.new())
+    ro ran = ct_run(ct_files(RETRY, RETRY.replace("Idle term: 5000", "Idle term: 6000"), path), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 1, ran.err)
+    ro versions = (ct_report(ran.out).get("versions") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro old = (versions.get("old") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert(!old.contains("tree_sha256"))
+    ro same = ct_history(ct_events(), ct_with_host(ct_tree_pin(ct_pin("retry.alula.md", RETRY), ct_sha(tree))), ct_with_host(ct_pin("retry-new.alula.md", RETRY.replace("Idle term: 5000", "Idle term: 6000"))), JsonObject.new())
+    ro pinned = ct_run(ct_files(RETRY, RETRY.replace("Idle term: 5000", "Idle term: 6000"), same), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(pinned.code == 1, pinned.err)
+    ro pv = (ct_report(pinned.out).get("versions") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro item = (pv.get("old") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert(ct(item, "tree_sha256") == ct_sha(tree))
+    assert(ct(item, "tree_sha256") != ct_sha(RETRY))
+}
+
+test "compare a source that is a JSON tree is loaded from its own bytes and the digest is the digest of the file" {
+    ro (tree, _) = ct_tree(RETRY, "/work/retry.alula.md")
+    ro path = ct_history(ct_events(), ct_with_host(ct_tree_pin(ct_pin("retry.alula.json", tree), ct_sha(tree))), ct_with_host(ct_pin("retry.alula.md", RETRY)), JsonObject.new())
+    mut files = ct_files(RETRY, RETRY, path)
+    files.push(NamedText { name: "/work/retry.alula.json", text: tree })
+    ro ran = ct_run(files, "/work/retry.alula.json", "/work/retry.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 0, ran.err)
+    ro versions = (ct_report(ran.out).get("versions") ?? JsonValue.null()).object() ?? JsonObject.new()
+    ro old = (versions.get("old") ?? JsonValue.null()).object() ?? JsonObject.new()
+    assert(ct(old, "sha256") == ct_sha(tree))
+    assert(ct(old, "tree_sha256") == ct_sha(tree))
+}
+
+test "compare a tree pin that differs, or is not a digest, is refused with the code 2 before anything is replayed" {
+    ro (tree, _) = ct_tree(RETRY, "/work/retry.alula.md")
+    ro new = ct_with_host(ct_pin("retry-new.alula.md", RETRY.replace("Idle term: 5000", "Idle term: 6000")))
+    // the pin of the tree of the old side is another digest: nothing is replayed, no report is printed
+    ro other = ct_history(ct_events(), ct_with_host(ct_tree_pin(ct_pin("retry.alula.md", RETRY), "0".repeat(64))), new, JsonObject.new())
+    ro ran = ct_run(ct_files(RETRY, RETRY.replace("Idle term: 5000", "Idle term: 6000"), other), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 2 && ran.out == "")
+    assert(ran.err.contains("versions.old: the tree has sha256 ${ct_sha(tree)}, the history pins ${"0".repeat(64)}"), ran.err)
+    // the pin of the new side too
+    ro other_new = ct_history(ct_events(), ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_tree_pin(ct_pin("retry-new.alula.md", RETRY.replace("Idle term: 5000", "Idle term: 6000")), ct_sha(tree))), JsonObject.new())
+    ro ran_new = ct_run(ct_files(RETRY, RETRY.replace("Idle term: 5000", "Idle term: 6000"), other_new), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(ran_new.code == 2 && ran_new.out == "", ran_new.err)
+    assert(ran_new.err.contains("versions.new: the tree has sha256"), ran_new.err)
+    // not 64 lowercase hex digits (the fourth is the digest in upper case): refused as the document is checked, before any file is read
+    for bad in ["", "${ct_sha(tree)[..63]}", "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789", "sha256:${ct_sha(tree)}", "g${ct_sha(tree)[..1]}"] {
+        ro bad_path = ct_history(ct_events(), ct_with_host(ct_tree_pin(ct_pin("retry.alula.md", RETRY), bad)), new, JsonObject.new())
+        ro refused = ct_run(ct_files(RETRY, RETRY, bad_path), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+        assert(refused.code == 2 && refused.out == "", bad)
+        assert(refused.err == "alula compare: versions.old.tree_sha256 must be a lowercase hex digest of the tree\n", refused.err)
+    }
+    // a pin that is not a string (a number, null) is not a digest either
+    for raw in ["{\"sha256\":\"${ct_sha(RETRY)}\",\"tree_sha256\":123}", "{\"sha256\":\"${ct_sha(RETRY)}\",\"tree_sha256\":null}"] {
+        ro parsed = Json.parse(raw).unwrap()
+        ro raw_path = ct_history(ct_events(), ct_with_host(parsed.object() ?? JsonObject.new()), new, JsonObject.new())
+        ro refused = ct_run(ct_files(RETRY, RETRY, raw_path), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+        assert(refused.code == 2 && refused.out == "", raw)
+        assert(refused.err.contains("versions.old.tree_sha256 must be a lowercase hex digest"), refused.err)
+    }
+}
+
+test "compare a pinned tree of a source that is not a machine is refused, and without the pin it is incomplete" {
+    ro broken = "not a machine at all\n"
+    ro new = ct_with_host(ct_pin("retry-new.alula.md", RETRY))
+    ro pinned = ct_history(ct_events(), ct_with_host(ct_tree_pin(ct_pin("retry.alula.md", broken), ct_sha(broken))), new, JsonObject.new())
+    ro ran = ct_run(ct_files(broken, RETRY, pinned), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(ran.code == 2 && ran.out == "")
+    assert(ran.err.contains("versions.old: the source is not a machine, the history pins the tree ${ct_sha(broken)}"), ran.err)
+    // the same source without the pin of the tree: the step is incomplete, as before the pin
+    ro plain = ct_history(ct_events(), ct_with_host(ct_pin("retry.alula.md", broken)), new, JsonObject.new())
+    ro unpinned = ct_run(ct_files(broken, RETRY, plain), "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(unpinned.code == 3, unpinned.err)
+    assert(ct_step(ct_report(unpinned.out), 0, "old") == "inspect_exit_1")
 }

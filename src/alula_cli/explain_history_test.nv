@@ -389,3 +389,68 @@ test "explain --history is the second form of the options: the three options com
     assert(help.contains("proves_row"))
     assert(help_text().contains("--history FILE --side old|new --step N"))
 }
+
+// ---- the digest of the tree of the explained side (the optional pin `versions.<side>.tree_sha256`) ----
+
+// A history whose version of `side` pins the tree `digest` beside its source.
+fn eh_tree_history(side str, digest str) -> str {
+    ro new_text = RETRY.replace("Idle term: 5000", "Idle term: 6000")
+    ro old = if side == "old" { ct_tree_pin(ct_with_host(ct_pin("retry.alula.md", RETRY)), digest) } else { ct_with_host(ct_pin("retry.alula.md", RETRY)) }
+    ro new = if side == "new" { ct_tree_pin(ct_with_host(ct_pin("retry-new.alula.md", new_text)), digest) } else { ct_with_host(ct_pin("retry-new.alula.md", new_text)) }
+    ct_history(ct_events(), old, new, JsonObject.new())
+}
+
+test "explain --history names the digest of the tree always: without a pin as with it, in JSON and in text" {
+    ro (tree, _) = ct_tree(RETRY, "/work/retry.alula.md")
+    // no pin in the history: the top-level digest is computed from the tree the machine was loaded from
+    ro plain = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(plain.code == 0, plain.err)
+    ro report = eh_report(plain.out)
+    assert(ct(report, "tree_sha256") == ct_sha(tree))
+    assert(ct_hex64(ct(report, "tree_sha256")))
+    // The top level always names the calculated tree. The side lists only supplied pins.
+    ro shown = eh_o(eh_o(report, "versions"), "old")
+    assert(!shown.contains("tree_sha256"))
+    assert(ct(shown, "sha256") == ct_sha(RETRY))
+    assert(ct(shown, "sha256") != ct(report, "tree_sha256"))
+    // the matching pin: the same report, the digest is the one the history pins
+    ro pinned = eh_run(eh_files(eh_tree_history("old", ct_sha(tree))), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(pinned.code == 0, pinned.err)
+    ro pinned_report = eh_report(pinned.out)
+    assert(ct(pinned_report, "tree_sha256") == ct_sha(tree))
+    assert(ct(eh_o(eh_o(pinned_report, "versions"), "old"), "tree_sha256") == ct_sha(tree))
+    // the side named is the tree digested: the new version has its own tree
+    ro other = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry-new.alula.md", "/work/history.json", "new", 0, true, "")
+    assert(other.code == 0, other.err)
+    assert(ct(eh_report(other.out), "tree_sha256") != ct_sha(tree))
+    ro other_pinned = eh_run(eh_files(eh_tree_history("new", ct(eh_report(other.out), "tree_sha256"))), "/work/retry-new.alula.md", "/work/history.json", "new", 0, true, "")
+    assert(other_pinned.code == 0, other_pinned.err)
+    // the text of the report names the digest on its own line
+    ro text = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 0, false, "")
+    assert(text.code == 0, text.err)
+    assert(text.out.contains("\nTree sha256 ${ct_sha(tree)}\n"), text.out)
+}
+
+test "explain --history refuses a tree pin that differs or is not a digest with the code 2 before the step is replayed" {
+    ro (tree, _) = ct_tree(RETRY, "/work/retry.alula.md")
+    // a pin of another digest: nothing is replayed, no report
+    ro other = eh_run(eh_files(eh_tree_history("old", "0".repeat(64))), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(other.code == 2 && other.out == "")
+    assert(other.err.contains("versions.old: the tree has sha256 ${ct_sha(tree)}, the history pins ${"0".repeat(64)}"), other.err)
+    // the pin of the side that is not explained is not a pin of this machine: the command goes on
+    ro untouched = eh_run(eh_files(eh_tree_history("new", "0".repeat(64))), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(untouched.code == 0, untouched.err)
+    // not 64 lowercase hex digits
+    for bad in ["${ct_sha(tree)[..63]}", "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789", "sha256:${ct_sha(tree)}"] {
+        ro refused = eh_run(eh_files(eh_tree_history("old", bad)), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+        assert(refused.code == 2 && refused.out == "", bad)
+        assert(refused.err == "alula explain: versions.old.tree_sha256 must be a lowercase hex digest of the tree\n", refused.err)
+    }
+    // a source that is not a machine with a pin of its tree
+    mut files = eh_files(eh_history([], [], JsonObject.new()))
+    files.push(NamedText { name: "/work/broken.alula.md", text: "not a machine at all\n" })
+    files[4] = NamedText { name: "/work/history.json", text: ct_history(ct_events(), ct_tree_pin(ct_with_host(ct_pin("broken.alula.md", "not a machine at all\n")), ct_sha("not a machine at all\n")), ct_with_host(ct_pin("retry-new.alula.md", RETRY)), JsonObject.new()) }
+    ro broken = eh_run(files, "/work/broken.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(broken.code == 2 && broken.out == "")
+    assert(broken.err.contains("versions.old: the source is not a machine, the history pins the tree"), broken.err)
+}

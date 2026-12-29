@@ -10,7 +10,7 @@ import std.fs.{Fs, read, canonicalize}
 import std.encoding.json.{JsonValue, JsonObject, Json}
 import std.crypto.sha256.{Sha256}
 import std.text
-import alula.machine.{load_host_report}
+import alula.machine.{load_host_report, Registry}
 import alula.machine_run.{inspect_event, AlulaMachine}
 
 const COMPARE_FORMAT = "alula-compare-history"
@@ -36,7 +36,13 @@ type CompareBinding { request str, send int }
 // The checked inputs of one version: the source and the files of the host that `inspect` is given.
 // The checked inputs of one version: the source and the files of the host that `inspect` is given, with the text that was digested (what is parsed
 // is what was checked).
-type CompareVersion { source str, sha256 str, source_text str, registry_path str, registry_sha256 str, registry_text str, journal_path str, journal_sha256 str, journal_text str }
+type CompareVersion {
+    side str, source str, sha256 str, source_text str, tree_pin str, tree_sha256 str,
+    registry_path str, registry_sha256 str, registry_text str, journal_path str, journal_sha256 str, journal_text str
+}
+
+// One version ready to replay: its machine (or the error of `inspect` at the first step) and the digest of the tree it was loaded from.
+type CompareReady { machine Result[AlulaMachine, str], tree_sha256 str }
 
 /// `alula compare`: `a.files` are OLD and NEW; `--registry` (`a.registry_file`) is one registry for both versions and cannot bypass a pin.
 export fn run_compare_command(a Args, history_file str, values bool) Fs Io -> int {
@@ -66,10 +72,16 @@ fn compare_report(a Args, history_file str) Fs -> Result[(JsonObject, []CompareS
     ro history_dir = compare_resolved(dir_of(history_file))
     ro override = if a.has_registry { a.registry_file } else { "" }
     if override != "" && !file_exists(override) { return Err("the registry is not a readable file") }
-    ro versions = compare_resolve_versions(document, a.files, override, history_dir)?
+    mut versions = compare_resolve_versions(document, a.files, override, history_dir)?
     ro events = compare_array(document, "events")
-    ro old = compare_replay(versions[0], document, events, a, -1)
-    ro new = compare_replay(versions[1], document, events, a, -1)
+    // the machines are loaded once: the pins of the trees are checked here, before anything is replayed
+    ro ready = compare_ready(versions, a)?
+    mut shown = []CompareVersion.new()
+    mut i = 0
+    while i < versions.len() { versions[i].tree_sha256 = ready[i].tree_sha256; shown.push(versions[i]); i += 1 }
+    versions = shown
+    ro old = compare_replay(ready[0], document, events, a, -1)
+    ro new = compare_replay(ready[1], document, events, a, -1)
     if !compare_versions_equal(compare_resolve_versions(document, a.files, override, history_dir)?, versions) {
         return Err("comparison inputs changed during replay")
     }
@@ -166,6 +178,10 @@ fn compare_load_history(text str) -> Result[JsonObject, str] {
         }
         if !compare_is_hex_digest(fields.get("sha256") ?? JsonValue.null()) {
             return Err("versions.${name}.sha256 must be a lowercase hex digest of the source file")
+        }
+        // the optional pin of the tree the machine is loaded from (the file of a JSON source, the compiled tree of a file of Alula)
+        if fields.contains("tree_sha256") && !compare_is_hex_digest(fields.get("tree_sha256") ?? JsonValue.null()) {
+            return Err("versions.${name}.tree_sha256 must be a lowercase hex digest of the tree")
         }
         for side in ["registry", "journal"] {
             if fields.contains(side) {
@@ -317,7 +333,7 @@ fn compare_resolve_side(versions JsonObject, name str, source str, override str,
     if actual.sha256 != compare_text(pinned, "sha256") {
         return Err("versions.${name}: the source has sha256 ${actual.sha256}, the history pins ${compare_text(pinned, "sha256")}")
     }
-    mut entry = CompareVersion { source: compare_resolved(source), sha256: actual.sha256, source_text: actual.text, registry_path: "", registry_sha256: "", registry_text: "", journal_path: "", journal_sha256: "", journal_text: "" }
+    mut entry = CompareVersion { side: name, source: compare_resolved(source), sha256: actual.sha256, source_text: actual.text, tree_pin: compare_text(pinned, "tree_sha256"), tree_sha256: "", registry_path: "", registry_sha256: "", registry_text: "", journal_path: "", journal_sha256: "", journal_text: "" }
     if pinned.contains("registry") {
         // an override cannot bypass the pin: its digest must be the pinned one
         ro side = compare_object(pinned, "registry")
@@ -373,6 +389,8 @@ fn compare_versions_json(versions []CompareVersion) -> JsonObject {
         mut entry = JsonObject.new()
         entry.insert("source", JsonValue.str(v.source))
         entry.insert("sha256", JsonValue.str(v.sha256))
+        // Keep legacy reports unchanged. Only a supplied pin appears in the version entry.
+        if v.tree_pin != "" && v.tree_sha256 != "" { entry.insert("tree_sha256", JsonValue.str(v.tree_sha256)) }
         if v.registry_path != "" {
             mut side = JsonObject.new()
             side.insert("path", JsonValue.str(v.registry_path))
@@ -393,18 +411,46 @@ fn compare_versions_json(versions []CompareVersion) -> JsonObject {
 
 // ---- the replay ----
 
-// The machine of one version with the host `inspect` is given: the files of the pins, else the registry and the journal beside the source.
-fn compare_machine(version CompareVersion, a Args) Fs -> Result[AlulaMachine, str] {
+// The machine of one version with the host `inspect` is given: the files of the pins, else the registry and the journal beside the source. The machine is
+// loaded once; the tree is the exact bytes it was loaded from (the JSON source itself, else the tree `alula compile` makes of the source).
+// A source that is not a machine is the error of `inspect` at the first step, with no tree.
+fn compare_machine(version CompareVersion, a Args) Fs -> CompareReady {
     ro source = version.source
     // the machine and the files of the host are the texts whose digests were checked, never a second read
     ro text = version.source_text
+    ro host = match compare_host(version) {
+        Ok(r) => r
+        Err(e) => return CompareReady { machine: Err(e), tree_sha256: "" }
+    }
+    match machine_and_tree_of_file(text, source, host, library_files(text, source, a)) {
+        Ok((machine, tree)) => CompareReady { machine: Ok(machine), tree_sha256: Sha256.hash_str(tree.bytes()) }
+        Err(e) => CompareReady { machine: Err(e), tree_sha256: "" }
+    }
+}
+
+fn compare_host(version CompareVersion) Fs -> Result[Registry, str] {
+    ro source = version.source
     ro registry_text = if version.registry_path != "" { version.registry_text } else { host_text(false, "", "${dir_of(source)}/registry.md")? }
     ro journal_text = if version.journal_path != "" { version.journal_text } else { host_text(false, "", "${dir_of(source)}/journal.md")? }
-    ro (registry, warnings) = match load_host_report(registry_text, journal_text) {
-        Ok(rw) => rw
-        Err(lines) => return Err(lines.join("; "))
+    match load_host_report(registry_text, journal_text) {
+        Ok((registry, warnings)) => Ok(registry)
+        Err(lines) => Err(lines.join("; "))
     }
-    machine_of_file(text, source, registry, library_files(text, source, a))
+}
+
+// Every version loaded once, in the order of the versions; a pinned tree that differs from the one the machine was loaded from, or a pinned source that is
+// not a machine, is refused here before anything is replayed. The error names the side.
+fn compare_ready(versions []CompareVersion, a Args) Fs -> Result[[]CompareReady, str] {
+    mut out = []CompareReady.new()
+    for v in versions {
+        ro ready = compare_machine(v, a)
+        if v.tree_pin != "" && ready.tree_sha256 != v.tree_pin {
+            if ready.tree_sha256 == "" { return Err("versions.${v.side}: the source is not a machine, the history pins the tree ${v.tree_pin}") }
+            return Err("versions.${v.side}: the tree has sha256 ${ready.tree_sha256}, the history pins ${v.tree_pin}")
+        }
+        out.push(ready)
+    }
+    Ok(out)
 }
 
 // The report of `inspect` has every key the comparison reads.
@@ -425,9 +471,9 @@ fn compare_stopped(mut results []CompareStep, index int, reason str) -> []Compar
 /// `open_sends` holds the sends this replay has planned and not yet cancelled or terminally answered; `consumed` the requests whose terminal response was
 /// already fed. A response is fed only to the send step the history names, when that step planned exactly one open send, to the observed party with the
 /// observed input, and the request was not consumed.
-fn compare_replay(version CompareVersion, document JsonObject, events []JsonValue, a Args, explain_at int) Fs -> []CompareStep {
+fn compare_replay(ready CompareReady, document JsonObject, events []JsonValue, a Args, explain_at int) Fs -> []CompareStep {
     mut results = []CompareStep.new()
-    ro machine = match compare_machine(version, a) {
+    ro machine = match ready.machine {
         Ok(m) => m
         // the machine cannot be loaded: `inspect` ends with the code 1 at the first step
         Err(m) => return compare_stopped(results, 0, "inspect_exit_1")
