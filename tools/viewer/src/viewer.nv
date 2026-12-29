@@ -1,0 +1,233 @@
+module viewer
+import std.fs.{Fs, Path, read, symlink_metadata, try_exists}
+import std.text
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import std.crypto.sha256.{Sha256}
+import std.os.{Os, args, exit_process}
+import std.net.{Net, SocketAddr, TcpListener, TcpStream}
+import std.time.duration
+import ui.{View, attrs, row, column, text, button, render}
+
+fn obj(fields [](str, JsonValue)) -> JsonValue {
+    mut o = JsonObject.new()
+    for pair in fields { ro _ = o.insert(pair.0, pair.1) }
+    JsonValue.object(o)
+}
+fn get(v JsonValue, k str) -> JsonValue => match v.object() {
+    Some(o) => o.get(k) ?? JsonValue.null()
+    None => JsonValue.null()
+}
+fn field(v JsonValue, k str) -> str => get(v,k).str() ?? ""
+fn list(v JsonValue, k str) -> []JsonValue => get(v,k).array() ?? []JsonValue.new()
+fn pick(v JsonValue, keys []str) -> JsonValue {
+    mut o = JsonObject.new()
+    for k in keys {
+        ro x = get(v,k)
+        if x.str().is_some() || x.int().is_some() { ro _ = o.insert(k,x) }
+    }
+    JsonValue.object(o)
+}
+fn rows(v JsonValue, key str) -> JsonValue {
+    mut out = []JsonValue.new()
+    for r in list(v,key) {
+        ro _ = out.push(obj([("n",JsonValue.int(get(r,"n").int() ?? 0)),("to",JsonValue.str(field(r,"to"))),
+            ("event",JsonValue.str(field(get(r,"event"),"kind"))),("state",JsonValue.str(field(r,"state")))]))
+    }
+    JsonValue.array(out)
+}
+fn file(path str) Fs -> Result[str,str] {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) => { if !m.is_file() { return Err("not a regular file") } }
+        Err(_) => return Err("file unavailable")
+    }
+    match read(Path.posix(path)) {
+        Err(_) => Err("file unavailable")
+        Ok(data) => match data.to_str() {
+            Ok(s) => Ok(s)
+            Err(_) => Err("invalid encoding")
+        }
+    }
+}
+fn parse(s str) -> Result[JsonValue,str] => match Json.parse(s) {
+    Ok(v) => Ok(v)
+    Err(_) => Err("invalid JSON")
+}
+fn sha(s str) -> str => Sha256.hash_str(s.bytes())
+fn has_path(path str) Fs -> bool => match try_exists(Path.posix(path)) {
+    Ok(value) => value
+    Err(_) => false
+}
+
+fn evidence(dir str, tree str) Fs -> Result[JsonValue,str] {
+    ro contract = sha(sha(tree).concat(sha(file("${dir}/registry.md")?)))
+    ro config = sha(file("${dir}/executor.toml")?)
+    ro input_hash = sha(file("${dir}/input.json")?)
+    mut suffix = ""
+    if has_path("${dir}/environment") { suffix = ":env-v1:".concat(sha(file("${dir}/environment")?)) }
+    ro parts = dir.split("/").collect()
+    ro id = parts[parts.len()-1]
+    ro artifact = sha("local-v1:${id}:${contract}:${config}:${input_hash}${suffix}")
+    if file("${dir}/artifact")? != artifact { return Err("artifact mismatch") }
+    if has_path("${dir}/prepared") {
+        ro words = file("${dir}/prepared")?.split(" ").collect()
+        if words.len() != 2 || words[1] != artifact { return Err("prepared mismatch") }
+    }
+    ro frame = parse(file("${dir}/inst.snapshot")?)?
+    ro saved = parse(field(frame,"data"))?
+    ro pins = get(saved,"pins")
+    ro step = get(frame,"step").int() ?? -1
+    if field(pins,"contract_id") != contract || field(pins,"artifact_id") != artifact ||
+        step < 0 || step != (get(saved,"step").int() ?? -1) { return Err("snapshot mismatch") }
+    ro state = get(saved,"state")
+    mut taken = []JsonValue.new()
+    for item in list(state,"taken") { if item.is_str() { ro _ = taken.push(item) } }
+    mut events = []JsonValue.new()
+    mut pinned = false
+    mut trace = ""
+    ro lines = file("${dir}/inst.events")?.split("\n").collect()
+    for i in 0..(lines.len()-1) {
+        ro e = parse(lines[i])?
+        if i == 0 { trace = field(e,"trace") }
+        if trace == "" || trace != field(e,"trace") { return Err("trace mismatch") }
+        ro event = get(e,"event")
+        if field(event,"code") == "instance_pinned" {
+            ro params = get(event,"params")
+            if field(params,"contract") != contract || field(params,"artifact") != artifact { return Err("event mismatch") }
+            pinned = true
+        }
+        ro _ = events.push(obj([("record",pick(e,["state","step","at","request"])),("code",JsonValue.str(field(event,"code")))]))
+    }
+    if !pinned { return Err("unbound") }
+    mut journal = []JsonValue.new()
+    if has_path("${dir}/inst.journal") {
+        ro entries = file("${dir}/inst.journal")?.split("\n").collect()
+        for i in 0..(entries.len()-1) {
+            ro w = entries[i].split(" ").collect()
+            if w.len() >= 2 {
+                ro kind = w[0]
+                if kind == "intend" || kind == "admit" || kind == "timer" || kind == "due" || kind == "done" || kind == "resolved" {
+                    mut outcome = ""
+                    if w.len() >= 3 && (kind == "done" || kind == "resolved") {
+                        match w[2] {
+                            "lost" | "applied" | "refused" | "http1" | "exit1" => { outcome = w[2] }
+                            _ => {}
+                        }
+                    }
+                    ro _ = journal.push(obj([("kind",JsonValue.str(kind)),("id",JsonValue.str(w[1])),("outcome",JsonValue.str(outcome))]))
+                }
+            }
+        }
+    }
+    Ok(obj([("artifact",JsonValue.str(artifact)),("step",JsonValue.int(step)),("state",JsonValue.str(field(state,"state"))),
+        ("events",JsonValue.array(events)),("taken",JsonValue.array(taken)),("journal",JsonValue.array(journal))]))
+}
+
+fn project(path str) Fs -> Result[JsonValue,str] {
+    ro instance = has_path("${path}/machine.alula.json")
+    ro tree = file(if instance { "${path}/machine.alula.json" } else { path })?
+    ro m = parse(tree)?
+    if field(m,"kind") != "machine" { return Err("expected machine") }
+    mut states = []JsonValue.new()
+    for s in list(m,"states") {
+        ro _ = states.push(obj([("node",pick(s,["name","kind","party"])),("rows",rows(s,"rows")),("accept",rows(s,"accept"))]))
+    }
+    mut history = JsonValue.null()
+    if instance {
+        history = evidence(path,tree)?
+        if tree != file("${path}/machine.alula.json")? { return Err("machine changed") }
+    }
+    Ok(obj([("meta",pick(m,["machine","initial","revision","alula_version"])),("states",JsonValue.array(states)),
+        ("ends",rows(get(m,"ends"),"rows")),("common",rows(m,"common_events")),("history",history)]))
+}
+fn label(cls str, value str) -> View => text(attrs().class(cls),value)
+fn control(cls str, value str) -> View => button(attrs().class(cls),value)
+fn panel() -> View {
+    column(attrs().component("alula").class("app"),[
+        row(attrs().class("head"),[label("brand","Alula UI"), label("mode","Просмотр"),label("status","")]),
+        label("meta",""),label("title",""),
+        row(attrs().class("workspace"),[
+            column(attrs().class("card diagram"),[
+                row(attrs().class("bar"),[label("heading","Граф состояний"),control("farther","−"),control("closer","+"),control("fit","Вписать")]),
+                column(attrs().class("canvas"),[]),label("note","")]),
+            column(attrs().class("card aside"),[
+                row(attrs().class("bar"),[control("info","Состояние"),control("effects","Эффекты")]),
+                column(attrs().class("detail"),[])])]),
+        column(attrs().class("card timeline"),[
+            row(attrs().class("bar"),[label("heading","История событий"),label("number",""),
+                control("back","←"),control("forward","→"),control("follow","К последнему")]),
+            row(attrs().class("track"),[]),label("caption","")])])
+}
+fn page(model JsonValue, live bool) -> str {
+    ro html = render(panel())
+    ro css = embed_str("screen.css")
+    ro graph = embed_str("graph.js")
+    ro app = embed_str("screen.js")
+    ro data = model.to_str().replace("<","\\u003c")
+    ro mode = if live { "true" } else { "false" }
+    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};\n${app}\n</script></body></html>"
+}
+fn request(mut socket TcpStream, port str) Net -> str {
+    mut buf = []u8.new()
+    while buf.len() < 16384 {
+        match socket.read_bytes(4096) {
+            Err(_) => return ""
+            Ok(chunk) => {
+                if chunk.len() == 0 { return "" }
+                buf.append(chunk)
+            }
+        }
+        match buf.to_str() {
+            Err(_) => return ""
+            Ok(s) => {
+                if s.contains("\r\n\r\n") {
+                    if !s.to_ascii_lower().contains("\r\nhost: 127.0.0.1:${port}\r\n") { return "" }
+                    if s.starts_with("GET / HTTP/1.1\r\n") { return "/" }
+                    if s.starts_with("GET /model HTTP/1.1\r\n") { return "/model" }
+                    return ""
+                }
+            }
+        }
+    }
+    ""
+}
+fn exchange(mut socket TcpStream,path str,port str) Net Fs -> () {
+    ro url = request(socket,port)
+    if url == "" { return }
+    ro model = match project(path) { Ok(v) => v, Err(_) => JsonValue.null() }
+    ro body = if url == "/" { page(model,true) } else { model.to_str() }
+    ro mime = if url == "/" { "text/html" } else { "application/json" }
+    ro head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.byte_len()}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
+    if socket.write_all(head.bytes()).is_ok() { ro _ = socket.write_all(body.bytes()) }
+}
+fn serve(path str,port int) Net Fs Time Io -> () {
+    consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
+        Ok(consume value) => value
+        Err(_) => { println("bind failed"); return }
+    }
+    println("http://127.0.0.1:${port}/")
+    while true {
+        consume conn = match listener.accept() {
+            Ok(consume value) => value
+            Err(_) => { listener.close(); return }
+        }
+        with Fail[TimeoutError] = |_| interrupt () {
+            supervised(timeout: 3.to_seconds()) { exchange(conn,path,port.to_str()) }
+        }
+        conn.close()
+    }
+}
+fn main() Fs Os Net Io Time -> () {
+    ro a = args()
+    if a.len() == 4 && a[2] == "--live" {
+        ro port = a[3].to_int() ?? 0
+        if port > 0 && port <= 65535 { serve(a[1],port); return }
+    }
+    if a.len() == 2 {
+        match project(a[1]) {
+            Ok(model) => { println(page(model,false)); return }
+            Err(msg) => { println(msg); exit_process(1) }
+        }
+    }
+    println("viewer MACHINE.json|INSTANCE [--live PORT]")
+    exit_process(2)
+}
