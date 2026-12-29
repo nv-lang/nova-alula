@@ -10,6 +10,20 @@ function add(box,tag,value,cls=''){
 const labels={machine_started:'Старт',instance_pinned:'Закрепление',event_accepted:'Событие принято',request_ordered:'Запрос',request_sent:'Отправка',snapshot_ordered:'Сохранение',engine_resumed:'Возобновление',machine_finished:'Финиш',request_closed:'Закрытие'}
 const portrait=matchMedia('(max-width:520px)')
 let model,chart,selection,cursor=-1,follow=true,journal=false,stamp
+// Step report panel. Only the contract fields are read; anything else is ignored.
+const outcomes={chosen:'выбрана',guard_true:'условие истинно',guard_false:'условие ложно',guard_error:'ошибка вычисления условия',
+  pattern_false:'событие не подошло, условие не вычислялось',skipped:'пропущена, условие не вычислялось',
+  no_row:'совпадений нет в просмотренном списке'}
+const verdicts={
+  match:['Совпадает','Состояние после шага совпадает с записью на сверённой части.'],
+  mismatch:['Расхождение','Хотя бы одно состояние до указанного шага включительно расходится с записью. Восстановленные строки записью не подтверждены.'],
+  not_recorded:['Не сверено','Записи состояния для сверки нет: сравнивать не с чем. Это не успех и не ошибка.'],
+  partial:['Сверено частично','Состояние сверено с записью только для части шагов, для остальных записи нет. Итог проверенной части не переносится на остальные.']}
+// Row identifiers only: a string with a separator is never echoed to the page.
+const rowId=r=>typeof r==='string'&&r&&!/[\/\\\s]/.test(r)?r:'—'
+const scopes={after_state:'Сверялись только состояния после шагов.',none:'Не сверено ничего.'}
+const xp={}
+let xpKey,xpPrev=null
 const events=()=>model?.history?.events||[]
 const current=()=>events()[cursor]?.record
 function seek(i){
@@ -112,6 +126,7 @@ function paint(){
     if(!s.rows.length)add(area,'p','Нет исходящих переходов')
   }
   details()
+  explain()
   $('info').onclick=()=>{journal=false;details()}
   $('effects').onclick=()=>{journal=true;details()}
   const track=$('track')
@@ -134,6 +149,83 @@ function paint(){
   if(chosen)track.scrollLeft=chosen.offsetLeft-(track.clientWidth-chosen.offsetWidth)/2
   put('caption',ev?['Шаг '+ev.step,events()[cursor].code,ev.request].filter(Boolean).join(' · '):'Для истории откройте каталог экземпляра')
 }
+function mountExplanation(){
+  const make=(tag,cls,value,place)=>{
+    const item=add(place,tag,value,cls)
+    if(cls)xp[cls.replace(/^xp-/,'')]=item
+    return item
+  }
+  const card=make('section','xp','',$('timeline').parentElement)
+  $('timeline').before(card)
+  card.setAttribute('aria-labelledby','xp-title')
+  make('h2','xp-title','Разбор шага',make('div','bar','',card)).id='xp-title'
+  make('span','xp-status','',xp.bar)
+  const full=make('div','xp-full','',card)
+  make('span','xp-subject','',full)
+  make('span','xp-change','',full)
+  const body=make('div','xp-body','',full)
+  const restored=make('div','xp-part','',body)
+  make('small','','Восстановленные строки',restored)
+  make('p','xp-rows','',restored)
+  make('small','','Переход',restored)
+  make('p','xp-move','',restored)
+  const check=make('div','xp-part','',body)
+  make('small','','Сверка состояния с записью',check)
+  make('p','xp-verdict','',check)
+  const bounds=make('ul','xp-bounds','',check)
+  const checks=make('div','xp-part xp-part-wide','',full)
+  make('small','','Почему эта строка · строки в порядке проверки',checks)
+  const list=make('ul','xp-checks','',checks)
+  list.tabIndex=0
+  list.setAttribute('role','region')
+  list.setAttribute('aria-label','Причины выбора строки')
+  make('small','','Строки восстановлены повторным вычислением по отчёту, а не прочитаны из журнала.',full).className='xp-foot'
+  const live=make('span','xp-live','',card)
+  live.setAttribute('aria-live','polite')
+}
+// The panel never claims the open event: the report names only its own step.
+function explain(){
+  const x=model?.explanation
+  const ok=!!x && Number.isInteger(x.step)
+  const key=ok?JSON.stringify(x):'absent'
+  if(key===xpKey)return
+  const first=xpKey===undefined
+  const v=ok?verdicts[x.verification?.status]||[]:[]
+  const name=ok?v[0]||'Статус неизвестен: '+(x.verification?.status??'нет данных'):''
+  const summary=ok?'шаг '+x.step+' · сторона '+x.side+' · '+name:null
+  if(!first){
+    xp.live.textContent=ok?(xpPrev?'Отчёт разбора обновлён: '+summary:'Получен отчёт разбора: '+summary):'Отчёт разбора больше недоступен'
+    xp.change.textContent=xpPrev?'Предыдущий отчёт: '+xpPrev:ok?'Отчёт получен':''
+  }
+  xpKey=key
+  xpPrev=summary
+  xp.full.hidden=!ok
+  xp.status.textContent=ok?'Сверка: '+name:'Отчёт отсутствует'
+  xp.status.dataset.status=ok?x.verification?.status:'absent'
+  if(!ok){
+    for(const node of [xp.subject,xp.rows,xp.move,xp.verdict,xp.bounds,xp.checks])node.replaceChildren()
+    return
+  }
+  put('xp-subject','Отчёт относится к шагу '+x.step+(typeof x.side==='string'&&x.side?' · сторона '+x.side:'')+'. Связь отчёта с открытым событием не проверяется.')
+  const rows=Array.isArray(x.matched_rows)?x.matched_rows.map(rowId).filter(r=>r!=='—'):[]
+  const checks=Array.isArray(x.checks)?x.checks.filter(c=>c&&typeof c==='object'):[]
+  put('xp-rows',rows.length?rows.join(' · '):'Отчёт не называет выбранной строки')
+  put('xp-move',[x.before,x.after].filter(Boolean).join(' → '))
+  put('xp-verdict',v[1]||'Статус сверки не распознан экраном, итог сверки не известен.')
+  xp.bounds.replaceChildren()
+  if(v[0]){
+    if(x.verification?.scope!=='none')add(xp.bounds,'li',scopes[x.verification?.scope]||('Сверено: '+(x.verification?.scope||'не указано')))
+    add(xp.bounds,'li',x.verification?.proves_row===true?'Отчёт противоречит формату. Сверка состояния не доказывает выбор строки.'
+      :'Выбор строки этим не доказан: тот же результат мог получиться другим путём.')
+  }
+  xp.checks.replaceChildren()
+  for(const c of checks){
+    const line=add(xp.checks,'li','',c.outcome==='chosen'?'item chosen':'item')
+    add(line,'code',rowId(c.row)+(c.outcome==='chosen'?' ✓':''))
+    add(line,'div',outcomes[c.outcome]||'исход не распознан'+(/^[a-z_]{1,40}$/.test(c.outcome)?': '+c.outcome:''))
+  }
+  if(!checks.length)add(xp.checks,'li','Причины выбора не известны: отчёт не содержит проверенных строк')
+}
 function receive(next){
   const key=JSON.stringify(next)
   put('mode',live?'В эфире':'Автономно')
@@ -142,6 +234,7 @@ function receive(next){
     chart?.destroy();chart=null;model=null;stamp=null;selection=null
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
     put('status','Нет подтверждённой привязки')
+    explain()
     for(const k of ['back','forward','follow','effects','info'])$(k).disabled=true
     return
   }
@@ -179,6 +272,7 @@ portrait.addEventListener('change',()=>{if(model){
   if(keepJournal)$('effects').click()
   chart?.fit()
 }})
+mountExplanation()
 receive(initial)
 async function poll(){
   try{
