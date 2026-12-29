@@ -1,0 +1,406 @@
+module viewer
+import std.fs.{Fs, Path, read, symlink_metadata, try_exists}
+import std.text
+import std.encoding.json.{Json, JsonValue, JsonObject}
+import std.crypto.sha256.{Sha256}
+import std.os.{Os, args, exit_process}
+import std.net.{Net, SocketAddr, TcpListener, TcpStream}
+import std.time.duration
+import ui.{View, attrs, row, column, text, button, render}
+
+fn obj(fields [](str, JsonValue)) -> JsonValue {
+    mut o = JsonObject.new()
+    for pair in fields { ro _ = o.insert(pair.0, pair.1) }
+    JsonValue.object(o)
+}
+fn get(v JsonValue, k str) -> JsonValue => match v.object() {
+    Some(o) => o.get(k) ?? JsonValue.null()
+    None => JsonValue.null()
+}
+fn field(v JsonValue, k str) -> str => get(v,k).str() ?? ""
+fn list(v JsonValue, k str) -> []JsonValue => get(v,k).array() ?? []JsonValue.new()
+fn pick(v JsonValue, keys []str) -> JsonValue {
+    mut o = JsonObject.new()
+    for k in keys {
+        ro x = get(v,k)
+        if x.str().is_some() || x.int().is_some() { ro _ = o.insert(k,x) }
+    }
+    JsonValue.object(o)
+}
+fn rows(v JsonValue, key str) -> JsonValue {
+    mut out = []JsonValue.new()
+    for r in list(v,key) {
+        ro _ = out.push(obj([("n",JsonValue.int(get(r,"n").int() ?? 0)),("to",JsonValue.str(field(r,"to"))),
+            ("event",JsonValue.str(field(get(r,"event"),"kind"))),("state",JsonValue.str(field(r,"state")))]))
+    }
+    JsonValue.array(out)
+}
+fn file(path str) Fs -> Result[str,str] {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) => { if !m.is_file() { return Err("not a regular file") } }
+        Err(_) => return Err("file unavailable")
+    }
+    match read(Path.posix(path)) {
+        Err(_) => Err("file unavailable")
+        Ok(data) => match data.to_str() {
+            Ok(s) => Ok(s)
+            Err(_) => Err("invalid encoding")
+        }
+    }
+}
+fn parse(s str) -> Result[JsonValue,str] => match Json.parse(s) {
+    Ok(v) => Ok(v)
+    Err(_) => Err("invalid JSON")
+}
+fn sha(s str) -> str => Sha256.hash_str(s.bytes())
+fn has_path(path str) Fs -> bool => match try_exists(Path.posix(path)) {
+    Ok(value) => value
+    Err(_) => false
+}
+
+fn evidence(dir str, tree str) Fs -> Result[JsonValue,str] {
+    ro contract = sha(sha(tree).concat(sha(file("${dir}/registry.md")?)))
+    ro config = sha(file("${dir}/executor.toml")?)
+    ro input_hash = sha(file("${dir}/input.json")?)
+    mut suffix = ""
+    if has_path("${dir}/environment") { suffix = ":env-v1:".concat(sha(file("${dir}/environment")?)) }
+    ro parts = dir.split("/").collect()
+    ro id = parts[parts.len()-1]
+    ro artifact = sha("local-v1:${id}:${contract}:${config}:${input_hash}${suffix}")
+    if file("${dir}/artifact")? != artifact { return Err("artifact mismatch") }
+    if has_path("${dir}/prepared") {
+        ro words = file("${dir}/prepared")?.split(" ").collect()
+        if words.len() != 2 || words[1] != artifact { return Err("prepared mismatch") }
+    }
+    ro frame = parse(file("${dir}/inst.snapshot")?)?
+    ro saved = parse(field(frame,"data"))?
+    ro pins = get(saved,"pins")
+    ro step = get(frame,"step").int() ?? -1
+    if field(pins,"contract_id") != contract || field(pins,"artifact_id") != artifact ||
+        step < 0 || step != (get(saved,"step").int() ?? -1) { return Err("snapshot mismatch") }
+    ro state = get(saved,"state")
+    mut taken = []JsonValue.new()
+    for item in list(state,"taken") { if item.is_str() { ro _ = taken.push(item) } }
+    mut events = []JsonValue.new()
+    mut pinned = false
+    mut trace = ""
+    ro lines = file("${dir}/inst.events")?.split("\n").collect()
+    for i in 0..(lines.len()-1) {
+        ro e = parse(lines[i])?
+        if i == 0 { trace = field(e,"trace") }
+        if trace == "" || trace != field(e,"trace") { return Err("trace mismatch") }
+        ro event = get(e,"event")
+        if field(event,"code") == "instance_pinned" {
+            ro params = get(event,"params")
+            if field(params,"contract") != contract || field(params,"artifact") != artifact { return Err("event mismatch") }
+            pinned = true
+        }
+        ro _ = events.push(obj([("record",pick(e,["state","step","at","request"])),("code",JsonValue.str(field(event,"code")))]))
+    }
+    if !pinned { return Err("unbound") }
+    mut journal = []JsonValue.new()
+    if has_path("${dir}/inst.journal") {
+        ro entries = file("${dir}/inst.journal")?.split("\n").collect()
+        for i in 0..(entries.len()-1) {
+            ro w = entries[i].split(" ").collect()
+            if w.len() >= 2 {
+                ro kind = w[0]
+                if kind == "intend" || kind == "admit" || kind == "timer" || kind == "due" || kind == "done" || kind == "resolved" {
+                    mut outcome = ""
+                    if w.len() >= 3 && (kind == "done" || kind == "resolved") {
+                        match w[2] {
+                            "lost" | "applied" | "refused" | "http1" | "exit1" => { outcome = w[2] }
+                            _ => {}
+                        }
+                    }
+                    ro _ = journal.push(obj([("kind",JsonValue.str(kind)),("id",JsonValue.str(w[1])),("outcome",JsonValue.str(outcome))]))
+                }
+            }
+        }
+    }
+    Ok(obj([("artifact",JsonValue.str(artifact)),("step",JsonValue.int(step)),("state",JsonValue.str(field(state,"state"))),
+        ("events",JsonValue.array(events)),("taken",JsonValue.array(taken)),("journal",JsonValue.array(journal))]))
+}
+
+// ---- the report of `alula explain --history --json` (alula-explain-lookup v1): names only, bound to this tree ----
+fn digits(s str) -> bool {
+    if s.byte_len() == 0 { return false }
+    for c in s.bytes() { if c < 48 || c > 57 { return false } }
+    true
+}
+fn state_of(m JsonValue, name str) -> JsonValue {
+    for s in list(m,"states") { if field(s,"name") == name { return s } }
+    JsonValue.null()
+}
+// A row number as explain writes it: digits only, never negative; -1 when it is not one.
+fn number(s str) -> int {
+    if !digits(s) { return -1 }
+    ro n = s.to_int() ?? -1
+    if n < 0 { return -1 }
+    n
+}
+fn numbered(v JsonValue, key str, n str) -> bool {
+    ro k = number(n)
+    if k < 0 { return false }
+    for r in list(v,key) { if (get(r,"n").int() ?? -1) == k { return true } }
+    false
+}
+// The identity of a row as explain names it: `State#n`, `common#n`, `end:State#n`, `accept:State#n` (from 0), `invariant#i`, `State#n@if#k`;
+// the bare name of a list is its end where no row was taken. The input invariants are not rows of the tree: only their form is checked.
+fn row_exists(m JsonValue, row str) -> bool {
+    ro parts = row.split("#").collect()
+    if row.contains("@if#") {
+        ro at = row.split("@if#").collect()
+        return at.len() == 2 && number(at[1]) >= 0 && (at[0] != "" && row_exists(m,at[0]))
+    }
+    if parts.len() == 2 {
+        if parts[0] == "common" { return numbered(m,"common_events",parts[1]) }
+        if parts[0] == "invariant" { return number(parts[1]) >= 0 }
+        if parts[0].starts_with("end:") {
+            for r in list(get(m,"ends"),"rows") {
+                if field(r,"state") == parts[0][4..] && (get(r,"n").int() ?? -1) == number(parts[1]) && number(parts[1]) >= 0 { return true }
+            }
+            return false
+        }
+        if parts[0].starts_with("accept:") {
+            ro st = state_of(m,parts[0][7..])
+            ro k = number(parts[1])
+            return st.is_object() && k >= 0 && k < list(st,"accept").len()
+        }
+        ro st = state_of(m,parts[0])
+        return st.is_object() && numbered(st,"rows",parts[1])
+    }
+    if row == "common" { return true }
+    if row.starts_with("accept:") || row.starts_with("end:") {
+        ro name = if row.starts_with("accept:") { row[7..] } else { row[4..] }
+        return name != "" && state_of(m,name).is_object()
+    }
+    row != "" && state_of(m,row).is_object()
+}
+fn outcome_known(o str) -> bool {
+    match o {
+        "chosen" | "guard_true" | "guard_false" | "guard_error" | "pattern_false" | "skipped" | "no_row" => true
+        _ => false
+    }
+}
+fn side_of(r JsonValue) -> str {
+    ro side = field(r,"side")
+    if side != "old" && side != "new" { return "" }
+    side
+}
+// Resolve pins beside the supplied machine, never by opening paths in the report.
+fn report_pinned(path str, tree str, pinned JsonValue) Fs -> Result[(),str] {
+    if !path.ends_with(".json") { return Err("report source unbound") }
+    ro source = path[..(path.byte_len()-5)].concat(".md")
+    if sha(tree) != field(pinned,"sha256") && sha(file(source)?) != field(pinned,"sha256") { return Err("report source mismatch") }
+    ro parts = path.split("/").collect()
+    ro dir = if parts.len() == 1 { "." } else { parts[..(parts.len()-1)].join("/") }
+    for key in ["registry","journal"] {
+        ro pin = get(pinned,key)
+        if pin.is_object() && sha(file("${dir}/${key}.md")?) != field(pin,"sha256") {
+            return Err("report dependency mismatch")
+        }
+    }
+    Ok(())
+}
+// The CLI compares a prefix ending at step. Check that the two sorted lists
+// partition that prefix before showing any verdict, including "match".
+fn valid_verification(v JsonValue, step int) -> bool {
+    if field(v,"source") != "reconstructed" || get(v,"proves_row") != JsonValue.bool(false) { return false }
+    for key in ["compared_steps","unrecorded_steps","mismatches"] {
+        if !get(v,key).is_array() { return false }
+    }
+    ro compared = list(v,"compared_steps")
+    ro missing = list(v,"unrecorded_steps")
+    ro mismatches = list(v,"mismatches")
+    ro total = compared.len() + missing.len()
+    if total == 0 || step != total - 1 { return false }
+    mut i = 0
+    mut j = 0
+    mut k = 0
+    for n in 0..total {
+        if i < compared.len() && (compared[i].int() ?? -1) == n {
+            i += 1
+            if k < mismatches.len() && (get(mismatches[k],"step").int() ?? -1) == n {
+                if field(mismatches[k],"field") != "state" { return false }
+                k += 1
+            }
+        } else if j < missing.len() && (missing[j].int() ?? -1) == n {
+            j += 1
+        } else { return false }
+    }
+    if k != mismatches.len() || get(v,"recorded") != JsonValue.bool(i > 0) { return false }
+    ro scope = if i > 0 { "after_state" } else { "none" }
+    ro status = if k > 0 { "mismatch" } else if i == 0 { "not_recorded" } else if j > 0 { "partial" } else { "match" }
+    field(v,"scope") == scope && field(v,"status") == status
+}
+
+// The report is read strictly and reduced to its contract; nothing of the history, the paths or the pins is copied.
+// It is a reconstruction of one step on its own: the step of an instance is not merged with it (`proves_row` is false by contract).
+fn explanation(tree str, path str, m JsonValue, r JsonValue) Fs -> Result[JsonValue,str] {
+    if field(r,"format") != "alula-explain-lookup" { return Err("report format") }
+    if get(r,"version").int() != Some(1) { return Err("report version") }
+    if field(r,"status") != "explained" { return Err("report not explained") }
+    ro step = get(r,"step").int() ?? -1
+    if step < 0 { return Err("report step") }
+    if field(r,"machine") == "" || field(r,"machine") != field(m,"machine") { return Err("report machine") }
+    if !state_of(m,field(r,"before")).is_object() || !state_of(m,field(r,"after")).is_object() { return Err("report state") }
+    // The pin covers the exact bytes, including any final newline.
+    ro side = side_of(r)
+    if side == "" { return Err("report side") }
+    ro pinned = get(get(r,"versions"),side)
+    match pinned.object() {
+        Some(pins) => {
+            if pins.contains("tree_sha256") {
+                if field(pinned,"tree_sha256") != sha(tree) { return Err("report tree mismatch") }
+            }
+        }
+        None => return Err("report version missing")
+    }
+    report_pinned(path,tree,pinned)?
+    if !get(r,"checks").is_array() { return Err("report checks") }
+    mut chosen = []str.new()
+    mut checks = []JsonValue.new()
+    for c in list(r,"checks") {
+        ro row = field(c,"row")
+        ro outcome = field(c,"outcome")
+        if row == "" || !row_exists(m,row) || !outcome_known(outcome) { return Err("report row") }
+        if outcome == "chosen" { ro _ = chosen.push(row) }
+        ro _ = checks.push(obj([("row",JsonValue.str(row)),("outcome",JsonValue.str(outcome))]))
+    }
+    if !get(r,"matched_rows").is_array() || list(r,"matched_rows").len() != chosen.len() { return Err("report rows") }
+    mut matched = []JsonValue.new()
+    for row in list(r,"matched_rows") {
+        ro name = row.str() ?? ""
+        if chosen[matched.len()] != name { return Err("report rows") }
+        ro _ = matched.push(JsonValue.str(name))
+    }
+    ro v = get(r,"verification")
+    if !valid_verification(v,step) { return Err("report verification") }
+    ro status = field(v,"status")
+    ro scope = field(v,"scope")
+    Ok(obj([("step",JsonValue.int(step)),("side",JsonValue.str(side_of(r))),("before",JsonValue.str(field(r,"before"))),
+            ("after",JsonValue.str(field(r,"after"))),("matched_rows",JsonValue.array(matched)),("checks",JsonValue.array(checks)),
+            ("verification",obj([("status",JsonValue.str(status)),("scope",JsonValue.str(scope)),("proves_row",JsonValue.bool(false))]))]))
+}
+
+fn project(path str, report str) Fs -> Result[JsonValue,str] {
+    ro instance = has_path("${path}/machine.alula.json")
+    if instance && report != "" { return Err("report has no instance binding") }
+    ro tree = file(if instance { "${path}/machine.alula.json" } else { path })?
+    ro m = parse(tree)?
+    if field(m,"kind") != "machine" { return Err("expected machine") }
+    mut states = []JsonValue.new()
+    for s in list(m,"states") {
+        ro _ = states.push(obj([("node",pick(s,["name","kind","party"])),("rows",rows(s,"rows")),("accept",rows(s,"accept"))]))
+    }
+    mut history = JsonValue.null()
+    if instance {
+        history = evidence(path,tree)?
+        if tree != file("${path}/machine.alula.json")? { return Err("machine changed") }
+    }
+    ro model = obj([("meta",pick(m,["machine","initial","revision","alula_version"])),("states",JsonValue.array(states)),
+        ("ends",rows(get(m,"ends"),"rows")),("common",rows(m,"common_events")),("history",history)])
+    mut shown = JsonValue.null()
+    if report != "" { shown = explanation(tree,path,m,parse(file(report)?)?)? }
+    Ok(obj([("meta",get(model,"meta")),("states",get(model,"states")),("ends",get(model,"ends")),("common",get(model,"common")),
+        ("history",get(model,"history")),("explanation",shown)]))
+}
+fn label(cls str, value str) -> View => text(attrs().class(cls),value)
+fn control(cls str, value str) -> View => button(attrs().class(cls),value)
+fn panel() -> View {
+    column(attrs().component("alula").class("app"),[
+        row(attrs().class("head"),[label("brand","Alula UI"), label("mode","Просмотр"),label("status","")]),
+        label("meta",""),label("title",""),
+        row(attrs().class("workspace"),[
+            column(attrs().class("card diagram"),[
+                row(attrs().class("bar"),[label("heading","Граф состояний"),control("farther","−"),control("closer","+"),control("fit","Вписать")]),
+                column(attrs().class("canvas"),[]),label("note","")]),
+            column(attrs().class("card aside"),[
+                row(attrs().class("bar"),[control("info","Состояние"),control("effects","Эффекты")]),
+                column(attrs().class("detail"),[])])]),
+        column(attrs().class("card timeline"),[
+            row(attrs().class("bar"),[label("heading","История событий"),label("number",""),
+                control("back","←"),control("forward","→"),control("follow","К последнему")]),
+            row(attrs().class("track"),[]),label("caption","")])])
+}
+fn page(model JsonValue, live bool) -> str {
+    ro html = render(panel())
+    ro css = embed_str("screen.css")
+    ro graph = embed_str("graph.js")
+    ro app = embed_str("screen.js")
+    ro data = model.to_str().replace("<","\\u003c")
+    ro mode = if live { "true" } else { "false" }
+    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};\n${app}\n</script></body></html>"
+}
+fn request(mut socket TcpStream, port str) Net -> str {
+    mut buf = []u8.new()
+    while buf.len() < 16384 {
+        match socket.read_bytes(4096) {
+            Err(_) => return ""
+            Ok(chunk) => {
+                if chunk.len() == 0 { return "" }
+                buf.append(chunk)
+            }
+        }
+        match buf.to_str() {
+            Err(_) => return ""
+            Ok(s) => {
+                if s.contains("\r\n\r\n") {
+                    if !s.to_ascii_lower().contains("\r\nhost: 127.0.0.1:${port}\r\n") { return "" }
+                    if s.starts_with("GET / HTTP/1.1\r\n") { return "/" }
+                    if s.starts_with("GET /model HTTP/1.1\r\n") { return "/model" }
+                    return ""
+                }
+            }
+        }
+    }
+    ""
+}
+fn exchange(mut socket TcpStream,path str,report str,port str) Net Fs -> () {
+    ro url = request(socket,port)
+    if url == "" { return }
+    ro model = match project(path,report) { Ok(v) => v, Err(_) => JsonValue.null() }
+    ro body = if url == "/" { page(model,true) } else { model.to_str() }
+    ro mime = if url == "/" { "text/html" } else { "application/json" }
+    ro head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.byte_len()}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
+    if socket.write_all(head.bytes()).is_ok() { ro _ = socket.write_all(body.bytes()) }
+}
+fn serve(path str,report str,port int) Net Fs Time Io -> () {
+    consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
+        Ok(consume value) => value
+        Err(_) => { println("bind failed"); return }
+    }
+    println("http://127.0.0.1:${port}/")
+    while true {
+        consume conn = match listener.accept() {
+            Ok(consume value) => value
+            Err(_) => { listener.close(); return }
+        }
+        with Fail[TimeoutError] = |_| interrupt () {
+            supervised(timeout: 3.to_seconds()) { exchange(conn,path,report,port.to_str()) }
+        }
+        conn.close()
+    }
+}
+fn main() Fs Os Net Io Time -> () {
+    ro a = args()
+    if (a.len() == 4 && a[3] == "") || (a.len() == 6 && (a[3] == "" || a[5] == "")) { exit_process(2) }
+    if a.len() == 4 && a[2] == "--live" {
+        ro port = a[3].to_int() ?? 0
+        if port > 0 && port <= 65535 { serve(a[1],"",port); return }
+    }
+    if a.len() == 2 || (a.len() == 4 && a[2] == "--report") {
+        match project(a[1],if a.len() == 4 { a[3] } else { "" }) {
+            Ok(model) => { println(page(model,false)); return }
+            Err(msg) => { println(msg); exit_process(1) }
+        }
+    }
+    ro swapped = a.len() == 6 && a[2] == "--live" && a[4] == "--report"
+    if a.len() == 6 && (a[2] == "--report" && a[4] == "--live" || swapped) {
+        ro port = (if swapped { a[3] } else { a[5] }).to_int() ?? 0
+        if port > 0 && port <= 65535 { serve(a[1],if swapped { a[5] } else { a[3] },port); return }
+    }
+    println("viewer MACHINE.json|INSTANCE [--report PATH] [--live PORT]")
+    exit_process(2)
+}
