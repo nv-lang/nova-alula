@@ -1,0 +1,228 @@
+module alula.rollout
+
+fn o_hp() -> HealthPolicy {
+    HealthPolicy { window: 100, min_samples: 5, min_served: 100, max_failure_points: 100, stages: [500, 2500, 10000] }
+}
+
+fn o_run(id str, at int, outcome RunOutcome) -> Observation {
+    Observation { id, revision: "rev", candidate: "new", at, latency: 3, outcome }
+}
+
+// One success, one failure and one success per bucket of twenty.
+fn o_full() -> []Observation {
+    [
+        o_run("a", 901, Success), o_run("b", 905, Failure), o_run("c", 919, Success),
+        o_run("d", 920, Success), o_run("e", 935, Success), o_run("f", 939, Failure),
+        o_run("g", 940, Success), o_run("h", 950, Success), o_run("i", 959, Success),
+        o_run("j", 960, Success), o_run("k", 970, Success), o_run("l", 979, Success),
+        o_run("m", 980, Success), o_run("n", 990, Success), o_run("o", 999, Success)
+    ]
+}
+
+fn o_refused(c Collection, want str) -> () {
+    match c {
+        CollectionRefused(d) => if d != want { panic("got refusal \"${d}\", wanted \"${want}\"") }
+        v => panic("wanted refusal \"${want}\", got ${collection_text(v)}")
+    }
+}
+
+fn o_samples(c Collection) -> []HealthSample {
+    match c {
+        Collected(samples) => samples
+        CollectionRefused(d) => panic("wanted samples, refused: ${d}")
+    }
+}
+
+fn o_without(all []Observation, id str) -> []Observation {
+    mut out []Observation = []
+    for o in all {
+        if o.id != id { out.push(o) }
+    }
+    out
+}
+
+fn o_change(all []Observation, id str, f fn(Observation) -> Observation) -> []Observation {
+    mut out []Observation = []
+    for o in all {
+        if o.id == id { out.push(f(o)) } else { out.push(o) }
+    }
+    out
+}
+
+// The same run with every field replaced by the given ones.
+fn o_as(id str, revision str, candidate str, at int, latency int, outcome RunOutcome) -> fn(Observation) -> Observation {
+    fn(_ Observation) -> Observation { Observation { id, revision, candidate, at, latency, outcome } }
+}
+
+// Every run through the same change.
+fn o_all(all []Observation, f fn(Observation) -> Observation) -> []Observation {
+    mut out []Observation = []
+    for o in all { out.push(f(o)) }
+    out
+}
+
+test "collect cuts the window into disjoint buckets and counts each run once" {
+    ro hp = o_hp()
+    // Input order is the host's, not time's.
+    ro reversed = [o_run("o", 999, Success), o_run("a", 901, Success), o_run("d", 920, Success), o_run("g", 940, Success), o_run("j", 960, Success)]
+    ro samples = o_samples(collect(hp, o_full(), 1000, 20))
+    assert(samples.len() == 5)
+    assert(samples[0].span == 20 && samples[0].at == 920 && samples[0].served == 3 && samples[0].failed == 1)
+    assert(samples[1].at == 940 && samples[1].served == 3 && samples[1].failed == 1)
+    assert(samples[2].at == 960 && samples[2].served == 3 && samples[2].failed == 0)
+    assert(samples[3].at == 980 && samples[3].served == 3 && samples[3].failed == 0)
+    assert(samples[4].at == 1000 && samples[4].served == 3 && samples[4].failed == 0)
+    for s in samples {
+        assert(s.revision == "rev" && s.candidate == "new")
+    }
+    // The collected samples are accepted by the window verdict as they are.
+    match window_verdict(hp, samples, "rev", "new", 1000) {
+        Unknown(d) => if d != "served 15 of 100" { panic("got ${d}") }
+        v => panic("wanted too little traffic, got ${verdict_text(v)}")
+    }
+    ro one_each = o_samples(collect(hp, reversed, 1000, 20))
+    assert(one_each.len() == 5)
+    for s in one_each {
+        assert(s.served == 1 && s.failed == 0)
+    }
+    // One bucket as wide as the window is a single count.
+    ro whole = o_samples(collect(hp, o_full(), 1000, 100))
+    assert(whole.len() == 1 && whole[0].span == 100 && whole[0].at == 1000 && whole[0].served == 15 && whole[0].failed == 2)
+    // Ten buckets of ten: still complete, every run counted once.
+    ro tens = o_samples(collect(hp, o_full(), 1000, 10))
+    mut total = 0
+    for s in tens { total += s.served }
+    assert(tens.len() == 10 && total == 15)
+}
+
+test "collect places the exact boundaries of the window and of each bucket" {
+    ro hp = o_hp()
+    // The first moment of the window opens the first bucket; the one before it is outside.
+    ro edge = [o_run("first", 900, Failure), o_run("before", 899, Success), o_run("b", 920, Success), o_run("c", 940, Success), o_run("d", 960, Success), o_run("e", 980, Success)]
+    ro samples = o_samples(collect(hp, edge, 1000, 20))
+    assert(samples.len() == 5)
+    assert(samples[0].at == 920 && samples[0].span == 20 && samples[0].served == 1 && samples[0].failed == 1)
+    for i in 1..5 {
+        assert(samples[i].at == 900 + (i + 1) * 20 && samples[i].span == 20 && samples[i].served == 1 && samples[i].failed == 0)
+    }
+    // The last moment of the window closes the last bucket.
+    ro last = [o_run("a", 900, Success), o_run("b", 920, Success), o_run("c", 940, Success), o_run("d", 960, Success), o_run("z", 999, Success)]
+    assert(o_samples(collect(hp, last, 1000, 20))[4].at == 1000)
+    // A run at now is after the window, not its last moment.
+    o_refused(collect(hp, o_change(last, "z", o_as("z", "rev", "new", 1000, 3, Success)), 1000, 20), "observation z at 1000 is not before now")
+    // A run beyond now is refused even when its bucket is otherwise full.
+    o_refused(collect(hp, o_change(o_full(), "o", o_as("o", "rev", "new", 1001, 3, Success)), 1000, 20), "observation o at 1001 is not before now")
+    // A now shorter than the window would start before zero.
+    o_refused(collect(hp, o_full(), 99, 20), "invalid health policy")
+    // A window at the very start of time is complete by itself.
+    ro dawn = [o_run("a", 0, Failure), o_run("b", 50, Success), o_run("c", 99, Success)]
+    ro dawn_samples = o_samples(collect(hp, dawn, 100, 100))
+    assert(dawn_samples.len() == 1 && dawn_samples[0].span == 100 && dawn_samples[0].at == 100 && dawn_samples[0].served == 3 && dawn_samples[0].failed == 1)
+}
+
+test "collect refuses a window with a gap instead of assuming no traffic" {
+    ro hp = o_hp()
+    // Bucket 920..940 is empty: nothing says whether it was quiet or unobserved.
+    ro gap = o_without(o_without(o_without(o_full(), "d"), "e"), "f")
+    o_refused(collect(hp, gap, 1000, 20), "no observations in 920..940")
+    // Emptying one bucket of ten leaves the others full.
+    o_refused(collect(hp, o_without(o_without(o_full(), "a"), "b"), 1000, 10), "no observations in 900..910")
+    // The first bucket can lose its runs to the moment before the window.
+    ro before = [o_run("a", 899, Success), o_run("b", 901, Success)]
+    // With one bucket only the run inside the window is counted.
+    ro inside = o_samples(collect(hp, before, 1000, 100))
+    assert(inside.len() == 1 && inside[0].served == 1 && inside[0].failed == 0)
+    // No observations at all is a gap, not a healthy window.
+    o_refused(collect(hp, [], 1000, 20), "5 buckets of 0 observations")
+    // More buckets than runs can never be covered: nothing is allocated for a huge count.
+    o_refused(collect(hp, o_full(), 1000, 1), "100 buckets of 15 observations")
+    ro vast = HealthPolicy { window: 1000000000000, min_samples: 1, min_served: 1, max_failure_points: 100, stages: [10000] }
+    o_refused(collect(vast, o_full(), 1000000000000, 1), "1000000000000 buckets of 15 observations")
+    // Exactly as many buckets as runs is complete.
+    ro five = [o_run("o", 999, Success), o_run("g", 940, Success), o_run("a", 901, Success), o_run("d", 920, Success), o_run("j", 960, Success)]
+    assert(o_samples(collect(hp, five, 1000, 20)).len() == 5)
+}
+
+test "collect rejects duplicate identifiers wherever they are" {
+    ro hp = o_hp()
+    // The same run twice in one bucket would double its count.
+    mut twice = o_full()
+    twice.push(o_run("a", 902, Success))
+    o_refused(collect(hp, twice, 1000, 20), "duplicate observation a")
+    // Across buckets, with a different outcome: still the same run.
+    twice[15] = o_run("a", 950, Failure)
+    o_refused(collect(hp, twice, 1000, 20), "duplicate observation a")
+    // Even outside the window a repeat shows an unreliable source.
+    twice[15] = o_run("a", 500, Success)
+    o_refused(collect(hp, twice, 1000, 20), "duplicate observation a")
+    // Two runs before the window sharing an identifier are still a duplicate.
+    ro old = [o_run("x", 100, Success), o_run("x", 200, Success)]
+    o_refused(collect(hp, old, 1000, 100), "duplicate observation x")
+    // A duplicate is reported before the window is found too coarse for its runs.
+    o_refused(collect(hp, old, 1000, 20), "duplicate observation x")
+}
+
+test "collect rejects invalid observations and policies" {
+    ro hp = o_hp()
+    // A missing identifier cannot be checked for duplicates.
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("", "rev", "new", 901, 3, Success)), 1000, 20), "invalid observation 0")
+    // A run without a revision or a candidate cannot be attributed.
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "", "new", 901, 3, Success)), 1000, 20), "invalid observation 0")
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "rev", "", 901, 3, Success)), 1000, 20), "invalid observation 0")
+    // Invalid counters: negative time and negative latency.
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "rev", "new", -1, 3, Success)), 1000, 20), "invalid observation 0")
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "rev", "new", 901, -1, Success)), 1000, 20), "invalid observation 0")
+    // Zero time and zero latency are valid counters.
+    ro zeros = [o_run("a", 0, Success)]
+    assert(o_samples(collect(hp, zeros, 100, 100)).len() == 1)
+    assert(o_samples(collect(hp, o_change(o_full(), "a", o_as("a", "rev", "new", 901, 0, Success)), 1000, 20)).len() == 5)
+    // Invalid policy, or a bucket that does not divide the window.
+    o_refused(collect(hp, o_full(), 1000, 0), "bucket 0 does not divide window 100")
+    o_refused(collect(hp, o_full(), 1000, 30), "bucket 30 does not divide window 100")
+    o_refused(collect(hp, o_full(), 1000, 101), "bucket 101 does not divide window 100")
+    o_refused(collect(hp, o_full(), -1, 20), "invalid health policy")
+    ro bad = HealthPolicy { window: 100, min_samples: 5, min_served: 100, max_failure_points: 100, stages: [] }
+    o_refused(collect(bad, o_full(), 1000, 20), "invalid health policy")
+}
+
+test "collect keeps an unknown outcome unknown and never counts it as served" {
+    ro hp = o_hp()
+    // Counting it as a success would manufacture evidence; dropping it would hide a gap.
+    o_refused(collect(hp, o_change(o_full(), "c", o_as("c", "rev", "new", 919, 3, OutcomeUnknown("timeout"))), 1000, 20), "observation c at 919 has an unknown outcome: timeout")
+    o_refused(collect(hp, o_change(o_full(), "n", o_as("n", "rev", "new", 990, 3, OutcomeUnknown("lost"))), 1000, 20), "observation n at 990 has an unknown outcome: lost")
+    // The other observations of the bucket do not rescue it.
+    ro only_unknown = [o_run("a", 905, OutcomeUnknown("pending"))]
+    o_refused(collect(hp, only_unknown, 1000, 100), "observation a at 905 has an unknown outcome: pending")
+    // An unknown run older than the window is not in the window.
+    ro old_unknown = o_change(o_full(), "a", o_as("a", "rev", "new", 100, 3, OutcomeUnknown("old")))
+    assert(o_samples(collect(hp, old_unknown, 1000, 20))[0].served == 2)
+}
+
+test "collect attributes the whole window to one revision and candidate" {
+    ro hp = o_hp()
+    // A window of another revision is collected as that revision; the verdict calls it stale.
+    ro stale = o_samples(collect(hp, o_all(o_full(), fn(x Observation) -> Observation { Observation { id: x.id, revision: "old-rev", candidate: "old", at: x.at, latency: x.latency, outcome: x.outcome } }), 1000, 100))
+    assert(stale.len() == 1 && stale[0].revision == "old-rev" && stale[0].candidate == "old" && stale[0].served == 15)
+    match window_verdict(hp, stale, "rev", "new", 1000) {
+        Unknown(d) => if d != "samples 0 of 5, 1 of another revision or candidate" { panic("got ${d}") }
+        v => panic("wanted stale unknown, got ${verdict_text(v)}")
+    }
+    // Runs of two revisions or two candidates, in one bucket or across buckets, are a delta of neither.
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "other", "new", 901, 3, Success)), 1000, 20), "observations of other/new and rev/new")
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "other", "new", 901, 3, Success)), 1000, 100), "observations of other/new and rev/new")
+    o_refused(collect(hp, o_change(o_full(), "a", o_as("a", "rev", "other", 901, 3, Success)), 1000, 20), "observations of rev/other and rev/new")
+    // Another revision in the last bucket only: still mixed.
+    o_refused(collect(hp, o_change(o_full(), "o", o_as("o", "rev", "other", 999, 3, Success)), 1000, 20), "observations of rev/new and rev/other")
+    // A run before the window of another revision is not evidence here.
+    mut old_other = o_full()
+    old_other.push(o_run("old", 500, Success))
+    ro before_window = o_change(old_other, "old", o_as("old", "older", "oldest", 500, 3, Success))
+    assert(o_samples(collect(hp, before_window, 1000, 20)).len() == 5)
+    // A sample that meets the policy limits is exactly what the verdict counts.
+    match window_verdict(hp, o_samples(collect(hp, o_full(), 1000, 20)), "rev", "new", 1000) {
+        Unknown(d) => if d != "served 15 of 100" { panic("got ${d}") }
+        v => panic("wanted too little traffic, got ${verdict_text(v)}")
+    }
+    assert(collection_text(Collected([])) == "collected 0")
+    assert(collection_text(CollectionRefused("gap")) == "refused gap")
+}

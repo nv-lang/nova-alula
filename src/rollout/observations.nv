@@ -1,0 +1,80 @@
+// Typed per-run observations of the trusted host, collected into disjoint
+// counter deltas. The host states what it saw; this file counts it and refuses
+// anything it cannot count without inventing evidence.
+module alula.rollout
+
+// What the host saw of one run. An unknown outcome stays unknown.
+export type RunOutcome enum
+    | Success
+    | Failure
+    | OutcomeUnknown(str)
+
+export type Observation { id str, revision str, candidate str, at int, latency int, outcome RunOutcome }
+
+export type Collection enum
+    | Collected([]HealthSample)
+    | CollectionRefused(str)
+
+/// The collection as text, for reports and tests.
+export fn collection_text(c Collection) -> str {
+    match c {
+        Collected(samples) => "collected ${samples.len()}"
+        CollectionRefused(d) => "refused ${d}"
+    }
+}
+
+/// The samples of one window from per-run observations, or why there are none.
+/// The window `[now - hp.window, now)` is cut into equal buckets; every bucket
+/// must hold at least one observation, and all observed runs must be of one
+/// revision and one candidate, or there is no delta of either. Each sample
+/// counts the runs of its bucket: successes and failures are served, a failure
+/// is failed. Observations older than the window are not evidence here.
+/// Duplicate identifiers, unknown outcomes and invalid counters refuse the
+/// whole window.
+export fn collect(hp HealthPolicy, observations []Observation, now int, bucket int) -> Collection {
+    if !valid_health(hp) || now < hp.window { return CollectionRefused("invalid health policy") }
+    if bucket <= 0 || hp.window % bucket != 0 { return CollectionRefused("bucket ${bucket} does not divide window ${hp.window}") }
+    ro start = now - hp.window
+    ro count = hp.window / bucket
+    mut revision = ""
+    mut candidate = ""
+    mut ids = HashMap[str, bool].new(cap: observations.len())
+    for i in 0..observations.len() {
+        ro o = observations[i]
+        if o.id == "" || o.revision == "" || o.candidate == "" || o.at < 0 || o.latency < 0 { return CollectionRefused("invalid observation ${i}") }
+        if ids.get(o.id).is_some() { return CollectionRefused("duplicate observation ${o.id}") }
+        ids.insert(o.id, true)
+        if o.at >= now { return CollectionRefused("observation ${o.id} at ${o.at} is not before now") }
+        // Older than the window: not evidence here, and not an error.
+        if o.at < start { continue }
+        if OutcomeUnknown(d) = o.outcome { return CollectionRefused("observation ${o.id} at ${o.at} has an unknown outcome: ${d}") }
+        if revision == "" {
+            revision = o.revision
+            candidate = o.candidate
+        } else if revision != o.revision || candidate != o.candidate {
+            return CollectionRefused("observations of ${revision}/${candidate} and ${o.revision}/${o.candidate}")
+        }
+    }
+    // An empty bucket is a gap, so more buckets than runs can never be covered.
+    if count > observations.len() { return CollectionRefused("${count} buckets of ${observations.len()} observations") }
+    mut served []int = []
+    mut failed []int = []
+    for _ in 0..count {
+        served.push(0)
+        failed.push(0)
+    }
+    for i in 0..observations.len() {
+        ro o = observations[i]
+        if o.at < start { continue }
+        ro k = (o.at - start) / bucket
+        served[k] += 1
+        if Failure = o.outcome { failed[k] += 1 }
+    }
+    mut samples []HealthSample = []
+    for k in 0..count {
+        ro from = start + k * bucket
+        if served[k] == 0 { return CollectionRefused("no observations in ${from}..${from + bucket}") }
+        samples.push(HealthSample { span: bucket, at: from + bucket, revision, candidate, served: served[k], failed: failed[k] })
+    }
+    Collected(samples)
+}
