@@ -13,7 +13,7 @@ import {setTimeout as wait} from 'node:timers/promises'
 
 const [cli, viewer] = process.argv.slice(2).map(p => resolve(p))
 assert.ok(cli && viewer, 'Expected CLI and viewer paths')
-const machine = 'examples/retry.alula.json'
+const fixture = 'examples/retry.alula.json'
 const source = 'probes/compare/history.json'
 const history = JSON.parse(readFileSync(source, 'utf8'))
 for (const version of Object.values(history.versions)) {
@@ -21,6 +21,12 @@ for (const version of Object.values(history.versions)) {
     item.path = resolve(dirname(source), item.path)
 }
 const work = mkdtempSync(join(tmpdir(), 'viewer-report-'))
+const machine = join(work,'retry.alula.json')
+for(const name of ['retry.alula.md','registry.md','journal.md']){
+  writeFileSync(join(work,name),readFileSync(join('examples',name)))
+}
+const fixtureBytes=readFileSync(fixture)
+const hash=bytes=>createHash('sha256').update(bytes).digest('hex')
 const raw = join(work, 'history.json')
 const report = join(work, 'report.json')
 
@@ -95,6 +101,11 @@ try {
       '--side','old','--step','1','--json'], code)
     data = JSON.parse(json)
     assert.equal(data.verification.status, status)
+    // The checked-in export ends in LF. The CLI hashes the in-memory tree.
+    assert.equal(fixtureBytes.at(-1),10)
+    const exact=fixtureBytes.subarray(0,-1)
+    assert.equal(data.tree_sha256,hash(exact))
+    writeFileSync(machine,exact)
     writeFileSync(report, json)
     const html = run(viewer, [machine,'--report',report])
     const model = JSON.parse(html.split('const initial=')[1].split(',live=false;')[0])
@@ -105,6 +116,7 @@ try {
     }
     await live(model)
     const explanation = model.explanation
+    assert.equal(explanation.tree_pinned,true)
     assert.deepEqual(explanation.matched_rows, ['Ask#1'])
     assert.deepEqual(explanation.checks, data.checks)
     assert.equal(explanation.verification.status, status)
@@ -117,6 +129,32 @@ try {
   const tree = readFileSync(machine, 'utf8')
   const treeHash = createHash('sha256').update(tree).digest('hex')
   const pin = tree_sha256 => ({versions:{old:{...data.versions.old, tree_sha256}}})
+  const {tree_sha256:top,...legacy}=data
+  assert.equal(top,treeHash)
+  function checkPins(value,expected){
+    writeFileSync(report,JSON.stringify(value))
+    const page=run(viewer,[machine,'--report',report],expected===null?1:0)
+    if(expected!==null){
+      const parsed=JSON.parse(page.split('const initial=')[1].split(',live=false;')[0])
+      assert.equal(parsed.explanation.tree_pinned,expected)
+      assert.equal(parsed.explanation.verification.proves_row,false)
+      return parsed
+    }
+  }
+  checkPins(data,true)
+  checkPins({...legacy,...pin(treeHash)},true)
+  await live(checkPins(legacy,false))
+  checkPins({...data,...pin(treeHash)},true)
+  const other=hash(fixtureBytes)
+  checkPins({...data,tree_sha256:other},null)
+  checkPins({...data,tree_sha256:null},null)
+  checkPins({...data,tree_sha256:other,...pin(treeHash)},null)
+  checkPins({...data,...pin(other)},null)
+  writeFileSync(machine,fixtureBytes)
+  checkPins(data,null)
+  checkPins({...data,...pin(other)},null)
+  writeFileSync(machine,tree)
+  console.log('Tree identity PASS top, side, both, absent, conflicts and LF')
   writeFileSync(report, JSON.stringify({...data, ...pin(treeHash)}))
   run(viewer,[machine,'--report',report])
   for (const patch of [pin(createHash('sha256').update(tree.slice(0,-1)).digest('hex')), pin('0'.repeat(64)), pin(null), {machine:'Other'}, {version:2}, {matched_rows:['Ask#999']}, {matched_rows:[]},
