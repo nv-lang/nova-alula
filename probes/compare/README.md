@@ -133,8 +133,9 @@ of the Python tool against the command (`ALULA_CLI` names the executable); the c
 the memory file system are `src/alula_cli/authority_test.nv`. Differences from the Python tool:
 
 - The parties come from the tree the machine was loaded from (the same for a JSON source and for a file of
-  Alula, in either language): `party_kind` is the word of the kind (`agent`, `human`, `service`, ...),
-  and a JSON source is read like any other, so there is no `source_notes` in the report.
+  Alula, in either language): `party_kind` is the word of the kind (`agent`, `human`, `service`, ...).
+  `source_notes` is kept: empty for files of Alula, and for a JSON source the note that only the tools its
+  tree calls are known.
 - The registry is the one the machine was really loaded with: a `registry.md` beside the source that the
   history does not pin is read too (the Python tool looked at the pinned or overridden file only).
   `reads` and `writes` are joined with `; `; `registry_missing` of a tool is true when the registry holds
