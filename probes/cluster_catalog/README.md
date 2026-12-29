@@ -3,9 +3,9 @@
 Independent acceptance of the catalog of Parallel expectations after
 `docs/tasks/parallel-catalog.md` of the supplied Cluster tree
 `6d7ae999b3f6720f8d6056f54cdb0eb33a3518c0` (the document is not part of this checkout).
-Nothing is built: the supplied `directory/target` (`cluster`, `node`, `machines`) is
+Only the disposable coordinator is built. The supplied `directory/target` (`cluster`, `node`, `machines`) is
 copied, hashed and run. Requires Linux, Bash, Python 3, jq, `sudo -n`, `unshare`, `setpriv`
-and the Oracle 0.1.19 environment for the version line only.
+and Oracle 0.1.19 with nova-heavy-slot for the disposable coordinator.
 
 ```sh
 source ~/.bb-scratch/alula-0.35.2/env.sh; export PATH=$HOME/.local/bin:$PATH
@@ -42,14 +42,13 @@ catalog group's main register, read as `state|<end>|` through `node view` of the
 
 ## Notes on the coordinator loss
 
-The coordinator writes the catalog position and then the target group about 60 ms
-apart; a kill that waits for the position to be readable arrives after both writes.
-The scenario watches the catalog leader's journal file, which grows in the round that
-proposes the write, and sends SIGSTOP within about one millisecond. The coordinator is
-then provably still waiting for the catalog answer. The scenario asserts that the target's
-open key is still `state|0|` at that moment and fails otherwise (rerun), then sends SIGKILL
-and requires exit status 137. The first scan after that sees position 2 as `job_not_open`:
-the hint alone creates nothing.
+The test verifies the assembled source digest, copies the host in
+`directory/target/source.zd9haO` and inserts a stop between successful
+registration and the target commit. Only the second open uses this binary.
+The marker contains the group and opening digest. The driver requires a
+durable catalog entry, an unopened target, SIGKILL exit 137 and the exact
+opening digest on readback. A retry must reuse that identity. The build
+patch is saved with the evidence. The normal host and replicas stay unchanged.
 
 ## Boundaries
 

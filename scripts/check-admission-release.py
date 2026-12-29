@@ -1,6 +1,6 @@
 """Admission check for a release. No build or publication.
 
-0.37 is checked natively on the exact eight inputs of the pinned corpus; Alula.js does not read 0.37, and its
+0.38 is checked natively on the exact eight inputs of the pinned corpus; Alula.js does not read 0.38, and its
 refusal is checked as such (--alula-js). The cross-environment run is made on the corpus of 0.35 read out of git,
 with the CLI of 0.35.3 and Alula.js (--corpus-035). A native pass alone is never reported as a cross-environment pass.
 """
@@ -117,7 +117,7 @@ def js_report(cli, source, js):
 
 
 def js_refuses_037(cli, source, js):
-    """Alula.js does not read 0.37: its check must refuse BECAUSE the corpus carries the 0.37 header, not for
+    """Alula.js does not read 0.38: its check must refuse BECAUSE the corpus carries the 0.38 header, not for
     another reason (a missing module, a wrong count of inputs). Any other outcome is a failure of this check."""
     runner = js / 'scripts/verify-admission.mjs'
     if not runner.is_file():
@@ -126,18 +126,18 @@ def js_refuses_037(cli, source, js):
                           timeout=150, capture_output=True, encoding='utf-8', errors='replace')
     out = proc.stdout + proc.stderr
     if proc.returncode == 0:
-        raise ValueError('Alula.js accepted the corpus of 0.37: the limitation recorded for the release is out of date, '
-                         'make the cross-environment check of 0.37 instead')
+        raise ValueError('Alula.js accepted the corpus of 0.38: the limitation recorded for the release is out of date, '
+                         'make the cross-environment check of 0.38 instead')
     # The runner stops at the first differing source (`choose.alula.md`, the first of the eight) and prints the
-    # difference: the refusal is about the version when the differing line is the header 0.37 against 0.35.
+    # difference: the refusal is about the version when the differing line is the header 0.38 against 0.35.
     if 'Admission source mismatch at choose.alula.md' not in out:
-        raise ValueError(f'Alula.js refused for a reason other than the version 0.37 of the corpus:\n{out[-1500:]}')
+        raise ValueError(f'Alula.js refused for a reason other than the version 0.38 of the corpus:\n{out[-1500:]}')
     header = [line for line in out.splitlines() if 'alula_version:' in line and line.lstrip().startswith(('+', '-'))]
     if sorted(line.lstrip()[:1] for line in header) != ['+', '-'] or \
-            not any(line.startswith('+') and 'alula_version: 0.37' in line for line in header) or \
+            not any(line.startswith('+') and 'alula_version: 0.38' in line for line in header) or \
             not any(line.startswith('-') and 'alula_version: 0.35' in line for line in header):
-        raise ValueError(f'Alula.js refuses the corpus, but not at the header 0.37:\n{out[-1500:]}')
-    return f'the runner stops at choose.alula.md, the header 0.37 against 0.35'
+        raise ValueError(f'Alula.js refuses the corpus, but not at the header 0.38:\n{out[-1500:]}')
+    return f'the runner stops at choose.alula.md, the header 0.38 against 0.35'
 
 
 def api_outcome(js, tree):
@@ -152,15 +152,15 @@ def api_outcome(js, tree):
 
 
 def classify_api(actual, control):
-    """Judge the API on the tree of 0.37 against its control: the same tree with the single version 0.35.
-    The refusal of 0.37 counts only when the control is accepted as 0.35 and the refusal names the version;
+    """Judge the API on the tree of 0.38 against its control: the same tree with the single version 0.35.
+    The refusal of 0.38 counts only when the control is accepted as 0.35 and the refusal names the version;
     a loader that takes both versions, one that takes neither, and one that refuses for another reason all fail."""
     if control[0] != 'accepted 0.35' or control[1] != 0:
         return f'the control tree with the version 0.35 is not accepted by the API: {control[0]!r}'
     if actual[1] == 0:
-        return f'the API accepts the tree of 0.37: {actual[0]!r}; the limitation recorded for the release is out of date'
+        return f'the API accepts the tree of 0.38: {actual[0]!r}; the limitation recorded for the release is out of date'
     if not actual[0].startswith('refused ') or 'kind and version' not in actual[0]:
-        return f'the API refuses the tree of 0.37 for a reason other than its version: {actual[0]!r}'
+        return f'the API refuses the tree of 0.38 for a reason other than its version: {actual[0]!r}'
     return ''
 
 
@@ -169,10 +169,10 @@ def js_api_refuses_037(cli, js, folder):
     tree = folder / 'choose-037.json'
     run([cli, 'compile', str(ROOT / admission.DIRECTORY / 'choose.alula.md'), '-o', str(tree)], ROOT)
     text = tree.read_text(encoding='utf-8')
-    if text.count('"alula_version":"0.37"') != 1:
-        raise ValueError('the compiled choose does not carry the version 0.37 once')
+    if text.count('"alula_version":"0.38"') != 1:
+        raise ValueError('the compiled choose does not carry the version 0.38 once')
     control = folder / 'choose-035.json'
-    control.write_text(text.replace('"alula_version":"0.37"', '"alula_version":"0.35"'), encoding='utf-8')
+    control.write_text(text.replace('"alula_version":"0.38"', '"alula_version":"0.35"'), encoding='utf-8')
     verdict = classify_api(api_outcome(js, tree), api_outcome(js, control))
     if verdict:
         raise ValueError(verdict)
@@ -192,7 +192,7 @@ def archive(commit, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--alula', type=Path, required=True, help='native release CLI')
-    parser.add_argument('--alula-js', type=Path, help='Alula.js checkout (with src/index.mjs): its refusal of 0.37 is checked')
+    parser.add_argument('--alula-js', type=Path, help='Alula.js checkout (with src/index.mjs): its refusal of 0.38 is checked')
     parser.add_argument('--corpus-035', action='store_true',
                         help='the cross-environment run on the corpus of 0.35: needs git with the commit of the corpus (a '
                              'plain source archive without it fails), the CLI of 0.35.3 and Alula.js')
@@ -207,7 +207,7 @@ def main():
             files = native(cli, ROOT, package)
             print(f'native {version}: PASS, 6 of 6 on the exact eight inputs (corpus {admission.CORPUS[:10]})')
             if args.alula_js is None:
-                print('cross-environment: NOT RUN (pass --alula-js for the recorded refusal of 0.37, '
+                print('cross-environment: NOT RUN (pass --alula-js for the recorded refusal of 0.38, '
                       '--corpus-035 for the run on the corpus of 0.35)')
                 return 0
             js = args.alula_js.resolve(strict=True)

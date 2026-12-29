@@ -1,0 +1,389 @@
+module alula.rollout
+
+import std.fs.{create_dir, Path, remove_dir_all}
+import std.os.{Os}
+
+type HealthTrust {
+    known []Deployment,
+    comparator str,
+    histories str,
+    scenarios str,
+    outcome ComparisonOutcome,
+    checks []Check,
+    epoch int,
+}
+
+fn request_for(previous str, current Rollout, proposed Rollout, trust HealthTrust) -> GateRequest {
+    ro inventory = trust.known
+    ro required = required_names(trust.checks)
+    GateRequest { revision: previous, current, proposed, known: inventory, trusted: [trust.comparator], required, changes: [], reviews: [], epoch: trust.epoch }
+}
+
+fn required_names(checks []Check) -> []str {
+    mut names []str = []
+    for c in checks {
+        names.push(c.name)
+    }
+    names
+}
+
+fn evidence_for(previous str, current Rollout, proposed Rollout, trust HealthTrust) -> GateEvidence {
+    ro from = rollout_digest(current)
+    ro to = rollout_digest(proposed)
+    ro comparison = Comparison { comparator: trust.comparator, from, to, histories: trust.histories, scenarios: trust.scenarios, outcome: trust.outcome }
+    mut checks = [Check { name: "progress", outcome: Passed }]
+    checks.append(trust.checks)
+    GateEvidence { revision: previous, epoch: 7, comparison, checks }
+}
+
+fn h_advance(dir str, previous str, current Rollout, hp HealthPolicy, samples []HealthSample, now int, trust HealthTrust) Fs Os -> Advance {
+    ro proposed = step_policy(current, plan(current, hp, samples, previous, now))
+    ro r = request_for(previous, current, proposed, trust)
+    ro e = evidence_for(previous, current, proposed, trust)
+    advance(dir, r, e, hp, samples, now)
+}
+
+fn h_stable() -> Deployment => { artifact: "old", authority: "reader" }
+fn h_candidate() -> Deployment => { artifact: "new", authority: "reader" }
+fn h_dep(artifact str, authority str) -> Deployment => { artifact, authority }
+fn h_check(name str, outcome GateOutcome) -> Check => { name, outcome }
+
+fn h_policy(points int) -> Rollout {
+    ro old = h_stable()
+    ro new = h_candidate()
+    Rollout { stable: old, candidate: new, basis_points: points, cohort: "test" }
+}
+
+fn h_stages(stages []int) -> HealthPolicy {
+    HealthPolicy { window: 100, min_samples: 3, min_served: 100, max_failure_points: 100, stages }
+}
+
+fn h_health() -> HealthPolicy => h_stages([500, 2500, 10000])
+
+fn h_sample(at int, served int, failed int) -> HealthSample {
+    HealthSample { span: 20, at, revision: "rev", candidate: "new", served, failed }
+}
+
+fn h_bound(revision str, candidate str, s HealthSample) -> HealthSample {
+    HealthSample { span: s.span, at: s.at, revision, candidate, served: s.served, failed: s.failed }
+}
+
+fn h_good() -> []HealthSample {
+    [h_sample(950, 40, 0), h_sample(970, 40, 1), h_sample(990, 40, 0)]
+}
+
+fn h_bad() -> []HealthSample {
+    [h_sample(950, 40, 4), h_sample(970, 40, 5), h_sample(990, 40, 4)]
+}
+
+fn h_bound_all(revision str, samples []HealthSample) -> []HealthSample {
+    mut out []HealthSample = []
+    for s in samples { out.push(h_bound(revision, "new", s)) }
+    out
+}
+
+fn h_same(a Step, b Step) -> bool {
+    match (a, b) {
+        (Promote(x), Promote(y)) => x == y
+        (Hold(x), Hold(y)) => x == y
+        (Full, Full) => true
+        (Rollback, Rollback) => true
+        (Complete, Complete) => true
+        _ => false
+    }
+}
+
+fn h_trust(checks []Check) -> HealthTrust {
+    ro old = h_stable()
+    ro new = h_candidate()
+    HealthTrust { known: [old, new], comparator: "trusted-host", histories: "h1", scenarios: "s1", outcome: Improved, checks, epoch: 7 }
+}
+
+fn h_trust_as(base HealthTrust, known []Deployment, outcome ComparisonOutcome) -> HealthTrust {
+    HealthTrust { known, comparator: base.comparator, histories: base.histories, scenarios: base.scenarios, outcome, checks: base.checks, epoch: base.epoch }
+}
+
+fn h_scratch(name str) Fs -> str {
+    ro dir = "/tmp/alula-health-test-${Os.pid()}-${name}"
+    create_dir(Path.posix(dir)).unwrap()
+    dir
+}
+
+fn h_eq(got str, want str) -> () {
+    if got != want { panic("got \"${got}\", wanted \"${want}\"") }
+}
+
+fn h_gone(dir str) Fs -> () {
+    ro _ = remove_dir_all(Path.posix(dir))
+}
+
+test "window sums disjoint samples and tells healthy, unhealthy and unknown apart" {
+    ro hp = h_health()
+    ro now = 1000
+    match window_verdict(hp, h_good(), "rev", "new", now) {
+        Healthy(p) => assert(p == 83)
+        v => panic("wanted healthy, got ${verdict_text(v)}")
+    }
+    // Samples are not cumulative: the window sums them.
+    ro many = [h_sample(940, 25, 0), h_sample(960, 25, 0), h_sample(980, 25, 0), h_sample(1000, 25, 0)]
+    match window_verdict(hp, many, "rev", "new", now) {
+        Healthy(p) => assert(p == 0)
+        v => panic("wanted healthy, got ${verdict_text(v)}")
+    }
+    // Too few samples, or too little traffic: unknown, never healthy.
+    match window_verdict(hp, [h_sample(950, 1000, 0), h_sample(970, 40, 0)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "samples 2 of 3")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    match window_verdict(hp, [h_sample(950, 1, 0), h_sample(970, 1, 0), h_sample(990, 1, 1)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "served 3 of 100")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // A sample that ends after now, or starts before the window, is not inside.
+    match window_verdict(hp, [h_sample(950, 40, 0), h_sample(970, 40, 0), h_sample(1001, 40, 0)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "samples 2 of 3")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    ro early = HealthSample { span: 20, at: 919, revision: "rev", candidate: "new", served: 40, failed: 0 }
+    match window_verdict(hp, [early, h_sample(970, 40, 0), h_sample(990, 40, 0)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "samples 2 of 3")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // Overlapping samples double-count one moment: unknown.
+    match window_verdict(hp, [h_sample(950, 40, 0), h_sample(975, 40, 0), h_sample(990, 40, 0)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "overlapping samples at 990")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // Adjacent samples that only touch do not overlap.
+    match window_verdict(hp, [h_sample(950, 40, 0), h_sample(980, 40, 0), h_sample(1000, 40, 0)], "rev", "new", now) {
+        Healthy(_) => ()
+        v => panic("wanted healthy, got ${verdict_text(v)}")
+    }
+    match window_verdict(hp, h_bad(), "rev", "new", now) {
+        Unhealthy(p) => assert(p == 1083)
+        v => panic("wanted unhealthy, got ${verdict_text(v)}")
+    }
+    // Exactly the allowed rate is still healthy.
+    ro limit = [h_sample(950, 34, 1), h_sample(970, 33, 0), h_sample(990, 33, 0)]
+    match window_verdict(hp, limit, "rev", "new", now) {
+        Healthy(p) => assert(p == 100)
+        v => panic("wanted healthy at the limit, got ${verdict_text(v)}")
+    }
+}
+
+test "a sample of another revision or candidate is stale and never counts" {
+    ro hp = h_health()
+    ro now = 1000
+    // One stale sample among three: the window is short.
+    ro mixed = [h_bound("old-rev", "new", h_sample(950, 40, 0)), h_sample(970, 40, 0), h_sample(990, 40, 0)]
+    match window_verdict(hp, mixed, "rev", "new", now) {
+        Unknown(d) => h_eq(d, "samples 2 of 3, 1 of another revision or candidate")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // A stale sample cannot tip the rate either.
+    ro hidden = [h_bound("old-rev", "new", h_sample(950, 40, 40)), h_sample(970, 40, 0), h_sample(990, 40, 0)]
+    match window_verdict(hp, hidden, "rev", "new", now) {
+        Unknown(d) => h_eq(d, "samples 2 of 3, 1 of another revision or candidate")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // Another candidate artifact under the same revision is stale too.
+    ro other = [h_sample(950, 40, 0), h_bound("rev", "next", h_sample(970, 40, 0)), h_sample(990, 40, 0)]
+    match window_verdict(hp, other, "rev", "new", now) {
+        Unknown(d) => h_eq(d, "samples 2 of 3, 1 of another revision or candidate")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // The whole window of the previous revision is stale after a step.
+    match window_verdict(hp, h_good(), "rev-2", "new", now) {
+        Unknown(d) => h_eq(d, "samples 0 of 3, 3 of another revision or candidate")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    // A zero span or a failure above the served count is not an observation.
+    ro zero = HealthSample { span: 0, at: 990, revision: "rev", candidate: "new", served: 40, failed: 0 }
+    match window_verdict(hp, [h_sample(950, 40, 0), zero, h_sample(990, 40, 0)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "invalid sample")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+    ro broken = HealthSample { span: 20, at: 990, revision: "rev", candidate: "new", served: 40, failed: 41 }
+    match window_verdict(hp, [h_sample(950, 40, 0), broken, h_sample(990, 40, 0)], "rev", "new", now) {
+        Unknown(d) => h_eq(d, "invalid sample")
+        v => panic("wanted unknown, got ${verdict_text(v)}")
+    }
+}
+
+test "plan follows the configured stages, holds on unknown and rolls a breach back" {
+    ro hp = h_health()
+    ro now = 1000
+    assert(h_same(plan(h_policy(0), hp, h_good(), "rev", now), Promote(500)))
+    assert(h_same(plan(h_policy(500), hp, h_good(), "rev", now), Promote(2500)))
+    assert(h_same(plan(h_policy(2500), hp, h_good(), "rev", now), Promote(10000)))
+    assert(h_same(plan(h_policy(10000), hp, h_good(), "rev", now), Full))
+    // A share between stages lands on the next configured one.
+    assert(h_same(plan(h_policy(1000), hp, h_good(), "rev", now), Promote(2500)))
+    assert(h_same(plan(h_policy(9000), hp, h_good(), "rev", now), Promote(10000)))
+    // Other configured ladders work the same way.
+    assert(h_same(plan(h_policy(0), h_stages([10000]), h_good(), "rev", now), Promote(10000)))
+    assert(h_same(plan(h_policy(10), h_stages([10, 20, 10000]), h_good(), "rev", now), Promote(20)))
+    // Once the candidate is stable there is nothing left to do.
+    ro done = Rollout { stable: h_candidate(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
+    assert(h_same(plan(done, hp, h_good(), "rev", now), Complete))
+    // Unknown: hold at any share.
+    assert(h_same(plan(h_policy(0), hp, [], "rev", now), Hold("samples 0 of 3")))
+    assert(h_same(plan(h_policy(500), hp, [], "rev", now), Hold("samples 0 of 3")))
+    assert(h_same(plan(h_policy(10000), hp, [], "rev", now), Hold("samples 0 of 3")))
+    // A breach rolls the share back to 0 for new openings; at 0 it is a hold.
+    assert(h_same(plan(h_policy(500), hp, h_bad(), "rev", now), Rollback))
+    assert(h_same(plan(h_policy(10000), hp, h_bad(), "rev", now), Rollback))
+    assert(h_same(plan(h_policy(0), hp, h_bad(), "rev", now), Hold("candidate closed at 1083 failure points")))
+    // An unusable health policy never acts.
+    assert(h_same(plan(h_policy(0), h_stages([]), h_good(), "rev", now), Hold("invalid health policy")))
+    assert(h_same(plan(h_policy(0), h_stages([500, 2500]), h_good(), "rev", now), Hold("invalid health policy")))
+    assert(h_same(plan(h_policy(0), h_stages([500, 500, 10000]), h_good(), "rev", now), Hold("invalid health policy")))
+    assert(h_same(plan(h_policy(0), h_stages([2500, 500, 10000]), h_good(), "rev", now), Hold("invalid health policy")))
+    assert(h_same(plan(h_policy(0), h_stages([500, 10001]), h_good(), "rev", now), Hold("invalid health policy")))
+    ro zero_window = HealthPolicy { window: 0, min_samples: 3, min_served: 100, max_failure_points: 100, stages: [10000] }
+    assert(h_same(plan(h_policy(0), zero_window, h_good(), "rev", now), Hold("invalid health policy")))
+    ro loose = HealthPolicy { window: 100, min_samples: 3, min_served: 100, max_failure_points: 10001, stages: [10000] }
+    assert(h_same(plan(h_policy(0), loose, h_good(), "rev", now), Hold("invalid health policy")))
+}
+
+test "advance walks the stages through the gate and the old window cannot advance twice" {
+    ro dir = h_scratch("walk")
+    ro hp = h_health()
+    ro trust = h_trust([h_check("scenarios", Passed)])
+    mut current = h_policy(0)
+    mut revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
+    // A stale revision with samples of another revision: held before the gate.
+    match h_advance(dir, "", current, hp, h_good(), 1000, trust) {
+        Held(d) => h_eq(d, "samples 0 of 3, 3 of another revision or candidate")
+        a => panic("wanted a stale hold, got ${advance_text(a)}")
+    }
+    for want in [500, 2500, 10000] {
+        // The samples must name the revision now stored.
+        ro samples = h_bound_all(revision, h_good())
+        match h_advance(dir, revision, current, hp, samples, 1000, trust) {
+            Applied(next) => {
+                assert(next != revision)
+                revision = next
+                current = Rollout { stable: h_stable(), candidate: h_candidate(), basis_points: want, cohort: "test" }
+                assert(next.starts_with("${rollout_digest(current)}:"))
+            }
+            a => panic("wanted promotion to ${want}, got ${advance_text(a)}")
+        }
+        // The same window under the new revision is stale: it cannot advance twice.
+        match h_advance(dir, revision, current, hp, samples, 1000, trust) {
+            Held(d) => h_eq(d, "samples 0 of 3, 3 of another revision or candidate")
+            a => panic("a stale window advanced: ${advance_text(a)}")
+        }
+    }
+    ro full = h_bound_all(revision, h_good())
+    match h_advance(dir, revision, current, hp, full, 1000, trust) {
+        Applied(next) => {
+            revision = next
+            current = Rollout { stable: h_candidate(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
+        }
+        a => panic("wanted the candidate made stable, got ${advance_text(a)}")
+    }
+    match h_advance(dir, revision, current, hp, full, 1000, trust) {
+        Held(d) => h_eq(d, "complete")
+        a => panic("wanted complete, got ${advance_text(a)}")
+    }
+    // The old artifact may leave the inventory once nothing points at it.
+    ro slim = h_trust_as(trust, [h_candidate()], Improved)
+    match h_advance(dir, revision, current, hp, full, 1000, slim) {
+        Held(d) => h_eq(d, "complete")
+        a => panic("wanted complete, got ${advance_text(a)}")
+    }
+    // A breach after a promotion rolls back only the new openings.
+    ro dir2 = h_scratch("walk-back")
+    ro mid = h_policy(2500)
+    ro mid_revision = change_rollout(dir2, "", mid, rollout_digest(mid)).unwrap()
+    match h_advance(dir2, mid_revision, mid, hp, h_bound_all(mid_revision, h_bad()), 1000, trust) {
+        Applied(next) => {
+            ro back = Rollout { stable: h_stable(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
+            assert(next.starts_with("${rollout_digest(back)}:"))
+        }
+        a => panic("wanted rollback, got ${advance_text(a)}")
+    }
+    h_gone(dir)
+    h_gone(dir2)
+}
+
+test "advance holds on an unknown window without touching the stored policy" {
+    ro dir = h_scratch("hold")
+    ro current = h_policy(2500)
+    ro revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
+    match h_advance(dir, revision, current, h_health(), [], 1000, h_trust([])) {
+        Held(d) => h_eq(d, "samples 0 of 3")
+        a => panic("wanted a hold, got ${advance_text(a)}")
+    }
+    // Nothing changed: the same revision is still the stored one.
+    assert(change_rollout(dir, revision, current, rollout_digest(current)).is_ok())
+    h_gone(dir)
+}
+
+test "advance never approves a divergence and names unknown deployments apart" {
+    ro dir = h_scratch("refused")
+    ro current = h_policy(0)
+    ro revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
+    ro base = h_trust([])
+    ro good = h_bound_all(revision, h_good())
+    // A divergent comparison is held before the gate: nobody reviewed it.
+    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, base.known, Divergent("row 7"))) {
+        Held(d) => h_eq(d, "comparison divergent: row 7")
+        a => panic("wanted a divergent hold, got ${advance_text(a)}")
+    }
+    // An incomplete comparison is held the same way, with its own detail.
+    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, base.known, Incomplete("rows 3..9"))) {
+        Held(d) => h_eq(d, "comparison incomplete: rows 3..9")
+        a => panic("wanted an incomplete hold, got ${advance_text(a)}")
+    }
+    // The candidate is not in the reviewed inventory: the gate refuses it.
+    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, [h_stable()], Improved)) {
+        Held(d) => h_eq(d, "promote 500: unknown deployment: new")
+        a => panic("wanted an unknown deployment, got ${advance_text(a)}")
+    }
+    // A required check has not passed, or failed.
+    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust([h_check("scenarios", Progress(1, 2))])) {
+        Held(d) => h_eq(d, "promote 500: check incomplete: scenarios")
+        a => panic("wanted a refused check, got ${advance_text(a)}")
+    }
+    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust([h_check("scenarios", Failed("row"))])) {
+        Held(d) => h_eq(d, "promote 500: check failed: scenarios")
+        a => panic("wanted a failed check, got ${advance_text(a)}")
+    }
+    // The same candidate, another epoch: stale evidence.
+    ro later = HealthTrust {
+        known: [h_stable(), h_candidate()], comparator: "trusted-host", histories: "h1", scenarios: "s1",
+        outcome: Improved, checks: [], epoch: 8,
+    }
+    match h_advance(dir, revision, current, h_health(), good, 1000, later) {
+        Held(d) => h_eq(d, "promote 500: stale evidence: epoch 7")
+        a => panic("wanted stale evidence, got ${advance_text(a)}")
+    }
+    // An authority drift of the candidate is not approved by the controller.
+    ro writer = h_dep("new", "writer")
+    ro drifted = Rollout { stable: h_stable(), candidate: writer, basis_points: 0, cohort: "test" }
+    ro drifted_revision = change_rollout(dir, revision, drifted, rollout_digest(drifted)).unwrap()
+    ro writer_samples = h_bound_all(drifted_revision, h_good())
+    match h_advance(dir, drifted_revision, drifted, h_health(), writer_samples, 1000, h_trust_as(base, [h_stable(), writer], Improved)) {
+        Held(d) => h_eq(d, "promote 500: unreviewed authority change: new")
+        a => panic("wanted an authority refusal, got ${advance_text(a)}")
+    }
+    // Every refusal left the stored revision alone.
+    assert(change_rollout(dir, drifted_revision, drifted, rollout_digest(drifted)).is_ok())
+    h_gone(dir)
+}
+
+test "one failure cannot disappear by rounding and totals cannot overflow" {
+    ro hp = HealthPolicy { window: 100, min_samples: 1, min_served: 1, max_failure_points: 0, stages: [10000] }
+    match window_verdict(hp, [h_sample(990, 10001, 1)], "rev", "new", 1000) {
+        Unhealthy(_) => ()
+        _ => panic("one failure was ignored")
+    }
+    for s in [h_sample(990, 9223372036854775807, 1), h_sample(990, 1, 2)] {
+        match window_verdict(hp, [s], "rev", "new", 1000) {
+            Unknown(_) => ()
+            _ => panic("invalid count")
+        }
+    }
+}

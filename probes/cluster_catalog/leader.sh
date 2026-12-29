@@ -249,29 +249,20 @@ pass "2 replaced first: scan=1:stale_opening revision=1 put-if foreign x3=stale_
 through=$(jq -r .through <<<"$page")           # old pass boundary = 1
 [[ $through == 1 ]]
 boot "$SECOND" "$SBASE"
-# The coordinator writes the catalog position first and the target group second, about
-# 60 ms apart. The catalog leader encodes its journal in the round that proposes the
-# write. SIGSTOP at the first byte change holds the coordinator on the catalog answer,
-# before it can send anything to the target; then it is killed.
-journal=$out/data/$CATALOG/${leader[$CATALOG]}/journal
-[[ -f $journal ]]
-size=$(stat -c %s "$journal")
-t0=$(date +%s%N)
-PARALLEL_DEADLINE=1 ./cluster raft-catalog "$CATALOG" "$CBASE" open "$SECOND" "$SBASE" >"$out/run/catalog-open-second-killed.out" 2>"$out/run/catalog-open-second-killed.err" &
+# Acknowledged stop after durable registration and before target commit.
+ALULA_STOP_GROUP="$SECOND" PARALLEL_DEADLINE=1 ./coordinator raft-catalog "$CATALOG" "$CBASE" open "$SECOND" "$SBASE" >"$out/run/catalog-open-second-killed.out" 2>"$out/run/catalog-open-second-killed.err" &
 coordinator=$!
-printf 'catalog-open-second\tPARALLEL_DEADLINE=1\t./cluster raft-catalog %s %s open %s %s\t(background, SIGKILL)\n' "$CATALOG" "$CBASE" "$SECOND" "$SBASE" >>"$out/commands.log"
-for _ in {1..20000}; do
-    [[ $(stat -c %s "$journal") != "$size" ]] && break
+for _ in {1..1000}; do
+    [[ -s registered.marker ]] && break
+    kill -0 "$coordinator" || fail "coordinator exited before registration"
+    sleep 0.02
 done
-[[ $(stat -c %s "$journal") != "$size" ]] || fail "catalog journal did not change"
-t1=$(date +%s%N)
-kill -STOP "$coordinator"
-t2=$(date +%s%N)
+[[ -s registered.marker ]] || fail "registration barrier timed out"
+wait_end 2
 open_key_second=$(sha "parallel/1/$SECOND/open")
 held=$(ask "$SECOND" "$SBASE" "${leader[$SECOND]}" "$open_key_second")
-[[ $held == state\|0\|* ]] || fail "SIGSTOP came after the target commit ($held); rerun"
-log "journal changed $(( (t1 - t0) / 1000000 )) ms after the coordinator start, SIGSTOP +$(( (t2 - t1) / 1000 )) us, target still unopened"
-wait_end 2
+[[ $held == state\|0\|* ]] || fail "target already opened"
+log "registration confirmed, target unopened"
 kill -KILL "$coordinator"
 rc=0; wait "$coordinator" 2>/dev/null || rc=$?
 unset coordinator
@@ -282,6 +273,7 @@ log "coordinator stopped on the catalog write and killed (exit $rc); second stil
 hint 2 >/dev/null
 [[ $(jq -r .group "$out/run/hint-2.json") == "$SECOND" ]] || fail "position 2 group"
 hint2=$(jq -r .opening "$out/run/hint-2.json")
+[[ $(cat registered.marker) == "$SECOND:$hint2" ]] || fail "wrong opening at registration barrier"
 # The old pass boundary hides the new position.
 page=$(scan 0 64 "$through"); [[ $(outcomes "$page") == $'1\t1\tfalse\t1:stale_opening' ]] || fail "old boundary $page"
 # At the current boundary the second position is visible; its target may not hold the job yet.

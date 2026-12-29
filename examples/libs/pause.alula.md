@@ -1,7 +1,7 @@
 # Библиотека: Пауза
 
 - library: pause
-- alula_version: 0.37
+- alula_version: 0.38
 
 ## Параметры
 

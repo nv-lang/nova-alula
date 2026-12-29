@@ -1,0 +1,188 @@
+// The trusted host supplies disjoint deltas for this candidate and revision,
+// plus independent gate evidence. No observation can substitute for verification.
+module alula.rollout
+
+import std.text
+
+export type HealthSample { span int, at int, revision str, candidate str, served int, failed int }
+
+export type HealthPolicy { window int, min_samples int, min_served int, max_failure_points int, stages []int }
+
+export type WindowVerdict enum
+    | Healthy(int)
+    | Unhealthy(int)
+    | Unknown(str)
+
+export type Step enum
+    | Promote(int)
+    | Full
+    | Rollback
+    | Hold(str)
+    | Complete
+
+export type Advance enum
+    | Applied(str)
+    | Held(str)
+    | Uncertain(str)
+
+// Stages strictly increase, each is a real share, and the last is the whole.
+export fn valid_health(hp HealthPolicy) -> bool {
+    if !(hp.window > 0 && hp.min_samples > 0 && hp.min_served > 0 && hp.max_failure_points >= 0 && hp.max_failure_points <= 10000) { return false }
+    if hp.stages.len() == 0 { return false }
+    for i in 0..hp.stages.len() {
+        if hp.stages[i] <= 0 || hp.stages[i] > 10000 { return false }
+        if i > 0 && hp.stages[i] <= hp.stages[i - 1] { return false }
+    }
+    hp.stages[hp.stages.len() - 1] == 10000
+}
+
+// A sample is well formed and lies wholly inside the window.
+fn placed(s HealthSample, hp HealthPolicy, now int) -> bool {
+    s.at >= 0 && s.span > 0 && s.span <= hp.window && s.served >= 0 && s.failed >= 0 && s.failed <= s.served && s.at - s.span >= now - hp.window && s.at <= now
+}
+
+// Two samples cover one moment: neither can be trusted as a disjoint count.
+fn overlaps(a HealthSample, b HealthSample) -> bool {
+    a.at - a.span < b.at && b.at - b.span < a.at
+}
+
+/// The failure rate of one window, or what the window lacked. See the header.
+export fn window_verdict(hp HealthPolicy, samples []HealthSample, revision str, candidate str, now int) -> WindowVerdict {
+    if !valid_health(hp) || now < 0 { return Unknown("invalid window") }
+    mut counted []HealthSample = []
+    mut stale = 0
+    for s in samples {
+        if s.at < 0 || s.span <= 0 || s.served < 0 || s.failed < 0 || s.failed > s.served { return Unknown("invalid sample") }
+        if !placed(s, hp, now) { continue }
+        if s.revision != revision || s.candidate != candidate {
+            stale += 1
+            continue
+        }
+        for c in counted {
+            if overlaps(c, s) { return Unknown("overlapping samples at ${s.at}") }
+        }
+        counted.push(s)
+    }
+    if counted.len() < hp.min_samples {
+        if stale > 0 { return Unknown("samples ${counted.len()} of ${hp.min_samples}, ${stale} of another revision or candidate") }
+        return Unknown("samples ${counted.len()} of ${hp.min_samples}")
+    }
+    mut served = 0
+    mut failed = 0
+    for s in counted {
+        if s.served > 922337203685477 - served { return Unknown("counter limit") }
+        served += s.served
+        failed += s.failed
+    }
+    if served < hp.min_served { return Unknown("served ${served} of ${hp.min_served}") }
+    ro points = failed * 10000 / served
+    if failed * 10000 > served * hp.max_failure_points { Unhealthy(points) } else { Healthy(points) }
+}
+
+/// The verdict as text, for reports and tests.
+export fn verdict_text(v WindowVerdict) -> str {
+    match v {
+        Healthy(p) => "healthy ${p}"
+        Unhealthy(p) => "unhealthy ${p}"
+        Unknown(d) => "unknown ${d}"
+    }
+}
+
+// The first configured stage above the current share; the whole if none.
+fn next_stage(current int, stages []int) -> int {
+    for s in stages {
+        if s > current { return s }
+    }
+    10000
+}
+
+/// One decision of the controller. See the header.
+export fn plan(current Rollout, hp HealthPolicy, samples []HealthSample, revision str, now int) -> Step {
+    if !valid_health(hp) { return Hold("invalid health policy") }
+    if current.stable.artifact == current.candidate.artifact && current.stable.authority == current.candidate.authority { return Complete }
+    match window_verdict(hp, samples, revision, current.candidate.artifact, now) {
+        Unknown(d) => Hold(d)
+        Unhealthy(points) => if current.basis_points == 0 { Hold("candidate closed at ${points} failure points") } else { Rollback }
+        Healthy(_) => if current.basis_points == 10000 { Full } else { Promote(next_stage(current.basis_points, hp.stages)) }
+    }
+}
+
+export fn step_policy(current Rollout, step Step) -> Rollout {
+    match step {
+        Promote(points) => Rollout { stable: current.stable, candidate: current.candidate, basis_points: points, cohort: current.cohort }
+        Full => Rollout { stable: current.candidate, candidate: current.candidate, basis_points: 0, cohort: current.cohort }
+        _ => Rollout { stable: current.stable, candidate: current.candidate, basis_points: 0, cohort: current.cohort }
+    }
+}
+
+/// The step as text, for reports and tests.
+export fn step_text(step Step) -> str {
+    match step {
+        Promote(p) => "promote ${p}"
+        Full => "full"
+        Rollback => "rollback"
+        Hold(d) => "hold ${d}"
+        Complete => "complete"
+    }
+}
+
+fn refusal_text(r GateRefusal) -> str {
+    match r {
+        InvalidPolicy => "invalid policy"
+        InvalidInventory(d) => "invalid inventory: ${d}"
+        StaleRevision => "stale revision"
+        StaleEvidence(d) => "stale evidence: ${d}"
+        UntrustedComparison(d) => "untrusted comparison: ${d}"
+        ComparisonMismatch(d) => "comparison mismatch: ${d}"
+        IncompleteComparison => "incomplete comparison"
+        ComparisonIncomplete(d) => "comparison incomplete: ${d}"
+        UnreviewedDivergence => "unreviewed divergence"
+        UnknownCheck(d) => "unknown check: ${d}"
+        DuplicateCheck(d) => "duplicate check: ${d}"
+        MissingCheck(d) => "missing check: ${d}"
+        CheckFailed(d) => "check failed: ${d}"
+        CheckSkipped(d) => "check skipped: ${d}"
+        CheckIncomplete(d) => "check incomplete: ${d}"
+        UnknownDeployment(d) => "unknown deployment: ${d}"
+        UnreviewedAuthorityChange(d) => "unreviewed authority change: ${d}"
+        UnapprovedAuthorityChange(d) => "unapproved authority change: ${d}"
+        StableChanged => "stable changed"
+    }
+}
+
+/// The advance as text, for reports and tests.
+export fn advance_text(a Advance) -> str {
+    match a {
+        Applied(revision) => "applied ${revision}"
+        Held(d) => "held ${d}"
+        Uncertain(d) => "uncertain ${d}"
+    }
+}
+
+/// One automatic step through the gate. See the header.
+export fn advance(dir str, r GateRequest, e GateEvidence, hp HealthPolicy, samples []HealthSample, now int) Fs Os -> Advance {
+    // A divergence is for a person to review; the controller never writes one.
+    ro current = r.current
+    ro previous = r.revision
+    match e.comparison.outcome {
+        Divergent(d) => return Held("comparison divergent: ${d}")
+        Incomplete(d) => return Held("comparison incomplete: ${d}")
+        _ => ()
+    }
+    match plan(current, hp, samples, previous, now) {
+        Hold(d) => Held(d)
+        Complete => Held("complete")
+        step => {
+            ro proposed = step_policy(current, step)
+            if current.candidate.authority != current.stable.authority && proposed.basis_points > current.basis_points {
+                return Held("${step_text(step)}: unreviewed authority change: ${current.candidate.artifact}")
+            }
+            if rollout_digest(proposed) != rollout_digest(r.proposed) { return Held("unreviewed step") }
+            match gated_change(dir, previous, r, e) {
+                Ok(revision) => Applied(revision)
+                Err(Refused(reason)) => Held("${step_text(step)}: ${refusal_text(reason)}")
+                Err(Storage(detail)) => Uncertain("${step_text(step)}: ${detail}")
+            }
+        }
+    }
+}

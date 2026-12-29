@@ -12,7 +12,7 @@ scripts = Path(__file__).resolve().parents[1]
 gate = runpy.run_path(str(scripts / 'check-admission-release.py'))
 corpus = gate['admission']
 files = gate['read_inputs'](scripts.parent / corpus.DIRECTORY)
-expected = gate['expected_report'](files, '0.37')
+expected = gate['expected_report'](files, '0.38')
 
 
 class Admission(unittest.TestCase):
@@ -32,9 +32,9 @@ class Admission(unittest.TestCase):
         headers = {name: data for name, data in files.items() if name.endswith('.alula.md')}
         self.assertEqual(sorted(headers), ['choose.alula.md', 'flags.alula.md'])
         for name, data in headers.items():
-            self.assertIn(b'alula_version: 0.37', data)
-            for other in (b'0.35', b'0.36', b'0.37.0'):
-                changed = {**files, name: data.replace(b'alula_version: 0.37', b'alula_version: ' + other)}
+            self.assertIn(b'alula_version: 0.38', data)
+            for other in (b'0.35', b'0.36', b'0.38.0'):
+                changed = {**files, name: data.replace(b'alula_version: 0.38', b'alula_version: ' + other)}
                 self.assertEqual([p for p, _ in corpus.check_inputs(changed)], [name])
         pairs = (('choose.alula.md', 'flags.alula.md'), ('empty-full.alula.test.json', 'waiting-full.alula.test.json'))
         for first, second in pairs:
@@ -42,7 +42,7 @@ class Admission(unittest.TestCase):
             self.assertEqual(sorted(p for p, _ in corpus.check_inputs(swapped)), [first, second])
         self.assertEqual(gate['CORPUS_035'], '674e907c3923e6b4d1fd387d31b3cd33d48ca5dc')
         self.assertNotEqual(gate['CORPUS_035'], corpus.CORPUS)
-        back = {**files, 'choose.alula.md': files['choose.alula.md'].replace(b'0.37', b'0.35')}
+        back = {**files, 'choose.alula.md': files['choose.alula.md'].replace(b'0.38', b'0.35')}
         self.assertEqual(list(corpus.check_inputs(back)), [('choose.alula.md', 'differs from Admission 2967b25f18')])
         self.assertEqual([p for p, _ in corpus.check_inputs(back, corpus.DIGESTS_035)], ['flags.alula.md'])
         self.assertTrue(list(corpus.check_inputs(files, corpus.DIGESTS_035)))
@@ -59,15 +59,15 @@ class Admission(unittest.TestCase):
                 gate['archive']('0' * 40, Path(tmp) / 'none')
 
     def test_refusal_of_037_by_js(self):
-        """The refusal of 0.37 is accepted only when the runner stops at the first source and the differing line is
-        the header 0.37 against 0.35; a pass of the runner or a refusal of another reason fails the check."""
-        diff = "+ '- alula_version: 0.37\\n' +\n-   '- alula_version: 0.35\\n' +"
+        """The refusal of 0.38 is accepted only when the runner stops at the first source and the differing line is
+        the header 0.38 against 0.35; a pass of the runner or a refusal of another reason fails the check."""
+        diff = "+ '- alula_version: 0.38\\n' +\n-   '- alula_version: 0.35\\n' +"
         good = 'AssertionError [ERR_ASSERTION]: Admission source mismatch at choose.alula.md\n' + diff
         cases = [(good, 1, True), (good, 0, False),
                  ('AssertionError [ERR_ASSERTION]: Unexpected admission corpus', 1, False),
                  ('Admission source mismatch at flags.alula.md\n' + diff, 1, False),
                  ('Admission source mismatch at choose.alula.md\n+ language: en\n- language: ru', 1, False),
-                 ('Admission source mismatch at choose.alula.md\n+ alula_version: 0.37\n+ alula_version: 0.37', 1, False),
+                 ('Admission source mismatch at choose.alula.md\n+ alula_version: 0.38\n+ alula_version: 0.38', 1, False),
                  ("Cannot find module", 1, False)]
         original = subprocess.run
         for out, code, accepted in cases:
@@ -94,15 +94,15 @@ class Admission(unittest.TestCase):
                 gate['js_refuses_037'](Path('.'), Path('.'), Path(tmp))
 
     def test_api_refusal_of_037(self):
-        """The API is judged on the tree and its control: only a loader that takes 0.35 and refuses 0.37 by its
+        """The API is judged on the tree and its control: only a loader that takes 0.35 and refuses 0.38 by its
         version passes. A loader that takes both, one that takes neither, a refusal of another reason and a missing
         answer all fail."""
         judge = gate['classify_api']
         good = ('refused Unsupported: Unsupported Alula tree or value: kind and version', 2)
         control = ('accepted 0.35', 0)
-        cases = [(good, control, True), (('accepted 0.37', 0), control, False), (good, good, False),
+        cases = [(good, control, True), (('accepted 0.38', 0), control, False), (good, good, False),
                  (('refused TypeError: backlog is not a datum', 2), control, False),
-                 (('accepted 0.37', 0), ('accepted 0.37', 0), False), (good, ('accepted 0.35', 2), False),
+                 (('accepted 0.38', 0), ('accepted 0.38', 0), False), (good, ('accepted 0.35', 2), False),
                  (('', 1), control, False), (('refused Error: no such file', 2), control, False)]
         for actual, control, accepted in cases:
             with self.subTest(actual=actual, control=control):

@@ -1,0 +1,350 @@
+// faults.nv - `alula test --faults <scenario.json>` (task 183): the record of the crash matrix against its reference. The record is made by tools/fault_matrix.py record over the
+// existing probes (probes/service037/faults.py, probes/deadline/proof.py) on a real CLI; the reference is read from the table of the machine (one appeal, one request, one
+// winning outcome) and from the list of the checks of the probe, not from a run of the executor (task 192). Nothing here touches a file or a process: the command is the same
+// function in a test and in the program. The code is 0 when every case is as the reference says (a mutant counts when it is detected), 1 when a case differs, 2 when the file
+// is not a record. The replay of the record is tools/fault_matrix.py replay.
+module alula.alula_cli
+
+import std.text
+import std.encoding.json.{Json, JsonValue, JsonObject}
+
+const FAULTS_FORMAT str = "alula-faults"
+const FAULTS_VERSION int = 1
+
+/// FaultCase: one case of the matrix as the reference says it. `admissions` is what the probe counted as admitted, `intends` and `admits` the lines of the journals of the
+/// sender, `posts`, `lookups` and `effects` the independent counters of the receiver (sends, reads, committed changes), `checks` the checks of a probe without counters.
+/// `mutant` is a case whose fault is put in on purpose: it passes when the duplicate is detected.
+export type FaultCase {
+    name str, outcome str, admissions int, intends int, admits int, posts int, lookups int, effects int, checks int, mutant bool
+}
+
+/// The reference of the matrix, in the order of the record.
+export fn fault_cases() -> []FaultCase => [
+    FaultCase { name: "before-send", outcome: "denied", admissions: 0, intends: 0, admits: 0, posts: 0, lookups: 0, effects: 0, checks: 0, mutant: false },
+    FaultCase { name: "before-commit", outcome: "unknown", admissions: 1, intends: 1, admits: 1, posts: 1, lookups: 0, effects: 0, checks: 0, mutant: false },
+    FaultCase { name: "after-commit", outcome: "unknown", admissions: 1, intends: 1, admits: 1, posts: 1, lookups: 0, effects: 1, checks: 0, mutant: false },
+    FaultCase { name: "lost-reply", outcome: "unknown", admissions: 1, intends: 1, admits: 1, posts: 1, lookups: 0, effects: 1, checks: 0, mutant: false },
+    FaultCase { name: "success", outcome: "finished", admissions: 1, intends: 1, admits: 1, posts: 1, lookups: 0, effects: 1, checks: 0, mutant: false },
+    FaultCase { name: "rollback-control", outcome: "duplicate-detected", admissions: 2, intends: 2, admits: 2, posts: 2, lookups: 0, effects: 2, checks: 0, mutant: true },
+    FaultCase { name: "deadline-race", outcome: "passed", admissions: 0, intends: 0, admits: 0, posts: 0, lookups: 0, effects: 0, checks: 8, mutant: false }
+]
+
+// One case as the record has it.
+type FaultRecord { name str, outcome str, admissions int, intends int, admits int, posts int, lookups int, effects int, checks int }
+
+// The fields of a record compared with the reference: the name of the field, the two values.
+fn field_problem(where str, field str, was int, wanted int) -> str => "${where}: ${field} is ${was}, the reference says ${wanted}"
+
+fn record_int(o JsonObject, key str) -> Result[int, str] {
+    match (o.get(key) ?? JsonValue.null()).int() {
+        Some(n) => Ok(n)
+        None => Err("${key} is not a number")
+    }
+}
+
+fn record_text(o JsonObject, key str) -> Result[str, str] {
+    match (o.get(key) ?? JsonValue.null()).str() {
+        Some(s) => Ok(s)
+        None => Err("${key} is not a text")
+    }
+}
+
+fn record_of(v JsonValue, index int) -> Result[FaultRecord, str] {
+    if !v.is_object() { return Err("cases[${index}] is not an object") }
+    ro o = v.object() ?? JsonObject.new()
+    ro name = record_text(o, "name")?
+    ro outcome = record_text(o, "outcome")?
+    ro admissions = record_int(o, "admissions")?
+    ro intends = record_int(o, "intends")?
+    ro admits = record_int(o, "admits")?
+    ro posts = record_int(o, "posts")?
+    ro lookups = record_int(o, "lookups")?
+    ro effects = record_int(o, "effects")?
+    ro checks = record_int(o, "checks")?
+    if !o.contains("cut") { return Err("cases[${index}] has no cut points") }
+    Ok(FaultRecord { name, outcome, admissions, intends, admits, posts, lookups, effects, checks })
+}
+
+// A lowercase hex digest of 64 signs.
+fn digest_ok(v JsonValue) -> bool {
+    match v.str() {
+        None => false
+        Some(s) => {
+            if s.byte_len() != 64 { return false }
+            for c in s.bytes() {
+                ro digit = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+                if !digit { return false }
+            }
+            true
+        }
+    }
+}
+
+// The text of a field equals `wanted` (false when it is not a text).
+fn text_is(o JsonObject, key str, wanted str) -> bool {
+    match (o.get(key) ?? JsonValue.null()).str() {
+        None => false
+        Some(s) => s == wanted
+    }
+}
+
+// The field is a text that is not empty.
+fn nonempty_text(o JsonObject, key str) -> bool => match (o.get(key) ?? JsonValue.null()).str() { None => false, Some(s) => s != "" }
+
+// The digest of the CLI of the record; the null value when the subject or the digest is not there.
+fn subject_digest(document JsonObject) -> JsonValue {
+    ro subject = document.get("subject") ?? JsonValue.null()
+    if !subject.is_object() { return JsonValue.null() }
+    (subject.object() ?? JsonObject.new()).get("cli_sha256") ?? JsonValue.null()
+}
+
+// The record of the file: the error is the reason the file is not a record (the code 2).
+fn faults_load(text str) -> Result[[]FaultRecord, str] {
+    ro parsed = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return Err("not a readable JSON document")
+    }
+    if !parsed.is_object() { return Err("not a JSON object")
+    }
+    ro document = parsed.object() ?? JsonObject.new()
+    // the two fields are read by a match: a `Result` of another type is not compared here
+    if !text_is(document, "kind", FAULTS_FORMAT) || (document.get("version") ?? JsonValue.null()).int() != Some(FAULTS_VERSION) {
+        return Err("the format must be ${FAULTS_FORMAT} version ${FAULTS_VERSION}")
+    }
+    if text_is(document, "replay", "") { return Err("the record has no command of the replay") }
+    // the digest is read only from an object: a subject that is not one has no digest either
+    if !digest_ok(subject_digest(document)) {
+        return Err("subject.cli_sha256 must be a lowercase digest of the CLI")
+    }
+    match document.get("probes") {
+        Some(Array(probes)) => {
+            for p in probes {
+                if !p.is_object() { return Err("every probe needs a path and a sha256") }
+                ro o = p.object() ?? JsonObject.new()
+                if !nonempty_text(o, "path") || !digest_ok(o.get("sha256") ?? JsonValue.null()) { return Err("every probe needs a path and a sha256") }
+            }
+        }
+        _ => return Err("probes must be a list")
+    }
+    ro cases = match document.get("cases") {
+        Some(Array(xs)) => xs
+        _ => return Err("cases must be a list")
+    }
+    if cases.len() == 0 { return Err("cases must not be empty") }
+    mut out = []FaultRecord.new()
+    mut i = 0
+    while i < cases.len() {
+        match record_of(cases[i], i) {
+            Err(m) => return Err(m)
+            Ok(r) => out.push(r)
+        }
+        i += 1
+    }
+    Ok(out)
+}
+
+// How many records carry the name.
+fn recorded_named(records []FaultRecord, name str) -> int {
+    mut n = 0
+    for r in records {
+        if r.name == name { n += 1 }
+    }
+    n
+}
+
+fn known_name(name str) -> bool {
+    for c in fault_cases() {
+        if c.name == name { return true }
+    }
+    false
+}
+
+// Is one case as the reference says? The lines of what is wrong; "" when the case passes. A duplicate of the external record is named before the counts: the
+// table allows one send of the one request, whatever the counters say.
+fn check_case(want FaultCase, r FaultRecord, mut lines []str) -> []str {
+    if !want.mutant && (r.posts > 1 || r.effects > 1 || r.admits > 1) {
+        lines.push("FAIL ${want.name}: duplicate external record: ${r.posts} sends, ${r.effects} changes at the receiver, ${r.admits} admissions in the journals (one request)")
+        return lines
+    }
+    ro cut = if want.mutant { " (a mutant: it passes when the duplicate is detected)" } else { "" }
+    if r.outcome != want.outcome { lines.push("FAIL ${want.name}: outcome is ${r.outcome}, the reference says ${want.outcome}${cut}") }
+    ro fields = [("admissions", r.admissions, want.admissions), ("intends", r.intends, want.intends), ("admits", r.admits, want.admits), ("posts", r.posts, want.posts), ("lookups", r.lookups, want.lookups), ("effects", r.effects, want.effects), ("checks", r.checks, want.checks)]
+    for (field, was, wanted) in fields {
+        if was != wanted { lines.push("FAIL ${field_problem(want.name, field, was, wanted)}${cut}") }
+    }
+    // Safety of one opening: every change at the receiver has its send, every send its admission; the probe and the journals admit alike.
+    if r.effects > r.posts { lines.push("FAIL ${want.name}: ${r.effects} changes at the receiver over ${r.posts} sends") }
+    if r.posts > r.admissions { lines.push("FAIL ${want.name}: ${r.posts} sends over ${r.admissions} admissions") }
+    if r.admissions != r.admits { lines.push("FAIL ${want.name}: the probe counted ${r.admissions} admissions, the journals have ${r.admits}") }
+    lines
+}
+
+/// `alula test --faults <scenario.json>`: every case of the record against the reference. The lines of the standard output are one per case (`ok`, `FAIL` with what differs,
+/// `mutant detected`), then `N of M fault cases passed`. The code is 0 when all pass, 1 when one differs, 2 when the file is not a record.
+export fn faults_command(text str, file str) -> CmdResult {
+    ro records = match faults_load(text) {
+        Err(m) => return done("", "${file}:1:1: faults: ${m}\n", 2)
+        Ok(rs) => rs
+    }
+    mut out = []str.new()
+    mut passed = 0
+    for want in fault_cases() {
+        ro named = recorded_named(records, want.name)
+        if named == 0 {
+            out.push("FAIL ${want.name}: no record of the case")
+            continue
+        }
+        if named > 1 {
+            out.push("FAIL ${want.name}: recorded ${named} times")
+            continue
+        }
+        for r in records {
+            if r.name != want.name { continue }
+            mut lines = []str.new()
+            ro found = check_case(want, r, lines)
+            if found.len() == 0 {
+                passed += 1
+                out.push(if want.mutant { "mutant detected ${want.name}: ${r.outcome}" } else { "ok ${want.name} ${r.outcome}" })
+            } else {
+                out.append(found)
+            }
+        }
+    }
+    for r in records {
+        if !known_name(r.name) { out.push("FAIL ${r.name}: not a case of the matrix") }
+    }
+    ro total = fault_cases().len()
+    out.push("${passed} of ${total} fault cases passed")
+    done(lines_text(out), "", if passed == total { 0 } else { 1 })
+}
+
+// ---- the tests of the command on a record as the tool writes it ----
+
+const REPLAY_LINE str = "python3 -EsB tools/fault_matrix.py replay probes/faults/scenarios/cli195.json"
+const DIGEST str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// One field of a case as the reference says it, or as `to` says when it is the field `key` of the changed case.
+fn field_of(c FaultCase, key str, to str, field str, value str) -> str => if key == field { to } else { value }
+
+// One case as the tool writes it; the field `key` is `to` when the case is the one changed.
+fn case_json(c FaultCase, key str, to str) -> str {
+    ro outcome = "\"${c.outcome}\""
+    "{\"name\": \"${field_of(c, key, to, "name", c.name)}\", \"outcome\": ${field_of(c, key, to, "outcome", outcome)}, \"admissions\": ${field_of(c, key, to, "admissions", "${c.admissions}")}, \"intends\": ${field_of(c, key, to, "intends", "${c.intends}")}, \"admits\": ${field_of(c, key, to, "admits", "${c.admits}")}, \"posts\": ${field_of(c, key, to, "posts", "${c.posts}")}, \"lookups\": ${field_of(c, key, to, "lookups", "${c.lookups}")}, \"effects\": ${field_of(c, key, to, "effects", "${c.effects}")}, \"checks\": ${field_of(c, key, to, "checks", "${c.checks}")}, \"cut\": [\"prepare\", \"resume\"]}"
+}
+
+// A record of every case; in the case `changed` the field `key` is `to` (nothing is changed when `changed` is empty).
+fn record_json(changed str, key str, to str) -> str {
+    mut cases = []str.new()
+    for c in fault_cases() { cases.push(case_json(c, if c.name == changed { key } else { "" }, to)) }
+    "{\"kind\": \"alula-faults\", \"version\": 1, \"replay\": \"${REPLAY_LINE}\", \"subject\": {\"cli_sha256\": \"${DIGEST}\"}, \"probes\": [{\"path\": \"probes/service037/faults.py\", \"sha256\": \"${DIGEST}\"}], \"cases\": [${cases.join(", ")}]}"
+}
+
+// A good record: every case of the reference.
+fn good_record() -> str => record_json("", "", "")
+
+// The good record with the field `key` of the case `name` as `to` says.
+fn with_case(name str, key str, to str) -> str => record_json(name, key, to)
+
+fn code_of(made CmdResult) -> int => made.code
+
+fn case_named(name str) -> FaultCase {
+    for c in fault_cases() {
+        if c.name == name { return c }
+    }
+    fault_cases()[0]
+}
+
+test "faults the reference has one winning outcome per opening" {
+    ro cases = fault_cases()
+    assert(cases.len() == 7)
+    for c in cases {
+        if c.mutant { continue }
+        assert(c.posts <= 1 && c.effects <= 1 && c.admits <= 1)
+        assert(c.effects <= c.posts)
+    }
+}
+
+test "faults a good record passes" {
+    ro made = faults_command(good_record(), "/work/faults.json")
+    assert(made.code == 0)
+    assert(made.out.contains("ok before-send denied\n"))
+    assert(made.out.contains("ok after-commit unknown\n"))
+    assert(made.out.contains("mutant detected rollback-control: duplicate-detected\n"))
+    assert(made.out.ends_with("7 of 7 fault cases passed\n"))
+    assert(made.err == "")
+}
+
+test "faults a second send of the request is a duplicate" {
+    ro made = faults_command(with_case("success", "posts", "2"), "/work/faults.json")
+    assert(made.code == 1)
+    assert(made.out.contains("FAIL success: duplicate external record: 2 sends, 1 changes at the receiver, 1 admissions in the journals (one request)"))
+    assert(made.out.ends_with("6 of 7 fault cases passed\n"))
+}
+
+test "faults a second admission is found in the journals" {
+    ro made = faults_command(with_case("success", "admits", "2"), "/work/faults.json")
+    assert(made.code == 1)
+    assert(made.out.contains("FAIL success: duplicate external record"))
+}
+
+test "faults a change without its send" {
+    ro made = faults_command(with_case("before-commit", "effects", "1"), "/work/faults.json")
+    assert(made.code == 1)
+    assert(made.out.contains("FAIL before-commit: effects is 1, the reference says 0"))
+}
+
+test "faults a lost reply is not a finish" {
+    ro made = faults_command(with_case("after-commit", "outcome", "\"finished\""), "/work/faults.json")
+    assert(made.code == 1)
+    assert(made.out.contains("FAIL after-commit: outcome is finished, the reference says unknown"))
+}
+
+test "faults a missing case and one recorded twice" {
+    ro lost = case_json(case_named("lost-reply"), "", "")
+    assert(good_record().contains("${lost}, "))
+    ro missing = faults_command(good_record().replace("${lost}, ", ""), "/work/faults.json")
+    assert(missing.code == 1)
+    assert(missing.out.contains("FAIL lost-reply: no record of the case\n"))
+    ro twice = faults_command(with_case("success", "name", "lost-reply"), "/work/faults.json")
+    assert(twice.code == 1)
+    assert(twice.out.contains("FAIL lost-reply: recorded 2 times\n") && twice.out.contains("FAIL success: no record of the case\n"))
+}
+
+test "faults an unknown case is refused" {
+    ro made = faults_command(with_case("success", "name", "other"), "/work/faults.json")
+    assert(made.code == 1)
+    assert(made.out.contains("FAIL other: not a case of the matrix\n"))
+}
+
+test "faults fewer checks than the reference" {
+    ro made = faults_command(with_case("deadline-race", "checks", "7"), "/work/faults.json")
+    assert(made.code == 1)
+    assert(made.out.contains("FAIL deadline-race: checks is 7, the reference says 8"))
+}
+
+test "faults not a record" {
+    assert(code_of(faults_command("{", "/work/faults.json")) == 2)
+    ro made = faults_command("[]", "/work/faults.json")
+    assert(made.code == 2 && made.err == "/work/faults.json:1:1: faults: not a JSON object\n")
+    assert(faults_command("{\"kind\": \"other\", \"version\": 1}", "/work/faults.json").err.contains("the format must be alula-faults version 1"))
+    assert(faults_command("{\"kind\": \"alula-faults\", \"version\": 2}", "/work/faults.json").code == 2)
+}
+
+test "faults a record without a replay or a digest is refused" {
+    ro no_replay = faults_command(good_record().replace(REPLAY_LINE, ""), "/work/faults.json")
+    assert(no_replay.code == 2 && no_replay.err.contains("no command of the replay"))
+    ro short = faults_command(good_record().replace("{\"cli_sha256\": \"${DIGEST}\"", "{\"cli_sha256\": \"abc\""), "/work/faults.json")
+    assert(short.code == 2 && short.err.contains("subject.cli_sha256"))
+    ro no_probe = faults_command(good_record().replace("[{\"path\": \"probes/service037/faults.py\", \"sha256\": \"${DIGEST}\"}]", "[]"), "/work/faults.json")
+    assert(no_probe.code == 0)
+    ro bad_probe = faults_command(good_record().replace("\"sha256\": \"${DIGEST}\"}", "\"sha256\": \"\"}"), "/work/faults.json")
+    assert(bad_probe.code == 2 && bad_probe.err.contains("every probe needs a path and a sha256"))
+}
+
+test "faults a count that is not a number is refused" {
+    ro made = faults_command(with_case("success", "posts", "\"one\""), "/work/faults.json")
+    assert(made.code == 2)
+    assert(made.err.contains("posts is not a number"))
+    ro no_cut = faults_command(with_case("success", "cut", "[]"), "/work/faults.json")
+    assert(no_cut.code == 0)
+}

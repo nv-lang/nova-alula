@@ -116,3 +116,69 @@ temporary directory that is removed at exit.
   compare states that already differ.
 - The tool writes nothing outside the temporary directory; `inspect` itself may read
   libraries beside the machine.
+
+## Required authority: `tools/alula_authority.py`
+
+Task 183, the "needed authorities" of `compare --history`. The same history, the same replay as
+`tools/alula_compare.py` (`alula inspect --json`, offline), one more result: what the host must be
+allowed to do for each version, and the difference.
+
+```sh
+export ALULA_CLI=/absolute/path/to/alula
+python3 -I tools/alula_authority.py OLD NEW --history FILE [--cli "$ALULA_CLI"] [--registry PATH]
+python3 -I tools/test_alula_authority.py            # ALULA_CLI=... chooses the CLI
+```
+
+The pins are checked exactly as in the comparison (`--registry` replaces the registry of both
+versions and cannot bypass a pin). The fixture of the service and the tool:
+
+```sh
+python3 -I tools/alula_authority.py probes/compare/authority/deploy-v1.alula.md \
+    probes/compare/authority/deploy-v2.alula.md --history probes/compare/authority/history.json \
+    --cli "$ALULA_CLI"     # exit 1: the service archive_branch is added, the tool close_agent_turn is declared
+```
+
+### Requirements
+
+| Kind | From | Fields |
+| --- | --- | --- |
+| `party` | every party of the source; a planned `send` or `cancel` | `id`, `party_kind`, the `service` record it resolves to, the `idle_terms` met |
+| `service` | a party of the kind `service` and its record in the registry | `input` and `result` types; `registry_missing` when the record is absent |
+| `tool` | the `## Tools` declarations of the source and the tool metadata of the registry | `class`, the hidden `reads` and `writes` |
+| `journal` | a planned `journal` order | the code |
+| `timer` | a `send` with an idle term above zero | the party and the term; a term of 0 is no timer |
+| `finish` | a planned `finish` order | `response` or `refusal` |
+
+`steps` lists the steps of the history that exercised the requirement; `[]` means the version
+declares it and this history never reached it. The report holds names, kinds, types and codes only:
+no request body, datum or answer.
+
+### Changes
+
+`changes` has two scopes. `exercised` holds the requirements the history reached on at least one
+side; `declared` holds the ones no step reached (a party or a tool that this history never used).
+Each scope has `added`, `removed` and `changed` (the field, the old and the new value).
+`registry` compares the two registries as tables of services and of tool metadata.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The authority is the same and the evidence is complete. |
+| 1 | At least one requirement was added, removed or changed. |
+| 2 | Refused before any replay (the same refusals as the comparison). |
+| 3 | No change in the replayed part, but some step is incomplete or the history is truncated. |
+
+### Limits
+
+- A tool call is not an order of `inspect`: the scripted host has no answer for an unscripted tool
+  and the step ends with `machine_defect`. The report names such a tool in `offline_unavailable`
+  and keeps its requirement with the step; the replay of that side stops there. A tool whose row
+  the history does not take is `declared` with `steps: []`, and the tool cannot say whether the real
+  run called it.
+- When a side is incomplete, `incomplete.removals_proven` is `false`: a requirement missing on that
+  side may only be unreached (the old `finish` of the fixture while its replay stopped at step 2).
+- The authority is derived from the declarations and the orders. The real authority of a host (its
+  binding bundle, its policy) is outside the history; the report says what the host must hold, not
+  what it holds.
+- A source in the JSON tree form is not parsed: its requirements come from the orders alone, and
+  `source_notes` says so. A Russian and an English source build the same `party_kind` (the words of
+  the kind are brought to the English ones).

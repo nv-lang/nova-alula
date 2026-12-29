@@ -204,8 +204,8 @@ def _identifier(name):
 
 class _Projection:
     def __init__(self, tree):
-        version = tree.get("alula_version", "0.37")
-        if version not in ("0.32", "0.33", "0.34", "0.35", "0.36", "0.37"):
+        version = tree.get("alula_version", "0.38")
+        if version not in ("0.32", "0.33", "0.34", "0.35", "0.36", "0.37", "0.38"):
             raise ValueError(f"unsupported Alula version {version!r}")
         self.legacy = version == "0.32"
         self.states = [state["name"] for state in tree.get("states", [])]

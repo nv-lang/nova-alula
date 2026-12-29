@@ -41,6 +41,9 @@ with tempfile.TemporaryDirectory() as work:
     guard = n + " != 0"
     division = "10 / input.interval > 0"
     check("int", [division, guard], "[0] error", "division_by_zero", 'input={"interval":0}', rc=1)
+    check("int", ["0 < " + n + " && " + n + " <= 10", division], "[1] safe")
+    check("int", ["(" + n + " == 0 || " + n + " > 10) || " + division], "[0] safe")
+    check("int", [n + " == 0 || " + guard, division], "division_by_zero", rc=1)
     check("int", [guard, division], "[0] safe", "[1] safe")
     check("int", [guard + " && " + division], "[0] safe")
     check("int", [n + " == 0 || " + division], "[0] safe")

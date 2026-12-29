@@ -134,7 +134,7 @@ check dependency-pins check_dependency_pins
 check examples "$cli" test examples
 check guards sh scripts/guards/run-all.sh --ci
 check ordered python3 tools/test_ordered_comparison.py "$cli"
-check migration python3 tools/test_migrate_237.py --alula "$cli"
+check migration python3 tools/test_migrate_238.py --alula "$cli"
 check admission python3 scripts/check-admission-release.py --alula "$cli" --alula-js "$js"
 check admission-035 python3 scripts/check-admission-release.py --alula "$cli" --alula-js "$js" --corpus-035 --alula-035 "$old_cli"
 check parties bash probes/parties036/proof.sh "$cli"
@@ -150,6 +150,14 @@ check verify-progress python3 -I probes/native_analysis/progress.py --native "$c
 check analysis-native python3 -I probes/native_analysis/proof.py --native "$cli"
 check verify-scenarios python3 -I tools/test_alula_verify.py "$cli"
 check invariants python3 -I probes/invariants/proof.py "$cli"
+check authority env ALULA_CLI="$cli" python3 -I tools/test_alula_authority.py
+check journal-lineage python3 -I probes/explain/journal_proof.py "$cli"
+check explain-history env ALULA_CLI="$cli" python3 -I probes/explain/test_lookup.py
+check recovery-trace python3 -I tools/test_recovery_trace.py
+check fault-record python3 -EsB tools/fault_matrix.py record --cli "$cli" --out "$logs/matrix.json"
+check fault-check "$cli" test --faults "$logs/matrix.json"
+check fault-replay python3 -EsB tools/fault_matrix.py replay "$logs/matrix.json" --cli "$cli"
+check fault-mutate python3 -EsB tools/fault_matrix.py mutate "$logs/matrix.json" --checker "'$cli' test --faults"
 check timer-recovery python3 -I probes/deadline/proof.py "$cli"
 check timer-ack python3 -I probes/deadline/ack.py "$cli"
 check timer-scheduler python3 -I tools/test_watch_timers.py

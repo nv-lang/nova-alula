@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run from any directory. The sole argument is a new evidence directory
-# outside the checkout. Nothing is rebuilt: the supplied Cluster target is
+# outside the checkout. Only the disposable coordinator is rebuilt. The supplied Cluster target is
 # copied, hashed and run in a disposable network namespace as the calling user.
 set -euo pipefail
 umask 077
@@ -50,6 +50,17 @@ cp "$built/cluster" "$built/node" "$out/target/"
 cp -R "$built/machines" "$out/target/machines"
 (cd "$out/target" && sha256sum cluster node machines/* >"$out/target.sha256")
 diff <(cd "$built" && sha256sum cluster node machines/*) "$out/target.sha256"
+
+# Only the disposable coordinator gets the stop point.
+stage="$out/build"
+mkdir "$stage"
+cp -R "$built/source.zd9haO"/{src,libs,examples,spec,tools,nova.toml,nova.lock.toml} "$stage/"
+git -C "$stage" init -q
+git -C "$stage" add -f .
+python3 "$here/barrier.py" "$stage"
+git -C "$stage" diff > "$out/barrier.patch"
+(cd "$stage" && run barrier-build 900 nova-heavy-slot --targeted nova build --toolchain clang src/cluster_host.nv -o "$out/target/coordinator")
+sha256sum "$out/target/coordinator" >> "$out/inputs.log"
 
 # Only loopback exists in the new namespace. Root brings it up and drops to
 # the calling user before the scenario starts.

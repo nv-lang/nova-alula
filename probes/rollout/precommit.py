@@ -32,6 +32,8 @@ def build(root):
 '''
     disk.write_text(source.replace(publish, barrier + publish))
     binary = root / "paused"
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-f", "src", "probes", "nova.toml", "nova.lock.toml"], cwd=root, check=True)
     subprocess.run(["nova", "build", "main.nv", "--toolchain", "clang", "--timeout", "600",
                     "-o", binary], cwd=fixture, check=True, timeout=660)
     return binary
