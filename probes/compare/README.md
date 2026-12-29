@@ -142,6 +142,12 @@ the memory file system are `src/alula_cli/authority_test.nv`. Differences from t
 - The tools of a file of Alula are read from its `## Tools` (or `## Инструменты`) fence: the tree keeps only
   the tools a row calls, and a declared tool that no row calls is still a requirement.
 - Without `--json` the command prints a short text with the same exit code.
+- A removal is proven (`incomplete.removals_proven`) only when both replays are complete, the history is not
+  truncated, the registry of each side is pinned by the history, and no side is a JSON source: an unpinned
+  registry (an override, or a `registry.md` beside the source) may change, and a JSON source shows only the
+  tools its tree calls, so a tool it does not call cannot be told from a removed one. `incomplete.unproven`
+  lists the sides and the reason (`registry_unpinned`, `tool_inventory_unknown`); such a report has the
+  evidence `incomplete` and the code 3 when nothing differs, never 0.
 
 
 Task 183, the "needed authorities" of `compare --history`. The same history, the same replay as
