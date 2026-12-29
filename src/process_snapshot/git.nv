@@ -1,0 +1,178 @@
+// git.nv - the two git records of a checkout read from disk, without git: the object HEAD names and the
+// staged entries of the index. Loose and packed objects are NOT read (no inflate): the HEAD object id is
+// bound as text, the index is bound by its entries, not by its stat cache.
+module alula.process_snapshot
+
+import std.crypto.sha1.{Sha1}
+import alula.durable.{read_opt}
+import std.encoding.json.{JsonValue}
+import std.runtime.string_builder.{StringBuilder}
+
+export type IndexEntry { path str, mode int, oid str, stage int }
+
+fn unsupported(what str, path str) -> SnapshotRefusal => Unsupported(what, path)
+
+// The bytes of a file, or an explicit refusal. A missing file is `None`.
+fn file_bytes(path str) Fs -> Result[Option[[]u8], SnapshotRefusal] {
+    match read_opt(path) {
+        Ok(Some(data)) => Ok(Some(data))
+        Ok(None) => Ok(None)
+        Err(_) => Err(Unreadable("read", path))
+    }
+}
+
+fn is_hex(text str, len int) -> bool {
+    if text.byte_len() != len { return false }
+    for b in text.bytes() {
+        ro digit = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !digit { return false }
+    }
+    true
+}
+
+// A ref name as git writes it after `ref: `. Anything else is refused, never resolved.
+fn plain_ref_name(name str) -> bool {
+    if !name.starts_with("refs/") || name.byte_len() > 200 { return false }
+    for b in name.bytes() {
+        ro space = b <= 32 || b == 127
+        ro odd = b == 92 || b == 126 || b == 94 || b == 58 || b == 63 || b == 42 || b == 91
+        if space || odd { return false }
+    }
+    !(name.contains("..") || name.ends_with("/") || name.ends_with(".lock") || name.contains("//") || name.contains("@{"))
+}
+
+// One line of `packed-refs`: `<oid> <refname>`; a `^` line is the peeled tag, a comment starts with `#`.
+fn packed_oid(packed []u8, name str) -> Result[Option[str], SnapshotRefusal] {
+    ro text = match packed.to_str() { Ok(t) => t, Err(_) => return Err(unsupported("packed-refs-utf8", name)) }
+    for line in text.split("\n").collect() {
+        if line.starts_with("#") || line.starts_with("^") || line == "" { continue }
+        ro parts = line.split(" ").collect()
+        if parts.len() == 2 && parts[1] == name { return Ok(Some(parts[0])) }
+    }
+    Ok(None)
+}
+
+// HEAD: `ref: <name>` resolved through the loose ref, then packed-refs; or a detached object id.
+// An unborn branch (no ref yet) is refused: a snapshot of "nothing" is not a sealed input.
+export fn head_oid(git str) Fs -> Result[str, SnapshotRefusal] {
+    ro data = match file_bytes("${git}/HEAD") {
+        Ok(Some(d)) => d
+        Ok(None) => return Err(unsupported("no-head", git))
+        Err(e) => return Err(e)
+    }
+    ro head = match data.to_str() {
+        Ok(t) => t.trim_ascii()
+        Err(_) => return Err(unsupported("head-utf8", "${git}/HEAD"))
+    }
+    if is_hex(head, 40) { return Ok(head) }
+    if !head.starts_with("ref: ") { return Err(unsupported("head-form", "${git}/HEAD")) }
+    ro name = head[5..].trim_ascii()
+    if !plain_ref_name(name) { return Err(unsupported("head-ref", "${git}/HEAD")) }
+    ro loose_path = "${git}/${name}"
+    ro loose = match file_bytes(loose_path) {
+        Ok(Some(d)) => d
+        Ok(None) => return packed_head(git, name)
+        Err(e) => return Err(e)
+    }
+    ro oid = match loose.to_str() {
+        Ok(t) => t.trim_ascii()
+        Err(_) => return Err(unsupported("ref-utf8", loose_path))
+    }
+    if !is_hex(oid, 40) { return Err(unsupported("ref-form", loose_path)) }
+    Ok(oid)
+}
+
+// The branch without a loose ref: `packed-refs`. No ref at all is an unborn branch.
+fn packed_head(git str, name str) Fs -> Result[str, SnapshotRefusal] {
+    ro path = "${git}/packed-refs"
+    ro packed = match file_bytes(path) {
+        Ok(Some(d)) => d
+        Ok(None) => return Err(unsupported("unborn-branch", name))
+        Err(e) => return Err(e)
+    }
+    ro oid = match packed_oid(packed, name) {
+        Ok(Some(o)) => o
+        Ok(None) => return Err(unsupported("unborn-branch", name))
+        Err(e) => return Err(e)
+    }
+    if !is_hex(oid, 40) { return Err(unsupported("ref-form", path)) }
+    Ok(oid)
+}
+
+fn be32(data []u8, at int) -> int => ((data[at] as int) << 24) | ((data[at + 1] as int) << 16) | ((data[at + 2] as int) << 8) | (data[at + 3] as int)
+
+fn hex_bytes(data []u8) -> str {
+    ro digits = "0123456789abcdef"
+    consume out = StringBuilder.new()
+    for byte in data {
+        ro v = byte as int
+        out.append(digits[(v >> 4)..(v >> 4) + 1])
+        out.append(digits[(v & 15)..(v & 15) + 1])
+    }
+    out.into_str()
+}
+
+// The staged entries of `.git/index`, versions 2 and 3, SHA-1 repositories. What is kept: the path,
+// the mode, the object id and the stage. What is dropped on purpose: the stat cache (ctime, mtime,
+// dev, ino, size), which changes on every checkout and every refresh without a staged change.
+export fn index_entries(git str) Fs -> Result[[]IndexEntry, SnapshotRefusal] {
+    ro path = "${git}/index"
+    ro data = match file_bytes(path) { Ok(Some(d)) => d, Ok(None) => return Err(unsupported("index-missing", path)), Err(e) => return Err(e) }
+    if data.len() < 32 || data[0] != 68 || data[1] != 73 || data[2] != 82 || data[3] != 67 { return Err(unsupported("index-header", path)) }
+    ro version = be32(data, 4)
+    if version != 2 && version != 3 { return Err(unsupported("index-version-${version}", path)) }
+    // The trailing checksum covers the whole content before it: a torn write or a SHA-256 repository.
+    if Sha1.hash_str(data[..data.len() - 20]) != hex_bytes(data[data.len() - 20..]) { return Err(unsupported("index-checksum", path)) }
+    ro count = be32(data, 8)
+
+    if count > 500000 { return Err(unsupported("index-too-large", path)) }
+    mut entries = []IndexEntry.new()
+    mut at = 12
+    for _ in 0..count {
+        ro start = at
+        if at + 62 > data.len() { return Err(unsupported("index-truncated", path)) }
+        // Ten u32 of the stat cache and size, then the object id, then the flags.
+        ro mode = be32(data, at + 24)
+        ro oid = hex_bytes(data[at + 40..at + 60])
+        ro flags = (data[at + 60] as int) << 8 | (data[at + 61] as int)
+        ro stage = (flags >> 12) & 3
+        mut name_len = flags & 4095
+        at += 62
+        // CE_VALID (assume-unchanged) hides the worktree from git; the entry is refused, not bound.
+        if (flags & 0x8000) != 0 { return Err(unsupported("index-assume-unchanged", path)) }
+        if (flags & 0x4000) != 0 {
+            // Extended flags of version 3: skip-worktree and intent-to-add hide a staged change.
+            if at + 2 > data.len() { return Err(unsupported("index-truncated", path)) }
+            ro extended = (data[at] as int) << 8 | (data[at + 1] as int)
+            if (extended & 0x6000) != 0 { return Err(unsupported("index-skip-or-intent", path)) }
+            at += 2
+        }
+        if name_len == 4095 {
+            mut end = at
+            while end < data.len() && data[end] != 0 { end += 1 }
+            if end >= data.len() { return Err(unsupported("index-truncated", path)) }
+            name_len = end - at
+        }
+        if at + name_len > data.len() { return Err(unsupported("index-truncated", path)) }
+        ro name = match data[at..at + name_len].to_str() { Ok(n) => n, Err(_) => return Err(unsupported("index-path-utf8", path)) }
+        if !plain_path(name) { return Err(unsupported("index-path", "${path}:${name}")) }
+        if stage != 0 { return Err(unsupported("unmerged-entry", name)) }
+        if mode == 0o160000 { return Err(unsupported("submodule", name)) }
+        if mode != 0o100644 && mode != 0o100755 && mode != 0o120000 { return Err(unsupported("index-mode", name)) }
+        entries.push(IndexEntry { path: name, mode, oid, stage })
+        // From the name to the next entry: a multiple of 8 bytes since the entry start, NUL-terminated.
+        ro used = (at - start) + name_len
+        at += name_len + 8 - (used % 8)
+    }
+    merge_sort_entries(entries)
+    Ok(entries)
+}
+
+
+export fn index_section(entries []IndexEntry) -> str {
+    consume out = StringBuilder.new()
+    for e in entries {
+        out.append("${JsonValue.str(e.path).to_str()} ${octal(e.mode)} ${e.oid} ${e.stage}\n")
+    }
+    out.into_str()
+}

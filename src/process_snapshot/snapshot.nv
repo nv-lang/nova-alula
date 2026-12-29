@@ -1,0 +1,219 @@
+// process_snapshot - the sealed input manifest of a Process and its verification.
+//
+// What is bound (each part a digest, all four under one identity `sha256:` of the canonical text):
+//   head    the object id HEAD names in `.git` (loose or packed ref, or a detached id)
+//   index   the staged entries of `.git/index`: path, mode, object id, stage
+//   program the mode bits and SHA-256 of the program file, a relative path inside the root
+//   tree    every entry of the worktree under the root except `.git`: kind, mode bits, size, SHA-256,
+//           the target of a symlink; a removed entry is a missing line
+//
+// The root is one directory the host chose and trusts (isolated: a symlink may not leave it); the
+// snapshot is immutable by verification, not by chmod: `verify` reads the disk again and any
+// difference is `Drift`, never a pass. What is not read is refused by name, never guessed: no
+// inflate of git objects (SHA-1 repositories, index versions 2 and 3), no submodules, no content
+// filters, no special files, no unmerged or hidden index entries, no linked worktree. Linux only.
+//
+// The limits: the walk and the process are two moments (a change between `verify` and the exec is not
+// seen here - the host runs the process with the root it verified and verifies again afterwards when
+// it needs to know); hard links, mount boundaries, file flags and ownership are not bound; a
+// non-UTF-8 name is refused. Tests: snapshot_test.nv (a real git fixture and hand-written refusals).
+
+module alula.process_snapshot
+
+import std.fs.{Path, symlink_metadata, canonicalize}
+import std.runtime.string_builder.{StringBuilder}
+import std.crypto.sha256.{Sha256}
+import std.encoding.json.{Json}
+
+
+// The manifest: the canonical text and its identity. Plain data: a grant carries both and rebuilds it.
+export type Sealed { id str, text str }
+
+// The tree is not a sealed input at all: nothing is bound.
+export type SnapshotRefusal enum
+    | Unsupported(str, str)
+    | Unreadable(str, str)
+
+export type SnapshotFailure enum
+    | Refused(SnapshotRefusal)
+    | Corrupt
+    | Drift(str, str)
+
+export const FORMAT = "alula.process_snapshot/1"
+fn sections() -> []str {
+    mut names = []str.new()
+    for name in ["head", "index", "program", "tree"] { names.push(name) }
+    names
+}
+
+fn octal(value int) -> str {
+    if value == 0 { return "0" }
+    mut power = 1
+    while power * 8 <= value { power *= 8 }
+    consume out = StringBuilder.new()
+    mut p = power
+    while p > 0 {
+        out.append("${(value / p) & 7}")
+        p /= 8
+    }
+    out.into_str()
+}
+
+// A relative path inside the tree: UTF-8, no empty, `.` or `..` component, no NUL or backslash.
+fn plain_path(path str) -> bool {
+    if path == "" || path.byte_len() > 4096 { return false }
+    if path.bytes().contains(0) || path.contains("\\") { return false }
+    for part in path.split("/").collect() {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+// Byte order of the UTF-8 encoding: the code point order.
+fn compare_paths(a str, b str) -> int {
+    ro x = a.bytes()
+    ro y = b.bytes()
+    ro n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] != y[i] { return (x[i] as int) - (y[i] as int) }
+    }
+    x.len() - y.len()
+}
+
+// Bottom-up merge sort by path: linearithmic for a tree of many thousand entries.
+fn merge_sort_lines(mut lines []TreeLine) -> () {
+    ro n = lines.len()
+    if n < 2 { return }
+    ro half = n / 2
+    mut left = lines[..half].clone()
+    mut right = lines[half..].clone()
+    merge_sort_lines(left)
+    merge_sort_lines(right)
+    mut i = 0
+    mut j = 0
+    for k in 0..n {
+        if j >= right.len() || (i < left.len() && compare_paths(left[i].path, right[j].path) <= 0) {
+            lines[k] = left[i]
+            i += 1
+        } else {
+            lines[k] = right[j]
+            j += 1
+        }
+    }
+}
+
+fn merge_sort_entries(mut entries []IndexEntry) -> () {
+    ro n = entries.len()
+    if n < 2 { return }
+    ro half = n / 2
+    mut left = entries[..half].clone()
+    mut right = entries[half..].clone()
+    merge_sort_entries(left)
+    merge_sort_entries(right)
+    mut i = 0
+    mut j = 0
+    for k in 0..n {
+        if j >= right.len() || (i < left.len() && compare_paths(left[i].path, right[j].path) <= 0) {
+            entries[k] = left[i]
+            i += 1
+        } else {
+            entries[k] = right[j]
+            j += 1
+        }
+    }
+}
+
+fn quoted(text str) -> str => JsonValue.str(text).to_str()
+
+fn identity(text str) -> str => "sha256:${Sha256.hash_str(text.bytes())}"
+
+// The digests of the four parts, computed from the disk as it is now.
+fn parts(root str, program str) Fs -> Result[[]str, SnapshotRefusal] {
+    if !plain_path(program) { return Err(Unsupported("program-path", program)) }
+    ro root_meta = match symlink_metadata(Path.posix(root)) { Ok(m) => m, Err(_) => return Err(Unreadable("lstat", root)) }
+    if !root_meta.kind.is_dir() { return Err(Unsupported("root-not-directory", root)) }
+    ro git = "${root}/.git"
+    ro git_meta = match symlink_metadata(Path.posix(git)) { Ok(m) => m, Err(_) => return Err(Unsupported("no-git", root)) }
+    if git_meta.kind.is_symlink() || git_meta.kind.is_file() { return Err(Unsupported("linked-worktree", git)) }
+    if !git_meta.kind.is_dir() { return Err(Unsupported("git-not-directory", git)) }
+    ro head = match head_oid(git) { Ok(h) => h, Err(e) => return Err(e) }
+    ro entries = match index_entries(git) { Ok(es) => es, Err(e) => return Err(e) }
+    ro lines = match tree_lines(root) { Ok(ls) => ls, Err(e) => return Err(e) }
+    mut program_line = ""
+    for line in lines {
+        if line.path == program {
+            if line.kind != "f" { return Err(Unsupported("program-not-regular", program)) }
+            program_line = "f ${octal(line.mode)} ${line.size} ${line.digest}\n"
+        }
+    }
+    if program_line == "" { return Err(Unsupported("program-missing", program)) }
+    mut digests = []str.new()
+    digests.push("commit ${head}\n")
+    digests.push(index_section(entries))
+    digests.push(program_line)
+    digests.push(tree_section(lines))
+    Ok(digests)
+}
+
+// Observe the tree as it is now: the manifest and its identity. The same bytes on the disk give the
+// same identity; a refusal says the tree is of a kind this module does not read.
+export fn observe(root str, program str) Fs -> Result[Sealed, SnapshotRefusal] {
+    if !Path.posix(root).is_absolute() || !root.starts_with("/") || root.contains("\\") || root.bytes().contains(0) {
+        return Err(Unsupported("root-not-absolute", root))
+    }
+    // A root through a symlink or with `..` is not the directory the host named.
+    ro real = match canonicalize(Path.posix(root)) { Ok(p) => p, Err(_) => return Err(Unreadable("realpath", root)) }
+    if real.to_str() != Some(root) { return Err(Unsupported("root-not-canonical", root)) }
+    ro digests = match parts(root, program) { Ok(d) => d, Err(e) => return Err(e) }
+    ro text = "{\"format\":\"${FORMAT}\",\"root\":${quoted(root)},\"program\":${quoted(program)},\"head\":\"${identity(digests[0])}\",\"index\":\"${identity(digests[1])}\",\"program_digest\":\"${identity(digests[2])}\",\"tree\":\"${identity(digests[3])}\"}"
+    Ok(Sealed { id: identity(text), text })
+}
+
+// The parts of the sealed text, read after its own identity is proven. The manifest keeps digests,
+// not lines: a drift names its part, and a tree drift does not name the entry.
+type Stored { root str, program str, parts []str }
+
+fn parts_of(text str) -> Result[Stored, SnapshotFailure] {
+    ro value = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return Err(Corrupt)
+    }
+    ro object = match value.object() {
+        Some(o) => o
+        None => return Err(Corrupt)
+    }
+    // Every field is a string; a missing one or one of another type is a corrupt text.
+    ro field = fn(key str) -> Option[str] { match object.get(key) { Some(v) => v.str(), None => None } }
+    if object.len() != 7 || field("format") != Some(FORMAT) { return Err(Corrupt) }
+    ro root = match field("root") {
+        Some(r) => r
+        None => return Err(Corrupt)
+    }
+    ro program = match field("program") {
+        Some(p) => p
+        None => return Err(Corrupt)
+    }
+    mut digests = []str.new()
+    for key in ["head", "index", "program_digest", "tree"] {
+        match field(key) {
+            Some(d) => digests.push(d)
+            None => return Err(Corrupt)
+        }
+    }
+    Ok(Stored { root, program, parts: digests })
+}
+
+// Verify the tree against the manifest: the disk is read again with the rules of `observe` and the
+// first part that differs names the drift: the HEAD object, the index, the program, then the tree.
+export fn verify(root str, program str, sealed Sealed) Fs -> Result[Option[Sealed], SnapshotFailure] {
+    if sealed.id != identity(sealed.text) { return Err(Corrupt) }
+    ro stored = match parts_of(sealed.text) { Ok(s) => s, Err(e) => return Err(e) }
+    if stored.root != root || stored.program != program { return Err(Drift("binding", program)) }
+    ro now = match observe(root, program) { Ok(s) => s, Err(e) => return Err(Refused(e)) }
+    if now.text == sealed.text { return Ok(Some(now)) }
+    ro current = match parts_of(now.text) { Ok(s) => s, Err(e) => return Err(e) }
+    for i in 0..sections().len() {
+        if current.parts[i] != stored.parts[i] { return Err(Drift(sections()[i], if i == 2 { program } else { "" })) }
+    }
+    Err(Drift("binding", program))
+}
