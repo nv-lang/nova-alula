@@ -6,11 +6,13 @@ import std.text
 /// Args: what the words after the name of the command say. `error` is empty when they are right; `help` is the flag `--help` or `-h`.
 export type Args {
     files []str, output str, has_output bool, force bool, lenient bool, no_check bool, verbose bool, language str, has_language bool, registry_file str, has_registry bool, journal_file str, has_journal bool, manifest_file str, has_manifest bool, help bool, error str,
-    lib str, has_lib bool, binding_bundle str, has_binding_bundle bool, json bool
+    lib str, has_lib bool, binding_bundle str, has_binding_bundle bool, json bool,
+    // the second form of `explain`: MACHINE --history FILE --side old|new --step N (task 183)
+    history_file str, has_history bool, side str, has_side bool, step_value str, has_step bool, step int
 }
 
 fn args_empty() -> Args {
-    Args { files: []str.new(), output: "", has_output: false, force: false, lenient: false, no_check: false, verbose: false, language: "", has_language: false, registry_file: "", has_registry: false, journal_file: "", has_journal: false, manifest_file: "", has_manifest: false, help: false, error: "", lib: "", has_lib: false, binding_bundle: "", has_binding_bundle: false, json: false }
+    Args { files: []str.new(), output: "", has_output: false, force: false, lenient: false, no_check: false, verbose: false, language: "", has_language: false, registry_file: "", has_registry: false, journal_file: "", has_journal: false, manifest_file: "", has_manifest: false, help: false, error: "", lib: "", has_lib: false, binding_bundle: "", has_binding_bundle: false, json: false, history_file: "", has_history: false, side: "", has_side: false, step_value: "", has_step: false, step: 0 }
 }
 
 /// The names of the commands.
@@ -24,7 +26,8 @@ fn options_of(command str) -> []str {
     if command == "check" { return ["--no-check", "--registry", "--journal", "--lib"] }
     if command == "summary" { return ["--no-check", "--registry", "--journal", "--lib"] }
     if command == "compare" || command == "verify" { return ["--registry", "--json"] }
-    if command == "inspect" || command == "explain" { return ["--json", "--registry", "--journal", "--lib"] }
+    if command == "inspect" { return ["--json", "--registry", "--journal", "--lib"] }
+    if command == "explain" { return ["--json", "--registry", "--journal", "--lib", "--history", "--side", "--step"] }
     if command == "run" { return ["--registry", "--journal", "--lib"] }
     if command == "test" { return ["-v", "--registry", "--journal", "--lib"] }
     []str.new()
@@ -117,6 +120,25 @@ export fn parse_args(command str, words []str) -> Args {
             } else {
                 a.error = first_error(a.error, "--lib needs a folder")
             }
+        } else if name == "--history" {
+            // `explain MACHINE --history FILE`: the step N of a recorded history, not of a snapshot
+            if !allowed.contains(name) {
+                a.error = first_error(a.error, "unknown option `${w}`")
+            } else if w.contains("=") {
+                a.history_file = w[(w.find("=") ?? 0) + 1..]; a.has_history = true
+            } else if i + 1 < words.len() && !is_option(words[i + 1]) {
+                a.history_file = words[i + 1]; a.has_history = true; i += 1
+            } else { a.error = first_error(a.error, "--history needs a file") }
+        } else if name == "--side" {
+            if !allowed.contains(name) { a.error = first_error(a.error, "unknown option `${w}`") }
+            else if w.contains("=") { a.side = w[(w.find("=") ?? 0) + 1..]; a.has_side = true }
+            else if i + 1 < words.len() && !is_option(words[i + 1]) { a.side = words[i + 1]; a.has_side = true; i += 1 }
+            else { a.error = first_error(a.error, "--side needs old or new") }
+        } else if name == "--step" {
+            if !allowed.contains(name) { a.error = first_error(a.error, "unknown option `${w}`") }
+            else if w.contains("=") { a.step_value = w[(w.find("=") ?? 0) + 1..]; a.has_step = true }
+            else if i + 1 < words.len() && !is_option(words[i + 1]) { a.step_value = words[i + 1]; a.has_step = true; i += 1 }
+            else { a.error = first_error(a.error, "--step needs the index of a step") }
         } else if w == "--json" && allowed.contains(w) {
             a.json = true
         } else if (name == "-v" || name == "--verbose") && allowed.contains("-v") {
@@ -134,6 +156,14 @@ export fn parse_args(command str, words []str) -> Args {
     }
     if a.has_language && a.language != "ru" && a.language != "en" {
         a.error = first_error(a.error, "--language is ru or en, got ${a.language}")
+    }
+    if a.has_side && a.side != "old" && a.side != "new" {
+        a.error = first_error(a.error, "--side is old or new, got ${a.side}")
+    }
+    if a.has_step {
+        ro n = a.step_value.to_int() ?? -1
+        if n < 0 || "${n}" != a.step_value { a.error = first_error(a.error, "invalid integer for --step") }
+        a.step = n
     }
     a
 }
@@ -177,11 +207,24 @@ export fn paths_error(a Args) -> str {
     ""
 }
 
+/// The problem with the second form of `explain` (`--history`): the three options come together, and the files of the host are those of the history.
+fn history_mode_error(a Args) -> str {
+    if !a.has_history && !a.has_side && !a.has_step { return "" }
+    if !a.has_history { return "--side and --step need --history FILE" }
+    if !a.has_side || !a.has_step { return "--history FILE needs --side old|new and --step N" }
+    if a.has_journal || a.has_lib { return "--journal and --lib are not taken with --history: the host of the machine comes from the pins of the history" }
+    ""
+}
+
 /// The error of the number of the files, or "" when it is right: `wanted` is how many files the command takes.
 export fn files_error(command str, a Args, wanted int) -> str {
     if wanted == 0 { return "" }
-    if command == "inspect" || command == "explain" {
+    if command == "inspect" || (command == "explain" && !a.has_history) {
         if a.files.len() != 3 { return "a machine, a snapshot, and one event are needed, got ${a.files.len()} file(s)" }
+        return ""
+    }
+    if command == "explain" {
+        if a.files.len() != 1 { return "with --history one machine is needed, got ${a.files.len()} file(s)" }
         return ""
     }
     if command == "run" {

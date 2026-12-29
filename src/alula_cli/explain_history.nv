@@ -1,0 +1,343 @@
+// explain_history.nv - `alula explain MACHINE --history FILE --side old|new --step N [--registry FILE] [--json]`: why the machine chose its row at step N
+// of a recorded history (the native form of probes/explain/lookup.py, task 183). The history is the document of `compare` (probes/compare/README.md); the source
+// is MACHINE and its digest must be the pin of the side, the registry and the journal are those of the pins (or beside the source). The steps 0..N are the replay of
+// `compare` in this process, in memory: every step is the step of `alula inspect --json` and the checks of `alula explain --json` on the same snapshot and event.
+// Nothing is sent and no file is written.
+//   The report answers three questions. Why the row: `checks` is the list of explain; `not_evaluated` repeats the rows whose condition was not evaluated, so that
+//   they are never read as a false condition. Where the facts came from: `causes` names, for the state and every datum before step N, the step after which it has
+//   the value the step reads; for a response, the send and its party. What the history cannot show: `gaps`.
+//   What it proves. The decision is RECONSTRUCTED from the pinned source and the events. The real run is known only through what its steps `recorded`; a state after a
+//   step does not name the row (the same state is reached by other rows, dispositions and revisions), so a match of the recorded states is a match of states and
+//   never a proof of the row (`verification.proves_row` is false). A recording that covers some steps is `partial`, never `match`.
+//   0 explained and no gap; 1 the replay differs from a recorded state; 2 refused (the history, a pin, the command line: nothing is run);
+//   3 explained with gaps, not reached, or the recording is partial.
+module alula.alula_cli
+
+import std.fs.{Fs}
+import std.encoding.json.{JsonValue, JsonObject}
+import alula.machine_run.{AlulaMachine}
+
+const LOOKUP_FORMAT = "alula-explain-lookup"
+const LOOKUP_VERSION int = 1
+// The outcomes of a check whose condition was evaluated.
+fn lookup_evaluated() -> []str => ["chosen", "guard_true", "guard_false", "guard_error"]
+
+export fn explain_history_command(a Args) Fs Io -> int {
+    match lookup_report(a) {
+        Err(reason) => usage_error("explain", reason)
+        Ok(report) => {
+            if a.json {
+                stdout_binary()
+                put_out("${analysis_json(JsonValue.object(report), 0)}\n")
+            } else {
+                put_out(lookup_text(report))
+            }
+            lookup_code(report)
+        }
+    }
+}
+
+// The whole report: the document is checked before anything is read of the source, the pins before anything is replayed, and the pins again after.
+fn lookup_report(a Args) Fs -> Result[JsonObject, str] {
+    ro history_file = a.history_file
+    ro text = read_file(history_file).ok_or("history is not a readable JSON document: cannot read ${history_file}")?
+    ro document = compare_load_history(text)?
+    ro history_dir = compare_resolved(dir_of(history_file))
+    ro source = a.files[0]
+    if is_former_name(source) { return Err(former_name_message(source)) }
+    ro override = if a.has_registry { a.registry_file } else { "" }
+    if override != "" && !file_exists(override) { return Err("the registry is not a readable file") }
+    ro events = compare_array(document, "events")
+    if a.step >= events.len() { return Err("--step must be an index among 0..${events.len() - 1}") }
+    ro versions = compare_object(document, "versions")
+    ro version = compare_resolve_side(versions, a.side, source, override, history_dir)?
+    ro results = compare_replay(version, document, events[..a.step + 1].clone(), a, a.step)
+    if compare_version_text(compare_resolve_side(versions, a.side, source, override, history_dir)?) != compare_version_text(version) {
+        return Err("explain inputs changed during replay")
+    }
+    Ok(lookup_build(document, results, a.step, a.side, version))
+}
+
+// The flat map of a snapshot: its state and every field of the input and of the data (`input.x`, `data.y`). Values are compared, never printed.
+fn lookup_fields(snapshot JsonValue) -> JsonObject {
+    mut flat = JsonObject.new()
+    ro o = snapshot.object() ?? JsonObject.new()
+    flat.insert("state", o.get("state") ?? JsonValue.null())
+    for key in ["input", "data"] {
+        for (name, value) in compare_object(compare_object(o, key), "fields") { flat.insert("${key}.${name}", value) }
+    }
+    flat
+}
+
+fn lookup_step(events []JsonValue, index int) -> JsonObject => events[index].object() ?? JsonObject.new()
+
+fn lookup_gap(kind str) -> JsonObject {
+    mut g = JsonObject.new()
+    g.insert("kind", JsonValue.str(kind))
+    g
+}
+
+fn lookup_ints(names []int) -> JsonValue {
+    mut out = []JsonValue.new()
+    for n in names { out.push(JsonValue.int(n)) }
+    JsonValue.array(out)
+}
+
+// Build the report of the target step from the replay of steps 0..target.
+fn lookup_build(document JsonObject, results []CompareStep, target int, side str, version CompareVersion) -> JsonObject {
+    ro events = compare_array(document, "events")
+    ro step = lookup_step(events, target)
+    ro event = compare_object(step, "event")
+    mut entry = JsonObject.new()
+    entry.insert("format", JsonValue.str(LOOKUP_FORMAT))
+    entry.insert("version", JsonValue.int(LOOKUP_VERSION))
+    entry.insert("side", JsonValue.str(side))
+    entry.insert("step", JsonValue.int(target))
+    mut e = JsonObject.new()
+    e.insert("kind", event.get("kind") ?? JsonValue.null())
+    e.insert("name", event.get("name") ?? JsonValue.null())
+    entry.insert("event", JsonValue.object(e))
+    // the versions as `compare` names them: the checked digests of the replayed side
+    mut shown = JsonObject.new()
+    shown.insert(side, (compare_versions_json([version]).get("old") ?? JsonValue.null()))
+    entry.insert("versions", JsonValue.object(shown))
+    ro last = results.len() > 0
+    ro reached = last && results[results.len() - 1].index == target && results[results.len() - 1].replayed
+    if !reached {
+        ro reason = if last { results[results.len() - 1].reason } else { "not_reached" }
+        ro stopped = if last { results[results.len() - 1].index } else { -1 }
+        // a response the replay has no open send for is not fed: its own step is the one that is not reached
+        mut gap = lookup_gap(if last && compare_has_object(lookup_step(events, stopped), "response_to") { "response_unbound" } else { "not_reached" })
+        gap.insert("reason", JsonValue.str(reason))
+        gap.insert("step", if last { JsonValue.int(stopped) } else { JsonValue.null() })
+        entry.insert("status", JsonValue.str("not_reached"))
+        entry.insert("reason", JsonValue.str(reason))
+        entry.insert("gaps", JsonValue.array([JsonValue.object(gap)]))
+        entry.insert("verification", JsonValue.object(lookup_verification([]int.new(), []int.new(), []JsonValue.new(), []str.new(), false)))
+        return entry
+    }
+    ro final = results[results.len() - 1]
+    ro report = final.report
+    ro explained = final.explained
+    ro initial = document.get("initial") ?? JsonValue.null()
+    ro earlier = results.len() - 1
+    // Each fact before the target step: the latest earlier step after which it has this value.
+    ro flat_before = if earlier > 0 { lookup_fields(results[earlier - 1].report.get("after") ?? JsonValue.null()) } else { lookup_fields(initial) }
+    ro initial_names = lookup_fields(initial)
+    mut causes = []JsonValue.new()
+    mut gaps = []JsonValue.new()
+    for (name, value) in flat_before {
+        // -1: no earlier step changed the fact
+        mut origin = -1
+        mut kind = ""
+        mut k = earlier - 1
+        while k >= 0 {
+            ro before = lookup_fields(results[k].report.get("before") ?? JsonValue.null())
+            if !before.contains(name) || !compare_equal(before.get(name) ?? JsonValue.null(), value) {
+                origin = k
+                // a fact the step met absent was made by it (the start of the machine makes the data)
+                kind = if before.contains(name) { "step" } else { "created" }
+                break
+            }
+            k -= 1
+        }
+        mut c = JsonObject.new()
+        c.insert("fact", JsonValue.str(name))
+        if origin >= 0 {
+            c.insert("origin", JsonValue.int(results[origin].index))
+            c.insert("origin_kind", JsonValue.str(kind))
+        } else if initial_names.contains(name) {
+            c.insert("origin", JsonValue.str("initial"))
+            c.insert("origin_kind", JsonValue.str("snapshot"))
+            // a fact of the first snapshot that no step of the history set: the history began after it was made
+            if name != "state" {
+                mut g = lookup_gap("fact_before_history")
+                g.insert("fact", JsonValue.str(name))
+                gaps.push(JsonValue.object(g))
+            }
+        } else {
+            c.insert("origin", if earlier > 0 { JsonValue.int(results[0].index) } else { JsonValue.int(target) })
+            c.insert("origin_kind", JsonValue.str("machine_initial"))
+        }
+        causes.push(JsonValue.object(c))
+    }
+    if compare_has_object(step, "response_to") {
+        // the request is the one of the observed send: the binding rules of the replay checked it before the event was fed
+        ro binding = compare_object(step, "response_to")
+        mut c = JsonObject.new()
+        c.insert("fact", JsonValue.str("request"))
+        c.insert("origin", binding.get("send") ?? JsonValue.null())
+        c.insert("origin_kind", JsonValue.str("step"))
+        c.insert("party", binding.get("party") ?? JsonValue.null())
+        causes.push(JsonValue.object(c))
+    }
+    // A row that was not evaluated is not a gap: the decision is complete without it. It is listed apart so that it is never read as a false condition.
+    ro checks = compare_array(explained, "checks")
+    mut not_evaluated = []JsonValue.new()
+    for check in checks {
+        ro item = check.object() ?? JsonObject.new()
+        ro outcome = compare_text(item, "outcome")
+        if lookup_evaluated().contains(outcome) || outcome == "no_row" { continue }
+        not_evaluated.push(check)
+        if outcome == "guard_error" {
+            mut g = lookup_gap("condition_error")
+            g.insert("row", item.get("row") ?? JsonValue.null())
+            gaps.push(JsonValue.object(g))
+        }
+    }
+    // `recorded_steps` is the length of the real run the history was cut from; a shorter `events` list is a truncated history.
+    ro recorded_steps = match document.get("recorded_steps") {
+        Some(v) => v.int() ?? events.len()
+        None => events.len()
+    }
+    if recorded_steps > events.len() {
+        mut g = lookup_gap("history_truncated")
+        g.insert("recorded_steps", JsonValue.int(recorded_steps))
+        g.insert("events", JsonValue.int(events.len()))
+        gaps.push(JsonValue.object(g))
+    }
+    // The reconstructed decision is compared with what the real run recorded, step by step up to the target.
+    mut compared = []int.new()
+    mut unrecorded = []int.new()
+    mut mismatches = []JsonValue.new()
+    mut unchecked = []str.new()
+    mut any_recorded = false
+    for r in results {
+        ro want = lookup_step(events, r.index).get("recorded") ?? JsonValue.null()
+        ro recorded = want.object()
+        match recorded {
+            None => unrecorded.push(r.index)
+            Some(w) => if w.contains("state") {
+                any_recorded = true
+                compared.push(r.index)
+                ro was = compare_text(w, "state")
+                ro now = compare_text(compare_object(r.report, "after"), "state")
+                if was != now {
+                    mut m = JsonObject.new()
+                    m.insert("step", JsonValue.int(r.index))
+                    m.insert("field", JsonValue.str("state"))
+                    m.insert("replayed", JsonValue.str(now))
+                    mismatches.push(JsonValue.object(m))
+                }
+                // the transition is compared when the recording has it
+                if w.contains("transition") && compare_text(w, "transition") != compare_text(r.report, "transition") {
+                    mut m = JsonObject.new()
+                    m.insert("step", JsonValue.int(r.index))
+                    m.insert("field", JsonValue.str("transition"))
+                    m.insert("replayed", r.report.get("transition") ?? JsonValue.null())
+                    // the recorded value itself is not repeated: the recording is the data of the real run
+                    mismatches.push(JsonValue.object(m))
+                }
+                // what else the recording holds (a disposition, a revision) names nothing that the step of `inspect` produces: it is not checked
+                for (key, value) in w {
+                    if key != "state" && key != "transition" && !unchecked.contains(key) { unchecked.push(key) }
+                }
+            } else { unrecorded.push(r.index) }
+        }
+    }
+    unchecked.sort()
+    // a recording that covers some steps does not cover the rest: the decision there is reconstructed only (a history without any
+    // recording says so in `verification.status`, as probes/explain/lookup.py does, and is not a gap)
+    if any_recorded && unrecorded.len() > 0 {
+        mut g = lookup_gap("recording_partial")
+        g.insert("steps", lookup_ints(unrecorded))
+        gaps.push(JsonValue.object(g))
+    }
+    mut orders = []JsonValue.new()
+    for order in compare_array(report, "planned_orders") { orders.push(JsonValue.str(compare_text(order.object() ?? JsonObject.new(), "kind"))) }
+    entry.insert("status", JsonValue.str("explained"))
+    entry.insert("machine", report.get("machine") ?? JsonValue.null())
+    entry.insert("before", (compare_object(report, "before").get("state") ?? JsonValue.null()))
+    entry.insert("after", (compare_object(report, "after").get("state") ?? JsonValue.null()))
+    entry.insert("transition", report.get("transition") ?? JsonValue.null())
+    entry.insert("matched_rows", report.get("matched_rows") ?? JsonValue.array([]JsonValue.new()))
+    entry.insert("checks", JsonValue.array(checks.clone()))
+    entry.insert("not_evaluated", JsonValue.array(not_evaluated))
+    entry.insert("planned_orders", JsonValue.array(orders))
+    entry.insert("causes", JsonValue.array(causes))
+    entry.insert("gaps", JsonValue.array(gaps.clone()))
+    entry.insert("verification", JsonValue.object(lookup_verification(compared, unrecorded, mismatches.clone(), unchecked, any_recorded)))
+    entry
+}
+
+// What the comparison with the recording proves: the status never says `match` for a part of the steps.
+fn lookup_verification(compared []int, unrecorded []int, mismatches []JsonValue, unchecked []str, any_recorded bool) -> JsonObject {
+    ro status = if mismatches.len() > 0 { "mismatch" } else if !any_recorded { "not_recorded" } else if unrecorded.len() > 0 { "partial" } else { "match" }
+    mut v = JsonObject.new()
+    v.insert("source", JsonValue.str("reconstructed"))
+    v.insert("recorded", JsonValue.bool(any_recorded))
+    v.insert("status", JsonValue.str(status))
+    // the recording is compared by the state after each step; the row, the orders and anything under `unchecked_fields` are not proven by it
+    v.insert("scope", JsonValue.str(if any_recorded { "after_state" } else { "none" }))
+    v.insert("proves_row", JsonValue.bool(false))
+    v.insert("compared_steps", lookup_ints(compared))
+    v.insert("unrecorded_steps", lookup_ints(unrecorded))
+    mut fields = []JsonValue.new()
+    for key in unchecked { fields.push(JsonValue.str(key)) }
+    v.insert("unchecked_fields", JsonValue.array(fields))
+    v.insert("mismatches", JsonValue.array(mismatches))
+    v
+}
+
+// 0 explained and no gap; 1 the replay differs from a recorded state; 3 explained with gaps or not reached.
+fn lookup_code(report JsonObject) -> int {
+    ro verification = compare_object(report, "verification")
+    if compare_array(verification, "mismatches").len() > 0 { return 1 }
+    if compare_text(report, "status") != "explained" || compare_array(report, "gaps").len() > 0 { return 3 }
+    0
+}
+
+// ---- the text of the report (names only, as the JSON) ----
+
+fn lookup_labels(items []JsonValue) -> str {
+    mut labels = []str.new()
+    for item in items {
+        ro o = item.object()
+        match o {
+            None => labels.push(item.to_str())
+            Some(m) => {
+                mut words = []str.new()
+                for (key, value) in m { words.push("${key} ${value.to_str()}") }
+                labels.push(words.join(", "))
+            }
+        }
+    }
+    if labels.len() == 0 { return "  (none)" }
+    mut lines = []str.new()
+    for label in labels { lines.push("  ${label}") }
+    lines.join("\n")
+}
+
+fn lookup_section(mut lines []str, title str, items []JsonValue) -> () {
+    lines.push(title)
+    for line in lookup_labels(items).split("\n") { lines.push(line) }
+}
+
+fn lookup_text(report JsonObject) -> str {
+    ro verification = compare_object(report, "verification")
+    ro status = compare_text(report, "status")
+    if status != "explained" {
+        ro at = (report.get("step") ?? JsonValue.null()).int() ?? 0
+        return "Machine step ${at} (side ${compare_text(report, "side")}) is not reached: ${compare_text(report, "reason")}\n"
+    }
+    ro at = (report.get("step") ?? JsonValue.null()).int() ?? 0
+    mut lines = ["Machine ${compare_text(report, "machine")}, step ${at} of the history (side ${compare_text(report, "side")})",
+                 "Event ${compare_text(compare_object(report, "event"), "kind")} ${compare_text(compare_object(report, "event"), "name")}",
+                 "State ${compare_text(report, "before")} -> ${compare_text(report, "after")} (${compare_text(report, "transition")})"]
+    mut rows = []str.new()
+    for row in compare_array(report, "matched_rows") { rows.push(row.str() ?? row.to_str()) }
+    lines.push("Matched rows: ${if rows.len() == 0 { "(none)" } else { rows.join(", ") }}")
+    lines.push("Planned orders: ${if compare_array(report, "planned_orders").len() == 0 { "(none)" } else { lookup_kinds(compare_array(report, "planned_orders")) }}")
+    lookup_section(lines, "Checks", compare_array(report, "checks"))
+    lookup_section(lines, "Not evaluated (neither true nor false)", compare_array(report, "not_evaluated"))
+    lookup_section(lines, "Causes", compare_array(report, "causes"))
+    lookup_section(lines, "Gaps", compare_array(report, "gaps"))
+    lines.push("Verification: the decision is reconstructed from the pinned source and the events; the recorded states are ${compare_text(verification, "status")} (${compare_array(verification, "compared_steps").len()} of ${compare_array(verification, "compared_steps").len() + compare_array(verification, "unrecorded_steps").len()} steps); a recorded state proves the state after a step, never the row")
+    "${lines.join("\n")}\n"
+}
+
+fn lookup_kinds(kinds []JsonValue) -> str {
+    mut out = []str.new()
+    for k in kinds { out.push(k.str() ?? "") }
+    out.join(", ")
+}

@@ -1,0 +1,391 @@
+// explain_history_test.nv - `alula explain MACHINE --history FILE --side old|new --step N`: the step of a recorded history with its causes, its gaps and what the
+// recorded states prove (task 183). The command runs in this process over the memory file system, on the real machine `Retry` and the history of compare_test.nv.
+module alula.alula_cli
+
+import std.fs.{Path, MemFs, mock_fs, write_text}
+import std.io.{IoCapture, mock_io}
+import std.os.{MockOs, mock_os}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import alula.machine.{NamedText}
+
+const EHP_SECRET = "hunter2-secret-reply"
+
+type EhRan { code int, out str, err str }
+
+// `alula explain SOURCE --history FILE --side SIDE --step N [--json] [--registry FILE]` over a memory file system that holds `files`.
+fn eh_run(files []NamedText, source str, history str, side str, step int, json bool, registry str) -> EhRan {
+    mut os = MockOs.new()
+    mut fs = MemFs.new()
+    mut cap = IoCapture.new([]u8.new())
+    mut code = -1
+    with Os = mock_os(os), Fs = mock_fs(fs), Io = mock_io(cap) {
+        for f in files {
+            make_parents(f.name)
+            ro written = write_text(Path.posix(f.name), f.text)
+        }
+        mut a = args_empty()
+        a.files = [source]
+        a.history_file = history
+        a.has_history = true
+        a.side = side
+        a.has_side = true
+        a.step = step
+        a.has_step = true
+        a.json = json
+        if registry != "" { a.registry_file = registry; a.has_registry = true }
+        code = explain_history_command(a)
+    }
+    EhRan { code, out: cap.out_bytes().to_str_lossy(), err: cap.err_bytes().to_str_lossy() }
+}
+
+fn eh_files(history str) -> []NamedText => [
+    NamedText { name: "/work/retry.alula.md", text: RETRY },
+    NamedText { name: "/work/retry-new.alula.md", text: RETRY.replace("Idle term: 5000", "Idle term: 6000") },
+    NamedText { name: "/work/registry.md", text: REGISTRY },
+    NamedText { name: "/work/journal.md", text: JOURNAL },
+    NamedText { name: "/work/history.json", text: history },
+]
+
+// The four steps of compare_test.nv with a recording: `recorded[k]` is a step with a recording and `states[k]` the state it recorded.
+fn eh_history(recorded []int, states []str, extra JsonObject) -> str {
+    ro events = ct_events()
+    mut list = []JsonValue.new()
+    mut i = 0
+    while i < events.len() {
+        mut step = events[i].object() ?? JsonObject.new()
+        for k in recorded {
+            if k == i {
+                mut r = JsonObject.new()
+                r.insert("state", JsonValue.str(states[k]))
+                step.insert("recorded", JsonValue.object(r))
+            }
+        }
+        list.push(JsonValue.object(step))
+        i += 1
+    }
+    ct_history(list, ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_pin("retry-new.alula.md", RETRY.replace("Idle term: 5000", "Idle term: 6000"))), extra)
+}
+
+fn eh_report(out str) -> JsonObject => (Json.parse(out).unwrap().object() ?? JsonObject.new())
+
+fn eh_o(report JsonObject, key str) -> JsonObject => (report.get(key) ?? JsonValue.null()).object() ?? JsonObject.new()
+
+fn eh_a(report JsonObject, key str) -> []JsonValue => (report.get(key) ?? JsonValue.null()).array() ?? []JsonValue.new()
+
+fn eh_ints(report JsonObject, key str) -> []int {
+    mut out = []int.new()
+    for v in eh_a(report, key) { out.push(v.int() ?? -1) }
+    out
+}
+
+// The causes as "fact:origin:kind", the request with its party.
+fn eh_causes(report JsonObject) -> []str {
+    mut out = []str.new()
+    for c in eh_a(report, "causes") {
+        ro o = c.object() ?? JsonObject.new()
+        ro raw = o.get("origin") ?? JsonValue.null()
+        ro origin = raw.str() ?? "${raw.int() ?? -1}"
+        ro party = if o.contains("party") { ":${ct(o, "party")}" } else { "" }
+        out.push("${ct(o, "fact")}:${origin}:${ct(o, "origin_kind")}${party}")
+    }
+    out
+}
+
+fn ct(o JsonObject, key str) -> str => (o.get(key) ?? JsonValue.null()).str() ?? ""
+
+fn eh_kinds(report JsonObject) -> []str {
+    mut out = []str.new()
+    for g in eh_a(report, "gaps") { out.push(ct(g.object() ?? JsonObject.new(), "kind")) }
+    out
+}
+
+test "explain --history explains a step: the rows, the facts not evaluated, the causes and no value" {
+    ro ran = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 2, true, "")
+    assert(ran.code == 0, ran.err)
+    assert(ran.err == "")
+    ro r = eh_report(ran.out)
+    assert(ct(r, "format") == "alula-explain-lookup")
+    assert((r.get("version") ?? JsonValue.null()).int() == Some(1))
+    assert((ct(r, "side"), (r.get("step") ?? JsonValue.null()).int()) == ("old", Some(2)))
+    assert((ct(eh_o(r, "event"), "kind"), ct(eh_o(r, "event"), "name")) == ("input", "note"))
+    assert((ct(r, "machine"), ct(r, "before"), ct(r, "after"), ct(r, "transition")) == ("Retry", "Review", "Review", "go"))
+    assert((r.get("matched_rows") ?? JsonValue.null()).to_str() == "[\"Review#1\"]")
+    assert((r.get("planned_orders") ?? JsonValue.null()).to_str() == "[\"journal\",\"save\"]")
+    // the rows not evaluated are listed apart and are not a gap
+    mut not_evaluated = []str.new()
+    for c in eh_a(r, "not_evaluated") { not_evaluated.push("${ct(c.object() ?? JsonObject.new(), "row")}=${ct(c.object() ?? JsonObject.new(), "outcome")}") }
+    assert(not_evaluated == ["Review#2=skipped", "Review#3=skipped", "Review#4=skipped"])
+    mut chosen = false
+    for c in eh_a(r, "checks") {
+        ro o = c.object() ?? JsonObject.new()
+        if ct(o, "row") == "Review#1" { chosen = ct(o, "outcome") == "chosen" }
+    }
+    assert(chosen)
+    assert(eh_causes(r) == ["state:1:step", "data.agent_attempt:0:created", "data.notes:0:created", "data.reply:1:step", "data.reviewer_attempt:0:created", "data.rounds:0:created", "data.stop_reason:0:created"])
+    assert(eh_a(r, "gaps").len() == 0)
+    // the real run left nothing: the decision is reconstructed and nothing proves the row
+    ro v = eh_o(r, "verification")
+    assert(ct(v, "source") == "reconstructed")
+    assert((v.get("recorded") ?? JsonValue.null()) == JsonValue.bool(false))
+    assert(ct(v, "status") == "not_recorded")
+    assert((v.get("proves_row") ?? JsonValue.null()) == JsonValue.bool(false))
+    assert(eh_ints(v, "compared_steps") == []int.new())
+    assert(eh_ints(v, "unrecorded_steps") == [0, 1, 2])
+    // the versions as compare names them: the checked digest of the side
+    assert(ct(eh_o(eh_o(r, "versions"), "old"), "sha256") == ct_sha(RETRY))
+    // no value of the run is printed
+    assert(!ran.out.contains(EHP_SECRET))
+    assert(!ran.out.contains("the question"))
+    assert(!ran.out.contains("\"look\""))
+}
+
+test "explain --history prints the same names as text, and the second step names the send of its response" {
+    ro ran = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 1, false, "")
+    assert(ran.code == 0, ran.err)
+    assert(ran.out.contains("Machine Retry, step 1 of the history (side old)"))
+    assert(ran.out.contains("State Ask -> Review (go)"))
+    assert(ran.out.contains("Ask#1  chosen") || ran.out.contains("row \"Ask#1\", outcome \"chosen\""))
+    assert(ran.out.contains("not_recorded"))
+    assert(!ran.out.contains(EHP_SECRET))
+    assert(!ran.out.contains("the question"))
+    ro r = eh_report(eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 1, true, "").out)
+    assert(eh_causes(r).len() == 8)
+    ro last = eh_a(r, "causes")[7].object() ?? JsonObject.new()
+    assert((ct(last, "fact"), (last.get("origin") ?? JsonValue.null()).int(), ct(last, "origin_kind"), ct(last, "party")) == ("request", Some(0), "step", "agent"))
+    // the row not taken is skipped, never a false condition
+    for c in eh_a(r, "checks") {
+        ro o = c.object() ?? JsonObject.new()
+        assert(!(ct(o, "row") == "Ask#2" && ct(o, "outcome") == "guard_false"))
+    }
+}
+
+test "explain --history takes the side named: the idle term of the new version is pinned to its own source" {
+    ro ran = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry-new.alula.md", "/work/history.json", "new", 1, true, "")
+    assert(ran.code == 0, ran.err)
+    assert(ct(eh_o(eh_o(eh_report(ran.out), "versions"), "new"), "sha256") == ct_sha(RETRY.replace("Idle term: 5000", "Idle term: 6000")))
+    // the new source under the pin of the old side is refused before anything is replayed
+    ro wrong = eh_run(eh_files(eh_history([], [], JsonObject.new())), "/work/retry-new.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(wrong.code == 2)
+    assert(wrong.out == "")
+    assert(wrong.err.contains("sha256"))
+}
+
+test "explain --history a response without its send is not reached" {
+    ro answer = Json.parse("{\"event\":{\"kind\":\"expired\",\"name\":\"x\",\"request\":\"agent-1\"},\"response_to\":{\"request\":\"agent-1\",\"send\":0,\"party\":\"agent\",\"input\":\"q\"}}").unwrap()
+    ro both = ct_with_host(ct_pin("retry.alula.md", RETRY))
+    ro history = ct_history([ct_events()[0], answer], both, both, JsonObject.new())
+    ro ran = eh_run(eh_files(history), "/work/retry.alula.md", "/work/history.json", "old", 1, true, "")
+    assert(ran.code == 3, ran.err)
+    ro r = eh_report(ran.out)
+    assert((ct(r, "status"), ct(r, "reason")) == ("not_reached", "send_changed"))
+    ro gaps = eh_a(r, "gaps")
+    assert(gaps.len() == 1)
+    ro g = gaps[0].object() ?? JsonObject.new()
+    assert((ct(g, "kind"), ct(g, "reason"), (g.get("step") ?? JsonValue.null()).int()) == ("response_unbound", "send_changed", Some(1)))
+    assert(!r.contains("causes"))
+    // the text says the same
+    ro text = eh_run(eh_files(history), "/work/retry.alula.md", "/work/history.json", "old", 1, false, "")
+    assert(text.code == 3)
+    assert(text.out.contains("step 1 (side old) is not reached: send_changed"))
+    // a machine that cannot be loaded stops the replay at the first step
+    ro broken = "# Machine: Broken\n- machine: Broken\nnot a table\n"
+    mut files = eh_files(ct_history([ct_events()[0]], ct_pin("a", broken), ct_pin("a", broken), JsonObject.new()))
+    files.push(NamedText { name: "/work/broken.md", text: broken })
+    ro none = eh_run(files, "/work/broken.md", "/work/history.json", "old", 0, true, "")
+    assert(none.code == 3, none.err)
+    assert((ct(eh_report(none.out), "status"), ct(eh_report(none.out), "reason")) == ("not_reached", "inspect_exit_1"))
+}
+
+test "explain --history a recorded state is compared with the replay: match, mismatch and a partial recording" {
+    ro files = eh_files(eh_history([0, 1, 2, 3], ["Ask", "Review", "Review", "Accepted"], JsonObject.new()))
+    ro same = eh_run(files, "/work/retry.alula.md", "/work/history.json", "old", 3, true, "")
+    assert(same.code == 0, same.err)
+    ro v = eh_o(eh_report(same.out), "verification")
+    assert((ct(v, "status"), ct(v, "scope")) == ("match", "after_state"))
+    assert((v.get("recorded") ?? JsonValue.null()) == JsonValue.bool(true))
+    assert(eh_ints(v, "compared_steps") == [0, 1, 2, 3])
+    assert(eh_ints(v, "unrecorded_steps") == []int.new())
+    assert(eh_a(v, "mismatches").len() == 0)
+    // a match of states is never a proof of the row
+    assert((v.get("proves_row") ?? JsonValue.null()) == JsonValue.bool(false))
+    // the recorded state of step 2 is another one: the replay differs, the code is 1
+    ro other = eh_files(eh_history([0, 1, 2, 3], ["Ask", "Review", "Accepted", "Accepted"], JsonObject.new()))
+    ro differs = eh_run(other, "/work/retry.alula.md", "/work/history.json", "old", 3, true, "")
+    assert(differs.code == 1, differs.err)
+    ro m = eh_a(eh_o(eh_report(differs.out), "verification"), "mismatches")
+    assert(m.len() == 1)
+    ro first = m[0].object() ?? JsonObject.new()
+    assert(((first.get("step") ?? JsonValue.null()).int(), ct(first, "field"), ct(first, "replayed")) == (Some(2), "state", "Review"))
+    // the recorded value is not repeated in the report
+    assert(!first.contains("recorded"))
+    // a recorded transition is compared too: the step goes, the recording says stay
+    ro events = ct_events()
+    mut third = events[2].object() ?? JsonObject.new()
+    mut rec = JsonObject.new()
+    rec.insert("state", JsonValue.str("Review"))
+    rec.insert("transition", JsonValue.str("stay"))
+    third.insert("recorded", JsonValue.object(rec))
+    ro list = [events[0], events[1], JsonValue.object(third)]
+    ro both = ct_with_host(ct_pin("retry.alula.md", RETRY))
+    ro stayed = eh_run(eh_files(ct_history(list, both, both, JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 2, true, "")
+    assert(stayed.code == 1, stayed.err)
+    ro tm = eh_a(eh_o(eh_report(stayed.out), "verification"), "mismatches")[0].object() ?? JsonObject.new()
+    assert((ct(tm, "field"), ct(tm, "replayed")) == ("transition", "go"))
+    assert(!tm.contains("recorded"))
+    // a recording of some steps is partial: never a match, and a gap
+    ro part = eh_run(eh_files(eh_history([0], ["Ask", "", "", ""], JsonObject.new())), "/work/retry.alula.md", "/work/history.json", "old", 2, true, "")
+    assert(part.code == 3, part.err)
+    ro pv = eh_o(eh_report(part.out), "verification")
+    assert(ct(pv, "status") == "partial")
+    assert(eh_ints(pv, "compared_steps") == [0])
+    assert(eh_ints(pv, "unrecorded_steps") == [1, 2])
+    assert(eh_kinds(eh_report(part.out)) == ["recording_partial"])
+    ro pg = eh_a(eh_report(part.out), "gaps")[0].object() ?? JsonObject.new()
+    assert((pg.get("steps") ?? JsonValue.null()).to_str() == "[1,2]")
+}
+
+test "explain --history a recording with a disposition or a revision checks the state and names the rest unchecked" {
+    // step 0 recorded with a state, a disposition and a revision: the two last name nothing that the step of inspect produces
+    ro events = ct_events()
+    mut first = events[0].object() ?? JsonObject.new()
+    mut recorded = JsonObject.new()
+    recorded.insert("state", JsonValue.str("Ask"))
+    recorded.insert("revision", JsonValue.int(7))
+    recorded.insert("disposition", JsonValue.str("go"))
+    first.insert("recorded", JsonValue.object(recorded))
+    ro list = [JsonValue.object(first), events[1]]
+    ro both = ct_with_host(ct_pin("retry.alula.md", RETRY))
+    ro history = ct_history(list, both, both, JsonObject.new())
+    ro ran = eh_run(eh_files(history), "/work/retry.alula.md", "/work/history.json", "old", 1, true, "")
+    assert(ran.code == 3, ran.err)
+    ro v = eh_o(eh_report(ran.out), "verification")
+    assert(ct(v, "status") == "partial")
+    assert((v.get("unchecked_fields") ?? JsonValue.null()).to_str() == "[\"disposition\",\"revision\"]")
+    assert((v.get("proves_row") ?? JsonValue.null()) == JsonValue.bool(false))
+    // a recording without a state is no recording of the step: step 1 counts as unrecorded, step 0 is still recorded (partial)
+    mut bare = JsonObject.new()
+    bare.insert("revision", JsonValue.int(1))
+    mut second = events[1].object() ?? JsonObject.new()
+    second.insert("recorded", JsonValue.object(bare))
+    ro history2 = ct_history([events[0], JsonValue.object(second)], both, both, JsonObject.new())
+    ro ran2 = eh_run(eh_files(history2), "/work/retry.alula.md", "/work/history.json", "old", 1, true, "")
+    assert(ran2.code == 3, ran2.err)
+    ro v2 = eh_o(eh_report(ran2.out), "verification")
+    assert(ct(v2, "status") == "partial")
+    assert((eh_ints(v2, "compared_steps"), eh_ints(v2, "unrecorded_steps")) == ([0], [1]))
+}
+
+test "explain --history the facts of the first snapshot and a truncated history are gaps" {
+    ro initial = Json.parse("{\"state\":\"Review\",\"started\":true,\"input\":{\"$record\":\"Input\",\"fields\":{}},\"data\":{\"$record\":\"Data\",\"fields\":{\"notes\":2}}}").unwrap()
+    mut d = Json.parse(eh_history([], [], JsonObject.new())).unwrap().object() ?? JsonObject.new()
+    d.insert("initial", initial)
+    mut extra = JsonObject.new()
+    extra.insert("recorded_steps", JsonValue.int(9))
+    d.insert("recorded_steps", JsonValue.int(9))
+    ro history = JsonValue.object(d).to_str()
+    ro ran = eh_run(eh_files(history), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(ran.code == 3, ran.err)
+    ro r = eh_report(ran.out)
+    mut kinds = eh_kinds(r)
+    kinds.sort()
+    assert(kinds == ["fact_before_history", "history_truncated"])
+    ro causes = eh_causes(r)
+    assert(causes == ["state:initial:snapshot", "data.notes:initial:snapshot"], "${causes.join(" | ")}")
+    mut trunc = JsonObject.new()
+    for g in eh_a(r, "gaps") {
+        ro o = g.object() ?? JsonObject.new()
+        if ct(o, "kind") == "history_truncated" { trunc = o }
+    }
+    assert(((trunc.get("recorded_steps") ?? JsonValue.null()).int(), (trunc.get("events") ?? JsonValue.null()).int()) == (Some(9), Some(4)))
+    assert(!ran.out.contains("\"2\""))
+}
+
+test "explain --history refuses the command line, the history and the pins before anything is replayed" {
+    ro files = eh_files(eh_history([], [], JsonObject.new()))
+    // the step out of the history
+    ro far = eh_run(files, "/work/retry.alula.md", "/work/history.json", "old", 4, true, "")
+    assert(far.code == 2)
+    assert(far.out == "")
+    assert(far.err.contains("--step must be an index among 0..3"))
+    // the history is not readable, is not the document of compare
+    ro none = eh_run(files, "/work/retry.alula.md", "/work/none.json", "old", 0, true, "")
+    assert(none.code == 2 && none.out == "")
+    for text in ["{not json", "{\"format\":\"other\",\"version\":1}", "{}", "{\"format\":\"alula-compare-history\",\"version\":1,\"initial\":{},\"versions\":{},\"events\":[]}"] {
+        ro bad = eh_run(eh_files(text), "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+        assert(bad.code == 2 && bad.out == "", text)
+    }
+    // the registry beside the machine is not the pinned one; the source cannot be read
+    mut other = eh_files(eh_history([], [], JsonObject.new()))
+    other[2] = NamedText { name: "/work/registry.md", text: "registry two\n" }
+    ro changed = eh_run(other, "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(changed.code == 2 && changed.err.contains("registry"))
+    ro missing = eh_run(files, "/work/missing.md", "/work/history.json", "old", 0, true, "")
+    assert(missing.code == 2 && missing.out == "")
+    // the registry override cannot bypass a pin; without a pin it is used and reported
+    mut pinned = eh_files(eh_history([], [], JsonObject.new()))
+    pinned.push(NamedText { name: "/data/same-registry.md", text: REGISTRY })
+    pinned.push(NamedText { name: "/data/other-registry.md", text: "registry two\n" })
+    ro same = eh_run(pinned, "/work/retry.alula.md", "/work/history.json", "old", 0, true, "")
+    assert(same.code == 0, same.err)
+    ro bypass = eh_run(pinned, "/work/retry.alula.md", "/work/history.json", "old", 0, true, "/data/other-registry.md")
+    assert(bypass.code == 2 && bypass.err.contains("registry"))
+    ro plain = ct_history([ct_events()[0]], ct_pin("a", RETRY), ct_pin("a", RETRY), JsonObject.new())
+    mut unpinned = eh_files(plain)
+    unpinned.push(NamedText { name: "/data/other-registry.md", text: "registry two\n" })
+    ro used = eh_run(unpinned, "/work/retry.alula.md", "/work/history.json", "old", 0, true, "/data/other-registry.md")
+    // "registry two" is not a registry: the machine cannot be loaded and the step is not reached
+    assert(used.code == 3, used.err)
+    ro shown = eh_o(eh_o(eh_report(used.out), "versions"), "old")
+    assert(ct(eh_o(shown, "registry"), "sha256") == ct_sha("registry two\n"))
+}
+test "explain --history is the second form of the options: the three options come together and the first form is kept" {
+    // the first form: a machine, a snapshot and an event
+    ro one = parse_args("explain", ["m.alula.md", "snap.json", "event.json", "--json"])
+    assert(one.error == "" && !one.has_history && one.files.len() == 3 && one.json)
+    assert(files_error("explain", one, 1) == "")
+    // the second form
+    for words in [
+        ["m.alula.md", "--history", "h.json", "--side", "old", "--step", "2"],
+        ["--step=2", "--history=h.json", "m.alula.md", "--side=new", "--json"],
+    ] {
+        ro a = parse_args("explain", words)
+        assert(a.error == "", a.error)
+        assert(a.has_history && a.has_side && a.has_step && a.files.len() == 1)
+        assert(a.history_file == "h.json")
+        assert(a.step == 2)
+        assert(history_mode_error(a) == "")
+        assert(files_error("explain", a, 1) == "")
+        if a.side == "old" { assert(words[0] == "m.alula.md") } else { assert(a.json && a.side == "new") }
+    }
+    // one of the three without the others, a wrong side, a wrong step, the files of the host
+    ro cases = [
+        (["m.alula.md", "--history", "h.json"], "needs --side old|new and --step N"),
+        (["m.alula.md", "--history", "h.json", "--side", "old"], "needs --side old|new and --step N"),
+        (["m.alula.md", "--side", "old", "--step", "0"], "need --history FILE"),
+        (["m.alula.md", "--history", "h.json", "--side", "other", "--step", "0"], "--side is old or new"),
+        (["m.alula.md", "--history", "h.json", "--side", "old", "--step", "x"], "invalid integer for --step"),
+        (["m.alula.md", "--history", "h.json", "--side", "old", "--step=-1"], "invalid integer for --step"),
+        (["m.alula.md", "--history", "h.json", "--side", "old", "--step", "01"], "invalid integer for --step"),
+        (["m.alula.md", "--history", "h.json", "--side", "old", "--step"], "--step needs the index of a step"),
+        (["m.alula.md", "--history", "h.json", "--side", "old"], "--step"),
+        (["m.alula.md", "--history", "h.json", "--side", "old", "--step", "0", "--journal", "j.md"], "--journal and --lib are not taken"),
+        (["m.alula.md", "--history", "h.json", "--side", "old", "--step", "0", "--values"], "unknown option"),
+    ]
+    for (words, want) in cases {
+        ro a = parse_args("explain", words)
+        ro problem = if a.error != "" { a.error } else { history_mode_error(a) }
+        assert(problem.contains(want), "${problem}")
+    }
+    // the number of the files of each form
+    ro two = parse_args("explain", ["m.alula.md", "n.alula.md", "--history", "h.json", "--side", "old", "--step", "0"])
+    assert(files_error("explain", two, 1) == "with --history one machine is needed, got 2 file(s)")
+    assert(files_error("explain", one, 1) == "")
+    // the options of the second form are unknown to the other commands
+    assert(parse_args("inspect", ["m", "s", "e", "--history", "h.json"]).error.contains("unknown option"))
+    assert(parse_args("compile", ["m", "--side", "old"]).error.contains("unknown option"))
+    // the help names the form
+    ro help = command_help("explain")
+    assert(help.contains("--history FILE --side old|new --step N"))
+    assert(help.contains("proves_row"))
+    assert(help_text().contains("--history FILE --side old|new --step N"))
+}

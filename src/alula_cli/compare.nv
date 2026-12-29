@@ -24,8 +24,8 @@ fn compare_fields() -> []str => ["transition", "matched_rows", "planned_orders",
 fn compare_payload_keys() -> []str => ["request", "signal", "input", "params", "text", "data", "content", "value", "prompt"]
 fn compare_report_keys() -> []str => ["machine", "transition", "before", "after", "matched_rows", "planned_orders"]
 
-// One step of one replay: replayed with its report, or incomplete with the reason.
-type CompareStep { index int, replayed bool, reason str, report JsonObject }
+// One step of one replay: replayed with its report (and the checks of `explain` for the one step that asks for them), or incomplete with the reason.
+type CompareStep { index int, replayed bool, reason str, report JsonObject, explained JsonObject }
 
 // A send this replay has planned and not yet cancelled or terminally answered.
 type CompareSend { step int, party JsonValue, input JsonValue }
@@ -68,8 +68,8 @@ fn compare_report(a Args, history_file str) Fs -> Result[(JsonObject, []CompareS
     if override != "" && !file_exists(override) { return Err("the registry is not a readable file") }
     ro versions = compare_resolve_versions(document, a.files, override, history_dir)?
     ro events = compare_array(document, "events")
-    ro old = compare_replay(versions[0], document, events, a)
-    ro new = compare_replay(versions[1], document, events, a)
+    ro old = compare_replay(versions[0], document, events, a, -1)
+    ro new = compare_replay(versions[1], document, events, a, -1)
     if !compare_versions_equal(compare_resolve_versions(document, a.files, override, history_dir)?, versions) {
         return Err("comparison inputs changed during replay")
     }
@@ -303,48 +303,52 @@ fn compare_resolve_versions(document JsonObject, sources []str, override str, hi
     ro names = ["old", "new"]
     mut i = 0
     while i < 2 {
-        ro name = names[i]
-        ro pinned = compare_object(versions, name)
-        ro source = sources[i]
-        ro actual = compare_read(source).ok_or("versions.${name}: cannot read the source")?
-        if actual.sha256 != compare_text(pinned, "sha256") {
-            return Err("versions.${name}: the source has sha256 ${actual.sha256}, the history pins ${compare_text(pinned, "sha256")}")
-        }
-        mut entry = CompareVersion { source: compare_resolved(source), sha256: actual.sha256, source_text: actual.text, registry_path: "", registry_sha256: "", registry_text: "", journal_path: "", journal_sha256: "", journal_text: "" }
-        if pinned.contains("registry") {
-            // an override cannot bypass the pin: its digest must be the pinned one
-            ro side = compare_object(pinned, "registry")
-            ro path = compare_host_path(override, compare_text(side, "path"), history_dir)
-            ro side_file = compare_read(path).ok_or("versions.${name}.registry: cannot read")?
-            ro d = side_file.sha256
-            if d != compare_text(side, "sha256") {
-                return Err("versions.${name}.registry: the file has sha256 ${d}, the history pins ${compare_text(side, "sha256")}")
-            }
-            entry.registry_path = compare_resolved(path)
-            entry.registry_sha256 = d
-            entry.registry_text = side_file.text
-        } else if override != "" {
-            ro side_file = compare_read(override).ok_or("cannot read the registry")?
-            entry.registry_path = compare_resolved(override)
-            entry.registry_sha256 = side_file.sha256
-            entry.registry_text = side_file.text
-        }
-        if pinned.contains("journal") {
-            ro side = compare_object(pinned, "journal")
-            ro path = compare_host_path("", compare_text(side, "path"), history_dir)
-            ro side_file = compare_read(path).ok_or("versions.${name}.journal: cannot read")?
-            ro d = side_file.sha256
-            if d != compare_text(side, "sha256") {
-                return Err("versions.${name}.journal: the file has sha256 ${d}, the history pins ${compare_text(side, "sha256")}")
-            }
-            entry.journal_path = compare_resolved(path)
-            entry.journal_sha256 = d
-            entry.journal_text = side_file.text
-        }
-        out.push(entry)
+        out.push(compare_resolve_side(versions, names[i], sources[i], override, history_dir)?)
         i += 1
     }
     Ok(out)
+}
+
+// The pins of one version: the source, and the registry and the journal of its pins (an override of the registry is used only when the version pins none, and it cannot bypass a pin).
+// The side is `old` or `new`; the error names it.
+fn compare_resolve_side(versions JsonObject, name str, source str, override str, history_dir str) Fs -> Result[CompareVersion, str] {
+    ro pinned = compare_object(versions, name)
+    ro actual = compare_read(source).ok_or("versions.${name}: cannot read the source")?
+    if actual.sha256 != compare_text(pinned, "sha256") {
+        return Err("versions.${name}: the source has sha256 ${actual.sha256}, the history pins ${compare_text(pinned, "sha256")}")
+    }
+    mut entry = CompareVersion { source: compare_resolved(source), sha256: actual.sha256, source_text: actual.text, registry_path: "", registry_sha256: "", registry_text: "", journal_path: "", journal_sha256: "", journal_text: "" }
+    if pinned.contains("registry") {
+        // an override cannot bypass the pin: its digest must be the pinned one
+        ro side = compare_object(pinned, "registry")
+        ro path = compare_host_path(override, compare_text(side, "path"), history_dir)
+        ro side_file = compare_read(path).ok_or("versions.${name}.registry: cannot read")?
+        ro d = side_file.sha256
+        if d != compare_text(side, "sha256") {
+            return Err("versions.${name}.registry: the file has sha256 ${d}, the history pins ${compare_text(side, "sha256")}")
+        }
+        entry.registry_path = compare_resolved(path)
+        entry.registry_sha256 = d
+        entry.registry_text = side_file.text
+    } else if override != "" {
+        ro side_file = compare_read(override).ok_or("cannot read the registry")?
+        entry.registry_path = compare_resolved(override)
+        entry.registry_sha256 = side_file.sha256
+        entry.registry_text = side_file.text
+    }
+    if pinned.contains("journal") {
+        ro side = compare_object(pinned, "journal")
+        ro path = compare_host_path("", compare_text(side, "path"), history_dir)
+        ro side_file = compare_read(path).ok_or("versions.${name}.journal: cannot read")?
+        ro d = side_file.sha256
+        if d != compare_text(side, "sha256") {
+            return Err("versions.${name}.journal: the file has sha256 ${d}, the history pins ${compare_text(side, "sha256")}")
+        }
+        entry.journal_path = compare_resolved(path)
+        entry.journal_sha256 = d
+        entry.journal_text = side_file.text
+    }
+    Ok(entry)
 }
 
 fn compare_versions_equal(x []CompareVersion, y []CompareVersion) -> bool {
@@ -411,16 +415,17 @@ fn compare_report_complete(report JsonObject) -> bool {
 }
 
 fn compare_stopped(mut results []CompareStep, index int, reason str) -> []CompareStep {
-    results.push(CompareStep { index, replayed: false, reason, report: JsonObject.new() })
+    results.push(CompareStep { index, replayed: false, reason, report: JsonObject.new(), explained: JsonObject.new() })
     results
 }
 
 /// One replay on one version: per step the report or the reason it stopped. The machine is loaded once; every step starts from the `after` of the
-/// previous one read back from its JSON, as `alula inspect` reads the snapshot of a file.
+/// previous one read back from its JSON, as `alula inspect` reads the snapshot of a file. `explain_at` is the step whose checks of `alula explain` are kept
+/// with its report (-1: none; `explain --history` asks for its target step, `compare` for none).
 /// `open_sends` holds the sends this replay has planned and not yet cancelled or terminally answered; `consumed` the requests whose terminal response was
 /// already fed. A response is fed only to the send step the history names, when that step planned exactly one open send, to the observed party with the
 /// observed input, and the request was not consumed.
-fn compare_replay(version CompareVersion, document JsonObject, events []JsonValue, a Args) Fs -> []CompareStep {
+fn compare_replay(version CompareVersion, document JsonObject, events []JsonValue, a Args, explain_at int) Fs -> []CompareStep {
     mut results = []CompareStep.new()
     ro machine = match compare_machine(version, a) {
         Ok(m) => m
@@ -463,6 +468,7 @@ fn compare_replay(version CompareVersion, document JsonObject, events []JsonValu
         ro state = machine.inspect_snapshot(snapshot_text) ?? return compare_stopped(results, index, "inspect_exit_1")
         ro report = machine.inspect_step(state, incoming)
         if !compare_report_complete(report) { return compare_stopped(results, index, "inspect_report_incomplete") }
+        ro explained = if index == explain_at { machine.explain_step(state, incoming) } else { JsonObject.new() }
         for order in compare_array(report, "planned_orders") {
             ro o = order.object() ?? JsonObject.new()
             ro o_kind = compare_text(o, "kind")
@@ -476,7 +482,7 @@ fn compare_replay(version CompareVersion, document JsonObject, events []JsonValu
             }
         }
         snapshot_text = (report.get("after") ?? JsonValue.null()).to_str()
-        results.push(CompareStep { index, replayed: true, reason: "", report })
+        results.push(CompareStep { index, replayed: true, reason: "", report, explained })
         index += 1
     }
     results
@@ -499,7 +505,7 @@ fn compare_build(document JsonObject, old []CompareStep, new []CompareStep) -> J
     mut incomplete = 0
     mut index = 0
     while index < steps_count {
-        ro absent = CompareStep { index, replayed: false, reason: "not_reached", report: JsonObject.new() }
+        ro absent = CompareStep { index, replayed: false, reason: "not_reached", report: JsonObject.new(), explained: JsonObject.new() }
         ro before = if index < old.len() { old[index] } else { absent }
         ro after = if index < new.len() { new[index] } else { absent }
         mut entry = JsonObject.new()
