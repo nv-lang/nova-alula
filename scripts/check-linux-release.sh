@@ -141,6 +141,8 @@ check parties bash probes/parties036/proof.sh "$cli"
 for probe in process036 supervisor036 files036 poll036 agent036; do
     check "$probe" python3 -I "probes/$probe/proof.py" "$cli"
 done
+check process-named python3 -I probes/process039/proof.py "$cli"
+check process-index python3 -I probes/process039/index_control.py "$cli"
 check inspect python3 -I probes/inspect/proof.py "$cli"
 check explain python3 -I probes/explain/proof.py "$cli"
 check compare-history env ALULA_CLI="$cli" python3 -I tools/test_alula_compare.py
@@ -151,6 +153,7 @@ check analysis-native python3 -I probes/native_analysis/proof.py --native "$cli"
 check verify-scenarios python3 -I tools/test_alula_verify.py "$cli"
 check invariants python3 -I probes/invariants/proof.py "$cli"
 check authority env ALULA_CLI="$cli" python3 -I tools/test_alula_authority.py
+check authority-native env ALULA_CLI="$cli" ALULA_NATIVE_AUTHORITY=1 python3 -I tools/test_alula_authority.py -k test_real_
 check journal-lineage python3 -I probes/explain/journal_proof.py "$cli"
 check explain-history env ALULA_CLI="$cli" python3 -I probes/explain/test_lookup.py
 check explain-history-native python3 -I probes/explain/history_native.py "$cli"

@@ -157,6 +157,14 @@ class Requirements(unittest.TestCase):
 
 class Tool(unittest.TestCase):
     def run_tool(self, *args, cwd=None):
+        if os.environ.get("ALULA_NATIVE_AUTHORITY") == "1":
+            words = list(map(str, args))
+            if "--cli" in words:
+                pos = words.index("--cli")
+                self.assertEqual(words[pos + 1], str(cli()))
+                del words[pos:pos + 2]
+            return subprocess.run([cli(), "authority", *words, "--json"], cwd=cwd or ROOT,
+                                  capture_output=True, text=True, timeout=120)
         return subprocess.run([sys.executable, "-I", str(TOOL), *map(str, args)], cwd=cwd or ROOT,
                               capture_output=True, text=True, timeout=120)
 

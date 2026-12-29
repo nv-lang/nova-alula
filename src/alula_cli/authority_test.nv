@@ -1,0 +1,375 @@
+// authority_test.nv - `alula authority`: the authority the host must hold for two pinned versions on one recorded history (the real checks of
+// tools/test_alula_authority.py on the fixtures of probes/compare/: the service and the tool added by the new version, the same machine on both
+// sides, the idle term alone, a stale pin, a tool the replay cannot answer). The command runs in this process over the memory file system.
+module alula.alula_cli
+
+import std.fs.{Path, MemFs, mock_fs, write_text}
+import std.io.{IoCapture, mock_io}
+import std.os.{MockOs, mock_os}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import alula.machine.{NamedText}
+
+const DEPLOY_V1 = embed_str("../../probes/compare/authority/deploy-v1.alula.md")
+const DEPLOY_V2 = embed_str("../../probes/compare/authority/deploy-v2.alula.md")
+const REGISTRY_V1 = embed_str("../../probes/compare/authority/registry-v1.md")
+const REGISTRY_V2 = embed_str("../../probes/compare/authority/registry-v2.md")
+const DEPLOY_HISTORY = embed_str("../../probes/compare/authority/history.json")
+const RETRY_6000 = embed_str("../../probes/compare/retry-idle-6000.alula.md")
+const DRAFT = "draft-117"
+const SHA = "expected-sha"
+
+type AuRan { code int, out str, err str }
+
+// `alula authority OLD NEW --history FILE [--registry FILE] [--json]` over a memory file system that holds `files`.
+fn au_run(files []NamedText, old str, new str, history str, registry str, as_json bool) -> AuRan {
+    mut os = MockOs.new()
+    mut fs = MemFs.new()
+    mut cap = IoCapture.new([]u8.new())
+    mut code = -1
+    with Os = mock_os(os), Fs = mock_fs(fs), Io = mock_io(cap) {
+        for f in files {
+            make_parents(f.name)
+            ro written = write_text(Path.posix(f.name), f.text)
+        }
+        mut a = args_empty()
+        a.files = [old, new]
+        if registry != "" { a.registry_file = registry; a.has_registry = true }
+        code = run_authority_command(a, history, as_json)
+    }
+    AuRan { code, out: cap.out_bytes().to_str_lossy(), err: cap.err_bytes().to_str_lossy() }
+}
+
+// The files of the fixture of the service and the tool, with the history of the fixture (its pins name the files of the same folder).
+fn au_deploy_files() -> []NamedText => [
+    NamedText { name: "/work/deploy-v1.alula.md", text: DEPLOY_V1 },
+    NamedText { name: "/work/deploy-v2.alula.md", text: DEPLOY_V2 },
+    NamedText { name: "/work/registry-v1.md", text: REGISTRY_V1 },
+    NamedText { name: "/work/registry-v2.md", text: REGISTRY_V2 },
+    NamedText { name: "/work/history.json", text: DEPLOY_HISTORY },
+]
+
+// The history of the fixture with the pins of `new` naming other files.
+fn au_history_new(document str, path str, source str, registry_path str, registry_text str) -> str {
+    ro parsed = Json.parse(document).unwrap()
+    ro mut d = authority_copy(parsed.object() ?? JsonObject.new())
+    ro versions = compare_object(d, "versions")
+    ro mut fresh = authority_copy(compare_object(versions, "new"))
+    fresh.insert("path", JsonValue.str(path))
+    fresh.insert("sha256", JsonValue.str(ct_sha(source)))
+    ro mut side = authority_copy(compare_object(fresh, "registry"))
+    side.insert("path", JsonValue.str(registry_path))
+    side.insert("sha256", JsonValue.str(ct_sha(registry_text)))
+    fresh.insert("registry", JsonValue.object(side))
+    ro mut names = authority_copy(versions)
+    names.insert("new", JsonValue.object(fresh))
+    d.insert("versions", JsonValue.object(names))
+    JsonValue.object(d).to_str()
+}
+
+fn au_report(out str) -> JsonObject => (Json.parse(out).unwrap().object() ?? JsonObject.new())
+
+fn au_scope(report JsonObject, scope str) -> JsonObject => compare_object(compare_object(report, "changes"), scope)
+
+fn au_field(o JsonObject, key str) -> JsonValue => o.get(key) ?? JsonValue.null()
+
+fn au_ids(items []JsonValue) -> []str {
+    mut out = []str.new()
+    for item in items { out.push(compare_text(item.object() ?? JsonObject.new(), "id")) }
+    out
+}
+
+// The requirement of a kind of a side, `None` when the side does not hold it.
+fn au_required(report JsonObject, side str, kind str, id str) -> Option[JsonObject] {
+    for r in compare_array(compare_object(report, "required"), side) {
+        ro o = r.object() ?? JsonObject.new()
+        if compare_text(o, "kind") == kind && compare_text(o, "id") == id { return Some(o) }
+    }
+    None
+}
+
+fn au_kinds(report JsonObject, side str) -> []str {
+    mut out = []str.new()
+    for r in compare_array(compare_object(report, "required"), side) {
+        ro kind = compare_text(r.object() ?? JsonObject.new(), "kind")
+        if !out.contains(kind) { out.push(kind) }
+    }
+    out.sort()
+    out
+}
+
+// ---- the fixture of the service and the tool ----
+
+test "authority the service is added by the replay and the tool by the declaration, the code is 1" {
+    ro ran = au_run(au_deploy_files(), "/work/deploy-v1.alula.md", "/work/deploy-v2.alula.md", "/work/history.json", "", true)
+    assert(ran.code == 1)
+    assert(ran.err == "")
+    ro report = au_report(ran.out)
+    assert(au_field(report, "format") == JsonValue.str("alula-authority-report"))
+    assert(au_field(report, "version") == JsonValue.int(1))
+    // the key of the Python tool is there, empty for files of Alula
+    assert(au_field(report, "source_notes") == JsonValue.object(JsonObject.new()))
+    ro machines = compare_object(report, "machine")
+    assert(au_field(machines, "old") == JsonValue.str("Deploy"))
+    assert(au_field(machines, "new") == JsonValue.str("Deploy"))
+    // the service archive_branch is sent to at step 1 on the new side: a party and a service record, exercised
+    ro exercised = au_scope(report, "exercised")
+    ro added = compare_array(exercised, "added")
+    assert(au_ids(added) == ["archive_branch", "archive_branch"])
+    assert(compare_text(added[0].object() ?? JsonObject.new(), "kind") == "party")
+    assert(compare_text(added[1].object() ?? JsonObject.new(), "kind") == "service")
+    assert(au_field(added[0].object() ?? JsonObject.new(), "steps").to_str() == "[1]")
+    assert(au_field(added[1].object() ?? JsonObject.new(), "input") == JsonValue.str("ArchiveInput"))
+    assert(au_field(added[1].object() ?? JsonObject.new(), "result") == JsonValue.str("ArchiveResult"))
+    assert(au_field(added[1].object() ?? JsonObject.new(), "registry_missing") == JsonValue.bool(false))
+    assert(compare_array(exercised, "changed").len() == 0)
+    assert(compare_array(exercised, "removed").len() == 0)
+    // the tool is declared by the new source and no step of the history calls it
+    ro declared = au_scope(report, "declared")
+    ro tools = compare_array(declared, "added")
+    assert(tools.len() == 1)
+    ro tool = tools[0].object() ?? JsonObject.new()
+    assert((compare_text(tool, "kind"), compare_text(tool, "id")) == ("tool", "close_agent_turn"))
+    assert((au_field(tool, "writes"), au_field(tool, "steps").to_str()) == (JsonValue.str("turns"), "[]"))
+    assert(compare_array(declared, "removed").len() == 0)
+    assert(compare_array(declared, "changed").len() == 0)
+    // the registry tables: the service is added, the metadata of the tool is changed
+    ro registry = compare_object(report, "registry")
+    assert(au_field(registry, "changed") == JsonValue.bool(true))
+    assert(au_field(registry, "services").to_str() == "{\"added\":[\"archive_branch\"],\"changed\":[],\"removed\":[]}")
+    assert(au_field(registry, "tools").to_str() == "{\"added\":[],\"changed\":[\"close_agent_turn\"],\"removed\":[]}")
+    // the old replay stops at step 2: its removals are not proven
+    ro incomplete = compare_object(report, "incomplete")
+    assert(au_field(incomplete, "old") == JsonValue.str("send_not_open"))
+    assert(au_field(incomplete, "new").is_null())
+    assert(au_field(incomplete, "truncated") == JsonValue.bool(false))
+    assert(au_field(incomplete, "removals_proven") == JsonValue.bool(false))
+    ro summary = compare_object(report, "summary")
+    assert((au_field(summary, "changed"), au_field(summary, "added"), au_field(summary, "removed"), au_field(summary, "modified")) == (JsonValue.bool(true), JsonValue.int(3), JsonValue.int(0), JsonValue.int(0)))
+    assert(au_field(summary, "evidence") == JsonValue.str("incomplete"))
+    // the old side needs the first service, its timer and the parties; the new side also the service, the answer and the tool
+    assert(au_kinds(report, "old") == ["finish", "party", "service", "timer"])
+    assert(au_kinds(report, "new") == ["finish", "party", "service", "timer", "tool"])
+    ro timer = au_required(report, "old", "timer", "create_branch:5000")
+    assert(timer.is_some())
+    assert(au_field(timer ?? JsonObject.new(), "steps").to_str() == "[0]")
+    ro finish = au_required(report, "new", "finish", "response")
+    assert(au_field(finish ?? JsonObject.new(), "steps").to_str() == "[2]")
+    assert(compare_array(compare_object(report, "offline_unavailable"), "new").len() == 0)
+    // no payload: the branch, its sha and the request are not in the report
+    assert(!ran.out.contains(DRAFT))
+    assert(!ran.out.contains(SHA))
+    assert(!ran.out.contains("Request"))
+}
+
+test "authority the same machine on both sides changes nothing and the code is 3" {
+    mut files = au_deploy_files()
+    // the third event is not reached: the machine ends
+    ro same = au_history_new(DEPLOY_HISTORY, "deploy-v1.alula.md", DEPLOY_V1, "registry-v1.md", REGISTRY_V1)
+    files.push(NamedText { name: "/work/same.json", text: same })
+    ro ran = au_run(files, "/work/deploy-v1.alula.md", "/work/deploy-v1.alula.md", "/work/same.json", "", true)
+    assert(ran.code == 3)
+    assert(ran.err == "")
+    ro report = au_report(ran.out)
+    assert(au_field(compare_object(report, "summary"), "changed") == JsonValue.bool(false))
+    assert(au_field(report, "changes").to_str() == "{\"declared\":{\"added\":[],\"changed\":[],\"removed\":[]},\"exercised\":{\"added\":[],\"changed\":[],\"removed\":[]}}")
+    ro registry = compare_object(report, "registry")
+    assert(au_field(registry, "changed") == JsonValue.bool(false))
+    assert(au_field(registry, "services").to_str() == "{\"added\":[],\"changed\":[],\"removed\":[]}")
+    assert(au_field(registry, "tools").to_str() == "{\"added\":[],\"changed\":[],\"removed\":[]}")
+    assert(au_field(compare_object(report, "summary"), "evidence") == JsonValue.str("incomplete"))
+    assert(au_field(compare_object(report, "summary"), "added") == JsonValue.int(0))
+    // both sides hold the same requirements: the first version declares no tool
+    assert(au_required(report, "old", "tool", "close_agent_turn") == None)
+    assert(au_required(report, "new", "tool", "close_agent_turn") == None)
+    assert(au_required(report, "old", "service", "create_branch").is_some())
+    assert(au_required(report, "new", "service", "create_branch").is_some())
+    assert(au_required(report, "old", "party", "archive_branch") == None)
+}
+
+test "authority a stale pin is refused before any replay, the code is 2" {
+    mut files = au_deploy_files()
+    files.push(NamedText { name: "/work/deploy-stale.alula.md", text: "${DEPLOY_V1}\n" })
+    ro ran = au_run(files, "/work/deploy-stale.alula.md", "/work/deploy-v2.alula.md", "/work/history.json", "", true)
+    assert(ran.code == 2)
+    assert(ran.out == "")
+    assert(ran.err.contains("sha256"))
+    assert(ran.err.starts_with("alula authority: "))
+    // a history that cannot be read is refused the same way
+    ro missing = au_run(au_deploy_files(), "/work/deploy-v1.alula.md", "/work/deploy-v2.alula.md", "/work/none.json", "", false)
+    assert(missing.code == 2)
+    assert(missing.out == "")
+}
+
+test "authority the override of the registry cannot bypass a pin" {
+    mut files = au_deploy_files()
+    // the pin of the old side names registry-v1.md; the override names the other registry
+    ro ran = au_run(files, "/work/deploy-v1.alula.md", "/work/deploy-v2.alula.md", "/work/history.json", "/work/registry-v2.md", true)
+    assert(ran.code == 2)
+    assert(ran.out == "")
+    assert(ran.err.contains("sha256"))
+}
+
+test "authority a tool the replay cannot answer is kept with its step and marked offline" {
+    mut files = au_deploy_files()
+    // the new version calls the acting tool on the row of the answer of the first service
+    ro deploy_v3 = DEPLOY_V2.replace("| response: Created |  |  | Verify |", "| response: Created |  | close_agent_turn() | Verify |")
+    assert(deploy_v3 != DEPLOY_V2)
+    files.push(NamedText { name: "/work/deploy-v3.alula.md", text: deploy_v3 })
+    ro history = au_history_new(DEPLOY_HISTORY, "deploy-v3.alula.md", deploy_v3, "registry-v2.md", REGISTRY_V2)
+    files.push(NamedText { name: "/work/tool.json", text: history })
+    ro ran = au_run(files, "/work/deploy-v1.alula.md", "/work/deploy-v3.alula.md", "/work/tool.json", "", true)
+    assert(ran.code == 1)
+    assert(ran.err == "")
+    ro report = au_report(ran.out)
+    assert(au_field(report, "offline_unavailable").to_str() == "{\"new\":[{\"steps\":[1],\"tool\":\"close_agent_turn\"}]}")
+    ro tool = au_required(report, "new", "tool", "close_agent_turn")
+    assert(tool.is_some())
+    ro t = tool ?? JsonObject.new()
+    assert((compare_text(t, "class"), au_field(t, "steps").to_str(), au_field(t, "offline")) == ("acting", "[1]", JsonValue.str("no_host_answer")))
+    // the replay of the new side stopped at the step of the defect
+    assert(au_field(compare_object(report, "incomplete"), "new") == JsonValue.str("send_not_open"))
+    assert(!ran.out.contains(DRAFT))
+}
+
+// ---- the idle term alone ----
+
+test "authority the idle term of the send is the only change and the evidence is complete" {
+    ro path = ct_history(ct_events(), ct_with_host(ct_pin("retry.alula.md", RETRY)), ct_with_host(ct_pin("retry-new.alula.md", RETRY_6000)), JsonObject.new())
+    ro files = ct_files(RETRY, RETRY_6000, path)
+    ro ran = au_run(files, "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", true)
+    assert(ran.code == 1)
+    assert(ran.err == "")
+    ro report = au_report(ran.out)
+    ro exercised = au_scope(report, "exercised")
+    assert(au_ids(compare_array(exercised, "added")) == ["agent:6000"])
+    assert(au_ids(compare_array(exercised, "removed")) == ["agent:5000"])
+    ro changed = compare_array(exercised, "changed")
+    assert(changed.len() == 1)
+    ro c = changed[0].object() ?? JsonObject.new()
+    assert(au_field(c, "requirement").to_str() == "[\"party\",\"agent\"]")
+    assert((compare_text(c, "field"), au_field(c, "old").to_str(), au_field(c, "new").to_str()) == ("idle_terms", "[5000]", "[6000]"))
+    assert(au_field(report, "changes").to_str().contains("\"declared\":{\"added\":[],\"changed\":[],\"removed\":[]}"))
+    ro incomplete = compare_object(report, "incomplete")
+    assert((au_field(incomplete, "old").is_null(), au_field(incomplete, "new").is_null()) == (true, true))
+    assert(au_field(incomplete, "removals_proven") == JsonValue.bool(true))
+    assert(au_field(compare_object(report, "summary"), "evidence") == JsonValue.str("complete"))
+    assert(au_field(compare_object(report, "summary"), "modified") == JsonValue.int(1))
+    // the parties keep the kind of the tree, the human is never sent to
+    ro agent = au_required(report, "old", "party", "agent")
+    assert(au_field(agent ?? JsonObject.new(), "party_kind") == JsonValue.str("agent"))
+    ro reviewer = au_required(report, "new", "party", "reviewer")
+    assert((au_field(reviewer ?? JsonObject.new(), "party_kind"), au_field(reviewer ?? JsonObject.new(), "steps").to_str()) == (JsonValue.str("human"), "[]"))
+    // the request of the send is not in the report
+    assert(!ran.out.contains("the question"))
+    assert(!ran.out.contains(SECRET))
+    // the same text without --json is the text report with the same code
+    ro text = au_run(files, "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert(text.code == 1)
+    assert(text.out.starts_with("alula authority: the authority differs (complete evidence)\n"))
+    assert(text.out.contains("+ timer agent:6000"))
+    assert(text.out.contains("- timer agent:5000"))
+    assert(text.out.contains("~ idle_terms of agent: [5000] -> [6000]"))
+    assert(text.out.contains("registry: the same"))
+    assert(!text.out.contains("the question"))
+}
+
+// ---- the declarations ----
+
+test "authority the tools are read from the fence of the source, in either language" {
+    ro text = "# Machine: X\n\n## Tools\n\n```\nclose_agent_turn() acting\nnew_id() volatile -> id\nnot a tool\n```\n\n## States\n\n```\nlater() pure\n```\n"
+    ro tools = authority_declared_tools(text)
+    assert(tools.len() == 2)
+    assert((tools[0].name, tools[0].class) == ("close_agent_turn", "acting"))
+    assert((tools[1].name, tools[1].class) == ("new_id", "volatile"))
+    ro russian = "# Машина: X\n\n## Инструменты\n\n```\nclose_agent_turn() acting\n```\n"
+    assert(authority_declared_tools(russian).len() == 1)
+    assert(authority_declared_tools("# Machine: X\n\n## States\n").len() == 0)
+}
+
+test "authority the defect of a tool without an answer names the tool" {
+    ro orders = Json.parse("[{\"kind\":\"journal\",\"code\":\"machine_defect\",\"params\":[{\"name\":\"kind\",\"value\":\"primitive_failed\"},{\"name\":\"message\",\"value\":\": the host has no answer for the tool close_agent_turn\"}]},{\"kind\":\"finish\",\"failure\":\"NoResult\",\"text\":\"defect\"}]").unwrap().array() ?? []JsonValue.new()
+    assert(authority_defect_tools(orders) == ["close_agent_turn"])
+    ro other = Json.parse("[{\"kind\":\"journal\",\"code\":\"noted\",\"params\":[]}]").unwrap().array() ?? []JsonValue.new()
+    assert(authority_defect_tools(other).len() == 0)
+}
+
+// ---- the dispatch ----
+
+test "authority the command is known and its help is the one of the command" {
+    assert(is_command("authority"))
+    assert(run0([]).out.contains("alula authority OLD NEW --history FILE"))
+    ro plain = command_help("authority")
+    assert(plain.starts_with("alula authority OLD NEW --history FILE [--registry FILE] [--json]"))
+    for argv in [["authority", "--help"], ["authority", "-h"], ["help", "authority"]] {
+        ro ran = run_with(argv, []NamedText.new())
+        assert(ran.code == 0)
+        assert(ran.out == plain)
+    }
+}
+
+test "authority a wrong command line is refused before any replay" {
+    ro ran = run_with(["authority", "old.alula.md", "new.alula.md"], []NamedText.new())
+    assert(ran.code == 2)
+    assert(ran.out == "")
+    assert(ran.err == "alula authority: expected OLD NEW --history FILE\n")
+    ro one = run_with(["authority", "old.alula.md", "--history", "/work/history.json"], []NamedText.new())
+    assert((one.code, one.err) == (2, "alula authority: expected OLD NEW --history FILE\n"))
+    // the options of compare that are not of authority
+    for word in ["--values", "--show-states"] {
+        ro ran = run_with(["authority", "old.alula.md", "new.alula.md", "--history", "/work/history.json", word], []NamedText.new())
+        assert(ran.code == 2)
+        assert(ran.err == "alula authority: unknown option ${word}\n")
+    }
+    ro twice = run_with(["authority", "old.alula.md", "new.alula.md", "--history", "/work/a.json", "--history", "/work/b.json"], []NamedText.new())
+    assert((twice.code, twice.err) == (2, "alula authority: duplicate option --history\n"))
+}
+
+test "authority the whole program runs the command with --json and without it" {
+    mut files = au_deploy_files()
+    ro json = run_with(["authority", "/work/deploy-v1.alula.md", "/work/deploy-v2.alula.md", "--history", "/work/history.json", "--json"], files)
+    assert((json.code, json.err) == (1, ""))
+    assert(au_field(au_report(json.out), "format") == JsonValue.str("alula-authority-report"))
+    ro text = run_with(["authority", "/work/deploy-v1.alula.md", "/work/deploy-v2.alula.md", "--history", "/work/history.json"], files)
+    assert(text.code == 1)
+    assert(text.out.starts_with("alula authority: the authority differs (incomplete evidence)\n3 added, 0 removed, 0 changed\n"))
+    assert(text.out.contains("+ party archive_branch (party_kind service, service archive_branch, idle_terms [0]) steps [1]"))
+    assert(text.out.contains("+ tool close_agent_turn (class acting, reads —, writes turns) steps []"))
+    assert(text.out.contains("services: + archive_branch"))
+    assert(text.out.contains("incomplete, old: the replay stopped (send_not_open)"))
+    assert(!text.out.contains(DRAFT))
+    assert(!text.out.contains(SHA))
+    // the registry is given by --registry only where the version pins none: here both pin one
+    ro stale = run_with(["authority", "/work/deploy-v1.alula.md", "/work/deploy-v2.alula.md", "--history", "/work/history.json", "--registry=/work/registry-v2.md"], files)
+    assert((stale.code, stale.out) == (2, ""))
+}
+
+test "authority an unpinned registry never proves a removal and the evidence is not complete" {
+    // the registry beside the source is read (the machine loads) but the history does not pin it
+    ro path = ct_history(ct_events(), ct_pin("retry.alula.md", RETRY), ct_pin("retry-new.alula.md", RETRY), JsonObject.new())
+    ro files = ct_files(RETRY, RETRY, path)
+    ro ran = au_run(files, "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", true)
+    assert((ran.code, ran.err) == (3, ""))
+    ro report = au_report(ran.out)
+    assert(au_field(compare_object(report, "summary"), "changed") == JsonValue.bool(false))
+    ro incomplete = compare_object(report, "incomplete")
+    assert(au_field(incomplete, "unproven").to_str() == "{\"new\":[\"registry_unpinned\"],\"old\":[\"registry_unpinned\"]}")
+    assert(au_field(incomplete, "removals_proven") == JsonValue.bool(false))
+    assert(au_field(compare_object(report, "summary"), "evidence") == JsonValue.str("incomplete"))
+    // the text report says why
+    ro text = au_run(files, "/work/retry.alula.md", "/work/retry-new.alula.md", "/work/history.json", "", false)
+    assert((text.code, text.out.contains("not proven, old: registry_unpinned")) == (3, true))
+    // a JSON source shows only the tools its tree calls
+    ro (tree_text, json_tree) = ct_tree(RETRY, "retry.alula.md")
+    // the source is pinned by the digest of the tree the JSON file holds
+    ro pinned = ct_tree_pin(ct_with_host(ct_pin("retry.alula.json", tree_text)), ct_sha(tree_text))
+    ro json_history = ct_history(ct_events(), pinned, pinned, JsonObject.new())
+    mut json_files = ct_files(RETRY, RETRY, json_history)
+    json_files.push(NamedText { name: "/work/retry.alula.json", text: tree_text })
+    ro json = au_run(json_files, "/work/retry.alula.json", "/work/retry.alula.json", "/work/history.json", "", true)
+    assert((json.code, json.err) == (3, ""))
+    assert(au_field(compare_object(au_report(json.out), "incomplete"), "unproven").to_str() == "{\"new\":[\"tool_inventory_unknown\"],\"old\":[\"tool_inventory_unknown\"]}")
+    // and the note of the Python tool names the JSON sources
+    ro json_report = au_report(json.out)
+    assert(au_field(compare_object(json_report, "source_notes"), "old").str() == Some("a compiled tree may omit unused tool declarations"))
+    assert(au_field(compare_object(json_report, "summary"), "evidence") == JsonValue.str("incomplete"))
+}

@@ -1,0 +1,737 @@
+// authority.nv - `alula authority OLD NEW --history FILE [--registry FILE] [--json]`: the authority the host must hold for two pinned versions of one
+// machine on one recorded history (the native form of tools/alula_authority.py). The history, the pins and the replay are the ones of `compare`
+// (`compare_replayed`: nothing is sent, nothing is written). From the replayed orders, the parties of the tree, the tools the source declares and the
+// registry of the host of each version the command builds the set of what the host must be allowed to do, and prints the difference between the sets.
+//   0 the authority is the same and the evidence is complete; 1 it differs; 2 refused (the history, a pin, the command line: nothing is run);
+//   3 no difference in the replayed part, but the evidence is incomplete.
+// The report has no payload: only names, kinds, types and codes.
+module alula.alula_cli
+
+import std.text
+import std.encoding.json.{JsonValue, JsonObject, Json}
+import alula.machine.{Registry, ServiceEntry, spec_text, find_tool}
+
+const AUTHORITY_FORMAT = "alula-authority-report"
+// The words of the message of `machine_defect` that name the tool the host could not answer.
+const AUTHORITY_NO_ANSWER = "the host has no answer for the tool "
+
+// The fields of a change of each kind.
+fn authority_detail(kind str) -> []str {
+    if kind == "party" { return ["party_kind", "service", "idle_terms"] }
+    if kind == "service" { return ["input", "result"] }
+    if kind == "tool" { return ["class", "reads", "writes"] }
+    if kind == "timer" { return ["party", "idle_term"] }
+    if kind == "cancel" { return ["party"] }
+    if kind == "finish" { return ["failure"] }
+    []str.new()
+}
+
+// A requirement set: one entry per key, in the order the keys were met (the report sorts them).
+type AuthoritySet { keys []str, entries []JsonObject }
+
+// The key of a requirement: the JSON text of `[kind, id]` (the order of the report is the order of these texts).
+fn authority_key(kind str, id str) -> str => "[${JsonValue.str(kind).to_str()},${JsonValue.str(id).to_str()}]"
+
+fn authority_lookup(set AuthoritySet, key str) -> Option[JsonObject] {
+    mut i = 0
+    while i < set.keys.len() {
+        if set.keys[i] == key { return Some(set.entries[i]) }
+        i += 1
+    }
+    None
+}
+
+// A mutable copy of an object (a value that was read is frozen; the copy is written).
+fn authority_copy(o JsonObject) -> JsonObject {
+    mut out = JsonObject.new()
+    for (key, value) in o { out.insert(key, value) }
+    out
+}
+
+// A list value as a text `[a, b]` of the texts of its items (the steps of the text report).
+fn authority_steps(steps []JsonValue) -> str {
+    mut parts = []str.new()
+    for s in steps { parts.push(s.to_str()) }
+    "[${parts.join(", ")}]"
+}
+
+fn authority_steps_of(entry JsonObject) -> []JsonValue => compare_array(entry, "steps")
+
+// Is the value one of the list (the same JSON)?
+fn compare_equal_list(items []JsonValue, value JsonValue) -> bool {
+    for item in items { if compare_equal(item, value) { return true } }
+    false
+}
+
+// Put a requirement into the set: a new key makes an entry; a known key takes the step (once), the union of the idle terms, and the other fields of the
+// new requirement (the same merge as the Python tool).
+fn authority_put(mut set AuthoritySet, requirement JsonObject) -> AuthoritySet {
+    ro key = authority_key(compare_text(requirement, "kind"), compare_text(requirement, "id"))
+    match authority_lookup(set, key) {
+        None => {
+            set.keys.push(key)
+            set.entries.push(requirement)
+        }
+        Some(found) => {
+            mut merged = authority_copy(found)
+            for (field, value) in requirement {
+                if field == "id" || field == "kind" { continue }
+                if field == "steps" {
+                    // the step of the new requirement joins the steps of the entry
+                    mut steps = authority_steps_of(merged)
+                    for s in authority_steps_of(requirement) { if !compare_equal_list(steps, s) { steps.push(s) } }
+                    merged.insert("steps", JsonValue.array(steps))
+                } else if field == "idle_terms" {
+                    // the union of the idle terms met, sorted
+                    mut terms = []int.new()
+                    for t in compare_array(merged, "idle_terms") { ro n = t.int() ?? -1; if n >= 0 && !terms.contains(n) { terms.push(n) } }
+                    for t in compare_array(requirement, "idle_terms") { ro n = t.int() ?? -1; if n >= 0 && !terms.contains(n) { terms.push(n) } }
+                    terms.sort()
+                    mut values = []JsonValue.new()
+                    for n in terms { values.push(JsonValue.int(n)) }
+                    merged.insert("idle_terms", JsonValue.array(values))
+                } else {
+                    merged.insert(field, value)
+                }
+            }
+            mut i = 0
+            while i < set.keys.len() {
+                if set.keys[i] == key { set.entries[i] = merged }
+                i += 1
+            }
+        }
+    }
+    set
+}
+
+// A value for the text report: a string without its quotes, the JSON text of the rest.
+fn authority_plain(v JsonValue) -> str => match v.str() { Some(t) => t, None => v.to_str() }
+
+// The entries sorted by their keys, as the report lists them.
+fn authority_sorted(set AuthoritySet) -> []JsonObject {
+    mut keys = []str.new()
+    for k in set.keys { keys.push(k) }
+    keys.sort()
+    mut out = []JsonObject.new()
+    for k in keys { match authority_lookup(set, k) { Some(e) => out.push(e), None => () } }
+    out
+}
+
+// ---- the declarations ----
+
+// A party of the tree: its id and the word of its kind.
+type AuthorityParty { id str, kind str }
+
+fn authority_parties(tree JsonObject) -> []AuthorityParty {
+    mut out = []AuthorityParty.new()
+    for p in compare_array(tree, "parties") {
+        ro party = p.object() ?? JsonObject.new()
+        out.push(AuthorityParty { id: compare_text(party, "id"), kind: compare_text(party, "kind") })
+    }
+    out
+}
+
+fn authority_party_of(parties []AuthorityParty, id str) -> Option[AuthorityParty] {
+    for p in parties { if p.id == id { return Some(p) } }
+    None
+}
+
+// A tool the source declares: its name and the word of its class.
+type AuthorityTool { name str, class str }
+
+fn authority_tool_class(word str) -> bool => word == "pure" || word == "volatile" || word == "acting"
+
+// The tools of the fenced blocks under `## Tools` or `## Инструменты` of a file of Alula, one `name(params) class` per line (the result after `->`
+// is not a requirement). The tree keeps only the tools a row calls; a declared tool that no row calls is still a requirement.
+fn authority_declared_tools(source_text str) -> []AuthorityTool {
+    mut out = []AuthorityTool.new()
+    mut in_tools = false
+    mut in_fence = false
+    for raw in source_text.split("\n") {
+        ro line = raw.trim_ascii()
+        if line.starts_with("## ") {
+            ro title = line[3..].trim_ascii()
+            in_tools = title == "Tools" || title == "Инструменты"
+            in_fence = false
+            continue
+        }
+        if !in_tools { continue }
+        if line.starts_with("```") { in_fence = !in_fence; continue }
+        if !in_fence { continue }
+        ro open = line.find("(") ?? continue
+        ro close = line.find(")") ?? continue
+        if close < open { continue }
+        ro name = line[..open].trim_ascii()
+        ro rest = line[close + 1..].trim_ascii()
+        ro class = rest[..authority_space_at(rest)]
+        if name == "" || !authority_tool_class(class) { continue }
+        out.push(AuthorityTool { name, class })
+    }
+    out
+}
+
+// The tools a JSON tree declares (its primitives).
+fn authority_tree_tools(tree JsonObject) -> []AuthorityTool {
+    mut out = []AuthorityTool.new()
+    for t in compare_array(tree, "primitives") {
+        ro tool = t.object() ?? JsonObject.new()
+        out.push(AuthorityTool { name: compare_text(tool, "name"), class: compare_text(tool, "class") })
+    }
+    out
+}
+
+fn authority_service_of(host Registry, id str) -> Option[ServiceEntry] {
+    for s in host.services { if s.id == id { return Some(s) } }
+    None
+}
+
+// The registry as two tables: the services (id, input, result) and the metadata of the tools (name, reads, writes); `—` is an empty list.
+fn authority_reads_writes(items []str) -> str => if items.len() == 0 { "—" } else { items.join("; ") }
+
+fn authority_registry_view(host Registry) -> JsonObject {
+    mut services = []JsonValue.new()
+    for s in host.services {
+        mut row = JsonObject.new()
+        row.insert("id", JsonValue.str(s.id))
+        row.insert("input", JsonValue.str(spec_text(s.input)))
+        row.insert("result", JsonValue.str(spec_text(s.result)))
+        services.push(JsonValue.object(row))
+    }
+    mut tools = []JsonValue.new()
+    for t in host.tools {
+        mut row = JsonObject.new()
+        row.insert("name", JsonValue.str(t.name))
+        row.insert("reads", JsonValue.str(authority_reads_writes(t.reads)))
+        row.insert("writes", JsonValue.str(authority_reads_writes(t.writes)))
+        tools.push(JsonValue.object(row))
+    }
+    mut out = JsonObject.new()
+    out.insert("services", JsonValue.array(services))
+    out.insert("tools", JsonValue.array(tools))
+    out
+}
+
+// ---- the requirement set of one version ----
+
+// The names of the tools `inspect` could not answer in a step: the `machine_defect` after `primitive_failed` names the tool in its message.
+fn authority_defect_tools(orders []JsonValue) -> []str {
+    mut out = []str.new()
+    for order in orders {
+        ro o = order.object() ?? JsonObject.new()
+        if compare_text(o, "kind") != "journal" || compare_text(o, "code") != "machine_defect" { continue }
+        for p in compare_array(o, "params") {
+            ro param = p.object() ?? JsonObject.new()
+            if compare_text(param, "name") != "message" { continue }
+            ro message = compare_text(param, "value")
+            match message.find(AUTHORITY_NO_ANSWER) {
+                None => ()
+                Some(at) => {
+                    // the tool is the run of signs up to the next space
+                    ro rest = message[at + AUTHORITY_NO_ANSWER.byte_len()..]
+                    ro end = authority_space_at(rest)
+                    ro name = rest[..end]
+                    if name != "" && !out.contains(name) { out.push(name) }
+                }
+            }
+        }
+    }
+    out
+}
+
+// The length of the run of signs that are not spaces at the start of the text.
+fn authority_space_at(text str) -> int {
+    mut end = 0
+    for c in text.bytes() {
+        if c == 32 || c == 9 || c == 10 || c == 13 { break }
+        end += 1
+    }
+    end
+}
+
+// Build the requirement set of one version from its replay, its tree, its source and the registry of its host.
+fn authority_requirements(replayed []CompareStep, tree JsonObject, source_text str, source_is_json bool, host Registry) -> AuthoritySet {
+    mut found = AuthoritySet { keys: []str.new(), entries: []JsonObject.new() }
+    ro parties = authority_parties(tree)
+    ro tools = if source_is_json { authority_tree_tools(tree) } else { authority_declared_tools(source_text) }
+    ro registry_given = host.services.len() > 0 || host.tools.len() > 0
+    // Declared by the source: every party and every tool.
+    for party in parties {
+        ro record = if party.kind == "service" { authority_service_of(host, party.id) } else { None }
+        mut p = JsonObject.new()
+        p.insert("kind", JsonValue.str("party"))
+        p.insert("id", JsonValue.str(party.id))
+        p.insert("party_kind", JsonValue.str(party.kind))
+        p.insert("service", if record.is_some() { JsonValue.str(party.id) } else { JsonValue.null() })
+        p.insert("idle_terms", JsonValue.array([]JsonValue.new()))
+        p.insert("steps", JsonValue.array([]JsonValue.new()))
+        found = authority_put(found, p)
+        if party.kind == "service" {
+            mut s = JsonObject.new()
+            s.insert("kind", JsonValue.str("service"))
+            s.insert("id", JsonValue.str(party.id))
+            match record {
+                Some(entry) => {
+                    s.insert("input", JsonValue.str(spec_text(entry.input)))
+                    s.insert("result", JsonValue.str(spec_text(entry.result)))
+                }
+                None => {
+                    s.insert("input", JsonValue.null())
+                    s.insert("result", JsonValue.null())
+                }
+            }
+            s.insert("registry_missing", JsonValue.bool(record.is_none()))
+            s.insert("steps", JsonValue.array([]JsonValue.new()))
+            found = authority_put(found, s)
+        }
+    }
+    for tool in tools {
+        ro hidden = find_tool(host, tool.name)
+        mut t = JsonObject.new()
+        t.insert("kind", JsonValue.str("tool"))
+        t.insert("id", JsonValue.str(tool.name))
+        t.insert("class", JsonValue.str(tool.class))
+        match hidden {
+            Some(h) => {
+                t.insert("reads", JsonValue.str(authority_reads_writes(h.reads)))
+                t.insert("writes", JsonValue.str(authority_reads_writes(h.writes)))
+            }
+            None => {
+                t.insert("reads", JsonValue.str("—"))
+                t.insert("writes", JsonValue.str("—"))
+            }
+        }
+        t.insert("registry_missing", JsonValue.bool(hidden.is_none() && registry_given))
+        t.insert("steps", JsonValue.array([]JsonValue.new()))
+        found = authority_put(found, t)
+    }
+    // Exercised by the replayed orders.
+    for result in replayed {
+        if !result.replayed { continue }
+        ro step = JsonValue.int(result.index)
+        ro orders = compare_array(result.report, "planned_orders")
+        for order in orders {
+            ro o = order.object() ?? JsonObject.new()
+            ro kind = compare_text(o, "kind")
+            ro party_id = compare_text(o, "party")
+            if kind == "send" {
+                ro party = authority_party_of(parties, party_id)
+                ro party_kind = match party { Some(p) => p.kind, None => "" }
+                ro term = (o.get("idle_term") ?? JsonValue.int(0)).int() ?? 0
+                ro service = match party { Some(p) => p.kind == "service", None => false }
+                mut p = JsonObject.new()
+                p.insert("kind", JsonValue.str("party"))
+                p.insert("id", JsonValue.str(party_id))
+                p.insert("party_kind", if party.is_some() { JsonValue.str(party_kind) } else { JsonValue.null() })
+                p.insert("service", if service { JsonValue.str(party_id) } else { JsonValue.null() })
+                p.insert("idle_terms", JsonValue.array([JsonValue.int(term)]))
+                p.insert("steps", JsonValue.array([step]))
+                found = authority_put(found, p)
+                if service {
+                    ro record = authority_service_of(host, party_id)
+                    mut s = JsonObject.new()
+                    s.insert("kind", JsonValue.str("service"))
+                    s.insert("id", JsonValue.str(party_id))
+                    match record {
+                        Some(entry) => {
+                            s.insert("input", JsonValue.str(spec_text(entry.input)))
+                            s.insert("result", JsonValue.str(spec_text(entry.result)))
+                        }
+                        None => {
+                            s.insert("input", JsonValue.null())
+                            s.insert("result", JsonValue.null())
+                        }
+                    }
+                    s.insert("registry_missing", JsonValue.bool(record.is_none()))
+                    s.insert("steps", JsonValue.array([step]))
+                    found = authority_put(found, s)
+                }
+                if term > 0 {
+                    mut t = JsonObject.new()
+                    t.insert("kind", JsonValue.str("timer"))
+                    t.insert("id", JsonValue.str("${party_id}:${term}"))
+                    t.insert("party", JsonValue.str(party_id))
+                    t.insert("idle_term", JsonValue.int(term))
+                    t.insert("steps", JsonValue.array([step]))
+                    found = authority_put(found, t)
+                }
+            } else if kind == "cancel" {
+                mut c = JsonObject.new()
+                c.insert("kind", JsonValue.str("cancel"))
+                c.insert("id", JsonValue.str(party_id))
+                c.insert("party", JsonValue.str(party_id))
+                c.insert("steps", JsonValue.array([step]))
+                found = authority_put(found, c)
+            } else if kind == "journal" {
+                mut j = JsonObject.new()
+                j.insert("kind", JsonValue.str("journal"))
+                j.insert("id", JsonValue.str(compare_text(o, "code")))
+                j.insert("steps", JsonValue.array([step]))
+                found = authority_put(found, j)
+            } else if kind == "finish" {
+                ro failure = o.get("failure") ?? JsonValue.null()
+                ro refused = failure.is_str() && (failure.str() ?? "") != ""
+                mut f = JsonObject.new()
+                f.insert("kind", JsonValue.str("finish"))
+                f.insert("id", JsonValue.str(if refused { "refusal" } else { "response" }))
+                f.insert("failure", if refused { failure } else { JsonValue.null() })
+                f.insert("steps", JsonValue.array([step]))
+                found = authority_put(found, f)
+            }
+        }
+        // A tool call is not an order of `inspect`: the step that could not answer names the tool, and the replay stops there.
+        for name in authority_defect_tools(orders) {
+            ro key = authority_key("tool", name)
+            match authority_lookup(found, key) {
+                None => ()
+                Some(tool) => {
+                    mut marked = authority_copy(tool)
+                    mut steps = authority_steps_of(marked)
+                    if !compare_equal_list(steps, step) { steps.push(step) }
+                    marked.insert("steps", JsonValue.array(steps))
+                    marked.insert("offline", JsonValue.str("no_host_answer"))
+                    mut i = 0
+                    while i < found.keys.len() {
+                        if found.keys[i] == key { found.entries[i] = marked }
+                        i += 1
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+// ---- the changes ----
+
+fn authority_change_lists() -> JsonObject {
+    mut scope = JsonObject.new()
+    scope.insert("added", JsonValue.array([]JsonValue.new()))
+    scope.insert("removed", JsonValue.array([]JsonValue.new()))
+    scope.insert("changed", JsonValue.array([]JsonValue.new()))
+    scope
+}
+
+fn authority_push(scope JsonObject, list str, value JsonValue) -> JsonObject {
+    mut out = authority_copy(scope)
+    mut items = compare_array(scope, list)
+    items.push(value)
+    out.insert(list, JsonValue.array(items))
+    out
+}
+
+// Changes between two requirement sets, split by the evidence the history has for them: `exercised` when a step reached the requirement on a side,
+// `declared` when no step did.
+fn authority_diff(old AuthoritySet, new AuthoritySet) -> JsonObject {
+    mut keys = []str.new()
+    for k in old.keys { if !keys.contains(k) { keys.push(k) } }
+    for k in new.keys { if !keys.contains(k) { keys.push(k) } }
+    keys.sort()
+    mut changes = JsonObject.new()
+    changes.insert("exercised", JsonValue.object(authority_change_lists()))
+    changes.insert("declared", JsonValue.object(authority_change_lists()))
+    for key in keys {
+        ro before = authority_lookup(old, key)
+        ro after = authority_lookup(new, key)
+        ro before_steps = match before { Some(e) => authority_steps_of(e).len() > 0, None => false }
+        ro after_steps = match after { Some(e) => authority_steps_of(e).len() > 0, None => false }
+        ro scope = if before_steps || after_steps { "exercised" } else { "declared" }
+        ro lists = compare_object(changes, scope)
+        if before == None {
+            changes.insert(scope, JsonValue.object(authority_push(lists, "added", JsonValue.object(after ?? JsonObject.new()))))
+        } else if after == None {
+            changes.insert(scope, JsonValue.object(authority_push(lists, "removed", JsonValue.object(before ?? JsonObject.new()))))
+        } else {
+            mut out = authority_copy(lists)
+            ro b = before ?? JsonObject.new()
+            ro a = after ?? JsonObject.new()
+            for field in authority_detail(compare_text(a, "kind")) {
+                if !compare_equal(b.get(field) ?? JsonValue.null(), a.get(field) ?? JsonValue.null()) {
+                    mut c = JsonObject.new()
+                    c.insert("requirement", JsonValue.array([JsonValue.str(compare_text(a, "kind")), a.get("id") ?? JsonValue.null()]))
+                    c.insert("field", JsonValue.str(field))
+                    c.insert("old", b.get(field) ?? JsonValue.null())
+                    c.insert("new", a.get(field) ?? JsonValue.null())
+                    out = authority_push(out, "changed", JsonValue.object(c))
+                }
+            }
+            // the mark of a tool the replay could not answer comes and goes as a change
+            if b.contains("offline") != a.contains("offline") {
+                mut c = JsonObject.new()
+                c.insert("requirement", JsonValue.array([JsonValue.str(compare_text(a, "kind")), a.get("id") ?? JsonValue.null()]))
+                c.insert("field", JsonValue.str("offline"))
+                c.insert("old", b.get("offline") ?? JsonValue.null())
+                c.insert("new", a.get("offline") ?? JsonValue.null())
+                out = authority_push(out, "changed", JsonValue.object(c))
+            }
+            changes.insert(scope, JsonValue.object(out))
+        }
+    }
+    changes
+}
+
+// Two tables of a registry (rows with a name) compared by their fields: the added, the removed, the changed names, sorted.
+fn authority_row_named(rows []JsonValue, name str, wanted str) -> Option[JsonObject] {
+    for r in rows {
+        ro row = r.object() ?? JsonObject.new()
+        if compare_text(row, name) == wanted { return Some(row) }
+    }
+    None
+}
+
+fn authority_table_changes(old []JsonValue, new []JsonValue, name str, fields []str) -> JsonObject {
+    mut names = []str.new()
+    for r in old {
+        ro n = compare_text(r.object() ?? JsonObject.new(), name)
+        if !names.contains(n) { names.push(n) }
+    }
+    for r in new {
+        ro n = compare_text(r.object() ?? JsonObject.new(), name)
+        if !names.contains(n) { names.push(n) }
+    }
+    names.sort()
+    mut added = []JsonValue.new()
+    mut removed = []JsonValue.new()
+    mut changed = []JsonValue.new()
+    for n in names {
+        ro b = authority_row_named(old, name, n)
+        ro a = authority_row_named(new, name, n)
+        if b == None { added.push(JsonValue.str(n)) } else if a == None { removed.push(JsonValue.str(n)) } else {
+            for f in fields {
+                if !compare_equal((b ?? JsonObject.new()).get(f) ?? JsonValue.null(), (a ?? JsonObject.new()).get(f) ?? JsonValue.null()) {
+                    changed.push(JsonValue.str(n))
+                    break
+                }
+            }
+        }
+    }
+    mut out = JsonObject.new()
+    out.insert("added", JsonValue.array(added))
+    out.insert("removed", JsonValue.array(removed))
+    out.insert("changed", JsonValue.array(changed))
+    out
+}
+
+// ---- the report ----
+
+fn authority_count(o JsonObject, key str) -> int => compare_array(o, key).len()
+
+fn authority_any(changes JsonObject) -> bool {
+    for scope in ["exercised", "declared"] {
+        ro lists = compare_object(changes, scope)
+        if authority_count(lists, "added") > 0 || authority_count(lists, "removed") > 0 || authority_count(lists, "changed") > 0 { return true }
+    }
+    false
+}
+
+// The reason the replay of a side stopped ("" when every step was replayed).
+fn authority_stopped(replayed []CompareStep) -> str {
+    for r in replayed { if !r.replayed { return r.reason } }
+    ""
+}
+
+/// `alula authority`: `a.files` are OLD and NEW; the history and the registry override are the ones of `compare`.
+export fn run_authority_command(a Args, history_file str, as_json bool) Fs Io -> int {
+    match compare_replayed(a, history_file) {
+        Err(reason) => usage_error("authority", reason)
+        Ok((document, old, new, versions, ready)) => {
+            ro report = authority_report(document, old, new, versions, ready)
+            ro summary = compare_object(report, "summary")
+            ro changed = (summary.get("changed") ?? JsonValue.bool(false)) == JsonValue.bool(true)
+            ro complete = compare_text(summary, "evidence") == "complete"
+            if as_json {
+                stdout_binary()
+                put_out("${analysis_json(JsonValue.object(report), 0)}\n")
+            } else {
+                put_out(authority_text(report))
+            }
+            if changed { return 1 }
+            if !complete { return 3 }
+            0
+        }
+    }
+}
+
+// The report of the two requirement sets.
+fn authority_report(document JsonObject, old []CompareStep, new []CompareStep, versions []CompareVersion, ready []CompareReady) -> JsonObject {
+    ro trees = [authority_tree(ready[0]), authority_tree(ready[1])]
+    ro sets = [
+        authority_requirements(old, trees[0], versions[0].source_text, is_json_file(versions[0].source), ready[0].host),
+        authority_requirements(new, trees[1], versions[1].source_text, is_json_file(versions[1].source), ready[1].host)
+    ]
+    ro views = [authority_registry_view(ready[0].host), authority_registry_view(ready[1].host)]
+    ro events = compare_array(document, "events")
+    ro recorded = (document.get("recorded_steps") ?? JsonValue.int(events.len())).int() ?? events.len()
+    ro changes = authority_diff(sets[0], sets[1])
+    ro old_stopped = authority_stopped(old)
+    ro new_stopped = authority_stopped(new)
+    ro truncated = events.len() < recorded
+    // What the pins do not prove: the removals of a side are proven only when its replay is complete and the inventory it is judged from is pinned. An
+    // unpinned registry (an override, or a `registry.md` beside the source) may change; the tools of a JSON source are the ones its tree calls, so a
+    // tool it does not call cannot be told from a removed one. Such a side never proves a removal, and the evidence is not complete.
+    ro sides = ["old", "new"]
+    ro versions_of = compare_object(document, "versions")
+    ro sources = [versions[0].source, versions[1].source]
+    ro pinned = [compare_object(versions_of, "old").contains("registry"), compare_object(versions_of, "new").contains("registry")]
+    mut unproven = JsonObject.new()
+    mut notes = JsonObject.new()
+    mut i = 0
+    while i < 2 {
+        mut reasons = []JsonValue.new()
+        if !pinned[i] && (versions[i].registry_path != "" || ready[i].host.services.len() > 0 || ready[i].host.tools.len() > 0) { reasons.push(JsonValue.str("registry_unpinned")) }
+        if is_json_file(sources[i]) {
+            reasons.push(JsonValue.str("tool_inventory_unknown"))
+            notes.insert(sides[i], JsonValue.str("a compiled tree may omit unused tool declarations"))
+        }
+        if reasons.len() > 0 { unproven.insert(sides[i], JsonValue.array(reasons)) }
+        i += 1
+    }
+    ro complete = old_stopped == "" && new_stopped == "" && !truncated && unproven.len() == 0
+    mut report = JsonObject.new()
+    report.insert("format", JsonValue.str(AUTHORITY_FORMAT))
+    report.insert("version", JsonValue.int(COMPARE_VERSION))
+    report.insert("machine", JsonValue.object(compare_machines(old, new)))
+    report.insert("versions", JsonValue.object(compare_versions_json(versions)))
+    report.insert("source_notes", JsonValue.object(notes))
+    mut required = JsonObject.new()
+    required.insert("old", JsonValue.array(authority_values(authority_sorted(sets[0]))))
+    required.insert("new", JsonValue.array(authority_values(authority_sorted(sets[1]))))
+    report.insert("required", JsonValue.object(required))
+    report.insert("changes", JsonValue.object(changes))
+    ro old_services = compare_array(views[0], "services")
+    ro new_services = compare_array(views[1], "services")
+    ro old_tools = compare_array(views[0], "tools")
+    ro new_tools = compare_array(views[1], "tools")
+    mut registry = JsonObject.new()
+    registry.insert("changed", JsonValue.bool(!compare_equal(JsonValue.object(views[0]), JsonValue.object(views[1]))))
+    registry.insert("services", JsonValue.object(authority_table_changes(old_services, new_services, "id", ["input", "result"])))
+    registry.insert("tools", JsonValue.object(authority_table_changes(old_tools, new_tools, "name", ["reads", "writes"])))
+    report.insert("registry", JsonValue.object(registry))
+    mut offline = JsonObject.new()
+    for side in ["old", "new"] {
+        mut entries = []JsonValue.new()
+        ro entries_of = if side == "old" { sets[0].entries } else { sets[1].entries }
+        for r in entries_of {
+            if !r.contains("offline") { continue }
+            mut e = JsonObject.new()
+            e.insert("tool", r.get("id") ?? JsonValue.null())
+            e.insert("steps", r.get("steps") ?? JsonValue.array([]JsonValue.new()))
+            entries.push(JsonValue.object(e))
+        }
+        if entries.len() > 0 { offline.insert(side, JsonValue.array(entries)) }
+    }
+    report.insert("offline_unavailable", JsonValue.object(offline))
+    mut incomplete = JsonObject.new()
+    incomplete.insert("old", if old_stopped == "" { JsonValue.null() } else { JsonValue.str(old_stopped) })
+    incomplete.insert("new", if new_stopped == "" { JsonValue.null() } else { JsonValue.str(new_stopped) })
+    incomplete.insert("truncated", JsonValue.bool(truncated))
+    // A requirement missing on a side whose replay stopped may only be unreached.
+    incomplete.insert("unproven", JsonValue.object(unproven))
+    incomplete.insert("removals_proven", JsonValue.bool(complete))
+    report.insert("incomplete", JsonValue.object(incomplete))
+    mut summary = JsonObject.new()
+    ro changed = authority_any(changes)
+    summary.insert("changed", JsonValue.bool(changed))
+    mut added = 0
+    mut removed = 0
+    mut modified = 0
+    for scope in ["exercised", "declared"] {
+        ro lists = compare_object(changes, scope)
+        added += authority_count(lists, "added")
+        removed += authority_count(lists, "removed")
+        modified += authority_count(lists, "changed")
+    }
+    summary.insert("added", JsonValue.int(added))
+    summary.insert("removed", JsonValue.int(removed))
+    summary.insert("modified", JsonValue.int(modified))
+    summary.insert("evidence", JsonValue.str(if complete { "complete" } else { "incomplete" }))
+    report.insert("summary", JsonValue.object(summary))
+    report
+}
+
+// The tree of a loaded version: what the machine was loaded from (empty when it could not be loaded; every step is then incomplete).
+fn authority_tree(ready CompareReady) -> JsonObject {
+    if ready.tree == "" { return JsonObject.new() }
+    match Json.parse(ready.tree) {
+        Ok(v) => v.object() ?? JsonObject.new()
+        Err(e) => JsonObject.new()
+    }
+}
+
+fn authority_values(entries []JsonObject) -> []JsonValue {
+    mut out = []JsonValue.new()
+    for e in entries { out.push(JsonValue.object(e)) }
+    out
+}
+
+// ---- the text report ----
+
+// One line of a requirement without its kind and steps: the fields that matter, in the order of the report.
+fn authority_describe(entry JsonObject) -> str {
+    mut parts = []str.new()
+    for (field, value) in entry {
+        if field == "kind" || field == "id" || field == "steps" { continue }
+        if field == "registry_missing" && !(value == JsonValue.bool(true)) { continue }
+        parts.push("${field} ${authority_plain(value)}")
+    }
+    parts.join(", ")
+}
+
+fn authority_text_lines(report JsonObject) -> []str {
+    ro summary = compare_object(report, "summary")
+    ro incomplete = compare_object(report, "incomplete")
+    mut lines = []str.new()
+    ro changes = compare_object(report, "changes")
+    ro added = authority_count(compare_object(changes, "exercised"), "added") + authority_count(compare_object(changes, "declared"), "added")
+    ro removed = authority_count(compare_object(changes, "exercised"), "removed") + authority_count(compare_object(changes, "declared"), "removed")
+    ro modified = authority_count(compare_object(changes, "exercised"), "changed") + authority_count(compare_object(changes, "declared"), "changed")
+    ro verdict = if (summary.get("changed") ?? JsonValue.bool(false)) == JsonValue.bool(true) { "the authority differs" } else { "the authority is the same" }
+    lines.push("alula authority: ${verdict} (${compare_text(summary, "evidence")} evidence)")
+    lines.push("${added} added, ${removed} removed, ${modified} changed")
+    for scope in ["exercised", "declared"] {
+        ro lists = compare_object(changes, scope)
+        lines.push("${scope}:")
+        for (list, sign) in [("added", "+"), ("removed", "-"), ("changed", "~")] {
+            for item in compare_array(lists, list) {
+                ro o = item.object() ?? JsonObject.new()
+                if list == "changed" {
+                    ro requirement = compare_array(o, "requirement")
+                    ro name = if requirement.len() > 1 { authority_plain(requirement[1]) } else { "?" }
+                    lines.push("  ~ ${compare_text(o, "field")} of ${name}: ${(o.get("old") ?? JsonValue.null()).to_str()} -> ${(o.get("new") ?? JsonValue.null()).to_str()}")
+                } else {
+                    lines.push("  ${sign} ${compare_text(o, "kind")} ${compare_text(o, "id")} (${authority_describe(o)}) steps ${authority_steps(authority_steps_of(o))}")
+                }
+            }
+        }
+        if authority_count(lists, "added") + authority_count(lists, "removed") + authority_count(lists, "changed") == 0 { lines.push("  (nothing)") }
+    }
+    ro registry = compare_object(report, "registry")
+    lines.push("registry: ${if (registry.get("changed") ?? JsonValue.bool(false)) == JsonValue.bool(true) { "changed" } else { "the same" }}")
+    for table in ["services", "tools"] {
+        ro t = compare_object(registry, table)
+        mut names = []str.new()
+        for (list, sign) in [("added", "+"), ("removed", "-"), ("changed", "~")] {
+            for n in compare_array(t, list) { names.push("${sign} ${authority_plain(n)}") }
+        }
+        if names.len() > 0 { lines.push("  ${table}: ${names.join(", ")}") }
+    }
+    for side in ["old", "new"] {
+        for e in compare_array(compare_object(report, "offline_unavailable"), side) {
+            ro o = e.object() ?? JsonObject.new()
+            lines.push("offline (no answer of the host in the replay), ${side}: ${compare_text(o, "tool")} steps ${authority_steps(compare_array(o, "steps"))}")
+        }
+    }
+    for side in ["old", "new"] {
+        ro reason = compare_text(incomplete, side)
+        if reason != "" { lines.push("incomplete, ${side}: the replay stopped (${reason}); a requirement missing on that side may only be unreached") }
+    }
+    if (incomplete.get("truncated") ?? JsonValue.bool(false)) == JsonValue.bool(true) { lines.push("incomplete: the history is truncated") }
+    for side in ["old", "new"] {
+        for reason in compare_array(compare_object(incomplete, "unproven"), side) {
+            lines.push("not proven, ${side}: ${authority_plain(reason)} (${if reason == JsonValue.str("registry_unpinned") { "the registry is not pinned by the history" } else { "a JSON source shows only the tools its tree calls" }})")
+        }
+    }
+    lines.push("The report says what the host must hold for each version, not what it holds.")
+    lines
+}
+
+fn authority_text(report JsonObject) -> str => "${authority_text_lines(report).join("\n")}\n"
