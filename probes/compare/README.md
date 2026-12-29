@@ -117,7 +117,32 @@ temporary directory that is removed at exit.
 - The tool writes nothing outside the temporary directory; `inspect` itself may read
   libraries beside the machine.
 
-## Required authority: `tools/alula_authority.py`
+## Required authority: `alula authority` and `tools/alula_authority.py`
+
+The built-in command and the Python tool build the same report. The command is the replay of
+`alula compare` in memory (no `inspect` process, no `--cli`):
+
+```sh
+alula authority probes/compare/authority/deploy-v1.alula.md probes/compare/authority/deploy-v2.alula.md \
+    --history probes/compare/authority/history.json            # a short text, exit 1
+alula authority OLD NEW --history FILE [--registry FILE] --json # the JSON report below
+```
+
+`ALULA_NATIVE_AUTHORITY=1 python3 -I tools/test_alula_authority.py -k test_real_` runs the real checks
+of the Python tool against the command (`ALULA_CLI` names the executable); the checks of the command over
+the memory file system are `src/alula_cli/authority_test.nv`. Differences from the Python tool:
+
+- The parties come from the tree the machine was loaded from (the same for a JSON source and for a file of
+  Alula, in either language): `party_kind` is the word of the kind (`agent`, `human`, `service`, ...),
+  and a JSON source is read like any other, so there is no `source_notes` in the report.
+- The registry is the one the machine was really loaded with: a `registry.md` beside the source that the
+  history does not pin is read too (the Python tool looked at the pinned or overridden file only).
+  `reads` and `writes` are joined with `; `; `registry_missing` of a tool is true when the registry holds
+  services or tools and not that tool.
+- The tools of a file of Alula are read from its `## Tools` (or `## Инструменты`) fence: the tree keeps only
+  the tools a row calls, and a declared tool that no row calls is still a requirement.
+- Without `--json` the command prints a short text with the same exit code.
+
 
 Task 183, the "needed authorities" of `compare --history`. The same history, the same replay as
 `tools/alula_compare.py` (`alula inspect --json`, offline), one more result: what the host must be
