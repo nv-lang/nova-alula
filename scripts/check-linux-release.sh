@@ -153,6 +153,9 @@ check invariants python3 -I probes/invariants/proof.py "$cli"
 check authority env ALULA_CLI="$cli" python3 -I tools/test_alula_authority.py
 check journal-lineage python3 -I probes/explain/journal_proof.py "$cli"
 check explain-history env ALULA_CLI="$cli" python3 -I probes/explain/test_lookup.py
+check explain-history-native python3 -I probes/explain/history_native.py "$cli"
+check typed-operations python3 -I probes/typed039/proof.py "$cli"
+check batch-recovery-cli python3 -I probes/recover039/proof.py "$cli"
 check recovery-trace python3 -I tools/test_recovery_trace.py
 check fault-record python3 -EsB tools/fault_matrix.py record --cli "$cli" --out "$logs/matrix.json"
 check fault-check "$cli" test --faults "$logs/matrix.json"
