@@ -8,6 +8,8 @@
 [Открыть автономный макет](195/example.html) в браузере после скачивания.
 Показывает три учебных истории. Данные вымышлены. Макет не читает живые журналы.
 
+[Открыть разбор запуска Carina Pilot в Alula UI](195/pilot.html).
+
 ## Примеры из индустрии
 
 - [AWS Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/concepts-view-execution-details.html)
