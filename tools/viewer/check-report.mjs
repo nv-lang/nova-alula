@@ -38,13 +38,15 @@ function run(binary, args, expected = 0) {
 }
 
 let browser
-async function inspect(url, status) {
+async function inspect(url, status, pinned) {
   const {call, visit, evaluate} = browser
   for (const width of [360, 1360]) {
     await call('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:width===360})
     await visit(url+'#'+width)
     assert.equal(await evaluate('document.querySelector(".xp-status").dataset.status'), status)
     assert.equal(await evaluate('document.querySelector(".xp").ariaLabelledByElements?.[0]?.textContent'), 'Разбор шага')
+    assert.equal(await evaluate('document.querySelector(".xp-bounds li").textContent'),
+      pinned ? 'Байты дерева совпали с отпечатком отчёта.' : 'Отпечаток дерева в отчёте отсутствует. Точное совпадение дерева не проверено.')
     assert.match(await evaluate('document.querySelector(".xp-rows").textContent'), /Ask#1/)
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true)
   }
@@ -67,7 +69,7 @@ async function live(expected) {
         const actual = await response.json()
         assert.deepEqual(actual, expected)
         // Keep the process alive through a replacement and recovery.
-        if (browser) await inspect('http://127.0.0.1:'+port+'/', expected.explanation.verification.status)
+        if (browser) await inspect('http://127.0.0.1:'+port+'/', expected.explanation.verification.status, expected.explanation.tree_pinned)
         const saved = readFileSync(report)
         const poll = async () => (await fetch('http://127.0.0.1:'+port+'/model',
           {signal:AbortSignal.timeout(3000)})).json()
@@ -112,7 +114,7 @@ try {
     if (browser) {
       const file = join(work, status+'.html')
       writeFileSync(file, html)
-      await inspect(pathToFileURL(file).href, status)
+      await inspect(pathToFileURL(file).href, status, true)
     }
     await live(model)
     const explanation = model.explanation
@@ -143,7 +145,15 @@ try {
   }
   checkPins(data,true)
   checkPins({...legacy,...pin(treeHash)},true)
-  await live(checkPins(legacy,false))
+  const unpinned = structuredClone(legacy)
+  delete unpinned.versions[unpinned.side].tree_sha256
+  const unpinnedModel = checkPins(unpinned,false)
+  if (browser) {
+    const file = join(work,'no-digests.html')
+    writeFileSync(file,run(viewer,[machine,'--report',report]))
+    await inspect(pathToFileURL(file).href, 'match', false)
+  }
+  await live(unpinnedModel)
   checkPins({...data,...pin(treeHash)},true)
   const other=hash(fixtureBytes)
   checkPins({...data,tree_sha256:other},null)
