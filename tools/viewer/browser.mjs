@@ -15,7 +15,7 @@ async function until(test,reason){
   throw Error(reason)
 }
 
-export async function inspectBrowser(binary,viewer,root,endpoint,pilot,cases){
+export async function openBrowser(binary){
   const profile=mkdtempSync(join(tmpdir(),'viewer-browser-'))
   const child=spawn(binary,['--headless','--disable-gpu','--disable-background-networking',
     '--remote-debugging-pipe','--user-data-dir='+profile,'about:blank'],
@@ -75,6 +75,13 @@ export async function inspectBrowser(binary,viewer,root,endpoint,pilot,cases){
     await call('Runtime.enable')
     await call('Network.enable')
     await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]})
+    return {close,call,visit,evaluate}
+  }catch(e){await close();throw e}
+}
+
+export async function inspectBrowser(binary,viewer,root,endpoint,pilot,cases){
+  const {close,call,visit,evaluate}=await openBrowser(binary)
+  try{
     const files=cases?readdirSync(cases).filter(x=>x.endsWith('.html')).map(x=>join(cases,x)):readdirSync('examples').filter(x=>x.endsWith('.alula.json')).map(x=>resolve('examples',x))
     assert.ok(files.length)
     if(pilot&&!cases)files.push(resolve(pilot))

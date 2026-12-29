@@ -1,4 +1,6 @@
 // Run from the Alula root with Node 24, a real CLI and a compiled viewer.
+import {openBrowser} from './browser.mjs'
+import {pathToFileURL} from 'node:url'
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {once} from 'node:events'
@@ -28,6 +30,18 @@ function run(binary, args, expected = 0) {
   return result.stdout
 }
 
+let browser
+async function inspect(url, status) {
+  const {call, visit, evaluate} = browser
+  for (const width of [360, 1360]) {
+    await call('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:width===360})
+    await visit(url+'#'+width)
+    assert.equal(await evaluate('document.querySelector(".xp-status").dataset.status'), status)
+    assert.match(await evaluate('document.querySelector(".xp-rows").textContent'), /Ask#1/)
+    assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true)
+  }
+}
+
 async function live(expected) {
   const probe = createServer()
   probe.listen(0, '127.0.0.1')
@@ -45,6 +59,7 @@ async function live(expected) {
         const actual = await response.json()
         assert.deepEqual(actual, expected)
         // Keep the process alive through a replacement and recovery.
+        if (browser) await inspect('http://127.0.0.1:'+port+'/', expected.explanation.verification.status)
         const saved = readFileSync(report)
         const poll = async () => (await fetch('http://127.0.0.1:'+port+'/model',
           {signal:AbortSignal.timeout(3000)})).json()
@@ -66,6 +81,7 @@ async function live(expected) {
 }
 
 try {
+  if (process.env.CHROMIUM) browser = await openBrowser(process.env.CHROMIUM)
   let data
   for (const [status, code] of Object.entries({not_recorded:0, partial:3, mismatch:1, match:0})) {
     const input = structuredClone(history)
@@ -80,6 +96,11 @@ try {
     writeFileSync(report, json)
     const html = run(viewer, [machine,'--report',report])
     const model = JSON.parse(html.split('const initial=')[1].split(',live=false;')[0])
+    if (browser) {
+      const file = join(work, status+'.html')
+      writeFileSync(file, html)
+      await inspect(pathToFileURL(file).href, status)
+    }
     await live(model)
     const explanation = model.explanation
     assert.deepEqual(explanation.matched_rows, ['Ask#1'])
@@ -91,6 +112,9 @@ try {
   }
   run(viewer,[machine,'--report',raw],1)
   for (const patch of [{machine:'Other'}, {version:2}, {matched_rows:['Ask#999']},
+    {verification:{...data.verification, compared_steps:[0,0]}},
+    {verification:{...data.verification, status:'mismatch'}},
+    {verification:{...data.verification, source:'recorded'}},
     {verification:{...data.verification, proves_row:true}}, {before:'Unknown'},
     {versions:{old:{...data.versions.old, sha256:'0'.repeat(64)}}}]) {
     writeFileSync(report, JSON.stringify({...data, ...patch}))
@@ -98,5 +122,6 @@ try {
   }
   console.log('Invalid reports rejected')
 } finally {
+  await browser?.close()
   rmSync(work, {recursive:true, force:true})
 }
