@@ -98,8 +98,11 @@ python3 -I probes/explain/test_lookup.py                  # ALULA_CLI=... выб
 
 ## Local executor evidence
 
-Run `python3 -I probes/explain/journal.py .alula/ID --step 4` on a quiescent
+Run `alula lineage .alula/ID --step 4 --json` on a quiescent
 private instance. The step is the engine step in inst.events, independent of
 the zero-based history index. The snapshot pins and trace must match. A
 missing, repeated or torn record returns 3. A sent marker alone cannot prove
-that a remote service applied the operation. Run journal_proof.py with the CLI.
+that a remote service applied the operation. The command does not acquire a
+writer lock. It rereads both files and rejects changes it observes.
+Run `python3 -I probes/explain/journal_proof.py /absolute/path/to/alula`
+to check the native report against the independent reader in `journal.py`.

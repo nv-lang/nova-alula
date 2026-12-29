@@ -1,0 +1,283 @@
+// lineage_test.nv - `alula lineage DIR --step N [--json]` (task 183): the native form of probes/explain/journal.py over
+// the memory file system. The response of step 3 is bound to the order and the send of its request; the gaps of the probe are
+// named one by one (the uncommitted step, the torn tail, a foreign trace, a missing step, the pin, the acceptance, the chain
+// of the request) with the code 3; an evidence that cannot be read is invalid and shows nothing; the report never holds the
+// trace, the request, the input, the pins or the text of the state; a wrong use is the code 2.
+module alula.alula_cli
+
+import std.fs.{Path, MemFs, mock_fs, write, create_dir_all}
+import std.io.{IoCapture, mock_io}
+import std.os.{MockOs, mock_os}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+
+const LN_SECRET_INPUT = "hunter2-secret-input"
+const LN_SECRET_BODY = "s3cr3t-body"
+const LN_SECRET_PIN = "art-secret-pin"
+const LN_DIR = "/work/inst"
+
+type LnRan { code int, out str, err str }
+
+// `alula lineage` with `args` over a memory file system that holds the snapshot and the journal of the instance
+// (`""`: the file is not there).
+fn ln_run(snapshot str, events str, args []str) -> LnRan {
+    mut os = MockOs.new()
+    mut fs = MemFs.new()
+    mut cap = IoCapture.new([]u8.new())
+    mut code = -1
+    with Os = mock_os(os), Fs = mock_fs(fs), Io = mock_io(cap) {
+        ro made = create_dir_all(Path.posix(LN_DIR))
+        if snapshot != "" { ro written = write(Path.posix("${LN_DIR}/inst.snapshot"), snapshot.bytes()) }
+        if events != "" { ro written = write(Path.posix("${LN_DIR}/inst.events"), events.bytes()) }
+        code = lineage_command(args)
+    }
+    LnRan { code, out: cap.out_bytes().to_str_lossy(), err: cap.err_bytes().to_str_lossy() }
+}
+
+fn ln_report(out str) -> JsonObject => (Json.parse(out).unwrap().object() ?? JsonObject.new())
+
+fn ln_text(o JsonObject, key str) -> str => (o.get(key) ?? JsonValue.null()).str() ?? ""
+
+fn ln_int(o JsonObject, key str) -> int => (o.get(key) ?? JsonValue.null()).int() ?? -1
+
+fn ln_o(report JsonObject, key str) -> JsonObject => (report.get(key) ?? JsonValue.null()).object() ?? JsonObject.new()
+
+fn ln_members(report JsonObject) -> []str {
+    mut names = []str.new()
+    for (key, _) in report { names.push(key) }
+    names
+}
+
+// The snapshot of the committed step `high`: the trace and the pins are secrets of the instance and must never be printed.
+fn ln_snapshot(high int) -> str {
+    ro state = "{\"trace\":\"t1-secret-trace\",\"step\":${high},\"state\":{\"note\":\"secret-state-text\"},\"pins\":{\"artifact_id\":\"${LN_SECRET_PIN}\",\"contract_id\":\"con-secret\"}}"
+    "{\"step\":${high},\"data\":${JsonValue.str(state).to_str()}}"
+}
+
+// One line of the journal.
+fn ln_row(step int, request str, code str, params str) -> str =>
+    "{\"trace\":\"t1-secret-trace\",\"step\":${step},\"cause\":\"c\",\"state\":\"S\",\"request\":\"${request}\",\"at\":1,\"event\":{\"code\":\"${code}\",\"params\":${params}}}"
+
+fn ln_pin() -> str => ln_row(1, "", "instance_pinned", "{\"contract\":\"con-secret\",\"artifact\":\"${LN_SECRET_PIN}\"}")
+
+fn ln_accept(step int, request str) -> str => ln_row(step, request, "event_accepted", "{\"kind\":\"response\",\"name\":\"reply\",\"input\":\"${LN_SECRET_BODY}\"}")
+
+// The journal of the fixture: step 1 the pin, step 1 an input, step 2 the order and the send of `agent-1`, step 3 its response.
+fn ln_lines() -> []str => [
+    ln_pin(),
+    ln_row(1, "", "event_accepted", "{\"kind\":\"input\",\"name\":\"start\",\"input\":\"${LN_SECRET_INPUT}\"}"),
+    ln_row(2, "agent-1", "request_ordered", "{\"party\":\"agent\",\"attempt\":\"1\"}"),
+    ln_row(2, "agent-1", "request_sent", "{}"),
+    ln_accept(3, "agent-1")
+]
+
+fn ln_join(lines []str) -> str => "${lines.join("\n")}\n"
+
+// The journal without the line `index` of the fixture (a hole in the chain, or a step that is gone).
+fn ln_without(index int) -> str {
+    mut out = []str.new()
+    ro all = ln_lines()
+    for i in 0..all.len() {
+        if i != index { out.push(all[i]) }
+    }
+    ln_join(out)
+}
+
+fn ln_args(step int, json bool) -> []str {
+    ro words = [LN_DIR, "--step", "${step}"]
+    if json { return words + ["--json"] }
+    words
+}
+
+// The journal of the fixture with the line `index` changed by a text replacement.
+fn ln_changed(index int, from str, to str) -> str {
+    mut out = []str.new()
+    ro all = ln_lines()
+    for i in 0..all.len() {
+        out.push(if i == index { all[i].replace(from, to) } else { all[i] })
+    }
+    ln_join(out)
+}
+
+// The one gap, alone in the report, with the code 3.
+fn ln_alone(ran LnRan, gap str) {
+    assert(ran.code == 3, ran.out)
+    assert(ran.err == "")
+    ro r = ln_report(ran.out)
+    assert(ln_members(r) == ["gap"], ran.out)
+    assert(ln_text(r, "gap") == gap, "${gap} vs ${ran.out}")
+}
+
+// The acceptance is kept and the gap is added to it, with the code 3.
+fn ln_partial(ran LnRan, gap str, line int) {
+    assert(ran.code == 3, ran.out)
+    ro r = ln_report(ran.out)
+    assert((ln_text(r, "gap"), ln_int(r, "accepted_at"), ln_int(r, "line")) == (gap, 3, line), ran.out)
+    assert(!r.contains("request_sent"))
+}
+
+test "lineage binds the response of a step to the order and the send of its request, and prints nothing else" {
+    ro ran = ln_run(ln_snapshot(3), ln_join(ln_lines()), ln_args(3, true))
+    assert(ran.code == 0, ran.out)
+    assert(ran.err == "")
+    ro r = ln_report(ran.out)
+    // the keys are those of probes/explain/journal.py, and only numbers
+    assert(ln_members(r) == ["accepted_at", "line", "request_ordered", "request_sent"], ran.out)
+    assert((ln_int(r, "accepted_at"), ln_int(r, "line")) == (3, 5))
+    assert((ln_int(ln_o(r, "request_ordered"), "line"), ln_int(ln_o(r, "request_ordered"), "step")) == (3, 2))
+    assert((ln_int(ln_o(r, "request_sent"), "line"), ln_int(ln_o(r, "request_sent"), "step")) == (4, 2))
+    assert(ln_o(r, "request_ordered").len() == 2 && ln_o(r, "request_sent").len() == 2)
+    for secret in ["t1-secret-trace", "agent-1", LN_SECRET_INPUT, LN_SECRET_BODY, LN_SECRET_PIN, "con-secret", "secret-state-text", "reply", "start"] {
+        assert(!ran.out.contains(secret), secret)
+    }
+}
+
+test "lineage prints the same facts as text, and an accepted input has no request to bind" {
+    ro ran = ln_run(ln_snapshot(3), ln_join(ln_lines()), ln_args(3, false))
+    assert(ran.code == 0, ran.out)
+    assert(ran.out == "accepted_at: 3\nline: 5\nrequest_ordered: line 3, step 2\nrequest_sent: line 4, step 2\n", ran.out)
+    // step 1 is an input: its acceptance is the whole report (the key `request` is empty)
+    ro input = ln_run(ln_snapshot(3), ln_join(ln_lines()), ["${LN_DIR}", "--step=1", "--json"])
+    assert(input.code == 0, input.out)
+    ro r = ln_report(input.out)
+    assert(ln_members(r) == ["accepted_at", "line"], input.out)
+    assert((ln_int(r, "accepted_at"), ln_int(r, "line")) == (1, 2))
+}
+
+test "lineage names the uncommitted step, the torn tail, the empty step and a step before the first" {
+    ln_alone(ln_run(ln_snapshot(3), ln_join(ln_lines()), ln_args(4, true)), "incomplete journal or uncommitted step")
+    // the journal that does not end with an end of line: the last record may be torn
+    ro whole = ln_join(ln_lines())
+    ro torn = whole[..whole.byte_len() - 1]
+    ln_alone(ln_run(ln_snapshot(3), torn, ln_args(3, true)), "incomplete journal or uncommitted step")
+    ln_alone(ln_run(ln_snapshot(3), "", ln_args(1, true)), "invalid or unavailable evidence")
+    assert(ln_run(ln_snapshot(3), ln_join(ln_lines()), ln_args(0, true)).code == 2)
+    assert(ln_run(ln_snapshot(3), ln_join(ln_lines()), ln_args(-3, true)).code == 2)
+}
+
+test "lineage refuses a foreign trace, a step beyond the snapshot and a step that is not a whole number" {
+    // line 2 (the order) is the record of another trace
+    ln_alone(ln_run(ln_snapshot(3), ln_changed(2, "t1-secret-trace", "t2-other-trace"), ln_args(3, true)), "foreign trace or uncommitted tail")
+    // the step 4 is beyond the snapshot: the tail is not committed
+    ln_alone(ln_run(ln_snapshot(3), ln_changed(2, "\"step\":2", "\"step\":4"), ln_args(3, true)), "foreign trace or uncommitted tail")
+    // the step is a text: it is not a whole number
+    ln_alone(ln_run(ln_snapshot(3), ln_changed(2, "\"step\":2", "\"step\":\"2\""), ln_args(3, true)), "foreign trace or uncommitted tail")
+}
+
+test "lineage names a missing step: the steps of the journal are fewer than the high step" {
+    // both entries for step 2 are missing
+    ln_alone(ln_run(ln_snapshot(3), ln_join([ln_lines()[0], ln_lines()[1], ln_lines()[4]]), ln_args(3, true)), "missing step")
+    ln_alone(ln_run(ln_snapshot(3), ln_join([ln_lines()[0], ln_lines()[1], ln_lines()[4]]), ln_args(1, true)), "missing step")
+}
+
+test "lineage refuses a pin that differs from the snapshot, and more or no pin at all" {
+    // the snapshot names another artifact
+    ln_alone(ln_run(ln_snapshot(3).replace(LN_SECRET_PIN, "art-other"), ln_join(ln_lines()), ln_args(3, true)), "pin mismatch")
+    // the journal pins another artifact
+    ln_alone(ln_run(ln_snapshot(3), ln_changed(0, LN_SECRET_PIN, "art-other"), ln_args(3, true)), "pin mismatch")
+    // two records of the pin, and none
+    ln_alone(ln_run(ln_snapshot(3), "${ln_lines()[0]}\n${ln_join(ln_lines())}", ln_args(3, true)), "pin mismatch")
+    ln_alone(ln_run(ln_snapshot(3), ln_without(0), ln_args(3, true)), "pin mismatch")
+    // a pin with one member missing is not a pin
+    ln_alone(ln_run(ln_snapshot(3), ln_changed(0, ",\"artifact\":\"${LN_SECRET_PIN}\"", ""), ln_args(3, true)), "pin mismatch")
+}
+
+test "lineage names a missing or an ambiguous acceptance" {
+    // the response of step 3 is replaced by a note: the step is there, its acceptance is not
+    ro all = ln_lines()
+    ln_alone(ln_run(ln_snapshot(3), "${ln_join(all[..4])}${ln_row(3, "agent-1", "request_closed", "{}")}\n", ln_args(3, true)), "missing or ambiguous acceptance")
+    // the acceptance is written twice
+    ln_alone(ln_run(ln_snapshot(3), "${ln_join(all)}${all[4]}\n", ln_args(3, true)), "missing or ambiguous acceptance")
+}
+
+test "lineage names a missing, an ambiguous or an inconsistent order and send of the request" {
+    // the send is gone (line 3), the order is gone (line 2); the other one is kept in the report
+    ln_partial(ln_run(ln_snapshot(3), ln_without(3), ln_args(3, true)), "missing or ambiguous request_sent", 4)
+    assert(ln_members(ln_report(ln_run(ln_snapshot(3), ln_without(3), ln_args(3, true)).out)) == ["accepted_at", "gap", "line", "request_ordered"])
+    ro without_order = ln_run(ln_snapshot(3), ln_without(2), ln_args(3, true))
+    assert(ln_members(ln_report(without_order.out)) == ["accepted_at", "gap", "line"], without_order.out)
+    // written twice
+    ro all = ln_lines()
+    ln_partial(ln_run(ln_snapshot(3), "${ln_join(all[..3])}${all[2]}\n${ln_join(all[3..])}", ln_args(3, true)), "missing or ambiguous request_ordered", 6)
+    ln_partial(ln_run(ln_snapshot(3), "${ln_join(all[..4])}${all[3]}\n${all[4]}\n", ln_args(3, true)), "missing or ambiguous request_sent", 6)
+    // the send is before the order
+    ln_partial(ln_run(ln_snapshot(3), ln_join([all[0], all[1], all[3], all[2], all[4]]), ln_args(3, true)), "inconsistent order", 5)
+    // the order is of the step of the acceptance itself... not after it; the send is at a step before the order
+    ro late_order = ln_row(3, "agent-1", "request_ordered", "{}")
+    ro early_send = ln_row(1, "agent-1", "request_sent", "{}")
+    ln_alone(ln_run(ln_snapshot(3), ln_join([all[0], early_send, all[1], late_order, all[4]]), ln_args(3, true)), "missing step")
+}
+
+test "lineage treats evidence that cannot be read as invalid and shows nothing of it" {
+    ro all = ln_lines()
+    ro good = ln_snapshot(3)
+    // no files, no journal, no snapshot
+    ln_alone(ln_run("", "", ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    // the snapshot: not an object, not the envelope, the data is not a text, the data is not JSON, another step
+    ln_alone(ln_run("[1]", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":3,\"data\":7}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":3,\"data\":\"[1]\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":3,\"data\":\"{\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":3,\"data\":\"{\\\"step\\\":2}\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":\"3\",\"data\":\"{}\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":3,\"step\":4,\"data\":\"{}\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    // the state of the snapshot without a trace or without pins
+    ln_alone(ln_run("{\"step\":3,\"data\":\"{\\\"step\\\":3}\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run("{\"step\":3,\"data\":\"{\\\"step\\\":3,\\\"trace\\\":\\\"t1-secret-trace\\\",\\\"pins\\\":7}\"}", ln_join(all), ln_args(3, true)), "invalid or unavailable evidence")
+    // a line: not JSON, not an object, a repeated key, a member gone, an event that is not an object
+    ln_alone(ln_run(good, "${ln_join(all)}not json\n", ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run(good, "${ln_join(all)}[]\n", ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run(good, "${ln_join(all)}{\"trace\":\"a\",\"trace\":\"b\"}\n", ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run(good, "${ln_join(all)}\n", ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run(good, "${ln_join(all)}${ln_row(3, "x", "note", "{}").replace("\"step\":3,", "")}\n", ln_args(3, true)), "invalid or unavailable evidence")
+    ln_alone(ln_run(good, "${ln_join(all)}${ln_row(3, "x", "note", "{}").replace(",\"event\":{\"code\":\"note\",\"params\":{}}", "")}\n", ln_args(3, true)), "invalid or unavailable evidence")
+    // a row of the chain without `request`
+    ln_alone(ln_run(good, "${ln_join(all)}${all[1].replace("\"request\":\"\"", "\"request_x\":\"\"")}\n", ln_args(3, true)), "invalid or unavailable evidence")
+    // an acceptance without `request`
+    ro no_request = all[4].replace("\"request\":\"agent-1\",", "")
+    ln_alone(ln_run(good, "${ln_join(all[..4])}${no_request}\n", ln_args(3, true)), "invalid or unavailable evidence")
+    // the code of an event is not a text: it is not the code looked for, and the chain has no order
+    ln_partial(ln_run(good, ln_changed(2, "\"code\":\"request_ordered\"", "\"code\":7"), ln_args(3, true)), "missing or ambiguous request_ordered", 5)
+}
+
+test "lineage keeps the secrets out of every report, of a gap as of a bound lineage" {
+    ro all = ln_lines()
+    ro cases = [
+        ln_join(all),
+        ln_without(3),
+        ln_changed(0, LN_SECRET_PIN, "art-other"),
+        ln_changed(1, "t1-secret-trace", "t2-other-trace")
+    ]
+    for i in 0..cases.len() {
+        ro ran = ln_run(ln_snapshot(3), cases[i], ln_args(3, true))
+        assert(ran.code == (if i == 0 { 0 } else { 3 }), ran.out)
+        for secret in ["t1-secret-trace", "t2-other-trace", "agent-1", LN_SECRET_INPUT, LN_SECRET_BODY, LN_SECRET_PIN, "art-other", "con-secret", "secret-state-text"] {
+            assert(!ran.out.contains(secret), "${secret}: ${ran.out}")
+        }
+    }
+    // the invalid evidence shows nothing of the text that could not be read
+    ro torn = ln_run(ln_snapshot(3), "${ln_join(all)}{\"input\":\"${LN_SECRET_BODY}\"\n", ln_args(3, true))
+    ln_alone(torn, "invalid or unavailable evidence")
+}
+
+test "lineage is a wrong use without a step, with two folders, with an unknown option or a step that is not a number" {
+    ro good = ln_snapshot(3)
+    ro events = ln_join(ln_lines())
+    for (args, reason) in [
+        ([LN_DIR], "--step is required"),
+        (["--step", "3"], "expected DIR"),
+        ([LN_DIR, LN_DIR, "--step", "3"], "expected one DIR"),
+        ([LN_DIR, "--step"], "--step needs a number"),
+        ([LN_DIR, "--step", "three"], "--step must be a whole number"),
+        ([LN_DIR, "--step", "3", "--step", "4"], "duplicate option --step"),
+        ([LN_DIR, "--step=3", "--step", "4"], "duplicate option --step"),
+        ([LN_DIR, "--step", "3", "--json", "--json"], "duplicate option --json"),
+        ([LN_DIR, "--step", "3", "--values"], "unknown option --values")
+    ] {
+        ro ran = ln_run(good, events, args)
+        assert(ran.code == 2, "${reason}: ${ran.code}")
+        assert(ran.out == "", ran.out)
+        assert(ran.err == "alula lineage: ${reason}\n", ran.err)
+    }
+}

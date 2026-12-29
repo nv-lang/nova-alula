@@ -1,0 +1,327 @@
+// lineage.nv - task 183: `alula lineage DIR --step N [--json]`, the native form of probes/explain/journal.py. It reads the
+// journal of a quiescent local instance (`DIR/inst.snapshot` and `DIR/inst.events`) and binds the response accepted at the
+// engine step N to the order of its request and to the record of its send. Nothing is sent, nothing is written, no lock is
+// taken: the two files are read twice and must be the same bytes (the instance changed -> a gap).
+//   The report holds step numbers, line numbers and the names of the gaps only: never the trace, the id of the request, the
+//   parameters of an event (the input), the pins or the text of the state. A line that cannot be read as one JSON object
+//   (a repeated key, a torn tail) is invalid evidence and nothing of it is shown.
+//   The validation is the one of the probe, in its order: the envelope and the state of the snapshot, then every line of the
+//   journal (the trace, the range of the step), then the sequence of steps, the one pin, the one acceptance, the chain of the
+//   request. 0 the lineage is bound; 3 a gap (the report names it) or invalid evidence; 2 a wrong use (the command line).
+module alula.alula_cli
+
+// ORACLE-WORKAROUND(32): `import std.text` is needed in `nova build` for `[]str.join`; drop the import when item 32 is fixed
+import std.text
+import std.fs.{Path, read}
+import std.encoding.json.{JsonValue, JsonObject, Json}
+
+const LINEAGE_INVALID = "invalid or unavailable evidence"
+
+/// The report of one lookup: the JSON object of journal.py and its exit code.
+export type LineageReport { report JsonObject, code int }
+
+type LineageStop enum
+    | LineageBound(JsonObject)
+    | LineageGap(JsonObject, str)
+    | LineageInvalid
+
+fn lineage_broken() -> LineageStop => LineageStop.LineageInvalid
+
+fn lineage_gap(kind str) -> LineageStop => LineageStop.LineageGap(JsonObject.new(), kind)
+
+fn lineage_gap_after(result JsonObject, kind str) -> LineageStop => LineageStop.LineageGap(result, kind)
+
+/// One text as one JSON object; anything else is invalid evidence (a repeated key is refused by the reader of JSON).
+fn lineage_parse(text str) -> Result[JsonObject, LineageStop] {
+    ro parsed = match Json.parse(text) {
+        Ok(v) => v
+        Err(_) => return Err(lineage_broken())
+    }
+    match parsed.object() {
+        Some(o) => Ok(o)
+        None => Err(lineage_broken())
+    }
+}
+
+fn lineage_read(path str) Fs -> Result[[]u8, LineageStop] {
+    match read(Path.from_bytes(path.bytes())) {
+        Ok(data) => Ok(data)
+        Err(_) => Err(lineage_broken())
+    }
+}
+
+fn lineage_text(data []u8) -> Result[str, LineageStop] {
+    match data.to_str() {
+        Ok(text) => Ok(text)
+        Err(_) => Err(lineage_broken())
+    }
+}
+
+// The bytes are the same (the instance did not change between the two reads).
+fn lineage_same(a []u8, b []u8) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn lineage_ends_with_lf(log []u8) -> bool => log.len() > 0 && log[log.len() - 1] == 10
+
+// A required member that must be there; a member that is not there is invalid evidence.
+fn lineage_member(o JsonObject, key str) -> Result[JsonValue, LineageStop] {
+    match o.get(key) {
+        Some(v) => Ok(v)
+        None => Err(lineage_broken())
+    }
+}
+
+// The member must be an object (the probe indexes it: a value of another type is a failure).
+fn lineage_member_object(o JsonObject, key str) -> Result[JsonObject, LineageStop] {
+    match lineage_member(o, key)?.object() {
+        Some(inner) => Ok(inner)
+        None => Err(lineage_broken())
+    }
+}
+
+// A whole number, and only a whole number: a text or a fraction in the place of a step is refused.
+fn lineage_whole(v JsonValue) -> Option[int] =>
+    match v { Int(n) => Some(n), _ => None }
+
+fn lineage_hit(line int, step int) -> JsonObject {
+    mut h = JsonObject.new()
+    h.insert("line", JsonValue.int(line))
+    h.insert("step", JsonValue.int(step))
+    h
+}
+
+/// The lookup of the probe over the folder of the instance: the report and its code (0 bound, 3 a gap or invalid evidence).
+/// Reads `inst.snapshot` and `inst.events` only; nothing is written and no error escapes.
+export fn lineage_explain(dir str, step int) Fs -> LineageReport {
+    ro outcome = lineage_lookup(dir, step)
+    match outcome {
+        Ok(LineageStop.LineageBound(report)) => LineageReport { report, code: 0 }
+        Ok(LineageStop.LineageGap(before, kind)) => {
+            mut report = before
+            report.insert("gap", JsonValue.str(kind))
+            LineageReport { report, code: 3 }
+        }
+        Err(_) => lineage_invalid()
+    }
+}
+
+fn lineage_invalid() -> LineageReport {
+    mut report = JsonObject.new()
+    report.insert("gap", JsonValue.str(LINEAGE_INVALID))
+    LineageReport { report, code: 3 }
+}
+
+fn lineage_lookup(dir str, step int) Fs -> Result[LineageStop, LineageStop] {
+    ro snapshot_path = "${dir}/inst.snapshot"
+    ro events_path = "${dir}/inst.events"
+    ro raw = lineage_read(snapshot_path)?
+    ro log = lineage_read(events_path)?
+    ro envelope = lineage_parse(lineage_text(raw)?)?
+    ro data = match lineage_member(envelope, "data")?.str() {
+        Some(text) => text
+        None => return Err(lineage_broken())
+    }
+    ro state = lineage_parse(data)?
+    ro high = (lineage_whole(lineage_member(envelope, "step")?)).ok_or(lineage_broken())?
+    if lineage_member(state, "step")?.int() != Some(high) || step < 1 { return Err(lineage_broken()) }
+    // the journal must end with a whole line and the step must be committed
+    if !lineage_ends_with_lf(log) || step > high { return Ok(lineage_gap("incomplete journal or uncommitted step")) }
+    // every line is a JSON object (the last piece after the final end of line is empty)
+    ro lines = lineage_text(log)?.split("\n").collect()
+    mut rows = []JsonObject.new()
+    for i in 0..lines.len() - 1 {
+        rows.push(lineage_parse(lines[i])?)
+    }
+    if !lineage_same(lineage_read(snapshot_path)?, raw) || !lineage_same(lineage_read(events_path)?, log) {
+        return Ok(lineage_gap("instance changed"))
+    }
+    ro trace = lineage_member(state, "trace")?
+    if (trace.str() ?? "") == "" { return Err(lineage_broken()) }
+    for row in rows {
+        ro at = lineage_member(row, "step")?
+        // a row of another trace, or of a step beyond the snapshot, is a tail that is not committed
+        if !compare_equal(lineage_member(row, "trace")?, trace) || lineage_whole(at) == None || !lineage_in_range(at, high) {
+            return Ok(lineage_gap("foreign trace or uncommitted tail"))
+        }
+        // the event of every row is read before any member of it: a row without an object `event` is invalid
+        lineage_member_object(row, "event")?
+        if !lineage_member(row, "request")?.is_str() { return Err(lineage_broken()) }
+    }
+    if !lineage_steps_whole(rows, high) { return Ok(lineage_gap("missing step")) }
+    // exactly one record of the pin, equal to the pins of the snapshot
+    mut pins = []JsonObject.new()
+    for row in rows {
+        ro event = lineage_member_object(row, "event")?
+        if lineage_code(event, "instance_pinned") { pins.push(lineage_member_object(event, "params")?) }
+    }
+    ro state_pins = lineage_member_object(state, "pins")?
+    if pins.len() != 1 { return Ok(lineage_gap("pin mismatch")) }
+    for key in ["artifact", "contract"] {
+        ro pinned = pins[0].get(key) ?? JsonValue.null()
+        ro saved = lineage_member(state_pins, "${key}_id")?
+        if (pinned.str() ?? "") == "" || !compare_equal(pinned, saved) { return Ok(lineage_gap("pin mismatch")) }
+    }
+    // the one acceptance of the step
+    mut hits = []int.new()
+    for i in 0..rows.len() {
+        if lineage_step(rows[i])? == step && lineage_code(lineage_member_object(rows[i], "event")?, "event_accepted") {
+            hits.push(i)
+        }
+    }
+    if hits.len() != 1 { return Ok(lineage_gap("missing or ambiguous acceptance")) }
+    ro index = hits[0]
+    mut result = JsonObject.new()
+    result.insert("accepted_at", JsonValue.int(step))
+    result.insert("line", JsonValue.int(index + 1))
+    ro accepted = rows[index]
+    ro request = lineage_member(accepted, "request")?
+    if request.str() == Some("") { return Ok(LineageStop.LineageBound(result)) }
+    // the rows of the same request before the acceptance
+    mut chain = []int.new()
+    for i in 0..index {
+        if compare_equal(lineage_member(rows[i], "request")?, request) { chain.push(i) }
+    }
+    mut ordered = JsonObject.new()
+    for code in ["request_ordered", "request_sent"] {
+        mut found = []int.new()
+        for i in chain {
+            if lineage_code(lineage_member_object(rows[i], "event")?, code) { found.push(i) }
+        }
+        if found.len() != 1 { return Ok(lineage_gap_after(result, "missing or ambiguous ${code}")) }
+        ro i = found[0]
+        ro at = lineage_step(rows[i])?
+        // the send is after the order: by the line and by the step, and nothing of it is after the acceptance
+        if at > step || (code == "request_sent" && (i + 1 <= lineage_hit_int(ordered, "line") || at < lineage_hit_int(ordered, "step"))) {
+            return Ok(lineage_gap_after(result, "inconsistent order"))
+        }
+        ro hit = lineage_hit(i + 1, at)
+        if code == "request_ordered" { ordered = hit }
+        result.insert(code, JsonValue.object(hit))
+    }
+    Ok(LineageStop.LineageBound(result))
+}
+
+// The step of a row, a whole number that was checked against the snapshot.
+fn lineage_step(row JsonObject) -> Result[int, LineageStop] =>
+    match lineage_whole(lineage_member(row, "step")?) {
+        Some(n) => Ok(n)
+        None => Err(lineage_broken())
+    }
+
+fn lineage_in_range(v JsonValue, high int) -> bool {
+    match lineage_whole(v) {
+        Some(n) => 1 <= n && n <= high
+        None => false
+    }
+}
+
+// A committed journal is contiguous. Never allocate by a claimed step count.
+fn lineage_steps_whole(rows []JsonObject, high int) -> bool {
+    mut previous = 0
+    for row in rows {
+        ro n = (row.get("step") ?? JsonValue.null()).int() ?? -1
+        if n < previous || n > previous + 1 { return false }
+        previous = n
+    }
+    previous == high
+}
+
+fn lineage_code(event JsonObject, code str) -> bool => compare_equal(event.get("code") ?? JsonValue.null(), JsonValue.str(code))
+
+fn lineage_hit_int(hit JsonObject, key str) -> int => (hit.get(key) ?? JsonValue.null()).int() ?? 0
+
+// The equality of two JSON members (a text is a text, a number is a number, an object is its members).
+// ---- the command ----
+
+type LineageArgs { dir str, step int, json bool }
+
+// `alula lineage DIR --step N [--json]`: the words after `lineage`.
+fn lineage_parse_args(args []str) -> Result[LineageArgs, str] {
+    mut dir = ""
+    mut step = -1
+    mut has_step = false
+    mut json = false
+    for word in args {
+        if step == -2 {
+            step = lineage_step_word(word)?
+        } else if word == "--json" {
+            if json { return Err("duplicate option --json") }
+            json = true
+        } else if word == "--step" {
+            if has_step { return Err("duplicate option --step") }
+            // the value is the next word; a missing value is caught by the count below
+            step = -2
+            has_step = true
+        } else if word.starts_with("--step=") {
+            if has_step { return Err("duplicate option --step") }
+            step = lineage_step_word(word[7..])?
+            has_step = true
+        } else if is_option(word) {
+            return Err("unknown option ${word}")
+        } else {
+            if dir != "" { return Err("expected one DIR") }
+            dir = word
+        }
+    }
+    if dir == "" { return Err("expected DIR") }
+    if !has_step { return Err("--step is required") }
+    if step == -2 { return Err("--step needs a number") }
+    if step < 1 { return Err("--step must be positive") }
+    Ok(LineageArgs { dir, step, json })
+}
+
+fn lineage_step_word(text str) -> Result[int, str] =>
+    match lineage_parse_step(text) {
+        Some(n) => Ok(n)
+        None => Err("--step must be a whole number")
+    }
+
+// A decimal whole number with an optional sign; up to 18 digits (a longer one is refused as a wrong use).
+fn lineage_parse_step(text str) -> Option[int] {
+    ro negative = text.starts_with("-")
+    ro digits = if negative { text[1..] } else { text }
+    if digits == "" || digits.byte_len() > 18 { return None }
+    mut n = 0
+    for b in digits.bytes() {
+        if b < 48 || b > 57 { return None }
+        n = n * 10 + (b as int - 48)
+    }
+    Some(if negative { -n } else { n })
+}
+
+/// `alula lineage DIR --step N [--json]`: the lineage of the response accepted at the engine step N of the local instance
+/// in DIR. 0 bound; 3 a gap or invalid evidence (the report names the gap); 2 a wrong use.
+export fn lineage_command(args []str) Fs Io -> int {
+    ro a = match lineage_parse_args(args) {
+        Ok(parsed) => parsed
+        Err(reason) => return usage_error("lineage", reason)
+    }
+    ro found = lineage_explain(a.dir, a.step)
+    if a.json {
+        stdout_binary()
+        put_out("${analysis_json(JsonValue.object(found.report), 0)}\n")
+    } else {
+        put_out(lineage_text_form(found.report))
+    }
+    found.code
+}
+
+// The report as lines: the same facts as the JSON, one per line, names only.
+fn lineage_text_form(report JsonObject) -> str {
+    mut lines = []str.new()
+    for (key, value) in report {
+        match value {
+            Object(hit) => lines.push("${key}: line ${lineage_int_text(hit, "line")}, step ${lineage_int_text(hit, "step")}")
+            Int(n) => lines.push("${key}: ${n}")
+            _ => lines.push("${key}: ${compare_text(report, key)}")
+        }
+    }
+    "${lines.join("\n")}\n"
+}
+
+fn lineage_int_text(o JsonObject, key str) -> str => "${(o.get(key) ?? JsonValue.null()).int() ?? 0}"
