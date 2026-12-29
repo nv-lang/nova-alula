@@ -1,14 +1,17 @@
-// Task 191. Only a complete finite product or a total scalar fragment is proof.
+// Task 191. Only a complete finite product or a total proof over the ranges of the integer fields is proof.
 // Every reported fault must come from the runtime evaluator on a typed input.
 module alula.alula_cli
 
 import std.text
-import alula.machine.{TypeSpec, Expr, Value, FieldDef, Text, value_json, Registry}
+import alula.machine.{TypeSpec, Expr, Value, FieldDef, Text, value_json, Registry, BinOp}
 import alula.machine_run.{AlulaMachine, load_alula_machine, probe_invariants}
 
 const SAMPLE_LIMIT int = 256
+const ALT_LIMIT int = 32
 const LOW_INT int = -9223372036854775807 - 1
 const HIGH_INT int = 9223372036854775807
+
+// ---- the samples -------------------------------------------------------------------------------------------------------
 
 type Samples { values []str, exhaustive bool }
 
@@ -117,92 +120,555 @@ fn input_samples(fields []FieldDef, limits []int) -> Samples {
     Samples { values, exhaustive: complete && size <= SAMPLE_LIMIT }
 }
 
-fn integer_name(e Expr, fields []FieldDef) -> str {
-    ro field = match e {
-        FieldOf { target: Name("input"), name } => name
-        Name(_) => ""
-        _ => ""
+// ---- the ranges --------------------------------------------------------------------------------------------------------
+
+/// Span: a closed range of the values an expression takes on the inputs that reached it. `lo > hi` is an empty range: no input reaches this point.
+type Span { lo int, hi int }
+
+/// Ranges: the range of every integer field of the input at the index of the field (a field of another type keeps a full range that nobody reads).
+type Ranges { spans []Span }
+
+/// Form: a linear dependence `k * x + m` on one field.
+type Form { k int, m int }
+
+// The index of an integer field of the input named `input.x`.
+fn span_index(name str, fields []FieldDef) -> Option[int] {
+    for i in 0..fields.len() {
+        ro f = fields[i]
+        if f.name == name {
+            match f.spec {
+                IntType => return Some(i)
+                IntMin(_) => return Some(i)
+                _ => return None
+            }
+        }
     }
+    None
+}
+
+fn is_int_spec(spec TypeSpec) -> bool {
+    match spec {
+        IntType => true
+        IntMin(_) => true
+        _ => false
+    }
+}
+
+// The reader admits `int>=n` from n only; every int is inside the type.
+fn initial_ranges(fields []FieldDef) -> Ranges {
+    mut spans = []Span.new()
     for f in fields {
-        if f.name == field {
-            match f.spec { IntType => return field, IntMin(_) => return field, _ => return "" }
+        match f.spec {
+            IntMin(n) => spans.push(Span { lo: if n > LOW_INT { n } else { LOW_INT }, hi: HIGH_INT })
+            _ => spans.push(Span { lo: LOW_INT, hi: HIGH_INT })
         }
     }
-    ""
+    Ranges { spans }
 }
 
-// Facts apply only to a successful prefix and to the appropriate lazy branch.
-fn proves_nonzero(e Expr, fields []FieldDef, truth bool, name str) -> bool {
+fn is_empty(r Ranges) -> bool {
+    for s in r.spans {
+        if s.lo > s.hi { return true }
+    }
+    false
+}
+
+fn is_empty_state(alts []Ranges) -> bool {
+    for r in alts {
+        if !is_empty(r) { return false }
+    }
+    true
+}
+
+// The smallest range that contains every alternative.
+fn hull(alts []Ranges) -> Ranges {
+    mut out = alts[0]
+    for r in alts {
+        for i in 0..out.spans.len() {
+            ro s = r.spans[i]
+            if s.lo < out.spans[i].lo { out.spans[i].lo = s.lo }
+            if s.hi > out.spans[i].hi { out.spans[i].hi = s.hi }
+        }
+    }
+    out
+}
+
+// ---- the range of an expression ----------------------------------------------------------------------------------------
+
+// Four corners computed with the checked operation of the evaluator: an overflow at a corner is a possible fault, so the range is unknown.
+// Nothing saturates: a widened range would hide the fault.
+fn quad(p Option[int], q Option[int], r Option[int], s Option[int]) -> Option[Span] {
+    match p {
+        None => None
+        Some(p) => match q {
+            None => None
+            Some(q) => match r {
+                None => None
+                Some(r) => match s {
+                    None => None
+                    Some(s) => {
+                        mut lo = p
+                        mut hi = p
+                        for corner in [q, r, s] {
+                            if corner < lo { lo = corner }
+                            if corner > hi { hi = corner }
+                        }
+                        Some(Span { lo, hi })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A divisor that may be zero, or MIN by -1, is a fault; nothing else fails a division of ints.
+fn may_fault_ratio(a Span, b Span) -> bool {
+    if b.lo <= 0 && b.hi >= 0 { return true }
+    a.lo == LOW_INT && b.lo <= -1 && b.hi >= -1
+}
+
+fn magnitude(n int) -> int {
+    if n < 0 {
+        if n == LOW_INT { return HIGH_INT }
+        return -n
+    }
+    n
+}
+
+// The remainder is below the divisor in magnitude and keeps the sign of the dividend.
+// The remainder is below the divisor in magnitude and keeps the sign of the dividend. The magnitude of MIN is above the type: there the bound is MAX.
+fn mod_span(a Span, b Span) -> Span {
+    if b.lo == 1 && b.hi == 1 { return Span { lo: 0, hi: 0 } }
+    ro m = remainder_bound(b)
+    if a.lo >= 0 { return Span { lo: 0, hi: m } }
+    if a.hi <= 0 { return Span { lo: -m, hi: 0 } }
+    Span { lo: -m, hi: m }
+}
+
+fn remainder_bound(b Span) -> int {
+    if b.lo == LOW_INT || b.hi == LOW_INT { return HIGH_INT }
+    ro top = magnitude(b.lo) - 1
+    ro bottom = magnitude(b.hi) - 1
+    if bottom > top { bottom } else { top }
+}
+
+/// The range of the values of `e` on the inputs of the ranges `r`. `None`: the expression is outside the integer fragment or may fault.
+fn range_of(e Expr, fields []FieldDef, r Ranges) -> Option[Span] {
     match e {
-        Not(x) => return proves_nonzero(x, fields, !truth, name)
-        Binary { op, left, right } => {
-            match op {
-                And => return truth && (proves_nonzero(left, fields, true, name) || proves_nonzero(right, fields, true, name))
-                Or => return !truth && (proves_nonzero(left, fields, false, name) || proves_nonzero(right, fields, false, name))
-                _ => ()
-            }
-            ro other = match left {
-                Lit(Int(0)) => right
-                _ => match right { Lit(Int(0)) => left, _ => return false }
-            }
-            if integer_name(other, fields) != name { return false }
-            return match op {
-                Ne => truth
-                Eq => !truth
-                Gt => truth
-                Lt => truth
-                Le => !truth
-                Ge => !truth
-                _ => false
-            }
+        Lit(Int(n)) => Some(Span { lo: n, hi: n })
+        FieldOf { target: Name("input"), name } => match span_index(name, fields) {
+            Some(i) => Some(r.spans[i])
+            None => None
         }
-        _ => return false
+        Negate(x) => match range_of(x, fields, r) {
+            // -MIN is a fault
+            Some(s) => if s.lo == LOW_INT { None } else { Some(Span { lo: -s.hi, hi: -s.lo }) }
+            None => None
+        }
+        Binary { op, left, right } => match op {
+            Add => match range_of(left, fields, r) {
+                Some(a) => match range_of(right, fields, r) {
+                    Some(b) => quad(a.lo.checked_add(b.lo), a.lo.checked_add(b.hi), a.hi.checked_add(b.lo), a.hi.checked_add(b.hi))
+                    None => None
+                }
+                None => None
+            }
+            Sub => match range_of(left, fields, r) {
+                Some(a) => match range_of(right, fields, r) {
+                    Some(b) => quad(a.lo.checked_sub(b.lo), a.lo.checked_sub(b.hi), a.hi.checked_sub(b.lo), a.hi.checked_sub(b.hi))
+                    None => None
+                }
+                None => None
+            }
+            Mul => match range_of(left, fields, r) {
+                Some(a) => match range_of(right, fields, r) {
+                    Some(b) => quad(a.lo.checked_mul(b.lo), a.lo.checked_mul(b.hi), a.hi.checked_mul(b.lo), a.hi.checked_mul(b.hi))
+                    None => None
+                }
+                None => None
+            }
+            // the quotient is monotone in the dividend and in a divisor of a fixed sign: its ends are at the corners
+            Div => match range_of(left, fields, r) {
+                Some(a) => match range_of(right, fields, r) {
+                    Some(b) => if may_fault_ratio(a, b) { None } else { quad(a.lo.checked_div(b.lo), a.lo.checked_div(b.hi), a.hi.checked_div(b.lo), a.hi.checked_div(b.hi)) }
+                    None => None
+                }
+                None => None
+            }
+            Mod => match range_of(left, fields, r) {
+                Some(a) => match range_of(right, fields, r) {
+                    Some(b) => if may_fault_ratio(a, b) { None } else { Some(mod_span(a, b)) }
+                    None => None
+                }
+                None => None
+            }
+            _ => None
+        }
+        _ => None
     }
 }
 
-fn total_scalar(e Expr, fields []FieldDef, nonzero []str) -> bool {
+// ---- narrowing ---------------------------------------------------------------------------------------------------------
+
+// `a (op) b` is `b (flipped op) a`.
+fn flipped(op BinOp) -> BinOp {
+    match op {
+        Lt => Gt
+        Le => Ge
+        Gt => Lt
+        Ge => Le
+        other => other
+    }
+}
+
+// The dependence on the field `x`: a constant, the field itself, or a negation, a sum or a product of such forms.
+fn linear(e Expr, fields []FieldDef, r Ranges, x int) -> Option[Form] {
+    match e {
+        Lit(Int(n)) => Some(Form { k: 0, m: n })
+        FieldOf { target: Name("input"), name } => match span_index(name, fields) {
+            Some(i) => {
+                if i == x { return Some(Form { k: 1, m: 0 }) }
+                ro s = r.spans[i]
+                if s.lo == s.hi { Some(Form { k: 0, m: s.lo }) } else { None }
+            }
+            None => None
+        }
+        Negate(t) => match linear(t, fields, r, x) {
+            Some(f) => match f.k.checked_neg() {
+                Some(k) => match f.m.checked_neg() {
+                    Some(m) => Some(Form { k, m })
+                    None => None
+                }
+                None => None
+            }
+            None => None
+        }
+        Binary { op, left, right } => match op {
+            Add => match linear(left, fields, r, x) {
+                Some(f) => match linear(right, fields, r, x) {
+                    Some(g) => match f.k.checked_add(g.k) {
+                        Some(k) => match f.m.checked_add(g.m) {
+                            Some(m) => Some(Form { k, m })
+                            None => None
+                        }
+                        None => None
+                    }
+                    None => None
+                }
+                None => None
+            }
+            Sub => match linear(left, fields, r, x) {
+                Some(f) => match linear(right, fields, r, x) {
+                    Some(g) => match f.k.checked_sub(g.k) {
+                        Some(k) => match f.m.checked_sub(g.m) {
+                            Some(m) => Some(Form { k, m })
+                            None => None
+                        }
+                        None => None
+                    }
+                    None => None
+                }
+                None => None
+            }
+            // a product of two dependences on x is not linear
+            Mul => match linear(left, fields, r, x) {
+                Some(f) => match linear(right, fields, r, x) {
+                    Some(g) => {
+                        if f.k == 0 { return scale(g, f.m) }
+                        if g.k == 0 { return scale(f, g.m) }
+                        None
+                    }
+                    None => None
+                }
+                None => None
+            }
+            _ => None
+        }
+        _ => None
+    }
+}
+
+fn scale(f Form, c int) -> Option[Form] {
+    match f.k.checked_mul(c) {
+        Some(k) => match f.m.checked_mul(c) {
+            Some(m) => Some(Form { k, m })
+            None => None
+        }
+        None => None
+    }
+}
+
+// Does the value of `e` depend on the field `input.name`?
+fn depends(e Expr, name str) -> bool {
+    match e {
+        FieldOf { target: Name("input"), name: field } => field == name
+        Negate(x) => depends(x, name)
+        Not(x) => depends(x, name)
+        Binary { op, left, right } => depends(left, name) || depends(right, name)
+        _ => false
+    }
+}
+
+fn clip_lo(s Span, v int) -> Span {
+    if v <= s.lo { return Span { lo: s.lo, hi: s.hi } }
+    if v > s.hi { return Span { lo: 1, hi: 0 } }
+    Span { lo: v, hi: s.hi }
+}
+
+fn clip_hi(s Span, v int) -> Span {
+    if v >= s.hi { return Span { lo: s.lo, hi: s.hi } }
+    if v < s.lo { return Span { lo: 1, hi: 0 } }
+    Span { lo: s.lo, hi: v }
+}
+
+// A copy of the spans with the span `i` changed.
+fn replaced(spans []Span, i int, s Span) -> []Span {
+    mut out = []Span.new()
+    out.append(spans)
+    out[i] = s
+    out
+}
+
+// `v / k` towards minus infinity (k > 0).
+fn floor_div(v int, k int) -> Option[int] {
+    match v.checked_div(k) {
+        Some(q) => match v.checked_rem(k) {
+            Some(rem) => if v < 0 && rem != 0 { Some(q - 1) } else { Some(q) }
+            None => None
+        }
+        None => None
+    }
+}
+
+// `v / k` towards plus infinity (k > 0).
+fn ceil_div(v int, k int) -> Option[int] {
+    match v.checked_div(k) {
+        Some(q) => match v.checked_rem(k) {
+            Some(rem) => if v > 0 && rem != 0 { Some(q + 1) } else { Some(q) }
+            None => None
+        }
+        None => None
+    }
+}
+
+fn narrow_field_span(mut spans []Span, i int, s Span) -> []Ranges => [Ranges { spans: replaced(spans, i, s) }]
+
+fn keep(mut r Ranges) -> []Ranges => [r]
+
+// The range of the field `i` after `k * x + m (op) [s.lo, s.hi]` with k > 0. `Ne` may split the range in two.
+fn solve(op BinOp, mut r Ranges, i int, k int, m int, s Span) -> []Ranges {
+    ro x = r.spans[i]
+    ro empty = Span { lo: 1, hi: 0 }
+    match op {
+        // k * x + m > s.lo: the weakest fact, the other side may take its low end
+        Gt => match s.lo.checked_sub(m) {
+            Some(d) => match floor_div(d, k) {
+                Some(t) => if t == HIGH_INT { narrow_field_span(r.spans, i, empty) } else { narrow_field_span(r.spans, i, clip_lo(x, t + 1)) }
+                None => keep(r)
+            }
+            None => keep(r)
+        }
+        // x >= ceil((s.lo - m) / k)
+        Ge => match s.lo.checked_sub(m) {
+            Some(d) => match ceil_div(d, k) {
+                Some(t) => narrow_field_span(r.spans, i, clip_lo(x, t))
+                None => keep(r)
+            }
+            None => keep(r)
+        }
+        // k * x + m < s.hi: the weakest fact, the other side may take its high end
+        Lt => match s.hi.checked_sub(m) {
+            Some(d) => match ceil_div(d, k) {
+                Some(t) => if t == LOW_INT { narrow_field_span(r.spans, i, empty) } else { narrow_field_span(r.spans, i, clip_hi(x, t - 1)) }
+                None => keep(r)
+            }
+            None => keep(r)
+        }
+        // x <= floor((s.hi - m) / k)
+        Le => match s.hi.checked_sub(m) {
+            Some(d) => match floor_div(d, k) {
+                Some(t) => narrow_field_span(r.spans, i, clip_hi(x, t))
+                None => keep(r)
+            }
+            None => keep(r)
+        }
+        // the other side is one known value
+        Eq => {
+            if s.lo == s.hi {
+                match s.lo.checked_sub(m) {
+                    Some(d) => match d.checked_rem(k) {
+                        Some(rem) => {
+                            if rem != 0 { return narrow_field_span(r.spans, i, empty) }
+                            ro v = d / k
+                            if v < x.lo || v > x.hi { return narrow_field_span(r.spans, i, empty) }
+                            narrow_field_span(r.spans, i, Span { lo: v, hi: v })
+                        }
+                        None => keep(r)
+                    }
+                    None => keep(r)
+                }
+            } else { keep(r) }
+        }
+        Ne => {
+            if s.lo == s.hi {
+                match s.lo.checked_sub(m) {
+                    Some(d) => match d.checked_rem(k) {
+                        Some(rem) => {
+                            if rem != 0 { return keep(r) }
+                            ro v = d / k
+                            if v < x.lo || v > x.hi { return keep(r) }
+                            if x.lo == x.hi { return narrow_field_span(r.spans, i, empty) }
+                            if v == x.lo { return narrow_field_span(r.spans, i, Span { lo: x.lo + 1, hi: x.hi }) }
+                            if v == x.hi { return narrow_field_span(r.spans, i, Span { lo: x.lo, hi: x.hi - 1 }) }
+                            // the value is inside: the two sides stay apart
+                            [Ranges { spans: replaced(r.spans, i, Span { lo: x.lo, hi: v - 1 }) }, Ranges { spans: replaced(r.spans, i, Span { lo: v + 1, hi: x.hi }) }]
+                        }
+                        None => keep(r)
+                    }
+                    None => keep(r)
+                }
+            } else { keep(r) }
+        }
+        _ => keep(r)
+    }
+}
+
+// `k * x + m (op) s`: a negative k flips the comparison.
+fn narrow_form(op BinOp, mut r Ranges, i int, f Form, s Span) -> []Ranges {
+    if f.k == 0 { return keep(r) }
+    if f.k > 0 { return solve(op, r, i, f.k, f.m, s) }
+    match f.k.checked_neg() {
+        Some(k) => match f.m.checked_sub(s.hi) {
+            Some(lo) => match f.m.checked_sub(s.lo) {
+                Some(hi) => solve(flipped(op), r, i, k, 0, Span { lo, hi })
+                None => keep(r)
+            }
+            None => keep(r)
+        }
+        None => keep(r)
+    }
+}
+
+// The right side depends on the field alone (its form is `Some` with a nonzero k): the comparison flips.
+fn right_side(op BinOp, left Expr, right Expr, fields []FieldDef, mut alt Ranges, i int, q Option[Form]) -> []Ranges {
+    match q {
+        Some(g) => if g.k != 0 { other_side(op, left, fields, alt, i, g) } else { keep(alt) }
+        None => keep(alt)
+    }
+}
+
+// The other side of the comparison, when it does not depend on the field: its range narrows this side.
+fn other_side(op BinOp, other Expr, fields []FieldDef, mut alt Ranges, i int, f Form) -> []Ranges {
+    if depends(other, fields[i].name) { return keep(alt) }
+    match range_of(other, fields, alt) {
+        Some(s) => narrow_form(op, alt, i, f, s)
+        None => keep(alt)
+    }
+}
+
+// One side of the comparison is linear in the field alone, the other does not depend on it.
+fn narrow_cmp(op BinOp, left Expr, right Expr, fields []FieldDef, mut r Ranges) -> []Ranges {
+    mut alts = []Ranges.new()
+    alts.push(r)
+    for i in 0..fields.len() {
+        if is_int_spec(fields[i].spec) {
+            mut next = []Ranges.new()
+            for alt in alts {
+                ro p = linear(left, fields, alt, i)
+                ro q = linear(right, fields, alt, i)
+                // a side that depends on the field is narrowed by the range of the other side; the right side flips the comparison
+                match p {
+                    Some(f) => {
+                        if f.k != 0 { next.append(other_side(op, right, fields, alt, i, f)) } else { next.append(right_side(flipped(op), left, right, fields, alt, i, q)) }
+                    }
+                    None => next.append(right_side(flipped(op), left, right, fields, alt, i, q))
+                }
+            }
+            alts = next
+        }
+    }
+    alts
+}
+
+/// The ranges of the inputs on which `e` evaluated to `truth` without a fault. A true `and` knows both parts, a false one only the first; a true `or`
+/// only the first, a false one both. Several alternatives keep apart what one range cannot (the two sides of `!=`).
+fn narrow_one(e Expr, fields []FieldDef, mut r Ranges, truth bool) -> []Ranges {
+    match e {
+        Not(x) => narrow_one(x, fields, r, !truth)
+        Binary { op, left, right } => match op {
+            And => {
+                if truth { return narrow_all(right, fields, narrow_one(left, fields, r, true), true) }
+                mut out = narrow_one(left, fields, r, false)
+                out.append(narrow_all(right, fields, narrow_one(left, fields, r, true), false))
+                out
+            }
+            Or => {
+                if !truth { return narrow_all(right, fields, narrow_one(left, fields, r, false), false) }
+                mut out = narrow_one(left, fields, r, true)
+                out.append(narrow_all(right, fields, narrow_one(left, fields, r, false), true))
+                out
+            }
+            Eq => narrow_cmp(if truth { Eq } else { Ne }, left, right, fields, r)
+            Ne => narrow_cmp(if truth { Ne } else { Eq }, left, right, fields, r)
+            Lt => narrow_cmp(if truth { Lt } else { Ge }, left, right, fields, r)
+            Le => narrow_cmp(if truth { Le } else { Gt }, left, right, fields, r)
+            Gt => narrow_cmp(if truth { Gt } else { Le }, left, right, fields, r)
+            Ge => narrow_cmp(if truth { Ge } else { Lt }, left, right, fields, r)
+            _ => keep(r)
+        }
+        _ => keep(r)
+    }
+}
+
+// Too many alternatives become one range that contains them all.
+fn narrow_all(e Expr, fields []FieldDef, alts []Ranges, truth bool) -> []Ranges {
+    mut out = []Ranges.new()
+    for r in alts { out.append(narrow_one(e, fields, r, truth)) }
+    if out.len() > ALT_LIMIT { return [hull(out)] }
+    out
+}
+
+// ---- the proof ---------------------------------------------------------------------------------------------------------
+
+// Both sides compute as ints on every input of the ranges.
+fn same_total(left Expr, right Expr, fields []FieldDef, r Ranges) -> bool {
+    match range_of(left, fields, r) {
+        Some(a) => match range_of(right, fields, r) {
+            Some(b) => true
+            None => false
+        }
+        None => false
+    }
+}
+
+/// Does `e` compute a bool on every input of the ranges `r` that reached it, with the short circuit of the start?
+fn total_bool(e Expr, fields []FieldDef, mut r Ranges) -> bool {
     match e {
         Lit(Bool(_)) => true
-        Binary { op, left, right } => {
-            match op {
-                And => total_lazy(left, right, fields, nonzero, true)
-                Or => total_lazy(left, right, fields, nonzero, false)
-                Eq => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
-                Ne => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
-                Le => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
-                Ge => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
-                Lt => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
-                Gt => numeric_total(left, fields, nonzero) && numeric_total(right, fields, nonzero)
-                _ => false
-            }
+        Not(x) => total_bool(x, fields, r)
+        Binary { op, left, right } => match op {
+            And => total_bool(left, fields, r) && total_all(right, fields, narrow_one(left, fields, r, true))
+            Or => total_bool(left, fields, r) && total_all(right, fields, narrow_one(left, fields, r, false))
+            Eq => same_total(left, right, fields, r)
+            Ne => same_total(left, right, fields, r)
+            Le => same_total(left, right, fields, r)
+            Ge => same_total(left, right, fields, r)
+            Lt => same_total(left, right, fields, r)
+            Gt => same_total(left, right, fields, r)
+            _ => false
         }
-        Not(x) => total_scalar(x, fields, nonzero)
         _ => false
     }
 }
 
-fn numeric_total(e Expr, fields []FieldDef, nonzero []str) -> bool {
-    match e {
-        Lit(Int(_)) => true
-        Binary { op: Div, left, right } => safe_ratio(left, right, fields, nonzero)
-        Binary { op: Mod, left, right } => safe_ratio(left, right, fields, nonzero)
-        _ => integer_name(e, fields) != ""
+fn total_all(e Expr, fields []FieldDef, alts []Ranges) -> bool {
+    for r in alts {
+        // no input reaches this alternative
+        if !is_empty(r) {
+            if !total_bool(e, fields, r) { return false }
+        }
     }
-}
-
-fn total_lazy(left Expr, right Expr, fields []FieldDef, nonzero []str, truth bool) -> bool {
-    if !total_scalar(left, fields, nonzero) { return false }
-    mut branch = nonzero.clone()
-    for f in fields { if proves_nonzero(left, fields, truth, f.name) { branch.push(f.name) } }
-    total_scalar(right, fields, branch)
-}
-
-fn safe_ratio(left Expr, right Expr, fields []FieldDef, nonzero []str) -> bool {
-    // MIN / -1 and MIN % -1 must not be certified by a nonzero test alone.
-    match left {
-        Lit(Int(n)) if n != LOW_INT => nonzero.contains(integer_name(right, fields))
-        _ => false
-    }
+    true
 }
 
 // A rejected input covers its failing condition, but none of the suffix.
@@ -242,7 +708,9 @@ fn assess_invariants(m AlulaMachine, file str, checked CmdResult) -> CmdResult {
             }
         }
     }
-    mut nonzero = []str.new()
+    // the inputs that passed every earlier condition, as ranges of the integer fields
+    mut state = []Ranges.new()
+    state.push(initial_ranges(input.fields))
     mut lines = []str.new()
     mut failed = false
     for i in 0..count {
@@ -253,11 +721,11 @@ fn assess_invariants(m AlulaMachine, file str, checked CmdResult) -> CmdResult {
             failed = true
         } else if hits[i] == 0 {
             status = if complete { "unreachable" } else { "unproven (not reached)" }
-        } else if complete || total_scalar(e, input.fields, nonzero) {
+        } else if !is_empty_state(state) && (complete || total_all(e, input.fields, state)) {
             status = "safe"
         }
         lines.push("${file}: $.input.invariants[${i}] ${status} checked=${hits[i]}")
-        for f in input.fields { if proves_nonzero(e, input.fields, true, f.name) { nonzero.push(f.name) } }
+        state = narrow_all(e, input.fields, state, true)
     }
     done(if failed { "" } else { checked.out }, "${checked.err}${lines_text(lines)}", if failed { 1 } else { 0 })
 }
