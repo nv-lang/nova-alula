@@ -1,0 +1,200 @@
+// snapshot_test.nv - the sealed manifest and its verification on a real git repository written by
+// git itself (process_runner starts it): the index alone, the program alone and the tree alone move
+// the identity; the refusals are hand-written fixtures. The removals are part of the tree.
+module alula.process_snapshot
+
+import std.fs.{create_dir_all, write_text, remove_file, set_permissions, symlink, Path, Permissions}
+import std.os.{Os, Command}
+import alula.durable.{write_whole, read_opt}
+
+
+fn snapshot_scratch(name str) Fs Os -> str {
+    ro dir = "/tmp/alula-process-snapshot-${Os.pid()}-${name}"
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+// git itself in the fixture; the environment is cleared so a user's git config does not shape it.
+fn snapshot_git(dir str, args []str) Proc -> Result[int, str] {
+    mut command = Command.new("git")
+    command.args(args)
+    command.dir(Path.posix(dir))
+    command.env_clear()
+    for pair in [["GIT_AUTHOR_NAME", "t"], ["GIT_AUTHOR_EMAIL", "t@t"], ["GIT_COMMITTER_NAME", "t"], ["GIT_COMMITTER_EMAIL", "t@t"], ["HOME", dir]] {
+        command.env(pair[0], pair[1])
+    }
+    match command.output() {
+        Ok(out) => if out.status.sig == 0 { Ok(out.status.code) } else { Err("signal ${out.status.sig}") }
+        Err(e) => Err("${e}")
+    }
+}
+
+fn snapshot_git_ok(dir str, args []str) Proc -> () {
+    match snapshot_git(dir, args) {
+        Ok(0) => ()
+        Ok(code) => panic("git ${args.join(" ")} exited ${code}")
+        Err(e) => panic("git ${args.join(" ")}: ${e}")
+    }
+}
+
+// A committed repository: a program, a peer file, a folder; the worktree equal to the index.
+fn snapshot_fixture(name str) Fs Os Proc -> str {
+    ro dir = snapshot_scratch(name)
+    snapshot_git_ok(dir, ["init", "-q", "-b", "main", "."])
+    ro _ = write_text(Path.posix("${dir}/run.sh"), "#!/bin/sh\necho one\n")
+    set_permissions(Path.posix("${dir}/run.sh"), Permissions.from_mode(0o755))
+    ro _ = write_text(Path.posix("${dir}/data.txt"), "one\n")
+    ro _ = create_dir_all(Path.posix("${dir}/lib"))
+    ro _ = write_text(Path.posix("${dir}/lib/a.nv"), "module a\n")
+    snapshot_git_ok(dir, ["add", "-A"])
+    snapshot_git_ok(dir, ["commit", "-q", "-m", "one"])
+    dir
+}
+
+fn snapshot_refused(r Result[Sealed, SnapshotRefusal], what str) -> () {
+    match r {
+        Err(Unsupported(w, _)) => if w != what { panic("refused with ${w}, wanted ${what}") }
+        Ok(_) => panic("sealed a ${what}")
+        Err(Unreadable(op, p)) => panic("unreadable ${op} ${p}")
+    }
+}
+
+fn snapshot_drift(r Result[Option[Sealed], SnapshotFailure], section str) -> () {
+    match r {
+        Err(Drift(s, _)) => if s != section { panic("drift of ${s}, wanted ${section}") }
+        Ok(_) => panic("verified after a ${section} change")
+        Err(e) => panic("wanted drift of ${section}: ${describe_failure(e)}")
+    }
+}
+
+fn describe(e SnapshotRefusal) -> str {
+    match e {
+        Unsupported(w, p) => "unsupported ${w}: ${p}"
+        Unreadable(op, p) => "unreadable ${op}: ${p}"
+    }
+}
+
+fn describe_failure(e SnapshotFailure) -> str {
+    match e {
+        SnapshotDenied(r) => describe(r)
+        Corrupt => "corrupt"
+        Drift(s, p) => "drift of ${s} ${p}"
+    }
+}
+
+fn snapshot_clean(r Result[Sealed, SnapshotRefusal]) -> Sealed {
+    match r {
+        Ok(s) => s
+        Err(e) => panic("not sealed: ${describe(e)}")
+    }
+}
+
+test "the sealed tree verifies and the identity is a function of the bytes" {
+    ro dir = snapshot_fixture("clean")
+    ro sealed = snapshot_clean(observe(dir, "run.sh"))
+    if !sealed.id.starts_with("sha256:") || sealed.id.byte_len() != 71 { panic("identity ${sealed.id}") }
+    if !sealed.text.contains("\"program\":\"run.sh\"") { panic("manifest ${sealed.text}") }
+    assert(snapshot_clean(observe(dir, "run.sh")).id == sealed.id)
+    match verify(dir, "run.sh", sealed) { Ok(_) => (), Err(e) => panic("clean tree: ${describe_failure(e)}") }
+}
+
+test "the index alone moves the identity even when HEAD and the worktree do not" {
+    ro dir = snapshot_fixture("index-only")
+    ro sealed = snapshot_clean(observe(dir, "run.sh"))
+    // Unstaged by the index only: the file stays on the disk, HEAD stays, the entry is gone.
+    snapshot_git_ok(dir, ["rm", "--cached", "-q", "data.txt"])
+    snapshot_drift(verify(dir, "run.sh", sealed), "index")
+    ro unstaged = snapshot_clean(observe(dir, "run.sh"))
+    if unstaged.id == sealed.id { panic("an index change kept the identity") }
+    match verify(dir, "run.sh", unstaged) { Ok(_) => (), Err(e) => panic("the unstaged moment verifies: ${describe_failure(e)}") }
+    // Staged back: the same entries, a new stat cache - the first identity again.
+    snapshot_git_ok(dir, ["add", "data.txt"])
+    match observe(dir, "run.sh") {
+        Ok(again) => if again.id != sealed.id { panic("the identity moved after restaging:\n${sealed.text}\n${again.text}") }
+        Err(e) => panic("restaged: ${describe(e)}")
+    }
+    // The manifest of the unstaged moment no longer describes the tree: the index is back.
+    snapshot_drift(verify(dir, "run.sh", unstaged), "index")
+}
+
+test "the program alone is a program drift and a tree drift comes after it" {
+    ro dir = snapshot_fixture("program-only")
+    ro sealed = snapshot_clean(observe(dir, "run.sh"))
+    ro _ = write_text(Path.posix("${dir}/run.sh"), "#!/bin/sh\necho two\n")
+    snapshot_drift(verify(dir, "run.sh", sealed), "program")
+    set_permissions(Path.posix("${dir}/run.sh"), Permissions.from_mode(0o644))
+    snapshot_drift(verify(dir, "run.sh", sealed), "program")
+    // A peer file: the program part is whole, the tree is not.
+    ro other = snapshot_clean(observe(dir, "run.sh"))
+    ro _ = write_text(Path.posix("${dir}/data.txt"), "two\n")
+    snapshot_drift(verify(dir, "run.sh", other), "tree")
+}
+
+test "a removal and an addition in the tree are drifts" {
+    ro dir = snapshot_fixture("removal")
+    ro sealed = snapshot_clean(observe(dir, "run.sh"))
+    ro _ = remove_file(Path.posix("${dir}/lib/a.nv"))
+    snapshot_drift(verify(dir, "run.sh", sealed), "tree")
+    ro _ = create_dir_all(Path.posix("${dir}/lib"))
+    ro _ = write_text(Path.posix("${dir}/lib/a.nv"), "module a\n")
+    match verify(dir, "run.sh", sealed) { Ok(_) => (), Err(e) => panic("restored: ${describe_failure(e)}") }
+    ro _ = write_text(Path.posix("${dir}/new.txt"), "new\n")
+    snapshot_drift(verify(dir, "run.sh", sealed), "tree")
+    // A HEAD move is its own part.
+    snapshot_git_ok(dir, ["add", "-A"])
+    snapshot_git_ok(dir, ["commit", "-q", "-m", "two"])
+    snapshot_drift(verify(dir, "run.sh", sealed), "head")
+}
+
+test "a symlink inside the root is bound by its target and one leaving it is refused" {
+    ro dir = snapshot_fixture("links")
+    ro _ = symlink(Path.posix("data.txt"), Path.posix("${dir}/link"))
+    ro sealed = snapshot_clean(observe(dir, "run.sh"))
+    match verify(dir, "run.sh", sealed) { Ok(_) => (), Err(e) => panic("link: ${describe_failure(e)}") }
+    ro _ = remove_file(Path.posix("${dir}/link"))
+    ro _ = symlink(Path.posix("run.sh"), Path.posix("${dir}/link"))
+    snapshot_drift(verify(dir, "run.sh", sealed), "tree")
+    ro _ = symlink(Path.posix("/etc/passwd"), Path.posix("${dir}/out"))
+    snapshot_refused(observe(dir, "run.sh"), "symlink-escapes-root")
+    ro _ = remove_file(Path.posix("${dir}/out"))
+    ro _ = symlink(Path.posix("../elsewhere"), Path.posix("${dir}/out"))
+    snapshot_refused(observe(dir, "run.sh"), "symlink-escapes-root")
+}
+
+test "unsupported inputs are refused by name" {
+    ro plain = snapshot_scratch("plain")
+    snapshot_refused(observe(plain, "run.sh"), "no-git")
+    snapshot_refused(observe("/tmp/../tmp", "x"), "root-not-canonical")
+    snapshot_refused(observe(plain, "../x"), "program-path")
+
+    ro dir = snapshot_fixture("unsupported")
+    snapshot_refused(observe(dir, "missing.sh"), "program-missing")
+    // A torn index: the checksum no longer covers the content, and the tree is whole again after a restore.
+    ro index = read_opt("${dir}/.git/index").unwrap().unwrap()
+    ro clean_before_tear = snapshot_clean(observe(dir, "run.sh"))
+    ro _ = write_whole("${dir}/.git/index", "${index.to_str_lossy()}x".bytes(), "torn")
+    snapshot_refused(observe(dir, "run.sh"), "index-checksum")
+    ro _ = write_whole("${dir}/.git/index", index, "restore")
+    match verify(dir, "run.sh", clean_before_tear) { Ok(_) => (), Err(e) => panic("restored index: ${describe_failure(e)}") }
+    // A hidden entry: assume-unchanged is a flag the index carries, not a staged change.
+    snapshot_git_ok(dir, ["update-index", "--assume-unchanged", "data.txt"])
+    snapshot_refused(observe(dir, "run.sh"), "index-assume-unchanged")
+    snapshot_git_ok(dir, ["update-index", "--no-assume-unchanged", "data.txt"])
+    // An unmerged entry: two stages of one path after a conflicting merge.
+    snapshot_git_ok(dir, ["checkout", "-q", "-b", "other"])
+    ro _ = write_text(Path.posix("${dir}/data.txt"), "theirs\n")
+    snapshot_git_ok(dir, ["commit", "-q", "-am", "theirs"])
+    snapshot_git_ok(dir, ["checkout", "-q", "main"])
+    ro _ = write_text(Path.posix("${dir}/data.txt"), "ours\n")
+    snapshot_git_ok(dir, ["commit", "-q", "-am", "ours"])
+    ro _ = snapshot_git(dir, ["merge", "other"])
+    snapshot_refused(observe(dir, "run.sh"), "unmerged-entry")
+}
+
+test "a forged manifest is corrupt and never a pass" {
+    ro dir = snapshot_fixture("forged")
+    ro sealed = snapshot_clean(observe(dir, "run.sh"))
+    match verify(dir, "run.sh", Sealed { id: sealed.id, text: "${sealed.text} " }) { Ok(_) => panic("verified"), Err(Corrupt) => (), Err(e) => panic("forged text: ${describe_failure(e)}") }
+    match verify(dir, "run.sh", Sealed { id: "sha256:${"0".repeat(64)}", text: sealed.text }) { Ok(_) => panic("verified"), Err(Corrupt) => (), Err(e) => panic("forged id: ${describe_failure(e)}") }
+    match verify(dir, "data.txt", sealed) { Ok(_) => panic("verified"), Err(Drift("binding", _)) => (), Err(e) => panic("other program: ${describe_failure(e)}") }
+}

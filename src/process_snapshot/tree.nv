@@ -1,0 +1,173 @@
+// tree.nv - the inventory of the worktree: every entry under the root except `.git` (bound by git.nv),
+// with its kind, mode bits, size and content digest; a symlink by its target. A removal is a line that
+// is gone: the inventory of the sealed state and the inventory of now are compared as wholes.
+module alula.process_snapshot
+
+import std.fs.{Path, File, Metadata, read, read_dir, symlink_metadata}
+import std.crypto.sha256.{Sha256}
+import std.encoding.json.{JsonValue}
+import std.runtime.string_builder.{StringBuilder}
+
+export type TreeLine { path str, kind str, mode int, size int, digest str, target str }
+
+// One file larger than this is not read whole into a snapshot.
+export const FILE_LIMIT = 268435456
+export const ENTRY_LIMIT = 500000
+export const DEPTH_LIMIT = 64
+
+#cfg(os.linux)
+extern "C" fn readlink(path *u8, buffer *u8, size i64) -> i64
+
+#cfg(os.linux)
+fn link_target(path str) -> Result[str, SnapshotRefusal] {
+    mut name = path.bytes().clone()
+    name.push(0 as u8)
+    mut buffer = []u8.new()
+    buffer.resize(4096, 0 as u8)
+    ro count = unsafe { readlink(name.ptr(), buffer.ptr(), 4095) }
+    if count <= 0 { return Err(Unreadable("readlink", path)) }
+    match buffer[..count as int].to_str() {
+        Ok(t) => Ok(t)
+        Err(_) => Err(Unsupported("symlink-target-utf8", path))
+    }
+}
+
+#cfg(!os.linux)
+fn link_target(path str) -> Result[str, SnapshotRefusal] => Err(Unsupported("os", path))
+
+// The content digest of one regular file, read through a descriptor that was opened without following
+// the final component: the bytes and the mode belong to the one inode the descriptor names.
+fn file_line(full str, rel str) Fs -> Result[TreeLine, SnapshotRefusal] {
+    mut options = File.options()
+    options.read(true)
+    options.regular(true)
+    options.no_follow_final(true)
+    consume file = match options.open(Path.posix(full)) {
+        Ok(consume f) => f
+        Err(_) => return Err(Unreadable("open", full))
+    }
+    // The descriptor is closed on every road; the failure, if any, is reported after it.
+    mut failure = ""
+    ro meta = match file.metadata() {
+        Ok(m) => m
+        Err(_) => { failure = "fstat"; Metadata.new(0, 0, 0, 0, 0, 0) }
+    }
+    mut state = Sha256.new()
+    mut buffer = []u8.new()
+    buffer.resize(65536, 0 as u8)
+    mut total = 0
+    if failure == "" && !meta.kind.is_file() { failure = "not-regular" }
+    while failure == "" {
+        ro n = match file.read(buffer) {
+            Ok(k) => k
+            Err(_) => { failure = "read"; 0 }
+        }
+        if n == 0 { break }
+        total += n
+        if total > FILE_LIMIT { failure = "file-too-large"; break }
+        state.update(buffer[..n])
+    }
+    ro digest = state.finalize()
+    ro closed = file.close()
+    if failure == "not-regular" || failure == "file-too-large" { return Err(Unsupported(failure, rel)) }
+    if failure != "" { return Err(Unreadable(failure, full)) }
+    match closed {
+        Ok(_) => ()
+        Err(_) => return Err(Unreadable("close", full))
+    }
+    Ok(TreeLine { path: rel, kind: "f", mode: meta.mode & 0o7777, size: total, digest: hex_bytes(digest[..32]), target: "" })
+}
+
+// The symlink target resolved lexically from the folder of the link: absolute targets and targets that
+// climb out of the root are refused; the link then names one place inside the sealed tree.
+fn inside_root(rel str, target str) -> bool {
+    if target.starts_with("/") { return false }
+    // The components of the folder of the link are the depth a `..` may climb.
+    mut depth = if rel.contains("/") { 1 } else { 0 }
+    for part in target.split("/").collect() {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if depth == 0 { return false }
+            depth -= 1
+        } else { depth += 1 }
+    }
+    true
+}
+
+fn link_line(full str, rel str) Fs -> Result[TreeLine, SnapshotRefusal] {
+    ro target = match link_target(full) { Ok(t) => t, Err(e) => return Err(e) }
+    if !inside_root(rel, target) { return Err(Unsupported("symlink-escapes-root", rel)) }
+    Ok(TreeLine { path: rel, kind: "l", mode: 0, size: target.byte_len(), digest: Sha256.hash_str(target.bytes()), target })
+}
+
+// The inventory, sorted by path. `.git` of the root is the only entry not walked; a `.git` elsewhere is
+// a submodule and is refused, as are the attributes that rewrite content on checkout (filters).
+export fn tree_lines(root str) Fs -> Result[[]TreeLine, SnapshotRefusal] {
+    mut lines = []TreeLine.new()
+    ro found = walk(root, root, "", 0, lines)
+    match found {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+    }
+    merge_sort_lines(lines)
+    Ok(lines)
+}
+
+fn walk(root str, full str, rel str, depth int, mut lines []TreeLine) Fs -> Result[bool, SnapshotRefusal] {
+    if depth > DEPTH_LIMIT { return Err(Unsupported("depth", rel)) }
+    ro entries = match read_dir(Path.posix(full)) { Ok(es) => es, Err(_) => return Err(Unreadable("read_dir", full)) }
+    for entry in entries {
+        ro name = match entry.name_str() { Some(n) => n, None => return Err(Unsupported("name-utf8", full)) }
+        if name == "." || name == ".." { continue }
+        ro child_rel = if rel == "" { name } else { "${rel}/${name}" }
+        ro child = "${root}/${child_rel}"
+        if depth == 0 && name == ".git" { continue }
+        if name == ".git" { return Err(Unsupported("nested-git", child_rel)) }
+        if name == ".gitmodules" { return Err(Unsupported("submodule", child_rel)) }
+        if !plain_path(child_rel) { return Err(Unsupported("name", child_rel)) }
+        ro meta = match symlink_metadata(Path.posix(child)) { Ok(m) => m, Err(_) => return Err(Unreadable("lstat", child)) }
+        if lines.len() > ENTRY_LIMIT { return Err(Unsupported("too-many-entries", child_rel)) }
+        if meta.kind.is_symlink() {
+            match link_line(child, child_rel) {
+                Ok(l) => lines.push(l)
+                Err(e) => return Err(e)
+            }
+        } else if meta.kind.is_dir() {
+            lines.push(TreeLine { path: child_rel, kind: "d", mode: meta.mode & 0o7777, size: 0, digest: "", target: "" })
+            match walk(root, child, child_rel, depth + 1, lines) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+            }
+        } else if meta.kind.is_file() {
+            ro line = match file_line(child, child_rel) {
+                Ok(l) => l
+                Err(e) => return Err(e)
+            }
+            // A filter rewrites the content between the worktree and the object: the bytes are not bound.
+            if name == ".gitattributes" {
+                ro text = match read(Path.posix(child)) {
+                    Ok(data) => data.to_str_lossy()
+                    Err(_) => return Err(Unreadable("read", child))
+                }
+                if text.contains("filter=") { return Err(Unsupported("content-filter", child_rel)) }
+            }
+            lines.push(line)
+        } else { return Err(Unsupported("special-file", child_rel)) }
+    }
+    Ok(true)
+}
+
+export fn tree_section(lines []TreeLine) -> str {
+    consume out = StringBuilder.new()
+    for line in lines {
+        ro path = JsonValue.str(line.path).to_str()
+        if line.kind == "l" {
+            out.append("l ${JsonValue.str(line.target).to_str()} ${path}\n")
+        } else if line.kind == "d" {
+            out.append("d ${octal(line.mode)} ${path}\n")
+        } else {
+            out.append("f ${octal(line.mode)} ${line.size} ${line.digest} ${path}\n")
+        }
+    }
+    out.into_str()
+}
