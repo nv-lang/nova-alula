@@ -209,6 +209,8 @@ test_service_module() {
     nova test "src/$1" --jobs 2 --timeout 600 --strict-effects
 }
 
+check rollout-sdk test_service_module rollout
+
 run_https_proof() {
     if [[ ! -x "$logs/https" ]]; then
         printf 'Missing executable %s; see https-build.log\n' "$logs/https" >&2

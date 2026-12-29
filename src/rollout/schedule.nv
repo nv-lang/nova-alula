@@ -1,0 +1,295 @@
+// Durable scheduling of the automatic step of one rollout policy.
+//
+// `advance` decides one step and writes it, but knows nothing about time or
+// about its own earlier decisions: a host that repeats a call after a restart
+// cannot tell a lost acknowledgement from a second decision, and a host clock
+// that moves can shorten the wait between two promotions. The schedule adds
+// exactly that, and nothing else. It never approves anything: the request and
+// the evidence are the host's, passed to `advance` untouched.
+//
+// Public API
+// ----------
+// SchedulePolicy { cadence int, max_clock_back int }
+//   - cadence:         milliseconds, >= 0. The least time between two promoting
+//                      decisions (promote, full) of the rollout. A rollback
+//                      never waits: an unhealthy candidate is closed at once.
+//   - max_clock_back:  milliseconds, >= 0. How far the host clock may move back
+//                      between two calls. A larger move is held, never decided.
+// schedule_step(dir, sp, r, e, hp, samples, now) Fs Os -> Advance
+//   `r` and `e` are the independent GateRequest and GateEvidence of the host
+//   for the step it reviewed; `samples` are its HealthSample array; `now` is
+//   its clock in milliseconds. Every call:
+//     1. takes the kernel lock `schedule` of the directory (another name than
+//        the rollout lock `advance` takes): Held("schedule busy: <pid>") if
+//        another scheduler holds it, Uncertain if the take itself failed;
+//     2. rereads the stored policy revision and the one record of the
+//        directory, `dir/schedule.record`, and reconciles an open intent:
+//        the revision the step intended is stored — it was applied, the record
+//        is closed and the answer is repeated to the same evidence; the
+//        revision the step came from is stored — nothing landed, the record is
+//        closed and the call goes on; any other revision — Uncertain, nothing
+//        is decided (fail closed);
+//     3. a request of another revision than the stored one is Held("stale
+//        revision"), unless the closed record names the stored revision as the
+//        result of this very evidence digest: the acknowledgement was lost,
+//        Applied(stored) and nothing is decided again;
+//     4. checks the clock and the epoch against the record: a negative clock,
+//        a move back beyond max_clock_back, an evidence epoch lower than the
+//        recorded one, or a promotion before the recorded due moment are Held;
+//     5. writes the intent (the revision it comes from, the revision it means
+//        to store, the moment, the due moment, the evidence digest, the epoch)
+//        durably BEFORE advance. No intent on the disk, no step. Then calls
+//        advance(dir, r, e, hp, samples, now). Whatever it holds, the schedule
+//        holds: an unknown window, a divergent or incomplete comparison, a
+//        failed or missing check, an unreviewed authority change. On Applied it
+//        closes the record; on Uncertain it rereads the stored policy once.
+//   Other texts: "clock invalid", "clock moved back <ms>", "due at <ms>",
+//   "stale epoch <n>", "invalid schedule policy", "missing rollout policy",
+//   "unreadable schedule record", "schedule intent not stored: <detail>".
+// ScheduleRecord: `dir/schedule.record`, one for the directory whatever the policy:
+//   `state` (open or done), `from`, `revision`, `decided`, `due`, `evidence`,
+//   `result`, `epoch`. Revisions, not policy digests, are compared: a rollback
+//   gives the old policy digest back, never the old revision, so an earlier
+//   request of the same digest cannot be replayed.
+//
+// Usage
+//   ro sp = SchedulePolicy { cadence: 60_000, max_clock_back: 0 }
+//   match schedule_step(dir, sp, request, evidence, health, samples, now) {
+//       Applied(revision) => keep(revision)   // the revision to read from now
+//       Held(detail) => wait(detail)          // nothing changed; read again later
+//       Uncertain(detail) => stop(detail)     // reread the policy before any next decision
+//   }
+// The host makes `request` for the stored revision and for the exact policy
+// `step_policy(current, plan(current, hp, samples, revision, now))` gives, and
+// `evidence` for that pair; the schedule recomputes the step under the lock and
+// `advance` holds anything else as "unreviewed step". The host owns `now`: a
+// clock far ahead empties the window and holds, a clock behind leaves samples
+// unplaced and holds; the record keeps the schedule honest across restarts.
+module alula.rollout
+
+import std.text
+import std.os.{Os}
+import alula.durable.{take, release, write_whole, read_opt, sync_folder}
+
+export type SchedulePolicy { cadence int, max_clock_back int }
+
+// The one durable record of a directory. `decided` is -1 until the first
+// decision; `revision` is the revision a step meant to store (open) or stored
+// (done); `from` is the revision it came from.
+type ScheduleRecord { state str, from str, revision str, decided int, due int, evidence str, result str, epoch int }
+
+const undecided int = -1
+const open str = "open"
+const done str = "done"
+
+fn valid_schedule(sp SchedulePolicy) -> bool => sp.cadence >= 0 && sp.max_clock_back >= 0
+
+fn record_path(dir str) -> str => "${dir}/schedule.record"
+
+fn line(lines []str, name str) -> str {
+    ro prefix = "${name} "
+    for l in lines {
+        if l.starts_with(prefix) { return l.split_at(prefix.byte_len()).1 }
+    }
+    ""
+}
+
+fn to_int_opt(text str) -> Result[int, ()] {
+    match text.to_int() { Ok(n) => Ok(n), Err(_) => Err(()) }
+}
+
+fn schedule_hash(value str) -> bool {
+    if value.byte_len() != 64 { return false }
+    for b in value.bytes() {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+fn schedule_revision(value str) -> bool {
+    ro parts = value.split(":").collect()
+    parts.len() == 2 && schedule_hash(parts[0]) && schedule_hash(parts[1])
+}
+
+fn parse_record(body str) -> Result[ScheduleRecord, ()] {
+    ro lines = body.split("\n").collect()
+    ro decided = to_int_opt(line(lines, "decided"))
+    ro due = to_int_opt(line(lines, "due"))
+    ro epoch = to_int_opt(line(lines, "epoch"))
+    if decided.is_err() || due.is_err() || epoch.is_err() { return Err(()) }
+    ro state = line(lines, "state")
+    if state != open && state != done { return Err(()) }
+    ro rec = ScheduleRecord { state, from: line(lines, "from"), revision: line(lines, "revision"), decided: decided.unwrap(), due: due.unwrap(), evidence: line(lines, "evidence"), result: line(lines, "result"), epoch: epoch.unwrap() }
+    if record_text(rec) != body { return Err(()) }
+    if body == record_text(fresh_record()) { return Ok(rec) }
+    if rec.decided < 0 || rec.due < rec.decided || rec.epoch < 0 || !schedule_revision(rec.from) ||
+        !schedule_revision(rec.revision) || !schedule_hash(rec.evidence) ||
+        !rec.revision.ends_with(":${digest(rec.from)}") { return Err(()) }
+    if (state == done && rec.result != rec.revision) || (state == open && rec.result != "") { return Err(()) }
+    Ok(rec)
+}
+
+fn fresh_record() -> ScheduleRecord => { state: done, from: "", revision: "", decided: undecided, due: 0, evidence: "", result: "", epoch: 0 }
+
+// No record: the first call of the directory. An unreadable one is never
+// treated as absent.
+// A pending intent and the last confirmed decision share one atomic write.
+fn read_record(dir str) Fs -> Result[(ScheduleRecord, ScheduleRecord), str] {
+    ro body = match read_opt(record_path(dir)) {
+        Ok(None) => return Ok((fresh_record(), fresh_record()))
+        Ok(Some(bytes)) => bytes.to_str_lossy()
+        Err(e) => return Err("schedule record: ${e.op}: ${e.detail}")
+    }
+    ro broken = "unreadable schedule record"
+    ro parts = body.split("--previous--\n").collect()
+    if parts.len() != 1 && parts.len() != 2 { return Err(broken) }
+    ro rec = match parse_record(parts[0]) {
+        Ok(value) => value
+        Err(_) => return Err(broken)
+    }
+    if rec.state == done {
+        if parts.len() != 1 { return Err(broken) }
+        return Ok((rec, rec))
+    }
+    if parts.len() != 2 { return Err(broken) }
+    ro prior = match parse_record(parts[1]) {
+        Ok(value) => value
+        Err(_) => return Err(broken)
+    }
+    if prior.state != done { return Err(broken) }
+    Ok((rec, prior))
+}
+
+fn record_text(r ScheduleRecord) -> str {
+    "state ${r.state}\nfrom ${r.from}\nrevision ${r.revision}\ndecided ${r.decided}\ndue ${r.due}\nevidence ${r.evidence}\nresult ${r.result}\nepoch ${r.epoch}\n"
+}
+
+fn write_record(dir str, r ScheduleRecord) Fs -> Result[(), str] {
+    write_schedule(dir, record_text(r))
+}
+
+fn write_schedule(dir str, body str) Fs -> Result[(), str] {
+    match write_whole(record_path(dir), body.bytes(), "schedule") {
+        Ok(Durable) => Ok(())
+        Ok(VisibleNotSynced(d)) => Err("visible, not synced: ${d}")
+        Err(e) => Err("${e.op}: ${e.detail}")
+    }
+}
+
+fn stored_revision(dir str) Fs -> Result[Option[str], str] {
+    match read_opt("${dir}/policy") {
+        Ok(None) => Ok(None)
+        Ok(Some(bytes)) => Ok(Some(bytes.to_str_lossy()))
+        Err(e) => Err("rollout policy: ${e.op}: ${e.detail}")
+    }
+}
+
+// The revision advance writes for this request: the digest of the proposed
+// policy over the digest of the previous revision.
+fn expected_revision(r GateRequest) -> str => "${rollout_digest(r.proposed)}:${digest(r.revision)}"
+
+fn promote_step(step Step) -> bool {
+    match step {
+        Promote(_) => true
+        Full => true
+        _ => false
+    }
+}
+
+/// One scheduled automatic step. See the header for the contract.
+export fn schedule_step(dir str, sp SchedulePolicy, r GateRequest, e GateEvidence, hp HealthPolicy, samples []HealthSample, now int) Fs Os -> Advance {
+    if !valid_schedule(sp) { return Held("invalid schedule policy") }
+    match take(dir, "schedule", "policy") {
+        Ok(Taken(consume lock)) => {
+            ro result = scheduled_locked(dir, sp, r, e, hp, samples, now)
+            if release(lock).is_err() { return Uncertain("schedule unlock failed") }
+            result
+        }
+        Ok(NotTaken(who, _)) => Held("schedule busy: ${who}")
+        Err(d) => Uncertain("schedule lock: ${d.op}: ${d.detail}")
+    }
+}
+
+// A step ended in an open record. What is stored says what happened; nothing
+// else does. Ok says whether the intended revision is stored.
+fn schedule_reconcile(dir str, stored str, rec ScheduleRecord, prior ScheduleRecord) Fs -> Result[(ScheduleRecord, bool), str] {
+    if rec.state != open { return Ok((rec, false)) }
+    if stored == rec.revision {
+        if sync_folder("${dir}/policy").is_err() { return Err("rollout directory sync failed") }
+        ro shut = ScheduleRecord { state: done, from: rec.from, revision: rec.revision, decided: rec.decided, due: rec.due, evidence: rec.evidence, result: stored, epoch: rec.epoch }
+        write_record(dir, shut)?
+        return Ok((shut, true))
+    }
+    if stored == rec.from {
+        ro shut = prior
+        write_record(dir, shut)?
+        return Ok((shut, false))
+    }
+    Err("reconcile: stored ${stored}, intended ${rec.revision}, from ${rec.from}")
+}
+
+fn scheduled_locked(dir str, sp SchedulePolicy, r GateRequest, e GateEvidence, hp HealthPolicy, samples []HealthSample, now int) Fs Os -> Advance {
+    ro current = r.current
+    ro previous = r.revision
+    ro stored = match stored_revision(dir) {
+        Ok(None) => return Held("missing rollout policy")
+        Ok(Some(s)) => s
+        Err(d) => return Uncertain(d)
+    }
+    if !schedule_revision(stored) { return Uncertain("invalid stored revision") }
+    ro (record, prior) = match read_record(dir) {
+        Ok(saved) => saved
+        Err(d) => return Uncertain(d)
+    }
+    ro bound = evidence_digest(e)
+    ro (rec, landed) = match schedule_reconcile(dir, stored, record, prior) {
+        Ok(found) => found
+        Err(d) => return Uncertain(d)
+    }
+    ro wanted = expected_revision(r)
+    // Lost acknowledgement: the step was applied and the answer never came.
+    // Only the record naming the stored revision as the result of this very
+    // evidence proves it; a digest of the same policy is not a revision.
+    if stored != previous {
+        if (landed || rec.result == stored) && stored == wanted && rec.evidence == bound { return Applied(stored) }
+        return Held("stale revision")
+    }
+    if now > 9223372036854775807 - sp.cadence { return Held("clock overflow") }
+    if now < 0 { return Held("clock invalid") }
+    if rec.decided > undecided {
+        if now < rec.decided - sp.max_clock_back { return Held("clock moved back ${rec.decided - now}") }
+        if e.epoch < rec.epoch { return Held("stale epoch ${e.epoch}") }
+    }
+    ro step = plan(current, hp, samples, previous, now)
+    if promote_step(step) && now < rec.due { return Held("due at ${rec.due}") }
+    // The intent goes to the disk first: a stop between it and the step is
+    // reconciled from the stored revision, never decided twice.
+    if e.epoch < 0 { return Held("invalid epoch") }
+    ro intent = ScheduleRecord { state: open, from: stored, revision: wanted, decided: now, due: now + sp.cadence, evidence: bound, result: "", epoch: e.epoch }
+    if !write_schedule(dir, "${record_text(intent)}--previous--\n${record_text(rec)}").is_ok() { return Uncertain("schedule intent not stored") }
+    match advance(dir, r, e, hp, samples, now) {
+        Applied(revision) => {
+            if revision != wanted { return Uncertain("applied ${revision}, intended ${wanted}") }
+            ro _ = write_record(dir, ScheduleRecord { state: done, from: stored, revision, decided: now, due: now + sp.cadence, evidence: bound, result: revision, epoch: e.epoch })
+            Applied(revision)
+        }
+        Uncertain(detail) => {
+            // The write may have landed: reread before anyone decides again.
+            match stored_revision(dir) {
+                Ok(Some(s)) => if s == wanted {
+                    if sync_folder("${dir}/policy").is_err() { return Uncertain(detail) }
+                    ro _ = write_record(dir, ScheduleRecord { state: done, from: stored, revision: s, decided: now, due: now + sp.cadence, evidence: bound, result: s, epoch: e.epoch })
+                    return Applied(s)
+                }
+                _ => ()
+            }
+            Uncertain(detail)
+        }
+        // A hold decided nothing: the record goes back to what it was, its
+        // due moment and epoch untouched.
+        held => {
+            if write_record(dir, rec).is_err() { return Uncertain("schedule restore failed") }
+            held
+        }
+    }
+}

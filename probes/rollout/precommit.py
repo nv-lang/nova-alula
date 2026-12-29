@@ -25,7 +25,8 @@ def build(root):
     assert source.count(publish) == 1
     # The private build stalls only after the temporary file has been synced
     # and closed. The normal executable must recover without this barrier.
-    barrier = '''    if nonce == "pending" {
+    barrier = '''    ro after = (read_opt("./after")?).is_some()
+    if (nonce == "pending" && !after) || (nonce == "schedule" && after && data.to_str_lossy().starts_with("state done")) {
         ro _ = write_whole("./barrier", data, "signal")?
         while true {}
     }
@@ -76,7 +77,50 @@ def proof(root, normal, paused):
     print("PASS SIGKILL before publication, competing change, rollback and stale writer")
 
 
+def schedule_crash(root, normal, paused, after):
+    state = root / ("after-policy" if after else "before-policy")
+    state.mkdir()
+    if after:
+        (state / "after").touch()
+    initial = subprocess.check_output(
+        [normal, "change", "0", "", "-", "-", "old", "reader", "new", "reader"],
+        cwd=state, text=True, timeout=10).split()[1]
+    args = ["tick", "0", initial]
+    policy = state / "policy"
+    record = state / "schedule.record"
+    child = subprocess.Popen([paused, *args], cwd=state)
+    try:
+        until = time.monotonic() + 15
+        while not (state / "barrier").exists():
+            assert child.poll() is None and time.monotonic() < until
+            time.sleep(.005)
+        assert record.read_text().startswith("state open\n")
+        committed = policy.read_text()
+        assert (committed != initial) == after
+        busy = subprocess.check_output([normal, *args], cwd=state, timeout=10)
+        assert busy.startswith(b"held schedule busy")
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=10)
+    assert child.returncode == -9
+    result = subprocess.check_output([normal, *args], cwd=state, timeout=10)
+    current = policy.read_text()
+    assert current != initial and result == f"applied {current}\n".encode()
+    if after:
+        assert current == committed
+    saved = record.read_bytes()
+    assert saved.startswith(b"state done\n")
+    assert subprocess.check_output([normal, *args], cwd=state, timeout=10) == result
+    assert policy.read_text() == current and record.read_bytes() == saved
+    print("PASS scheduler SIGKILL", state.name)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        proof(work, Path(sys.argv[1]).resolve(strict=True), build(work))
+        normal = Path(sys.argv[1]).resolve(strict=True)
+        paused = build(work)
+        proof(work, normal, paused)
+        for after in (False, True):
+            schedule_crash(work, normal, paused, after)
