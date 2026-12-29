@@ -37,7 +37,8 @@ function seek(i){
 function paint(){
   const {meta,history:h,states,common}=model
   const ev=current()
-  const confirmed=ev && cursor===events().length-1 && ev.step===h.step
+  const confirmed=ev && cursor===events().length-1 && ev.step===h.step && ev.state===h.state &&
+    events()[cursor].code==="snapshot_ordered"
   const proof=new Set(confirmed?h.taken:[])
   const active=ev?.state||h?.state||meta.initial
   const ids=new Set(states.map(s=>s.node.name))

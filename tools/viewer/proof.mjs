@@ -1,5 +1,5 @@
 // Linux, Node 22+. No network except the viewer on IPv4 loopback.
-import {spawn,execFileSync} from 'node:child_process'
+import {spawn,execFileSync,spawnSync} from 'node:child_process'
 import {mkdtempSync,readFileSync,writeFileSync,readdirSync,copyFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {resolve,join} from 'node:path'
@@ -52,6 +52,35 @@ try{
   assert.deepEqual(capture(),after)
   writeFileSync(join(root,'done.html'),html)
   const events=join(dir,'inst.events')
+  const original=readFileSync(events,'utf8')
+  const rows=original.trimEnd().split('\n').map(line=>JSON.parse(line))
+  const change=async mutate=>{
+    const draft=structuredClone(rows)
+    mutate(draft)
+    writeFileSync(events,draft.map(e=>JSON.stringify(e)).join('\n')+'\n')
+    const result=spawnSync(viewer,[dir],{encoding:'utf8',timeout:30000})
+    const live=await model()
+    if(live===null){
+      assert.equal(result.status,1)
+    }else{
+      assert.equal(result.status,0)
+      assert.ok(result.stdout.includes('const initial='+JSON.stringify(live)+',live=false'))
+    }
+    return live
+  }
+  assert.ok(b.history.taken.includes('Wait#1'))
+  assert.equal(await change(es=>{for(const e of es)e.trace='unrelated'}),null)
+  assert.equal(await change(es=>{es.at(-1).state='Wait'}),null)
+  for(const mutate of [
+    es=>{es.at(-1).event={code:'engine_resumed',params:{}}},
+    es=>{es.at(-1).event.params.step='0'},
+    es=>{es.pop()}
+  ]){
+    const value=await change(mutate)
+    assert.deepEqual(value.history.taken,[])
+  }
+  writeFileSync(events,original)
+  assert.deepEqual(await model(),b)
   writeFileSync(events,'{"partial":',{flag:'a'})
   assert.deepEqual(await model(),b)
   writeFileSync(join(dir,'input.json'),' ',{flag:'a'})
