@@ -214,6 +214,7 @@ function explain(){
   put('xp-move',[x.before,x.after].filter(Boolean).join(' → '))
   put('xp-verdict',v[1]||'Статус сверки не распознан экраном, итог сверки не известен.')
   xp.bounds.replaceChildren()
+  add(xp.bounds,'li',x.tree_pinned===true?'Байты дерева совпали с отпечатком отчёта.':'Отпечаток дерева в отчёте отсутствует. Точное совпадение дерева не проверено.')
   if(v[0]){
     if(x.verification?.scope!=='none')add(xp.bounds,'li',scopes[x.verification?.scope]||('Сверено: '+(x.verification?.scope||'не указано')))
     add(xp.bounds,'li',x.verification?.proves_row===true?'Отчёт противоречит формату. Сверка состояния не доказывает выбор строки.'

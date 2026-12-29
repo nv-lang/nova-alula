@@ -74,16 +74,22 @@ viewer .alula/live195 --live 39751
 
 ~~~text
 alula explain examples/retry.alula.md --history probes/compare/history.json --side old --step 1 --json > step.json
-viewer examples/retry.alula.json --report step.json > step.html
-viewer examples/retry.alula.json --report step.json --live 39751
+node -e "const f=require('node:fs'),d=f.mkdtempSync('retry-view-'),b=f.readFileSync('examples/retry.alula.json');if(b.at(-1)!==10)throw Error('LF');for(const n of ['registry.md','journal.md','retry.alula.md'])f.copyFileSync('examples/'+n,d+'/'+n);f.writeFileSync(d+'/retry.alula.json',b.subarray(0,-1));console.log(d)"
+viewer DIR/retry.alula.json --report step.json > step.html
+viewer DIR/retry.alula.json --report step.json --live 39751
 ~~~
+
+Замените DIR напечатанным именем. Только для этого примера команда Node
+создаёт копию без конечного LF, поскольку CLI вычисляет отпечаток по дереву
+в памяти до добавления LF при экспорте. Исходный файл остаётся неизменным.
+Просмотрщик не нормализует байты.
 
 Рядом с деревом должны находиться одноимённый исходник .md (если его
 отпечаток указан вместо отпечатка JSON) и закреплённые registry.md и journal.md.
-Пути из отчёта просмотрщик не открывает. Если есть tree_sha256, должны
-совпасть все байты дерева, включая конечный перевод строки. При отсутствии
-этого поля проверяются исходник и зависимости, точное совпадение дерева
-не доказано. Для каталога экземпляра --report отклоняется. Отчёт версии 1
+Пути из отчёта просмотрщик не открывает. Проверяются и верхний tree_sha256,
+и tree_sha256 выбранной стороны в versions. Каждый присутствующий отпечаток
+должен совпадать с точными байтами дерева. Если оба отсутствуют, экран отмечает,
+что точное совпадение дерева не проверено. Для каталога экземпляра --report отклоняется. Отчёт версии 1
 не подтверждает принадлежность события конкретному запуску.
 
 В браузер попадают номер шага, сторона сравнения, переход, идентификаторы
