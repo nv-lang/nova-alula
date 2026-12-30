@@ -5,7 +5,14 @@
 module alula.machine_run
 
 import std.encoding.json.{JsonValue, JsonObject}
-import alula.engine.{Incoming}
+import alula.engine.{Incoming, Environment, Transition, FailCode, StepEnvironment}
+import alula.machine.{ToolHost}
+
+// TracedStep: the opt-in trace of a step. `transition` is the real step, the very result `@step` gives (the orders went to the environment), and the
+// rest is the record of the same evaluation, names only: `checks` (the rows it looked at, in the order of the evaluation), `taken` (the rows the step
+// took, `State#n`, `common#n`, `end:State#n`) and `order_kinds` (the kinds of its orders: `journal`, `send`, `cancel`, `finish`, `signal`, a refusal
+// of a form as `refusal` first). The step is evaluated once.
+export type TracedStep { transition Transition[AlulaState], checks []ExplainCheck, taken []str, order_kinds []str }
 
 fn explain_check_json(c ExplainCheck) -> JsonObject {
     mut o = JsonObject.new()
@@ -14,8 +21,89 @@ fn explain_check_json(c ExplainCheck) -> JsonObject {
     o
 }
 
+/// `checks` as the JSON array of `{row, outcome}`: the array `explain_step` puts in its report.
+export fn checks_json(checks []ExplainCheck) -> JsonValue {
+    mut out = []JsonValue.new()
+    for c in checks { out.push(JsonValue.object(explain_check_json(c))) }
+    JsonValue.array(out)
+}
+
+// One step with the record of the explain on: the evaluator of `alula_step` (the refusal of a form, the orders to the environment, the result), run once.
+fn traced_ctx(machine AlulaMachine, current AlulaState, event Incoming, mut host ToolHost, mut environment Environment) -> Ctx {
+    mut ctx = new_ctx(machine, current, event)
+    ctx.explain.on = true
+    evaluate_ctx(ctx, current, event, host)
+    if ctx.form_refused { environment.order_refusal(FailCode.FormNotFixed) }
+    flush(ctx, environment)
+    ctx
+}
+
+/// The opt-in trace of one step: the real transition (as `@step` gives it: the orders go to the environment, the tools to the default host with
+/// the clock of the event) and, from the same evaluation, `checks`: every row the step chose among as `{row, outcome}` (the meanings of the
+/// outcomes are on `explain_step`). Nothing is evaluated twice. The trace has names only: no datum, input, request, answer or text of an order.
+export fn AlulaMachine @traced_step(current AlulaState, event Incoming, mut environment Environment) -> TracedStep {
+    mut replies = @replies.clone()
+    mut host = ScriptedHost { at: event.at, replies, ids: 0 }
+    alula_traced_step(@, current, event, environment, host)
+}
+
+/// Replaces alula_step for a host collecting a trace. Never invoke both for the same event.
+export fn alula_traced_step(machine AlulaMachine, current AlulaState, event Incoming, mut environment Environment, mut host ToolHost) -> TracedStep {
+    ro ctx = traced_ctx(machine, current, event, host, environment)
+    trace_of(ctx, current)
+}
+
+// The context of the step that ran, read as the trace: the result, the checks, the rows taken, the kinds of the orders.
+fn trace_of(ctx Ctx, current AlulaState) -> TracedStep {
+    mut kinds = []str.new()
+    if ctx.form_refused { kinds.push("refusal") }
+    for p in ctx.planned {
+        kinds.push(match p {
+            PNote(e) => "journal"
+            PSend(s) => "send"
+            PCancel(c) => "cancel"
+            PFinish(c) => "finish"
+            PPass(s) => "signal"
+        })
+    }
+    TracedStep { transition: result_of(ctx, current), checks: ctx.explain.checks, taken: ctx.taken, order_kinds: kinds }
+}
+
+/// The same as `traced_step` when nobody reads the orders: the environment of the step is made and dropped here.
+export fn AlulaMachine @traced_step_default(current AlulaState, event Incoming) -> TracedStep {
+    mut environment = StepEnvironment.new()
+    @traced_step(current, event, environment)
+}
+
+// The report of a traced step: the same trace, read as text.
+fn report_of(machine AlulaMachine, current AlulaState, traced TracedStep) -> JsonObject {
+    ro after = match traced.transition {
+        Go(next) => next.name_probe()
+        Stay => current.name
+    }
+    ro moved = match traced.transition {
+        Go(_) => true
+        Stay => false
+    }
+    mut rows = []JsonValue.new()
+    for row in traced.taken { rows.push(JsonValue.str(row)) }
+    mut orders = []JsonValue.new()
+    for k in traced.order_kinds { orders.push(JsonValue.str(k)) }
+    if moved { orders.push(JsonValue.str("save")) }
+
+    mut report = JsonObject.new()
+    jput(report, "machine", JsonValue.str(machine.name()))
+    jput(report, "before", JsonValue.str(current.name))
+    jput(report, "after", JsonValue.str(after))
+    jput(report, "matched_rows", JsonValue.array(rows))
+    jput(report, "planned_orders", JsonValue.array(orders))
+    jput(report, "checks", checks_json(traced.checks))
+    report
+}
+
 /// Explain one step of the machine from a state and an event: run the step exactly as the engine would (the scripted host, the clock of the
-/// event) and tell what it checked and what it ordered. The machine is not moved: the report is the only result.
+/// event) and tell what it checked and what it ordered. The machine is not moved: the report is the only result. The report is made over
+/// `traced_step_default`: the transition is dropped, the trace of the same evaluation is read.
 /// The report: `machine` (the name), `before` and `after` (the names of the state; `after` is `before` when the machine stays),
 /// `matched_rows` (the rows the step took, `State#n`, `common#n`, `end:State#n`), `planned_orders` (the kinds: `journal`, `send`, `cancel`,
 /// `finish`, `signal`, a refusal of a form as `refusal` first, `save` last when the step goes) and `checks`: every row of every list the step
@@ -29,41 +117,5 @@ fn explain_check_json(c ExplainCheck) -> JsonObject {
 /// The identity of a row: `State#n`, `common#n`, `end:State#n`, `accept:State#n` (the rows of "On accept", numbered from 0),
 /// `invariant#i` (the invariants of the input at the start), `State#n@if#k` (the `if` number `k` among the actions of the row).
 export fn AlulaMachine @explain_step(current AlulaState, event Incoming) -> JsonObject {
-    mut replies = @replies.clone()
-    mut host = ScriptedHost { at: event.at, replies, ids: 0 }
-    mut ctx = new_ctx(@, current, event)
-    ctx.explain.on = true
-    evaluate_ctx(ctx, current, event, host)
-    ro next = result_of(ctx, current).state_value()
-    ro moved = next.is_some()
-    ro after = match next {
-        Some(state) => state.name
-        None => current.name
-    }
-
-    mut rows = []JsonValue.new()
-    for row in ctx.taken { rows.push(JsonValue.str(row)) }
-    mut orders = []JsonValue.new()
-    if ctx.form_refused { orders.push(JsonValue.str("refusal")) }
-    for p in ctx.planned {
-        orders.push(JsonValue.str(match p {
-            PNote(e) => "journal"
-            PSend(s) => "send"
-            PCancel(c) => "cancel"
-            PFinish(c) => "finish"
-            PPass(s) => "signal"
-        }))
-    }
-    if moved { orders.push(JsonValue.str("save")) }
-    mut checks = []JsonValue.new()
-    for c in ctx.explain.checks { checks.push(JsonValue.object(explain_check_json(c))) }
-
-    mut report = JsonObject.new()
-    jput(report, "machine", JsonValue.str(@name()))
-    jput(report, "before", JsonValue.str(current.name))
-    jput(report, "after", JsonValue.str(after))
-    jput(report, "matched_rows", JsonValue.array(rows))
-    jput(report, "planned_orders", JsonValue.array(orders))
-    jput(report, "checks", JsonValue.array(checks))
-    report
+    report_of(@, current, @traced_step_default(current, event))
 }

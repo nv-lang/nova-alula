@@ -128,6 +128,7 @@ function paint(){
   }
   details()
   explain()
+  displayTime()
   $('info').onclick=()=>{journal=false;details()}
   $('effects').onclick=()=>{journal=true;details()}
   const track=$('track')
@@ -244,6 +245,7 @@ function receive(next){
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
     put('status','Нет подтверждённой привязки')
     explain()
+    displayTime()
     for(const k of ['back','forward','follow','effects','info'])$(k).disabled=true
     return
   }
@@ -309,6 +311,15 @@ for(const [key,label] of [['workspace','Исполнение'],['timeline','Ис
  navigation.append(jump)
 }
 navigation.append(openDoc,pickDoc)
+installFamily(navigation)
+const timePanel=add(overviewPanel,'details','','time-panel')
+add(timePanel,'summary','Временная шкала')
+const timeBody=add(timePanel,'section','')
+function displayTime(){
+  timeBody.replaceChildren()
+  if(timePanel.open&&model)mountTimeview(timeBody,model,cursor,seek)
+}
+timePanel.ontoggle=displayTime
 const dialog=document.createElement('dialog'),closeDoc=document.createElement('button'),localDoc=document.createElement('div')
 dialog.className='local-reader'
 closeDoc.textContent='Вернуться к запуску'

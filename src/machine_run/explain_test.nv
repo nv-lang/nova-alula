@@ -3,7 +3,20 @@ module alula.machine_run
 
 import std.text
 import std.encoding.json.{Json}
-import alula.engine.{Incoming, EventKind}
+import alula.engine.{Incoming, EventKind, StepEnvironment, Transition}
+
+fn checks_trace(checks []ExplainCheck) -> str {
+    mut parts = []str.new()
+    for c in checks { parts.push("${c.row}:${c.outcome}") }
+    parts.join(",")
+}
+
+fn state_of(t Transition[AlulaState], current AlulaState) -> AlulaState {
+    match t {
+        Go(next) => next
+        Stay => current
+    }
+}
 
 fn checks_text(report JsonObject) -> str => checks_of(report).join(",")
 
@@ -121,4 +134,56 @@ test "explain: the step is run once and gives the report of the step the engine 
     ro live = run1(m, working, stamped(EventKind.Answered, "answer", Some("agent-1"), "ready"))
     assert(texts_of(report, "planned_orders").len() == live.orders.len())
     assert(live.state.name == report.get("after").unwrap().str().unwrap())
+}
+
+test "trace: the traced step is the real step and carries the checks of the same evaluation" {
+    ro m = gate()
+    ro working = started_gate()
+    ro event = stamped(EventKind.Refused, "answer", Some("agent-1"), "Timeout")
+    mut environment = StepEnvironment.new()
+    ro traced = m.traced_step(working, event, environment)
+    ro live = run1(m, working, event)
+    // the transition is the one the engine gets: the state, and the orders in the environment
+    ro state = state_of(traced.transition, working)
+    assert(state.name == "Halted")
+    assert(state.name == live.state.name)
+    assert(summary(environment.orders) == summary(live.orders))
+    // the checks are those of the explain of the same step, nothing was evaluated again
+    assert(checks_trace(traced.checks) == "common#1:pattern_false,common#2:pattern_false,common:no_row,accept:Work:no_row,Work#1:pattern_false,Work#2:chosen,end:Halted#1:guard_false,end:Halted#2:chosen")
+    assert(checks_trace(traced.checks) == checks_text(m.explain_step(working, event)))
+    assert(traced.taken.join(",") == "Work#2,end:Halted#2")
+    assert(traced.order_kinds.join(",") == "journal,finish")
+}
+
+test "trace: a self-transition is committed even when the state name stays the same" {
+    ro m = gate()
+    // a live step keeps no record: the trace is the opt-in
+    ro paused = run1(m, started_gate(), stop_by("ann")).state
+    assert(paused.taken.len() > 0)
+    ro traced = m.traced_step_default(paused, stop_by("ann"))
+    match traced.transition {
+        Stay => panic("the second stop selects the common fallback")
+        Go(next) => assert(next.name == "Pause")
+    }
+    assert(checks_trace(traced.checks) == "common#1:guard_false,common#2:chosen")
+    // the checks as JSON are the array of the report
+    ro report = m.explain_step(paused, stop_by("ann"))
+    assert(report.get("checks").unwrap().to_str() == checks_json(traced.checks).to_str())
+    // an event the machine does not know: nothing checked, the transition stays
+    ro unknown = m.traced_step_default(started_gate(), signal_in("no_such_signal", ""))
+    match unknown.transition {
+        Stay => ()
+        Go(_) => panic("unknown signal must not advance")
+    }
+    assert(checks_trace(unknown.checks) == checks_text(m.explain_step(started_gate(), signal_in("no_such_signal", ""))))
+    assert(unknown.taken.len() == 0)
+}
+
+test "trace: the trace has names only" {
+    ro m = gate()
+    ro traced = m.traced_step_default(started_gate(), stop_by("secret-author"))
+    ro text = checks_json(traced.checks).to_str()
+    assert(!text.contains("author"))
+    assert(!text.contains("secret-author"))
+    for row in traced.taken { assert(!row.contains("secret-author")) }
 }

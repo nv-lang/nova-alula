@@ -12,7 +12,7 @@ const here=fileURLToPath(new URL('.',import.meta.url))
 const binary=process.argv[2]||process.env.CHROMIUM
 assert.ok(binary,'usage: node screen.test.mjs /absolute/chrome')
 const css=readFileSync(join(here,'src','screen.css'),'utf8')
-const app=['reader.js','brief.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
+const app=['reader.js','brief.js','family.js','timeview.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
 const host=readFileSync(join(here,'src','viewer.nv'),'utf8')
 
 // The HTML skeleton mirrors panel() in viewer.nv; the NovaUI graph client is replaced by a stub.
@@ -136,7 +136,7 @@ try{
     await visit(pathToFileURL(process.argv[3]).href)
     await call('DOM.enable')
     const {root}=await call('DOM.getDocument')
-    const {nodeId}=await call('DOM.querySelector',{nodeId:root.nodeId,selector:'.overview-panel input'})
+    const {nodeId}=await call('DOM.querySelector',{nodeId:root.nodeId,selector:'.overview-panel input[accept]'})
     await call('DOM.setFileInputFiles',{nodeId,files:[join(here,'../../examples/batch.alula.md')]})
     await until(()=>evaluate("!!document.querySelector('dialog table')"),'batch tables')
     const clickTab=i=>evaluate("document.querySelectorAll('dialog nav button')["+i+"].click()")
@@ -145,8 +145,26 @@ try{
     await clickTab(2)
     await until(()=>evaluate("!!document.querySelector('dialog svg [data-kind=edge]')"),'batch graph')
     await evaluate("document.querySelector('dialog svg [data-kind=edge]').dispatchEvent(new MouseEvent('click',{bubbles:true}))")
-    await until(()=>evaluate("!!document.querySelector('dialog [data-line][style]')"),'edge to source')
-    await evaluate("document.querySelector('dialog').close()")
+    await until(()=>evaluate("!!document.querySelector('dialog [data-line][aria-current=true]')"),'edge to source')
+    const line=await evaluate("document.querySelector('dialog [data-line][aria-current=true]').dataset.line")
+    await clickTab(1)
+    assert.ok(await evaluate("!!document.querySelector('dialog tr[aria-current=true]')"))
+    await clickTab(2)
+    assert.ok(await evaluate("document.querySelector('dialog[open]').textContent.includes('строки "+line+"')"))
+    await evaluate("document.querySelector('dialog[open]').close()")
+    await evaluate(`(()=>{
+      const input=document.querySelector('input[multiple]'),files=new DataTransfer()
+      for(const trace of ['root','root/child']){
+        const lines=['machine_started','request_ordered','request_sent','request_closed'].map((code,step)=>
+          JSON.stringify({trace,step,at:100+step,request:'child',event:{code,params:{machine:'Batch'}}}))
+        files.items.add(new File([lines.join('\\n')+'\\n'],trace.replace('/','-')+'.events'))
+      }
+      input.files=files.files;input.dispatchEvent(new Event('change'))
+    })()`)
+    await until(()=>evaluate("!!document.querySelector('dialog[open] li li button')"),'nested request')
+    await evaluate("document.querySelector('dialog[open] li li button').click()")
+    assert.equal(await evaluate("Array.from(document.querySelectorAll('dialog[open] .tv-row')).at(-1).querySelectorAll('.tv-span').length"),2)
+    await evaluate("document.querySelector('dialog[open]').close()")
     console.log('Batch reader PASS')
   }
   await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'},{name:'forced-colors',value:'active'}]})
@@ -164,7 +182,7 @@ try{
     })()`)
     await until(()=>evaluate("document.querySelector('dialog[open]')?.textContent.includes('LocalProbe')"),'local document')
     assert.equal(await evaluate("document.querySelectorAll('dialog img').length"),0)
-    await evaluate("document.querySelector('dialog').close()")
+    await evaluate("document.querySelector('dialog[open]').close()")
     assert.equal(await text('status'),before)
     for(const status of Object.keys(names)){
       await open(withReport(report(status)))
