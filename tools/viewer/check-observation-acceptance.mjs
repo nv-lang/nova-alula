@@ -178,8 +178,9 @@ async function checkTab(width){
     await tab.evaluate(()=>window.late.watch.disconnect())
     await checkDiagnosis(tab,refresh)
     await checkFreshness({tab,refresh,visible,display,select,disconnect:v=>{unavailable=v}})
+    await checkCards(tab)
     assert.deepEqual(errors,[])
-    console.log('PASS',width,'keyboard project switch, late response, source loss, recovery and freshness')
+    console.log('PASS',width,'card hover, click, Enter, back focus, keyboard project switch, late response, source loss, recovery and freshness')
   }finally{await tab.close()}
 }
 
@@ -282,4 +283,45 @@ async function checkDiagnosis(tab,refresh){
   await box.getByText(/AwaitProfile/).first().waitFor()
   assert.doesNotMatch(await box.innerText(),/МСК|QuotaCheck|Passes|Queued/)
   await tab.getByRole('button',{name:'Обзор',exact:true}).press('Enter')
+}
+
+async function checkCards(tab){
+  const source=sample('east')
+  const runs=source.scenarios[0].runs
+  runs.push({...runs[0],id:'second',label:'Second',detail:'SecondDetail'})
+  put('east',source)
+  await tab.goto(origin+'/#east/review')
+  await tab.reload()
+  const cards=tab.locator('#content .grid a')
+  await cards.nth(1).waitFor()
+  const style=a=>a.evaluate(node=>{
+    const css=getComputedStyle(node)
+    return [css.backgroundColor,css.borderColor,css.boxShadow,css.transform]
+  })
+  for(const i of [0,1]){
+    const card=cards.nth(i)
+    await tab.mouse.move(0,0)
+    const normal=await style(card)
+    await card.hover()
+    assert.notDeepEqual(await style(card),normal,'no hover feedback for card '+i)
+    const url=origin+'/#east/review/'+runs[i].id+'/execution'
+    if(i===0)await card.locator('strong').click()
+    else await card.press('Enter')
+    await tab.waitForURL(url)
+    await tab.locator('.surface').getByText(runs[i].detail,{exact:true}).waitFor()
+    await tab.locator('.tabs [data-focus=execution][aria-pressed=true]').waitFor()
+    if(i===1){
+      await tab.reload()
+      await tab.locator('.tabs [data-focus=execution][aria-pressed=true]').waitFor()
+      await tab.getByRole('button',{name:'Диагностика',exact:true}).press('Enter')
+      await tab.waitForURL(url.replace('/execution','/diagnosis'))
+    }
+    await tab.goBack()
+    await tab.waitForURL(origin+'/#east/review')
+    await card.waitFor()
+    await tab.waitForFunction(index=>document.querySelectorAll('#content .grid a')[index]===document.activeElement,i)
+    assert.equal(await tab.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
+  }
+  await tab.locator('.graph-link').press('Enter')
+  await tab.locator('.surface a[href="/machine/east/review/audit"]').waitFor()
 }

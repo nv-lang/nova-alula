@@ -109,11 +109,16 @@ function link(box, name, href, active) {
   if (active) a.setAttribute('aria-current','page')
   return a
 }
+let lastRoute = null
 function draw() {
-  const [id, scenarioId, runId] = location.hash.slice(1).split('/')
+  const [id, scenarioId, runId, view] = location.hash.slice(1).split('/')
   const item = id ? projects.find(p => p.id === id) : projects[0]
   const key = item?.id
-  if (selected !== key) { tab = 'overview'; selected = key }
+  if (selected !== key || lastRoute !== location.hash) {
+    tab = TABS.some(([name])=>name===view) ? view : 'overview'
+    selected = key
+    lastRoute = location.hash
+  }
   const nowFocused = document.activeElement
   const restore = nowFocused?.dataset.focus || nowFocused?.getAttribute('href')
   for (const [index,p] of projects.entries()) {
@@ -150,9 +155,18 @@ function draw() {
     const b = el('button',tabs,name)
     b.dataset.focus = value
     b.setAttribute('aria-pressed',String(tab===value))
-    b.onclick = () => { tab = value; draw() }
+    b.onclick = () => {
+      if (view) history.replaceState(null,'',base+(runId||'')+'/'+value)
+      tab = value
+      draw()
+      tabsFocus()
+    }
   }
   const box = el('section',content,null,'surface')
+  if (s.machines.length && tab!=='machines') {
+    const browse = link(box,'Схемы и правила переходов · '+s.machines.length,base+(runId||'')+'/machines')
+    browse.className = 'graph-link'
+  }
   if (tab==='machines') {
     el('h2',box,'Справочные схемы · '+s.machines.length)
     el('p',box,s.machines.length?'Откройте схему для изучения состояний и правил. Отметки исполнения здесь не выводятся.':'Источник передаёт только сводку без схем.')
@@ -162,7 +176,8 @@ function draw() {
     el('h2',box,'Запуски и задачи · '+s.runs.length)
     const grid = el('div',box,null,'grid')
     for (const v of s.runs) {
-      const card = link(grid,'',base+v.id,v===r)
+      const card = link(grid,'',base+v.id+'/execution',v===r)
+      card.className = 'run-card'
       el('small',card,statusLabel(v),v.status)
       el('strong',card,v.label)
       el('span',card,v.stage)
@@ -176,12 +191,12 @@ function draw() {
     if (r) {
       const open = el('button',box,'Исполнение · '+r.label)
       open.dataset.focus='open'
-      open.onclick=()=>{tab='execution'; draw(); tabsFocus()}
+      open.onclick=()=>{location.hash=base+r.id+'/execution'}
     }
   } else {
     const runs = el('nav',box,null,'runs')
     runs.setAttribute('aria-label','Запуски')
-    for (const v of s.runs) link(runs,v.label,base+v.id,v===r)
+    for (const v of s.runs) link(runs,v.label,base+v.id+'/'+tab,v===r)
     if (!r) el('p',box,'Запуск недоступен')
     else {
       el('h2',box,r.label)
@@ -248,7 +263,17 @@ async function poll() {
   await Promise.all(Array.from({length:4},load))
 }
 byId('refresh').onclick = poll
-window.addEventListener('hashchange',()=>{draw();poll()})
+window.addEventListener('hashchange',event=>{
+  // A tab change replaces the view in history but keeps the same run.
+  const before = new URL(event.oldURL).hash.split('/')
+  if (before.length === 4 && TABS.some(([name])=>name===before[3])) before[3] = 'execution'
+  const cardHash = before.join('/')
+  draw()
+  const originCard = Array.from(content.querySelectorAll('.run-card')).find(a=>a.hash===cardHash)
+  if (originCard) originCard.focus()
+  else if (location.hash.split('/').length===4) tabsFocus()
+  poll()
+})
 setInterval(poll,POLL_SECONDS*1000)
 setInterval(() => {
   const expired = projects.some(({id},index) =>
