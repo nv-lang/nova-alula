@@ -43,3 +43,7 @@
 - [193. Ограниченный поиск нарушений в машине](tasks/193-verify.ru.md)
 - [194. Поэтапное обновление машин](tasks/194-rollout.ru.md)
 - [195. Визуализация работы машин](tasks/195-state-visualization.ru.md)
+- [196. Полнота переходов и продолжение сценария](tasks/196-transition-coverage.ru.md)
+- [197. Подтверждение переноса экземпляра между версиями](tasks/197-migration-evidence.ru.md)
+- [198. Совместимость с Oracle 0.1.20](tasks/198-oracle020-acceptance.ru.md)
+- [199. Готовность Алулы 0.39 к выпуску](tasks/199-release-readiness.ru.md)

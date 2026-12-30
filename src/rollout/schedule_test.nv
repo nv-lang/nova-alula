@@ -1,7 +1,7 @@
 module alula.rollout
 
-import std.fs.{create_dir, Path, remove_dir_all}
-import std.os.{Os}
+import std.fs.{real_fs, create_dir, Path, remove_dir_all}
+import std.os.{real_os, Os}
 import alula.durable.{take, release, write_whole, read_opt}
 
 fn s_stable() -> Deployment => { artifact: "old", authority: "reader" }
@@ -83,217 +83,229 @@ fn s_hold(a Advance, want str) -> () {
 fn s_next(proposed Rollout, previous str) Fs -> str => "${rollout_digest(proposed)}:${digest(previous)}"
 
 test "schedule promotes under cadence, never waits for a rollback and restarts from the record" {
-    ro dir = s_scratch("walk")
-    ro sp = s_schedule(1000, 0)
-    ro start = s_policy(0)
-    ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
-    // The first decision has no due moment.
-    s_want(s_step(dir, sp, first, start, 500, false, 1000, 7, Improved), s_next(s_policy(500), first))
-    ro mid = s_policy(500)
-    ro second = s_next(mid, first)
-    // Fresh samples of the new revision, but before the due moment: held, nothing changes.
-    s_hold(s_step(dir, sp, second, mid, 2500, false, 1500, 7, Improved), "due at 2000")
-    assert(s_text(dir, "policy") == second)
-    // A rollback never waits for the cadence.
-    s_want(s_step(dir, sp, second, mid, 0, true, 1500, 7, Improved), s_next(start, second))
-    ro back = s_next(start, second)
-    assert(s_text(dir, "policy") == back)
-    // After a restart the same host state is a stale request: it cannot decide twice.
-    s_hold(s_step(dir, sp, second, mid, 2500, false, 1500, 7, Improved), "stale revision")
-    // The rollback set its own due moment; samples of the old revision never count.
-    // Samples of the rolled-back revision are of another revision under `back`.
-    ro stale_r = s_request(back, start, mid, 7)
-    s_hold(schedule_step(dir, sp, stale_r, s_evidence(stale_r, Improved), s_health(), s_samples(second, false, 2500), 2500), "samples 0 of 3, 3 of another revision or candidate")
-    s_want(s_step(dir, sp, back, start, 500, false, 2500, 7, Improved), s_next(mid, back))
-    ro again = s_text(dir, "policy")
-    assert(again.starts_with("${rollout_digest(mid)}:"))
-    // The one record of the directory names the last decision, closed.
-    ro record = s_text(dir, "schedule.record")
-    assert(record.contains("state done"))
-    assert(record.contains("result ${again}"))
-    assert(record.contains("decided 2500"))
-    assert(record.contains("due 3500"))
-    s_gone(dir)
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = s_scratch("walk")
+        ro sp = s_schedule(1000, 0)
+        ro start = s_policy(0)
+        ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
+        // The first decision has no due moment.
+        s_want(s_step(dir, sp, first, start, 500, false, 1000, 7, Improved), s_next(s_policy(500), first))
+        ro mid = s_policy(500)
+        ro second = s_next(mid, first)
+        // Fresh samples of the new revision, but before the due moment: held, nothing changes.
+        s_hold(s_step(dir, sp, second, mid, 2500, false, 1500, 7, Improved), "due at 2000")
+        assert(s_text(dir, "policy") == second)
+        // A rollback never waits for the cadence.
+        s_want(s_step(dir, sp, second, mid, 0, true, 1500, 7, Improved), s_next(start, second))
+        ro back = s_next(start, second)
+        assert(s_text(dir, "policy") == back)
+        // After a restart the same host state is a stale request: it cannot decide twice.
+        s_hold(s_step(dir, sp, second, mid, 2500, false, 1500, 7, Improved), "stale revision")
+        // The rollback set its own due moment; samples of the old revision never count.
+        // Samples of the rolled-back revision are of another revision under `back`.
+        ro stale_r = s_request(back, start, mid, 7)
+        s_hold(schedule_step(dir, sp, stale_r, s_evidence(stale_r, Improved), s_health(), s_samples(second, false, 2500), 2500), "samples 0 of 3, 3 of another revision or candidate")
+        s_want(s_step(dir, sp, back, start, 500, false, 2500, 7, Improved), s_next(mid, back))
+        ro again = s_text(dir, "policy")
+        assert(again.starts_with("${rollout_digest(mid)}:"))
+        // The one record of the directory names the last decision, closed.
+        ro record = s_text(dir, "schedule.record")
+        assert(record.contains("state done"))
+        assert(record.contains("result ${again}"))
+        assert(record.contains("decided 2500"))
+        assert(record.contains("due 3500"))
+        s_gone(dir)
+    }
 }
 
 test "interrupted rollback preserves the previous deadline and epoch" {
-    ro dir = s_scratch("prior")
-    ro initial = s_policy(0)
-    ro first = change_rollout(dir, "", initial, rollout_digest(initial)).unwrap()
-    ro mid = s_policy(500)
-    ro current = s_next(mid, first)
-    ro sp = s_schedule(1000, 0)
-    s_want(s_step(dir, sp, first, initial, 500, false, 1000, 7, Improved), current)
-    ro prior = s_text(dir, "schedule.record")
-    ro request = s_request(current, mid, initial, 9)
-    ro pending = ScheduleRecord { state: open, from: current, revision: s_next(initial, current),
-        decided: 1500, due: 2500, evidence: evidence_digest(s_evidence(request, Improved)), result: "", epoch: 9 }
-    write_schedule(dir, "${record_text(pending)}--previous--\n${prior}").unwrap()
-    s_hold(s_step(dir, sp, current, mid, 2500, false, 1999, 7, Improved), "due at 2000")
-    assert(s_text(dir, "schedule.record") == prior)
-    s_hold(s_step(dir, sp, current, mid, 2500, false, 2000, 6, Improved), "stale epoch 6")
-    s_hold(s_step(dir, sp, current, mid, 2500, false, 9223372036854775807, 7, Improved), "clock overflow")
-    s_want(s_step(dir, sp, current, mid, 2500, false, 2000, 7, Improved), s_next(s_policy(2500), current))
-    s_gone(dir)
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = s_scratch("prior")
+        ro initial = s_policy(0)
+        ro first = change_rollout(dir, "", initial, rollout_digest(initial)).unwrap()
+        ro mid = s_policy(500)
+        ro current = s_next(mid, first)
+        ro sp = s_schedule(1000, 0)
+        s_want(s_step(dir, sp, first, initial, 500, false, 1000, 7, Improved), current)
+        ro prior = s_text(dir, "schedule.record")
+        ro request = s_request(current, mid, initial, 9)
+        ro pending = ScheduleRecord { state: open, from: current, revision: s_next(initial, current),
+            decided: 1500, due: 2500, evidence: evidence_digest(s_evidence(request, Improved)), result: "", epoch: 9 }
+        write_schedule(dir, "${record_text(pending)}--previous--\n${prior}").unwrap()
+        s_hold(s_step(dir, sp, current, mid, 2500, false, 1999, 7, Improved), "due at 2000")
+        assert(s_text(dir, "schedule.record") == prior)
+        s_hold(s_step(dir, sp, current, mid, 2500, false, 2000, 6, Improved), "stale epoch 6")
+        s_hold(s_step(dir, sp, current, mid, 2500, false, 9223372036854775807, 7, Improved), "clock overflow")
+        s_want(s_step(dir, sp, current, mid, 2500, false, 2000, 7, Improved), s_next(s_policy(2500), current))
+        s_gone(dir)
+    }
 }
 
 test "schedule reconciles an open intent from the stored revision and fails closed on another" {
-    ro dir = s_scratch("intent")
-    ro sp = s_schedule(0, 0)
-    ro start = s_policy(0)
-    ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
-    ro r = s_request(first, start, s_policy(500), 7)
-    ro e = s_evidence(r, Improved)
-    ro hp = s_health()
-    // The intent is on the disk before the step: the step left a closed record.
-    s_want(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1000), 1000), s_next(s_policy(500), first))
-    ro applied = s_next(s_policy(500), first)
-    assert(s_text(dir, "policy") == applied)
-    // A stop between the step and the closing of the record: the intent stays open.
-    ro open_text = "state open\nfrom ${first}\nrevision ${applied}\ndecided 1000\ndue 1000\nevidence ${evidence_digest(e)}\nresult \nepoch 7\n--previous--\n${record_text(fresh_record())}"
-    write_whole("${dir}/schedule.record", open_text.bytes(), "test").unwrap()
-    // The same request again: the stored revision is the intended one, the
-    // evidence is the one named — the lost answer is repeated, nothing is decided twice.
-    s_want(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1000), 1000), applied)
-    assert(s_text(dir, "policy") == applied)
-    assert(s_text(dir, "schedule.record").contains("state done"))
-    assert(s_text(dir, "schedule.record").contains("result ${applied}"))
-    // The same open intent with other evidence is not a proof: stale, closed, nothing decided.
-    write_whole("${dir}/schedule.record", open_text.bytes(), "test").unwrap()
-    ro other = s_evidence(r, Equivalent)
-    s_hold(schedule_step(dir, sp, r, other, hp, s_samples(first, false, 1000), 1000), "stale revision")
-    assert(s_text(dir, "policy") == applied)
-    // A stop between the intent and the step: the stored revision is the one
-    // the step came from, so the intent is closed and the step is decided now.
-    ro mid = s_policy(500)
-    ro r2 = s_request(applied, mid, s_policy(2500), 7)
-    ro e2 = s_evidence(r2, Improved)
-    ro intent2 = "state open\nfrom ${applied}\nrevision ${s_next(s_policy(2500), applied)}\ndecided 1200\ndue 1200\nevidence ${evidence_digest(e2)}\nresult \nepoch 7\n--previous--\n${record_text(fresh_record())}"
-    write_whole("${dir}/schedule.record", intent2.bytes(), "test").unwrap()
-    s_want(schedule_step(dir, sp, r2, e2, hp, s_samples(applied, false, 1200), 1200), s_next(s_policy(2500), applied))
-    ro third = s_text(dir, "policy")
-    assert(third == s_next(s_policy(2500), applied))
-    // The same open intent with a third revision stored: nobody knows what
-    // happened; the schedule fails closed and touches nothing.
-    ro foreign = "state open\nfrom ${first}\nrevision ${applied}\ndecided 1200\ndue 1200\nevidence ${evidence_digest(e2)}\nresult \nepoch 7\n--previous--\n${record_text(fresh_record())}"
-    write_whole("${dir}/schedule.record", foreign.bytes(), "test").unwrap()
-    ro r3 = s_request(third, s_policy(2500), s_policy(10000), 7)
-    match schedule_step(dir, sp, r3, s_evidence(r3, Improved), hp, s_samples(third, false, 1300), 1300) {
-        Uncertain(d) => assert(d.starts_with("reconcile: stored ${third}"))
-        v => panic("wanted an uncertain reconcile, got ${advance_text(v)}")
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = s_scratch("intent")
+        ro sp = s_schedule(0, 0)
+        ro start = s_policy(0)
+        ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
+        ro r = s_request(first, start, s_policy(500), 7)
+        ro e = s_evidence(r, Improved)
+        ro hp = s_health()
+        // The intent is on the disk before the step: the step left a closed record.
+        s_want(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1000), 1000), s_next(s_policy(500), first))
+        ro applied = s_next(s_policy(500), first)
+        assert(s_text(dir, "policy") == applied)
+        // A stop between the step and the closing of the record: the intent stays open.
+        ro open_text = "state open\nfrom ${first}\nrevision ${applied}\ndecided 1000\ndue 1000\nevidence ${evidence_digest(e)}\nresult \nepoch 7\n--previous--\n${record_text(fresh_record())}"
+        write_whole("${dir}/schedule.record", open_text.bytes(), "test").unwrap()
+        // The same request again: the stored revision is the intended one, the
+        // evidence is the one named — the lost answer is repeated, nothing is decided twice.
+        s_want(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1000), 1000), applied)
+        assert(s_text(dir, "policy") == applied)
+        assert(s_text(dir, "schedule.record").contains("state done"))
+        assert(s_text(dir, "schedule.record").contains("result ${applied}"))
+        // The same open intent with other evidence is not a proof: stale, closed, nothing decided.
+        write_whole("${dir}/schedule.record", open_text.bytes(), "test").unwrap()
+        ro other = s_evidence(r, Equivalent)
+        s_hold(schedule_step(dir, sp, r, other, hp, s_samples(first, false, 1000), 1000), "stale revision")
+        assert(s_text(dir, "policy") == applied)
+        // A stop between the intent and the step: the stored revision is the one
+        // the step came from, so the intent is closed and the step is decided now.
+        ro mid = s_policy(500)
+        ro r2 = s_request(applied, mid, s_policy(2500), 7)
+        ro e2 = s_evidence(r2, Improved)
+        ro intent2 = "state open\nfrom ${applied}\nrevision ${s_next(s_policy(2500), applied)}\ndecided 1200\ndue 1200\nevidence ${evidence_digest(e2)}\nresult \nepoch 7\n--previous--\n${record_text(fresh_record())}"
+        write_whole("${dir}/schedule.record", intent2.bytes(), "test").unwrap()
+        s_want(schedule_step(dir, sp, r2, e2, hp, s_samples(applied, false, 1200), 1200), s_next(s_policy(2500), applied))
+        ro third = s_text(dir, "policy")
+        assert(third == s_next(s_policy(2500), applied))
+        // The same open intent with a third revision stored: nobody knows what
+        // happened; the schedule fails closed and touches nothing.
+        ro foreign = "state open\nfrom ${first}\nrevision ${applied}\ndecided 1200\ndue 1200\nevidence ${evidence_digest(e2)}\nresult \nepoch 7\n--previous--\n${record_text(fresh_record())}"
+        write_whole("${dir}/schedule.record", foreign.bytes(), "test").unwrap()
+        ro r3 = s_request(third, s_policy(2500), s_policy(10000), 7)
+        match schedule_step(dir, sp, r3, s_evidence(r3, Improved), hp, s_samples(third, false, 1300), 1300) {
+            Uncertain(d) => assert(d.starts_with("reconcile: stored ${third}"))
+            v => panic("wanted an uncertain reconcile, got ${advance_text(v)}")
+        }
+        assert(s_text(dir, "policy") == third)
+        // An unreadable record is never taken for an absent one.
+        write_whole("${dir}/schedule.record", "state maybe\n".bytes(), "test").unwrap()
+        match schedule_step(dir, sp, r3, s_evidence(r3, Improved), hp, s_samples(third, false, 1300), 1300) {
+            Uncertain(d) => s_eq(d, "unreadable schedule record")
+            v => panic("wanted an unreadable record, got ${advance_text(v)}")
+        }
+        assert(s_text(dir, "policy") == third)
+        s_gone(dir)
     }
-    assert(s_text(dir, "policy") == third)
-    // An unreadable record is never taken for an absent one.
-    write_whole("${dir}/schedule.record", "state maybe\n".bytes(), "test").unwrap()
-    match schedule_step(dir, sp, r3, s_evidence(r3, Improved), hp, s_samples(third, false, 1300), 1300) {
-        Uncertain(d) => s_eq(d, "unreadable schedule record")
-        v => panic("wanted an unreadable record, got ${advance_text(v)}")
-    }
-    assert(s_text(dir, "policy") == third)
-    s_gone(dir)
 }
 
 test "schedule refuses a stale revision, a replay of the same policy digest and a stale epoch" {
-    ro dir = s_scratch("replay")
-    ro sp = s_schedule(0, 0)
-    ro start = s_policy(0)
-    ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
-    ro r = s_request(first, start, s_policy(500), 7)
-    ro e = s_evidence(r, Improved)
-    ro hp = s_health()
-    s_want(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1000), 1000), s_next(s_policy(500), first))
-    ro mid = s_policy(500)
-    ro second = s_next(mid, first)
-    // A rollback gives the first policy its digest back, never its revision.
-    s_want(s_step(dir, sp, second, mid, 0, true, 1100, 7, Improved), s_next(start, second))
-    ro back = s_next(start, second)
-    assert(rollout_digest(s_policy(0)) == rollout_digest(start))
-    assert(back != first)
-    // The request of the first decision, the same digest as the stored policy,
-    // is stale: its revision is not stored and its evidence is not the last result.
-    s_hold(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1200), 1200), "stale revision")
-    // The evidence of the first revision under the new revision is refused by the gate.
-    ro replay = GateRequest { revision: back, current: start, proposed: mid, known: [s_stable(), s_candidate()], trusted: ["trusted-host"], required: [], changes: [], reviews: [], epoch: 7 }
-    ro stale_e = GateEvidence { revision: first, epoch: 7, comparison: e.comparison, checks: e.checks }
-    s_hold(schedule_step(dir, sp, replay, stale_e, hp, s_samples(back, false, 1200), 1200), "promote 500: stale evidence: ${first}")
-    // A foreign revision, made from the same digest, is stale too.
-    ro foreign = s_request(s_next(start, "x"), start, mid, 7)
-    s_hold(schedule_step(dir, sp, foreign, s_evidence(foreign, Improved), hp, s_samples(back, false, 1200), 1200), "stale revision")
-    assert(s_text(dir, "policy") == back)
-    // An evidence epoch lower than the recorded one is stale, on either side of the pair.
-    ro old = s_request(back, start, mid, 6)
-    s_hold(schedule_step(dir, sp, old, s_evidence(old, Improved), hp, s_samples(back, false, 1200), 1200), "stale epoch 6")
-    ro mixed = GateRequest { revision: back, current: start, proposed: mid, known: [s_stable(), s_candidate()], trusted: ["trusted-host"], required: [], changes: [], reviews: [], epoch: 7 }
-    ro mixed_e = GateEvidence { revision: back, epoch: 8, comparison: e.comparison, checks: e.checks }
-    s_hold(schedule_step(dir, sp, mixed, mixed_e, hp, s_samples(back, false, 1200), 1200), "promote 500: stale evidence: epoch 8")
-    // The same epoch with fresh samples goes on.
-    s_want(s_step(dir, sp, back, start, 500, false, 1200, 7, Improved), s_next(mid, back))
-    s_gone(dir)
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = s_scratch("replay")
+        ro sp = s_schedule(0, 0)
+        ro start = s_policy(0)
+        ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
+        ro r = s_request(first, start, s_policy(500), 7)
+        ro e = s_evidence(r, Improved)
+        ro hp = s_health()
+        s_want(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1000), 1000), s_next(s_policy(500), first))
+        ro mid = s_policy(500)
+        ro second = s_next(mid, first)
+        // A rollback gives the first policy its digest back, never its revision.
+        s_want(s_step(dir, sp, second, mid, 0, true, 1100, 7, Improved), s_next(start, second))
+        ro back = s_next(start, second)
+        assert(rollout_digest(s_policy(0)) == rollout_digest(start))
+        assert(back != first)
+        // The request of the first decision, the same digest as the stored policy,
+        // is stale: its revision is not stored and its evidence is not the last result.
+        s_hold(schedule_step(dir, sp, r, e, hp, s_samples(first, false, 1200), 1200), "stale revision")
+        // The evidence of the first revision under the new revision is refused by the gate.
+        ro replay = GateRequest { revision: back, current: start, proposed: mid, known: [s_stable(), s_candidate()], trusted: ["trusted-host"], required: [], changes: [], reviews: [], epoch: 7 }
+        ro stale_e = GateEvidence { revision: first, epoch: 7, comparison: e.comparison, checks: e.checks }
+        s_hold(schedule_step(dir, sp, replay, stale_e, hp, s_samples(back, false, 1200), 1200), "promote 500: stale evidence: ${first}")
+        // A foreign revision, made from the same digest, is stale too.
+        ro foreign = s_request(s_next(start, "x"), start, mid, 7)
+        s_hold(schedule_step(dir, sp, foreign, s_evidence(foreign, Improved), hp, s_samples(back, false, 1200), 1200), "stale revision")
+        assert(s_text(dir, "policy") == back)
+        // An evidence epoch lower than the recorded one is stale, on either side of the pair.
+        ro old = s_request(back, start, mid, 6)
+        s_hold(schedule_step(dir, sp, old, s_evidence(old, Improved), hp, s_samples(back, false, 1200), 1200), "stale epoch 6")
+        ro mixed = GateRequest { revision: back, current: start, proposed: mid, known: [s_stable(), s_candidate()], trusted: ["trusted-host"], required: [], changes: [], reviews: [], epoch: 7 }
+        ro mixed_e = GateEvidence { revision: back, epoch: 8, comparison: e.comparison, checks: e.checks }
+        s_hold(schedule_step(dir, sp, mixed, mixed_e, hp, s_samples(back, false, 1200), 1200), "promote 500: stale evidence: epoch 8")
+        // The same epoch with fresh samples goes on.
+        s_want(s_step(dir, sp, back, start, 500, false, 1200, 7, Improved), s_next(mid, back))
+        s_gone(dir)
+    }
 }
 
 test "schedule holds the clock, an invalid policy, a busy lock and a missing policy" {
-    ro dir = s_scratch("clock")
-    ro start = s_policy(0)
-    ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
-    s_hold(s_step(dir, s_schedule(0, 0), first, start, 500, false, -1, 7, Improved), "clock invalid")
-    s_hold(s_step(dir, s_schedule(-1, 0), first, start, 500, false, 1000, 7, Improved), "invalid schedule policy")
-    s_hold(s_step(dir, s_schedule(0, -1), first, start, 500, false, 1000, 7, Improved), "invalid schedule policy")
-    s_want(s_step(dir, s_schedule(0, 0), first, start, 500, false, 1000, 7, Improved), s_next(s_policy(500), first))
-    ro mid = s_policy(500)
-    ro second = s_next(mid, first)
-    // The clock moved back past the last decision: held, and not by the samples.
-    s_hold(s_step(dir, s_schedule(0, 0), second, mid, 2500, false, 900, 7, Improved), "clock moved back 100")
-    // A tolerated move is decided, but not before the due moment of the last decision.
-    s_hold(s_step(dir, s_schedule(0, 200), second, mid, 2500, false, 900, 7, Improved), "due at 1000")
-    assert(s_text(dir, "policy") == second)
-    // Another scheduler holds the lock of the directory.
-    match take(dir, "schedule", "test") {
-        Ok(Taken(consume held)) => {
-            ro answer = s_step(dir, s_schedule(0, 200), second, mid, 2500, false, 1200, 7, Improved)
-            match answer {
-                Held(d) => assert(d.starts_with("schedule busy: "))
-                v => panic("wanted a busy hold, got ${advance_text(v)}")
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = s_scratch("clock")
+        ro start = s_policy(0)
+        ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
+        s_hold(s_step(dir, s_schedule(0, 0), first, start, 500, false, -1, 7, Improved), "clock invalid")
+        s_hold(s_step(dir, s_schedule(-1, 0), first, start, 500, false, 1000, 7, Improved), "invalid schedule policy")
+        s_hold(s_step(dir, s_schedule(0, -1), first, start, 500, false, 1000, 7, Improved), "invalid schedule policy")
+        s_want(s_step(dir, s_schedule(0, 0), first, start, 500, false, 1000, 7, Improved), s_next(s_policy(500), first))
+        ro mid = s_policy(500)
+        ro second = s_next(mid, first)
+        // The clock moved back past the last decision: held, and not by the samples.
+        s_hold(s_step(dir, s_schedule(0, 0), second, mid, 2500, false, 900, 7, Improved), "clock moved back 100")
+        // A tolerated move is decided, but not before the due moment of the last decision.
+        s_hold(s_step(dir, s_schedule(0, 200), second, mid, 2500, false, 900, 7, Improved), "due at 1000")
+        assert(s_text(dir, "policy") == second)
+        // Another scheduler holds the lock of the directory.
+        match take(dir, "schedule", "test") {
+            Ok(Taken(consume held)) => {
+                ro answer = s_step(dir, s_schedule(0, 200), second, mid, 2500, false, 1200, 7, Improved)
+                match answer {
+                    Held(d) => assert(d.starts_with("schedule busy: "))
+                    v => panic("wanted a busy hold, got ${advance_text(v)}")
+                }
+                assert(release(held).is_ok())
             }
-            assert(release(held).is_ok())
+            _ => panic("cannot take the schedule lock")
         }
-        _ => panic("cannot take the schedule lock")
+        s_want(s_step(dir, s_schedule(0, 200), second, mid, 2500, false, 1200, 7, Improved), s_next(s_policy(2500), second))
+        // A directory without a policy is not created by the schedule.
+        ro empty = s_scratch("clock-empty")
+        s_hold(s_step(empty, s_schedule(0, 0), first, start, 500, false, 1200, 7, Improved), "missing rollout policy")
+        s_gone(empty)
+        s_gone(dir)
     }
-    s_want(s_step(dir, s_schedule(0, 200), second, mid, 2500, false, 1200, 7, Improved), s_next(s_policy(2500), second))
-    // A directory without a policy is not created by the schedule.
-    ro empty = s_scratch("clock-empty")
-    s_hold(s_step(empty, s_schedule(0, 0), first, start, 500, false, 1200, 7, Improved), "missing rollout policy")
-    s_gone(empty)
-    s_gone(dir)
 }
 
 test "schedule never approves what the gate refuses and leaves no open intent" {
-    ro dir = s_scratch("no-approval")
-    ro sp = s_schedule(0, 0)
-    ro start = s_policy(0)
-    ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
-    ro r = s_request(first, start, s_policy(500), 7)
-    ro hp = s_health()
-    // A divergence and an incomplete comparison: for a person, never for the schedule.
-    s_hold(schedule_step(dir, sp, r, s_evidence(r, Divergent("row 7")), hp, s_samples(first, false, 1000), 1000), "comparison divergent: row 7")
-    s_hold(schedule_step(dir, sp, r, s_evidence(r, Incomplete("rows 3..9")), hp, s_samples(first, false, 1000), 1000), "comparison incomplete: rows 3..9")
-    // A failed check and an unknown window.
-    ro failed = GateRequest { revision: first, current: start, proposed: s_policy(500), known: [s_stable(), s_candidate()], trusted: ["trusted-host"], required: [], changes: [], reviews: [], epoch: 7 }
-    ro failed_e = GateEvidence { revision: first, epoch: 7, comparison: s_evidence(r, Improved).comparison, checks: [Check { name: "progress", outcome: Failed("fault") }] }
-    s_hold(schedule_step(dir, sp, failed, failed_e, hp, s_samples(first, false, 1000), 1000), "promote 500: check failed: progress")
-    s_hold(schedule_step(dir, sp, r, s_evidence(r, Improved), hp, [], 1000), "samples 0 of 3")
-    // An unreviewed step: the evidence is for another policy than the one planned.
-    ro other = s_request(first, start, s_policy(2500), 7)
-    s_hold(schedule_step(dir, sp, other, s_evidence(other, Improved), hp, s_samples(first, false, 1000), 1000), "unreviewed step")
-    // An unreviewed authority change of the candidate.
-    ro drifted = Rollout { stable: s_stable(), candidate: { artifact: "new", authority: "writer" }, basis_points: 0, cohort: "test" }
-    ro drift_dir = s_scratch("no-approval-drift")
-    ro drift_first = change_rollout(drift_dir, "", drifted, rollout_digest(drifted)).unwrap()
-    s_hold(s_step(drift_dir, sp, drift_first, drifted, 500, false, 1000, 7, Improved), "promote 500: unreviewed authority change: new")
-    s_gone(drift_dir)
-    // Nothing changed and no intent stays open after a hold.
-    assert(s_text(dir, "policy") == first)
-    assert(s_text(dir, "schedule.record").contains("state done"))
-    // The held calls moved no due moment: a good step goes at once.
-    s_want(schedule_step(dir, sp, r, s_evidence(r, Improved), hp, s_samples(first, false, 1000), 1000), s_next(s_policy(500), first))
-    s_gone(dir)
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = s_scratch("no-approval")
+        ro sp = s_schedule(0, 0)
+        ro start = s_policy(0)
+        ro first = change_rollout(dir, "", start, rollout_digest(start)).unwrap()
+        ro r = s_request(first, start, s_policy(500), 7)
+        ro hp = s_health()
+        // A divergence and an incomplete comparison: for a person, never for the schedule.
+        s_hold(schedule_step(dir, sp, r, s_evidence(r, Divergent("row 7")), hp, s_samples(first, false, 1000), 1000), "comparison divergent: row 7")
+        s_hold(schedule_step(dir, sp, r, s_evidence(r, Incomplete("rows 3..9")), hp, s_samples(first, false, 1000), 1000), "comparison incomplete: rows 3..9")
+        // A failed check and an unknown window.
+        ro failed = GateRequest { revision: first, current: start, proposed: s_policy(500), known: [s_stable(), s_candidate()], trusted: ["trusted-host"], required: [], changes: [], reviews: [], epoch: 7 }
+        ro failed_e = GateEvidence { revision: first, epoch: 7, comparison: s_evidence(r, Improved).comparison, checks: [Check { name: "progress", outcome: Failed("fault") }] }
+        s_hold(schedule_step(dir, sp, failed, failed_e, hp, s_samples(first, false, 1000), 1000), "promote 500: check failed: progress")
+        s_hold(schedule_step(dir, sp, r, s_evidence(r, Improved), hp, [], 1000), "samples 0 of 3")
+        // An unreviewed step: the evidence is for another policy than the one planned.
+        ro other = s_request(first, start, s_policy(2500), 7)
+        s_hold(schedule_step(dir, sp, other, s_evidence(other, Improved), hp, s_samples(first, false, 1000), 1000), "unreviewed step")
+        // An unreviewed authority change of the candidate.
+        ro drifted = Rollout { stable: s_stable(), candidate: { artifact: "new", authority: "writer" }, basis_points: 0, cohort: "test" }
+        ro drift_dir = s_scratch("no-approval-drift")
+        ro drift_first = change_rollout(drift_dir, "", drifted, rollout_digest(drifted)).unwrap()
+        s_hold(s_step(drift_dir, sp, drift_first, drifted, 500, false, 1000, 7, Improved), "promote 500: unreviewed authority change: new")
+        s_gone(drift_dir)
+        // Nothing changed and no intent stays open after a hold.
+        assert(s_text(dir, "policy") == first)
+        assert(s_text(dir, "schedule.record").contains("state done"))
+        // The held calls moved no due moment: a good step goes at once.
+        s_want(schedule_step(dir, sp, r, s_evidence(r, Improved), hp, s_samples(first, false, 1000), 1000), s_next(s_policy(500), first))
+        s_gone(dir)
+    }
 }

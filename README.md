@@ -113,7 +113,8 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
 The [package manifest](nova.toml) lists the external HTTP dependency used by the service transport.
-Alula 0.38.0 targets Nova Oracle 0.1.19 with Clang. Use the standard library from the same Oracle release.
+Alula 0.38.0 is the package version retained during development of 0.39 with Nova Oracle 0.1.20 and Clang.
+The published v0.38.0 tag uses Oracle 0.1.19. The development CLI still reads machine format 0.38.
 The Windows CLI of 0.35.1 was also tested with Oracle 0.1.19 RC11 and Clang; 0.35.2, 0.35.3 and 0.36.0 were checked on Linux with the official Oracle 0.1.19.
 
 ## What is here
@@ -175,10 +176,14 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
-Load the Nova Oracle [0.1.19](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.19) environment and matching std before building with Clang. The version is pinned in [oracle.pin](oracle.pin): the build script and the guards compare the compiler and every instruction with it. On Selectel, run heavy checks through `nova-heavy-slot`.
+Load the Nova Oracle 0.1.20 environment with matching std and runtime before building with Clang.
+The expected [release location](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.20) follows
+[oracle.pin](oracle.pin). Acceptance uses preview `61998693d`. Its Windows runtime lacks the
+group launch and boot identity APIs required to link the full CLI. See [task 199](docs/tasks/199-release-readiness.ru.md).
+On Selectel, run heavy checks through `nova-heavy-slot`.
 
 ```powershell
-. C:/work/nova/nova-oracle-0.1.19-windows-x86_64/setup-env.ps1     # the leading dot matters
+. C:/work/nova/nova-oracle-0.1.20-windows-x86_64/setup-env.ps1     # the leading dot matters
 cd C:/work/alula
 
 # The live service-store tests need a separate directory and explicit paths.
@@ -230,12 +235,12 @@ On Linux, use the bundled CLI release checks to run the examples, guards,
 migration, Admission, the isolated executor probes and the live service
 store checks on the same source tree. The checker also builds and runs
 the five interprocess proofs (lock, admit, engine, executor and HTTP).
-From the root with the release CLI built, load the pinned Oracle 0.1.19
+From the root with the release CLI built, load the pinned Oracle 0.1.20
 through its `env.sh`. Use Python 3.11 or later and the local Nova dependency
 cache. On Selectel, run the builds and checker through `nova-heavy-slot`:
 
 ```sh
-. /path/to/oracle-0.1.19/env.sh
+. /path/to/oracle-0.1.20/env.sh
 nova-heavy-slot --targeted bash -c 'cd probes/file_identity &&
   nova build main.nv --toolchain clang --timeout 600 -o "$PWD/../../target/file-identity"'
 nova-heavy-slot --targeted bash scripts/check-linux-release.sh target/alula /path/to/alula-0.35.3 \

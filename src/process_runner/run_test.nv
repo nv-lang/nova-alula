@@ -1,88 +1,115 @@
 module alula.process_runner
+import std.fs.{real_fs}
 
-import std.os.{host_os}
+import std.os.{real_proc, Proc, host_os}
 import std.time.duration
 import alula.durable.{SendResult}
+
+// Real time for the pipe and process deadline tests. The default Time
+// handler is private in the preview SDK. Use the same runtime clocks.
+extern "C" fn time_wall_unix_ms() -> int
+extern "C" fn time_monotonic_ns() -> int
+extern "C" fn time_local_offset_sec() -> int
+extern "C" fn time_sleep_ms(ms int) -> ()
+
+fn process_test_clock() -> Effect[Time] {
+    effect Time {
+        sleep(d Duration) -> () => time_sleep_ms(((d.nanos() + 999_999) / 1_000_000) as int)
+        now() -> Timestamp => { nanos: time_wall_unix_ms() as i64 * 1_000_000 }
+        now_monotonic() -> Monotonic => { nanos: time_monotonic_ns() as i64 }
+        local_offset_sec() -> int => time_local_offset_sec()
+    }
+}
 
 fn probe(program str, argv []str, input []u8, timeout int) Proc Fs Time -> SendResult {
     run_argv(Launch { program, argv, cwd: "/tmp", environment: []LaunchVariable.new(), input, stdout_limit: 37, stderr_limit: 13, timeout_ms: timeout })
 }
 
 test "parallel pipes drain after both prefixes fill and stdin is larger than a pipe" {
-    if host_os() != "linux" { return }
-    mut input = []u8.new()
-    input.resize(262144, 65 as u8)
-    ro script = "import sys; sys.stdout.buffer.write(b'x'*262144); sys.stderr.buffer.write(b'y'*262144); sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(7)"
-    match probe("/usr/bin/python3", ["-c", script], input, 5000) {
-        ExitV1(code, out, errors) => {
-            assert(code == 7)
-            assert(out.total == 524288 && out.data.len() == 37)
-            assert(errors.total == 262144 && errors.data.len() == 13)
-            assert(out.data[0] == 120 && errors.data[0] == 121)
+    with Fs = real_fs(), Proc = real_proc(), Time = process_test_clock() {
+        if host_os() != "linux" { return }
+        mut input = []u8.new()
+        input.resize(262144, 65 as u8)
+        ro script = "import sys; sys.stdout.buffer.write(b'x'*262144); sys.stderr.buffer.write(b'y'*262144); sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(7)"
+        match probe("/usr/bin/python3", ["-c", script], input, 5000) {
+            ExitV1(code, out, errors) => {
+                assert(code == 7)
+                assert(out.total == 524288 && out.data.len() == 37)
+                assert(errors.total == 262144 && errors.data.len() == 13)
+                assert(out.data[0] == 120 && errors.data[0] == 121)
+            }
+            _ => panic("missing exit")
         }
-        _ => panic("missing exit")
     }
 }
 
 test "arguments are literal and missing executable differs from timeout and signal" {
-    if host_os() != "linux" { return }
-    ro empty = []u8.new()
-    match probe("/usr/bin/printf", ["%s", "a b; $HOME *"], empty, 2000) {
-        ExitV1(code, out, errors) => {
-            assert(code == 0 && out.data.to_str().unwrap() == "a b; $HOME *")
-            assert(errors.total == 0)
+    with Fs = real_fs(), Proc = real_proc(), Time = process_test_clock() {
+        if host_os() != "linux" { return }
+        ro empty = []u8.new()
+        match probe("/usr/bin/printf", ["%s", "a b; $HOME *"], empty, 2000) {
+            ExitV1(code, out, errors) => {
+                assert(code == 0 && out.data.to_str().unwrap() == "a b; $HOME *")
+                assert(errors.total == 0)
+            }
+            _ => panic("argv failed")
         }
-        _ => panic("argv failed")
-    }
-    match probe("/no/such/program", [], empty, 1000) { Refused(reason) => assert(reason == "not-started"), _ => panic("start") }
-    ro before = Timestamp.now().unix_millis()
-    match probe("/bin/sleep", ["10"], empty, 150) { Refused(reason) => assert(reason == "Timeout"), _ => panic("timeout") }
-    assert(Timestamp.now().unix_millis() - before < 5000)
-    match probe("/usr/bin/python3", ["-c", "import os; os.kill(os.getpid(), 15)"], empty, 2000) {
-        Refused(reason) => assert(reason == "signal-15")
-        _ => panic("signal")
+        match probe("/no/such/program", [], empty, 1000) { Refused(reason) => assert(reason == "not-started"), _ => panic("start") }
+        ro before = Timestamp.now().unix_millis()
+        match probe("/bin/sleep", ["10"], empty, 150) { Refused(reason) => assert(reason == "Timeout"), _ => panic("timeout") }
+        assert(Timestamp.now().unix_millis() - before < 5000)
+        match probe("/usr/bin/python3", ["-c", "import os; os.kill(os.getpid(), 15)"], empty, 2000) {
+            Refused(reason) => assert(reason == "signal-15")
+            _ => panic("signal")
+        }
     }
 }
 
 test "the group closes descendant pipes when its leader exits successfully" {
-    if host_os() != "linux" { return }
-    ro start = Timestamp.now().unix_millis()
-    // The parent waits for a byte before exiting, so the descendant has
-    // definitely inherited stdout. Tree.Group reaps the remaining group.
-    ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.write(1,b'C'),os.write(w,b'!'),time.sleep(10)) if pid==0 else os.read(r,1)"
-    match probe("/usr/bin/python3", ["-c", script], [], 2000) {
-        ExitV1(code, out, errors) => {
-            assert(code == 0 && errors.total == 0)
-            assert(out.total == 1 && out.data[0] == 67)
-            assert(Timestamp.now().unix_millis() - start < 5000)
+    with Fs = real_fs(), Proc = real_proc(), Time = process_test_clock() {
+        if host_os() != "linux" { return }
+        ro start = Timestamp.now().unix_millis()
+        // The parent waits for a byte before exiting, so the descendant has
+        // definitely inherited stdout. Tree.Group reaps the remaining group.
+        ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.write(1,b'C'),os.write(w,b'!'),time.sleep(10)) if pid==0 else os.read(r,1)"
+        match probe("/usr/bin/python3", ["-c", script], [], 2000) {
+            ExitV1(code, out, errors) => {
+                assert(code == 0 && errors.total == 0)
+                assert(out.total == 1 && out.data[0] == 67)
+                assert(Timestamp.now().unix_millis() - start < 5000)
+            }
+            _ => panic("group leader failed")
         }
-        _ => panic("group leader failed")
     }
 }
 
 test "a detached descendant retaining both pipes cannot manufacture a successful result" {
-    if host_os() != "linux" { return }
-    ro start = Timestamp.now().unix_millis()
-    // The parent exits only after the new session owns both descriptors.
-    // The fixture is finite even on the old unbounded join path.
-    ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.setsid(),os.write(1,b'C'),os.write(2,b'E'),os.write(w,b'!'),time.sleep(6)) if pid==0 else os.read(r,1)"
-    match probe("/usr/bin/python3", ["-c", script], [], 800) {
-        Lost(reason) => assert(reason == "pipe-timeout")
-        _ => panic("inherited pipes outlived their budget")
+    with Fs = real_fs(), Proc = real_proc(), Time = process_test_clock() {
+        if host_os() != "linux" { return }
+        ro start = Timestamp.now().unix_millis()
+        // The parent exits only after the new session owns both descriptors.
+        // The fixture is finite even on the old unbounded join path.
+        ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.setsid(),os.write(1,b'C'),os.write(2,b'E'),os.write(w,b'!'),time.sleep(6)) if pid==0 else os.read(r,1)"
+        match probe("/usr/bin/python3", ["-c", script], [], 800) {
+            Lost(reason) => assert(reason == "pipe-timeout")
+            _ => panic("inherited pipes outlived their budget")
+        }
+        assert(Timestamp.now().unix_millis() - start < 4000)
     }
-    assert(Timestamp.now().unix_millis() - start < 4000)
 }
 
 test "the post-exit bound is independent of the run deadline and also cancels stdin" {
-    if host_os() != "linux" { return }
-    mut input = []u8.new()
-    input.resize(1048576, 65 as u8)
-    ro start = Timestamp.now().unix_millis()
-    // Only the escaped stdin reader remains. It never consumes any bytes.
-    ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.setsid(),os.close(1),os.close(2),os.write(w,b'!'),time.sleep(6)) if pid==0 else os.read(r,1)"
-    match probe("/usr/bin/python3", ["-c", script], input, 30000) {
-        Lost(reason) => assert(reason == "pipe-timeout")
-        _ => panic("blocked stdin was not cancelled at exit")
+    with Fs = real_fs(), Proc = real_proc(), Time = process_test_clock() {
+        if host_os() != "linux" { return }
+        mut input = []u8.new()
+        input.resize(1048576, 65 as u8)
+        ro start = Timestamp.now().unix_millis()
+        // Only the escaped stdin reader remains. It never consumes any bytes.
+        ro script = "import os,time; r,w=os.pipe(); pid=os.fork(); (os.setsid(),os.close(1),os.close(2),os.write(w,b'!'),time.sleep(6)) if pid==0 else os.read(r,1)"
+        match probe("/usr/bin/python3", ["-c", script], input, 30000) {
+            Lost(reason) => assert(reason == "pipe-timeout")
+            _ => panic("blocked stdin was not cancelled at exit")
+        }
+        assert(Timestamp.now().unix_millis() - start < 4000)
     }
-    assert(Timestamp.now().unix_millis() - start < 4000)
 }

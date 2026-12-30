@@ -1,0 +1,208 @@
+module viewer
+
+import std.fs.{Fs}
+import std.text
+import std.encoding.json.{JsonValue}
+
+// ---- the report of `alula explain --history --json` (alula-explain-lookup v1): names only, bound to this tree ----
+fn digits(s str) -> bool {
+    if s == "" { return false }
+    for c in s.bytes() { if c < 48 || c > 57 { return false } }
+    true
+}
+fn state_of(m JsonValue, name str) -> JsonValue {
+    for s in list(m, "states") { if field(s, "name") == name { return s } }
+    JsonValue.null()
+}
+// A row number as explain writes it: digits only, never negative; -1 when it is not one.
+fn number(s str) -> int {
+    if !digits(s) { return -1 }
+    ro n = s.to_int() ?? -1
+    if n < 0 { return -1 }
+    n
+}
+fn numbered(v JsonValue, key str, n str) -> bool {
+    ro k = number(n)
+    if k < 0 { return false }
+    for r in list(v, key) {
+        if (get(r, "n").int() ?? -1) == k { return true }
+    }
+    false
+}
+// The identity of a row as explain names it: `State#n`, `common#n`, `end:State#n`, `accept:State#n` (from 0), `invariant#i`, `State#n@if#k`;
+// the bare name of a list is its end where no row was taken. The input invariants are not rows of the tree: only their form is checked.
+fn row_exists(m JsonValue, row str) -> bool {
+    ro parts = row.split("#").collect()
+    if row.contains("@if#") {
+        ro at = row.split("@if#").collect()
+        return at.len() == 2 && number(at[1]) >= 0 && (at[0] != "" && row_exists(m, at[0]))
+    }
+    if parts.len() == 2 {
+        if parts[0] == "common" { return numbered(m, "common_events", parts[1]) }
+        if parts[0] == "invariant" { return number(parts[1]) >= 0 }
+        if parts[0].starts_with("end:") {
+            for r in list(get(m, "ends"), "rows") {
+                if field(r, "state") == parts[0][4..] &&
+                    (get(r, "n").int() ?? -1) == number(parts[1]) && number(parts[1]) >= 0 { return true }
+            }
+            return false
+        }
+        if parts[0].starts_with("accept:") {
+            ro st = state_of(m, parts[0][7..])
+            ro k = number(parts[1])
+            return st.is_object() && k >= 0 && k < list(st, "accept").len()
+        }
+        ro st = state_of(m, parts[0])
+        return st.is_object() && numbered(st, "rows", parts[1])
+    }
+    if row == "common" { return true }
+    if row.starts_with("accept:") || row.starts_with("end:") {
+        ro name = if row.starts_with("accept:") { row[7..] } else { row[4..] }
+        return name != "" && state_of(m, name).is_object()
+    }
+    row != "" && state_of(m, row).is_object()
+}
+fn outcome_known(o str) -> bool {
+    match o {
+        "chosen" | "guard_true" | "guard_false" | "guard_error" | "pattern_false" | "skipped" | "no_row" => true
+        _ => false
+    }
+}
+fn side_of(r JsonValue) -> str {
+    ro side = field(r, "side")
+    if side != "old" && side != "new" { return "" }
+    side
+}
+// Resolve pins beside the supplied machine, never by opening paths in the report.
+fn report_pinned(path str, tree str, pinned JsonValue) Fs -> Result[(), str] {
+    if !path.ends_with(".json") { return Err("report source unbound") }
+    ro source = path[..(path.byte_len() - 5)].concat(".md")
+    if sha(tree) != field(pinned, "sha256") && sha(file(source)?) != field(pinned, "sha256") {
+        return Err("report source mismatch")
+    }
+    ro parts = path.split("/").collect()
+    ro dir = if parts.len() == 1 { "." } else { parts[..(parts.len() - 1)].join("/") }
+    for key in ["registry", "journal"] {
+        ro pin = get(pinned, key)
+        if pin.is_object() && sha(file("${dir}/${key}.md")?) != field(pin, "sha256") {
+            return Err("report dependency mismatch")
+        }
+    }
+    Ok(())
+}
+// The CLI compares a prefix ending at step. Check that the two sorted lists
+// partition that prefix before showing any verdict, including "match".
+fn valid_verification(v JsonValue, step int) -> bool {
+    if field(v, "source") != "reconstructed" || get(v, "proves_row") != JsonValue.bool(false) {
+        return false
+    }
+    for key in ["compared_steps", "unrecorded_steps", "mismatches"] {
+        if !get(v, key).is_array() { return false }
+    }
+    ro compared = list(v, "compared_steps")
+    ro missing = list(v, "unrecorded_steps")
+    ro mismatches = list(v, "mismatches")
+    ro total = compared.len() + missing.len()
+    if total == 0 || step != total - 1 { return false }
+    mut i = 0
+    mut j = 0
+    mut k = 0
+    for n in 0..total {
+        if i < compared.len() && (compared[i].int() ?? -1) == n {
+            i += 1
+            if k < mismatches.len() && (get(mismatches[k], "step").int() ?? -1) == n {
+                if field(mismatches[k], "field") != "state" { return false }
+                k += 1
+            }
+        } else if j < missing.len() && (missing[j].int() ?? -1) == n {
+            j += 1
+        } else { return false }
+    }
+    if k != mismatches.len() || get(v, "recorded") != JsonValue.bool(i > 0) { return false }
+    ro scope = if i > 0 { "after_state" } else { "none" }
+    ro status = if k > 0 { "mismatch" } else if i == 0 { "not_recorded" } else if j > 0 { "partial" } else { "match" }
+    field(v, "scope") == scope && field(v, "status") == status
+}
+
+// The report is read strictly and reduced to its contract; nothing of the history, the paths or the pins is copied.
+// It is a reconstruction of one step on its own: the step of an instance is not merged with it (`proves_row` is false by contract).
+fn explanation(tree str, path str, m JsonValue, r JsonValue) Fs -> Result[JsonValue, str] {
+    if field(r, "format") != "alula-explain-lookup" { return Err("report format") }
+    if get(r, "version").int() != Some(1) { return Err("report version") }
+    if field(r, "status") != "explained" { return Err("report not explained") }
+    ro step = get(r, "step").int() ?? -1
+    if step < 0 { return Err("report step") }
+    if field(r, "machine") == "" || field(r, "machine") != field(m, "machine") {
+        return Err("report machine")
+    }
+    if !state_of(m, field(r, "before")).is_object() || !state_of(m, field(r, "after")).is_object() {
+        return Err("report state")
+    }
+    // The pin covers the exact bytes, including any final newline.
+    ro side = side_of(r)
+    if side == "" { return Err("report side") }
+    ro pinned = get(get(r, "versions"), side)
+    // The top-level digest is computed by explain. The side may also
+    // carry an independent pin supplied by the history. Require both if present.
+    ro tree_hash = sha(tree)
+    mut tree_pinned = false
+    match r.object() {
+        Some(fields) => {
+            if fields.contains("tree_sha256") {
+                if field(r, "tree_sha256") != tree_hash { return Err("report tree mismatch") }
+                tree_pinned = true
+            }
+        }
+        None => return Err("report format")
+    }
+    match pinned.object() {
+        Some(pins) => {
+            if pins.contains("tree_sha256") {
+                if field(pinned, "tree_sha256") != tree_hash { return Err("report tree mismatch") }
+                tree_pinned = true
+            }
+        }
+        None => return Err("report version missing")
+    }
+    report_pinned(path, tree, pinned)?
+    if !get(r, "checks").is_array() { return Err("report checks") }
+    mut chosen = []str.new()
+    mut checks = []JsonValue.new()
+    for c in list(r, "checks") {
+        ro row = field(c, "row")
+        ro outcome = field(c, "outcome")
+        if row == "" || !row_exists(m, row) || !outcome_known(outcome) { return Err("report row") }
+        if outcome == "chosen" { ro _ = chosen.push(row) }
+        ro _ = checks.push(obj([
+            ("row", JsonValue.str(row)),
+            ("outcome", JsonValue.str(outcome))
+        ]))
+    }
+    if !get(r, "matched_rows").is_array() || list(r, "matched_rows").len() != chosen.len() {
+        return Err("report rows")
+    }
+    mut matched = []JsonValue.new()
+    for row in list(r, "matched_rows") {
+        ro name = row.str() ?? ""
+        if chosen[matched.len()] != name { return Err("report rows") }
+        ro _ = matched.push(JsonValue.str(name))
+    }
+    ro v = get(r, "verification")
+    if !valid_verification(v, step) { return Err("report verification") }
+    ro status = field(v, "status")
+    ro scope = field(v, "scope")
+    Ok(obj([
+        ("step", JsonValue.int(step)),
+        ("side", JsonValue.str(side_of(r))),
+        ("before", JsonValue.str(field(r, "before"))),
+        ("after", JsonValue.str(field(r, "after"))),
+        ("tree_pinned", JsonValue.bool(tree_pinned)),
+        ("matched_rows", JsonValue.array(matched)),
+        ("checks", JsonValue.array(checks)),
+        ("verification", obj([
+            ("status", JsonValue.str(status)),
+            ("scope", JsonValue.str(scope)),
+            ("proves_row", JsonValue.bool(false))
+        ]))
+    ]))
+}

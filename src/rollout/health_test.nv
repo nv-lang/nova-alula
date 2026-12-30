@@ -1,7 +1,7 @@
 module alula.rollout
 
-import std.fs.{create_dir, Path, remove_dir_all}
-import std.os.{Os}
+import std.fs.{real_fs, create_dir, Path, remove_dir_all}
+import std.os.{real_os, Os}
 
 type HealthTrust {
     known []Deployment,
@@ -247,131 +247,137 @@ test "plan follows the configured stages, holds on unknown and rolls a breach ba
 }
 
 test "advance walks the stages through the gate and the old window cannot advance twice" {
-    ro dir = h_scratch("walk")
-    ro hp = h_health()
-    ro trust = h_trust([h_check("scenarios", Passed)])
-    mut current = h_policy(0)
-    mut revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
-    // A stale revision with samples of another revision: held before the gate.
-    match h_advance(dir, "", current, hp, h_good(), 1000, trust) {
-        Held(d) => h_eq(d, "samples 0 of 3, 3 of another revision or candidate")
-        a => panic("wanted a stale hold, got ${advance_text(a)}")
-    }
-    for want in [500, 2500, 10000] {
-        // The samples must name the revision now stored.
-        ro samples = h_bound_all(revision, h_good())
-        match h_advance(dir, revision, current, hp, samples, 1000, trust) {
-            Applied(next) => {
-                assert(next != revision)
-                revision = next
-                current = Rollout { stable: h_stable(), candidate: h_candidate(), basis_points: want, cohort: "test" }
-                assert(next.starts_with("${rollout_digest(current)}:"))
-            }
-            a => panic("wanted promotion to ${want}, got ${advance_text(a)}")
-        }
-        // The same window under the new revision is stale: it cannot advance twice.
-        match h_advance(dir, revision, current, hp, samples, 1000, trust) {
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = h_scratch("walk")
+        ro hp = h_health()
+        ro trust = h_trust([h_check("scenarios", Passed)])
+        mut current = h_policy(0)
+        mut revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
+        // A stale revision with samples of another revision: held before the gate.
+        match h_advance(dir, "", current, hp, h_good(), 1000, trust) {
             Held(d) => h_eq(d, "samples 0 of 3, 3 of another revision or candidate")
-            a => panic("a stale window advanced: ${advance_text(a)}")
+            a => panic("wanted a stale hold, got ${advance_text(a)}")
         }
-    }
-    ro full = h_bound_all(revision, h_good())
-    match h_advance(dir, revision, current, hp, full, 1000, trust) {
-        Applied(next) => {
-            revision = next
-            current = Rollout { stable: h_candidate(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
+        for want in [500, 2500, 10000] {
+            // The samples must name the revision now stored.
+            ro samples = h_bound_all(revision, h_good())
+            match h_advance(dir, revision, current, hp, samples, 1000, trust) {
+                Applied(next) => {
+                    assert(next != revision)
+                    revision = next
+                    current = Rollout { stable: h_stable(), candidate: h_candidate(), basis_points: want, cohort: "test" }
+                    assert(next.starts_with("${rollout_digest(current)}:"))
+                }
+                a => panic("wanted promotion to ${want}, got ${advance_text(a)}")
+            }
+            // The same window under the new revision is stale: it cannot advance twice.
+            match h_advance(dir, revision, current, hp, samples, 1000, trust) {
+                Held(d) => h_eq(d, "samples 0 of 3, 3 of another revision or candidate")
+                a => panic("a stale window advanced: ${advance_text(a)}")
+            }
         }
-        a => panic("wanted the candidate made stable, got ${advance_text(a)}")
-    }
-    match h_advance(dir, revision, current, hp, full, 1000, trust) {
-        Held(d) => h_eq(d, "complete")
-        a => panic("wanted complete, got ${advance_text(a)}")
-    }
-    // The old artifact may leave the inventory once nothing points at it.
-    ro slim = h_trust_as(trust, [h_candidate()], Improved)
-    match h_advance(dir, revision, current, hp, full, 1000, slim) {
-        Held(d) => h_eq(d, "complete")
-        a => panic("wanted complete, got ${advance_text(a)}")
-    }
-    // A breach after a promotion rolls back only the new openings.
-    ro dir2 = h_scratch("walk-back")
-    ro mid = h_policy(2500)
-    ro mid_revision = change_rollout(dir2, "", mid, rollout_digest(mid)).unwrap()
-    match h_advance(dir2, mid_revision, mid, hp, h_bound_all(mid_revision, h_bad()), 1000, trust) {
-        Applied(next) => {
-            ro back = Rollout { stable: h_stable(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
-            assert(next.starts_with("${rollout_digest(back)}:"))
+        ro full = h_bound_all(revision, h_good())
+        match h_advance(dir, revision, current, hp, full, 1000, trust) {
+            Applied(next) => {
+                revision = next
+                current = Rollout { stable: h_candidate(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
+            }
+            a => panic("wanted the candidate made stable, got ${advance_text(a)}")
         }
-        a => panic("wanted rollback, got ${advance_text(a)}")
+        match h_advance(dir, revision, current, hp, full, 1000, trust) {
+            Held(d) => h_eq(d, "complete")
+            a => panic("wanted complete, got ${advance_text(a)}")
+        }
+        // The old artifact may leave the inventory once nothing points at it.
+        ro slim = h_trust_as(trust, [h_candidate()], Improved)
+        match h_advance(dir, revision, current, hp, full, 1000, slim) {
+            Held(d) => h_eq(d, "complete")
+            a => panic("wanted complete, got ${advance_text(a)}")
+        }
+        // A breach after a promotion rolls back only the new openings.
+        ro dir2 = h_scratch("walk-back")
+        ro mid = h_policy(2500)
+        ro mid_revision = change_rollout(dir2, "", mid, rollout_digest(mid)).unwrap()
+        match h_advance(dir2, mid_revision, mid, hp, h_bound_all(mid_revision, h_bad()), 1000, trust) {
+            Applied(next) => {
+                ro back = Rollout { stable: h_stable(), candidate: h_candidate(), basis_points: 0, cohort: "test" }
+                assert(next.starts_with("${rollout_digest(back)}:"))
+            }
+            a => panic("wanted rollback, got ${advance_text(a)}")
+        }
+        h_gone(dir)
+        h_gone(dir2)
     }
-    h_gone(dir)
-    h_gone(dir2)
 }
 
 test "advance holds on an unknown window without touching the stored policy" {
-    ro dir = h_scratch("hold")
-    ro current = h_policy(2500)
-    ro revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
-    match h_advance(dir, revision, current, h_health(), [], 1000, h_trust([])) {
-        Held(d) => h_eq(d, "samples 0 of 3")
-        a => panic("wanted a hold, got ${advance_text(a)}")
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = h_scratch("hold")
+        ro current = h_policy(2500)
+        ro revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
+        match h_advance(dir, revision, current, h_health(), [], 1000, h_trust([])) {
+            Held(d) => h_eq(d, "samples 0 of 3")
+            a => panic("wanted a hold, got ${advance_text(a)}")
+        }
+        // Nothing changed: the same revision is still the stored one.
+        assert(change_rollout(dir, revision, current, rollout_digest(current)).is_ok())
+        h_gone(dir)
     }
-    // Nothing changed: the same revision is still the stored one.
-    assert(change_rollout(dir, revision, current, rollout_digest(current)).is_ok())
-    h_gone(dir)
 }
 
 test "advance never approves a divergence and names unknown deployments apart" {
-    ro dir = h_scratch("refused")
-    ro current = h_policy(0)
-    ro revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
-    ro base = h_trust([])
-    ro good = h_bound_all(revision, h_good())
-    // A divergent comparison is held before the gate: nobody reviewed it.
-    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, base.known, Divergent("row 7"))) {
-        Held(d) => h_eq(d, "comparison divergent: row 7")
-        a => panic("wanted a divergent hold, got ${advance_text(a)}")
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = h_scratch("refused")
+        ro current = h_policy(0)
+        ro revision = change_rollout(dir, "", current, rollout_digest(current)).unwrap()
+        ro base = h_trust([])
+        ro good = h_bound_all(revision, h_good())
+        // A divergent comparison is held before the gate: nobody reviewed it.
+        match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, base.known, Divergent("row 7"))) {
+            Held(d) => h_eq(d, "comparison divergent: row 7")
+            a => panic("wanted a divergent hold, got ${advance_text(a)}")
+        }
+        // An incomplete comparison is held the same way, with its own detail.
+        match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, base.known, Incomplete("rows 3..9"))) {
+            Held(d) => h_eq(d, "comparison incomplete: rows 3..9")
+            a => panic("wanted an incomplete hold, got ${advance_text(a)}")
+        }
+        // The candidate is not in the reviewed inventory: the gate refuses it.
+        match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, [h_stable()], Improved)) {
+            Held(d) => h_eq(d, "promote 500: unknown deployment: new")
+            a => panic("wanted an unknown deployment, got ${advance_text(a)}")
+        }
+        // A required check has not passed, or failed.
+        match h_advance(dir, revision, current, h_health(), good, 1000, h_trust([h_check("scenarios", Progress(1, 2))])) {
+            Held(d) => h_eq(d, "promote 500: check incomplete: scenarios")
+            a => panic("wanted a refused check, got ${advance_text(a)}")
+        }
+        match h_advance(dir, revision, current, h_health(), good, 1000, h_trust([h_check("scenarios", Failed("row"))])) {
+            Held(d) => h_eq(d, "promote 500: check failed: scenarios")
+            a => panic("wanted a failed check, got ${advance_text(a)}")
+        }
+        // The same candidate, another epoch: stale evidence.
+        ro later = HealthTrust {
+            known: [h_stable(), h_candidate()], comparator: "trusted-host", histories: "h1", scenarios: "s1",
+            outcome: Improved, checks: [], epoch: 8,
+        }
+        match h_advance(dir, revision, current, h_health(), good, 1000, later) {
+            Held(d) => h_eq(d, "promote 500: stale evidence: epoch 7")
+            a => panic("wanted stale evidence, got ${advance_text(a)}")
+        }
+        // An authority drift of the candidate is not approved by the controller.
+        ro writer = h_dep("new", "writer")
+        ro drifted = Rollout { stable: h_stable(), candidate: writer, basis_points: 0, cohort: "test" }
+        ro drifted_revision = change_rollout(dir, revision, drifted, rollout_digest(drifted)).unwrap()
+        ro writer_samples = h_bound_all(drifted_revision, h_good())
+        match h_advance(dir, drifted_revision, drifted, h_health(), writer_samples, 1000, h_trust_as(base, [h_stable(), writer], Improved)) {
+            Held(d) => h_eq(d, "promote 500: unreviewed authority change: new")
+            a => panic("wanted an authority refusal, got ${advance_text(a)}")
+        }
+        // Every refusal left the stored revision alone.
+        assert(change_rollout(dir, drifted_revision, drifted, rollout_digest(drifted)).is_ok())
+        h_gone(dir)
     }
-    // An incomplete comparison is held the same way, with its own detail.
-    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, base.known, Incomplete("rows 3..9"))) {
-        Held(d) => h_eq(d, "comparison incomplete: rows 3..9")
-        a => panic("wanted an incomplete hold, got ${advance_text(a)}")
-    }
-    // The candidate is not in the reviewed inventory: the gate refuses it.
-    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust_as(base, [h_stable()], Improved)) {
-        Held(d) => h_eq(d, "promote 500: unknown deployment: new")
-        a => panic("wanted an unknown deployment, got ${advance_text(a)}")
-    }
-    // A required check has not passed, or failed.
-    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust([h_check("scenarios", Progress(1, 2))])) {
-        Held(d) => h_eq(d, "promote 500: check incomplete: scenarios")
-        a => panic("wanted a refused check, got ${advance_text(a)}")
-    }
-    match h_advance(dir, revision, current, h_health(), good, 1000, h_trust([h_check("scenarios", Failed("row"))])) {
-        Held(d) => h_eq(d, "promote 500: check failed: scenarios")
-        a => panic("wanted a failed check, got ${advance_text(a)}")
-    }
-    // The same candidate, another epoch: stale evidence.
-    ro later = HealthTrust {
-        known: [h_stable(), h_candidate()], comparator: "trusted-host", histories: "h1", scenarios: "s1",
-        outcome: Improved, checks: [], epoch: 8,
-    }
-    match h_advance(dir, revision, current, h_health(), good, 1000, later) {
-        Held(d) => h_eq(d, "promote 500: stale evidence: epoch 7")
-        a => panic("wanted stale evidence, got ${advance_text(a)}")
-    }
-    // An authority drift of the candidate is not approved by the controller.
-    ro writer = h_dep("new", "writer")
-    ro drifted = Rollout { stable: h_stable(), candidate: writer, basis_points: 0, cohort: "test" }
-    ro drifted_revision = change_rollout(dir, revision, drifted, rollout_digest(drifted)).unwrap()
-    ro writer_samples = h_bound_all(drifted_revision, h_good())
-    match h_advance(dir, drifted_revision, drifted, h_health(), writer_samples, 1000, h_trust_as(base, [h_stable(), writer], Improved)) {
-        Held(d) => h_eq(d, "promote 500: unreviewed authority change: new")
-        a => panic("wanted an authority refusal, got ${advance_text(a)}")
-    }
-    // Every refusal left the stored revision alone.
-    assert(change_rollout(dir, drifted_revision, drifted, rollout_digest(drifted)).is_ok())
-    h_gone(dir)
 }
 
 test "one failure cannot disappear by rounding and totals cannot overflow" {
