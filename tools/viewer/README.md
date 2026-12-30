@@ -38,8 +38,8 @@ git add tools/ui/nova.toml tools/ui/src/ui.nv
 
 * Из NovaUI b2d7fdc318dd195d4b10a7fd8b8a4ec5f122bf17 положите nova.toml
   и src/ui.nv в tools/ui с сохранением путей. Эти два файла нужны в индексе временной копии для проверки локального пакета компилятором.
-* В tools/viewer/src/graph.js установите клиент NovaUI f41bfe54eeb71c84f79843d3b42d96bf08bb449e
-  с SHA256 b36067297e3b29067cc17a75d1b3d370980f3af399635da4055f869b43caf67c.
+* В tools/viewer/src/graph.js установите клиент NovaUI 3925e9c5a93b296fce3f2977635839f47a4dc1f7
+  с SHA256 b8218d3b996bb2e38715af0df5ddf53c4d36c6ce439980129dcb61bb88a85b60.
   Файл не включён в Alula. Клиент
   встраивается при компиляции. Не подменяйте его модулем diagram для DAG.
 * Из tools/viewer выполните `nova build --strict-effects --toolchain clang src/viewer.nv -o viewer`.
