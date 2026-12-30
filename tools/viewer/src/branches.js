@@ -1,7 +1,7 @@
 // Inputs are independent offline inspector traces from one machine file.
 function mountBranches(box,examples,showNode,findRule){
   const kinds={send:'отправить запрос',cancel:'отменить',save:'сохранить',journal:'записать в журнал',finish:'завершить',signal:'подать сигнал',refusal:'отказ'}
-  const names={from:'исходное состояние',to:'новое состояние',transition:'обновление',rows:'правила',orders:'план действий'}
+  const names={from:'исходное состояние',to:'новое состояние',transition:'обновление состояния',rows:'правила',orders:'план действий'}
   const plan=step=>step.orders.map(k=>kinds[k]||k).join(' → ')
   const pair=examples.length>1
   let a=0,b=pair?1:0,pos=0,comparison
@@ -34,7 +34,7 @@ function mountBranches(box,examples,showNode,findRule){
   })
   const result=add(panel,'p','','branch-result')
   result.setAttribute('role','status')
-  add(panel,'p','Сравниваем видимые шаги. Совпадение не доказывает равенство скрытых данных, а различие само по себе не объясняет причину.','branch-note')
+  add(panel,'p','Сравниваем только видимые шаги. Скрытые данные могут отличаться. Причина расхождения здесь не проверяется.','branch-note')
   const bar=add(panel,'div','','branch-controls')
   const prev=button(bar,'← Назад','branch-prev',()=>move(pos-1))
   const position=add(bar,'strong','','branch-position')
@@ -92,7 +92,7 @@ function mountBranches(box,examples,showNode,findRule){
         add(card,'p','Для этого варианта шаг не задан.')
         return
       }
-      const fields={from:step.from,to:step.to,transition:step.transition==='go'?'с обновлением':'без обновления',
+      const fields={from:step.from,to:step.to,transition:step.transition==='go'?'да':'нет',
         rows:step.rows.join(' → ')||'нет',orders:plan(step)||'нет'}
       for(const [key,value] of Object.entries(fields)){
         const line=add(card,'div','','branch-field')
