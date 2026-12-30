@@ -52,27 +52,27 @@ test('missing or empty journal claims nothing',()=>{
   paintEffects({replaceChildren:5},history([]))
 })
 
-test('lost reply stays unknown until an exact receipt resolves it',()=>{
+test('a lost reply stays unknown; a resolution is a journal record, not a receipt',()=>{
   const lost=one([line('intend','spawn-9'),line('admit','spawn-9'),line('done','spawn-9','lost')],[...finished,ev('request_sent','spawn-9')])
   assert.equal(lost.state,'lost')
   assert.equal(lost.label,'? Результат неизвестен')
   assert.match(lost.text,/потерю ответа\. Это не отказ и не успех/)
   assert.doesNotMatch(lost.text,/подтвержд|выполнен|исполнено/)
-  assert.equal(lost.receipt,false)
+  assert.equal(lost.resolved,false)
   assert.equal(lost.chain,'намерение → допуск → отметка исполнителя: ответ потерян')
   assert.equal(lost.source,'Источник: записи журнала №1, №2, №3')
   assert.equal(lost.bound,'События двигателя по этому идентификатору: Запрос отправлен (шаг 1). Отметка отправки двигателем не доказывает результат.')
   const done=one([line('intend','spawn-9'),line('admit','spawn-9'),line('done','spawn-9','lost'),line('resolved','spawn-9','applied',{evidence:'agent=7f3a'})])
   assert.equal(done.state,'r-applied')
-  assert.equal(done.label,'✓ Подтверждено квитанцией')
-  assert.equal(done.group,'receipt')
-  assert.equal(done.receipt,true)
-  assert.match(done.text,/установлен сверкой с получателем по ключу намерения: выполнение подтверждено/)
-  assert.match(done.text,/Сверка: agent=7f3a\./)
-  assert.equal(done.chain,'намерение → допуск → отметка исполнителя: ответ потерян → квитанция: подтверждение')
+  assert.equal(done.label,'■ Разрешение: подтверждение · запись журнала')
+  assert.equal(done.group,'resolved')
+  assert.equal(done.resolved,true)
+  assert.match(done.text,/В журнал записано разрешение неизвестного исхода: подтверждение\. Это только запись исполнителя: .* выполнение не доказано\./)
+  assert.doesNotMatch(done.text+done.label,/квитанци|сверк|выполнение подтверждено|agent=|7f3a/)
+  assert.equal(done.chain,'намерение → допуск → отметка исполнителя: ответ потерян → разрешение журнала: подтверждение')
   const refusal=one([line('intend','spawn-9'),line('admit','spawn-9'),line('resolved','spawn-9','refused')])
-  assert.equal(refusal.label,'× Отказ подтверждён квитанцией')
-  assert.match(refusal.text,/Слово сверки в модель не передано/)
+  assert.equal(refusal.label,'× Разрешение: отказ · запись журнала')
+  assert.match(refusal.text,/чем она установлена, модель не передаёт/)
 })
 
 test('admission and finish never become a performed effect',()=>{
@@ -92,12 +92,12 @@ test('admission and finish never become a performed effect',()=>{
   assert.equal(wait.chain,'намерение → допуск → срок ожидания')
 })
 
-test('what the executor recorded is kept apart from an independent receipt',()=>{
+test('a done line and a resolved line are both only what the executor recorded',()=>{
   const applied=one([line('intend','job-2'),line('admit','job-2'),line('done','job-2','applied')])
   assert.equal(applied.label,'■ Подтверждение получателя · запись исполнителя')
   assert.equal(applied.group,'recorded')
-  assert.equal(applied.receipt,false)
-  assert.match(applied.text,/Исполнитель записал, что получатель подтвердил выполнение\. Независимой квитанции в журнале нет\./)
+  assert.equal(applied.resolved,false)
+  assert.match(applied.text,/Исполнитель записал, что получатель подтвердил выполнение\. Это запись исполнителя, а не квитанция получателя\./)
   const refused=one([line('intend','job-2'),line('admit','job-2'),line('done','job-2','refused')])
   assert.equal(refused.label,'× Отказ получателя · запись исполнителя')
   assert.equal(refused.group,'refused')
@@ -110,38 +110,59 @@ test('what the executor recorded is kept apart from an independent receipt',()=>
     const coded=one([line('intend','job-2'),line('admit','job-2'),line('done','job-2',outcome,{status:503})])
     assert.match(coded.text,new RegExp('Код '+cls+' 503'))
     const lookup=one([line('intend','job-2'),line('admit','job-2'),line('resolved','job-2',outcome,{status:200,evidence:'lookup=i-9'})])
-    assert.equal(lookup.group,'receipt')
-    assert.equal(lookup.label,'✓ Внешний результат по квитанции')
+    assert.equal(lookup.group,'resolved')
+    assert.equal(lookup.label,'■ Разрешение: '+(outcome==='http1'?'ответ HTTP':'выход процесса')+' · запись журнала')
+    assert.doesNotMatch(lookup.text+lookup.label,/квитанци|сверк|lookup=/)
   }
 })
 
-test('a timer closed by its term is neither a receipt nor an outside effect',()=>{
+test('a resolved timer is a journal record that proves neither the term nor an outside effect',()=>{
   const armed=one([line('intend','wait-1'),line('timer','wait-1')])
   assert.equal(armed.state,'waiting')
   assert.equal(armed.chain,'намерение → допуск таймера')
   const elapsed=one([line('intend','wait-1'),line('timer','wait-1'),line('resolved','wait-1','applied',{evidence:'due=1700000000123'})])
   assert.equal(elapsed.state,'r-due')
-  assert.equal(elapsed.label,'✓ Срок наступил · сверка со сроком')
-  assert.equal(elapsed.group,'elapsed')
-  assert.match(elapsed.text,/не квитанция получателя и не внешний эффект/)
-  assert.doesNotMatch(elapsed.text,/выполнение подтверждено/)
+  assert.equal(elapsed.label,'■ Разрешение срока · запись журнала')
+  assert.equal(elapsed.group,'resolved')
+  assert.match(elapsed.text,/Для ожидания записано разрешение: подтверждение\. .*наступление срока и тем более выполнение не доказаны/)
+  assert.doesNotMatch(elapsed.text,/сверк|наступил|due=/)
+})
+
+test('the real timer journal: intend, timer, resolved applied',()=>{
+  // As the executor leaves a timer party: three lines, only the outcome word reaches the model.
+  const real=[{kind:'intend',id:'timer-1',outcome:''},{kind:'timer',id:'timer-1',outcome:''},{kind:'resolved',id:'timer-1',outcome:'applied'}]
+  const m=effectEvidence({events:[],journal:real})
+  assert.equal(m.entries.length,1)
+  const [timer]=m.entries
+  assert.equal(timer.id,'timer-1')
+  assert.equal(timer.state,'r-due')
+  assert.equal(timer.group,'resolved')
+  assert.equal(timer.label,'■ Разрешение срока · запись журнала')
+  assert.equal(timer.chain,'намерение → допуск таймера → разрешение журнала: подтверждение')
+  assert.equal(timer.source,'Источник: записи журнала №1, №2, №3')
+  assert.equal(timer.bound,'События двигателя по этому идентификатору не найдены.')
+  assert.ok(timer.steps.every(s=>s.mark==='ok'))
+  assert.equal(m.summary,'Записей в журнале: 3. Идентификаторов: 1 (неизвестный исход разрешён записью журнала — 1).')
+  const page=text(paint({events:[],journal:real}))
+  assert.doesNotMatch(page,/квитанци|сверк|✓|наступил|выполнение подтверждено/)
+  assert.match(page,/наступление срока и тем более выполнение не доказаны/)
 })
 
 test('lines out of protocol order make the id unproven',()=>{
   const cases=[
     [[line('admit','a-1')],'допуску не предшествует намерение',1],
     [[line('done','a-1','applied')],'результат записан без допуска',1],
-    [[line('resolved','a-1','applied')],'квитанция записана без допуска',1],
+    [[line('resolved','a-1','applied')],'разрешение записано без допуска',1],
     [[line('intend','a-1'),line('due','a-1')],'срок записан без допуска',2],
     [[line('intend','a-1'),line('admit','a-1'),line('admit','a-1')],'допуск записан повторно',3],
     [[line('intend','a-1'),line('admit','a-1'),line('timer','a-1')],'допуск записан повторно',3],
     [[line('intend','a-1'),line('timer','a-1'),line('due','a-1')],'срок записан повторно',3],
     [[line('intend','a-1'),line('admit','a-1'),line('due','a-1'),line('due','a-1')],'срок записан повторно',4],
     [[line('intend','a-1'),line('admit','a-1'),line('done','a-1','applied'),line('done','a-1','applied')],'после результата записан ещё один результат',4],
-    [[line('intend','a-1'),line('admit','a-1'),line('done','a-1','refused'),line('resolved','a-1','applied')],'квитанция записана после известного результата',4],
-    [[line('intend','a-1'),line('admit','a-1'),line('due','a-1'),line('done','a-1','applied'),line('resolved','a-1','refused')],'квитанция записана после известного результата',5],
+    [[line('intend','a-1'),line('admit','a-1'),line('done','a-1','refused'),line('resolved','a-1','applied')],'разрешение записано после известного результата',4],
+    [[line('intend','a-1'),line('admit','a-1'),line('due','a-1'),line('done','a-1','applied'),line('resolved','a-1','refused')],'разрешение записано после известного результата',5],
     [[line('intend','a-1'),line('admit','a-1'),line('done','a-1','weird value')],'исход отметки не распознан',3],
-    [[line('intend','a-1'),line('admit','a-1'),line('resolved','a-1','x')],'исход квитанции не распознан',3],
+    [[line('intend','a-1'),line('admit','a-1'),line('resolved','a-1','x')],'исход разрешения не распознан',3],
     [[line('intend','a-1'),line('admit','a-1'),line('done','a-1','')],'исход отметки не распознан',3],
     [[line('intend','a-1'),line('zzz','a-1')],'строка не относится к протоколу журнала',2],
     [[line('intend','a-1'),line('intend','a-1')],'намерение записано повторно',2]]
@@ -150,15 +171,15 @@ test('lines out of protocol order make the id unproven',()=>{
     assert.equal(entry.state,'conflict',JSON.stringify(journal))
     assert.equal(entry.label,'! Журнал противоречив')
     assert.equal(entry.group,'conflict')
-    assert.equal(entry.receipt,false)
+    assert.equal(entry.resolved,false)
     assert.match(entry.text,new RegExp('Запись №'+n+' \\(.*\\) '+why+'\\. .*шаги этого идентификатора не доказаны'))
     assert.equal(entry.steps[n-1].mark,'bad')
     assert.ok(entry.steps.slice(n).every(s=>s.mark==='untested'))
     assert.match(entry.chain,/✗ /)
     assert.doesNotMatch(entry.text,/weird|zzz/)
   }
-  // A lost reply is the one result a receipt may follow; nothing may follow a done line.
-  assert.equal(label([line('intend','a-1'),line('admit','a-1'),line('done','a-1','lost'),line('resolved','a-1','applied')]),'✓ Подтверждено квитанцией')
+  // A lost reply is the one result a resolution may follow; nothing may follow a done line.
+  assert.equal(label([line('intend','a-1'),line('admit','a-1'),line('done','a-1','lost'),line('resolved','a-1','applied')]),'■ Разрешение: подтверждение · запись журнала')
   assert.equal(one([line('intend','a-1'),line('admit','a-1'),line('done','a-1','applied'),line('admit','a-1')]).state,'conflict')
 })
 
@@ -190,10 +211,10 @@ test('ids are independent and keep the order of the journal',()=>{
     line('done','b-2','lost'),line('resolved','b-2','applied')]))
   assert.deepEqual(m.entries.map(e=>e.id),['b-2','a-1'])
   assert.deepEqual(m.entries.map(e=>e.state),['r-applied','conflict'])
-  assert.equal(m.summary,'Записей в журнале: 8. Идентификаторов: 2 (исход установлен квитанцией — 1, противоречивых записей — 1).')
+  assert.equal(m.summary,'Записей в журнале: 8. Идентификаторов: 2 (неизвестный исход разрешён записью журнала — 1, противоречивых записей — 1).')
   const many=effectEvidence(history([line('intend','n-1'),line('intend','u-1'),line('admit','u-1'),line('intend','r-1'),line('admit','r-1'),line('done','r-1','applied'),
     line('intend','t-1'),line('timer','t-1'),line('resolved','t-1','applied',{evidence:'due=5'}),line('intend','f-1'),line('admit','f-1'),line('done','f-1','refused')]))
-  assert.equal(many.summary,'Записей в журнале: 12. Идентификаторов: 5 (только намерение — 1, результат неизвестен — 1, записано исполнителем без квитанции — 1, срок наступил — 1, отказ — 1).')
+  assert.equal(many.summary,'Записей в журнале: 12. Идентификаторов: 5 (только намерение — 1, результат неизвестен — 1, результат записан исполнителем — 1, неизвестный исход разрешён записью журнала — 1, отказ — 1).')
 })
 
 const readEffects=()=>readFileSync(new URL('./effects.js',import.meta.url),'utf8')
@@ -203,7 +224,8 @@ test('nothing raw or private reaches the page',()=>{
   const root=paint(history(journal,[{code:'<script>alert(1)</script>',record:{request:'job-2'}}]))
   const shown=text(root)
   for(const s of ['<img','<script','/home/','karkas','rm -rf','sha256','undefined','NaN','artifact','journal.md','null'])assert.ok(!shown.includes(s),'leak '+s)
-  assert.match(shown,/Слово сверки в модель не передано/)
+  assert.match(shown,/чем она установлена, модель не передаёт/)
+  assert.doesNotMatch(shown,/runs|job=/)
   assert.match(shown,/Код выхода в модель не передан/)
   assert.match(shown,/идентификатор не распознан/)
   const src=readEffects()
@@ -217,16 +239,16 @@ test('the panel is one accessible list of labelled entries',()=>{
   const [head,summary,list,foot]=root.children
   assert.match(head.textContent,/ЧТО ПРОИЗОШЛО СНАРУЖИ/)
   assert.match(summary.textContent,/Записей в журнале: 7\. Идентификаторов: 2/)
-  assert.match(foot.textContent,/Допуск, потеря ответа и финиш машины не доказывают исполнение\. Отсутствие записи — не отсутствие эффекта\./)
+  assert.match(foot.textContent,/Допуск, потеря ответа, разрешение журнала и финиш машины не доказывают исполнение\. Отсутствие записи — не отсутствие эффекта\./)
   assert.equal(list.getAttribute('role'),'region')
   assert.equal(list.getAttribute('aria-label'),'Что произошло снаружи')
   assert.equal(list.getAttribute('tabindex'),'0')
   const items=has(root,'fx-item')
   assert.equal(items.length,2)
   assert.equal(items[0].getAttribute('data-state'),'r-applied')
-  assert.equal(items[0].getAttribute('data-group'),'receipt')
+  assert.equal(items[0].getAttribute('data-group'),'resolved')
   assert.equal(items[1].getAttribute('data-group'),'recorded')
-  assert.deepEqual(has(root,'fx-state').map(x=>x.textContent),['✓ Подтверждено квитанцией','■ Подтверждение получателя · запись исполнителя'])
+  assert.deepEqual(has(root,'fx-state').map(x=>x.textContent),['■ Разрешение: подтверждение · запись журнала','■ Подтверждение получателя · запись исполнителя'])
   assert.deepEqual(has(root,'fx-id').map(x=>x.textContent),['job-2','job-3'])
   assert.equal(has(root,'fx-events')[0].textContent,'События двигателя по этому идентификатору не найдены.')
   assert.ok(walk(root).every(x=>!('onclick' in x)),'the panel sends nothing and opens nothing')
@@ -239,10 +261,10 @@ test('an outside receipt is reported beside the lines and proves nothing',()=>{
     {id:'job-2',status:'weird'},{id:'x/y',status:'matched'},{id:'job-3',status:'missing'}]
   const m=effectEvidence(history(journal,[],{receipts}))
   assert.deepEqual(m.entries.map(e=>[e.state,e.group,e.label]),bare.entries.map(e=>[e.state,e.group,e.label]))
-  assert.equal(m.entries[0].receipt,false,'a fixture never turns a record into a receipt')
-  assert.equal(m.entries[0].outer,'Отдельная квитанция (внешняя фикстура): попытка 1 — совпадение полей отдельной квитанции с outbox, подлинность не доказана; попытка не указана — статус не распознан.')
+  assert.equal(m.entries[0].resolved,false,'a fixture never marks a request as resolved')
+  assert.equal(m.entries[0].outer,'Отдельная квитанция (внешняя фикстура): попытка 1 — поля отдельной квитанции совпадают с outbox; это только сверка полей, подлинность и выполнение не доказаны; попытка не указана — статус не распознан.')
   assert.equal(m.entries[1].outer,'Отдельная квитанция (внешняя фикстура): попытка 2 — поля отдельной квитанции расходятся с outbox; попытка не указана — отдельная квитанция не найдена.')
-  assert.match(m.summary,/ Отдельных квитанций без записи в журнале — 1\. Подлинность не доказана\./)
+  assert.match(m.summary,/ Отдельных квитанций без записи в журнале — 1\. Подлинность и выполнение не доказаны\./)
   const page=paint(history(journal,[],{receipts}))
   assert.doesNotMatch(m.summary+text(page),/weird|job-9|x\/y/)
   assert.equal(has(page,'fx-outer').length,2)

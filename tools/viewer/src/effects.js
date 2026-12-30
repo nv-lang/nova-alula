@@ -2,40 +2,39 @@
 // engine events that carry the same request id (src/standard_executor/link.nv passes the request id as the journal id).
 // Every line is replayed in the order the protocol allows; the first line that breaks it makes the whole id unproven.
 // An admission, a lost reply or the finish of the machine never become a performed effect. Pure: no clock, no network.
-// Optional fields of a journal entry the model may carry: evidence (the fifth word of `resolved`), status (the HTTP
-// status or the exit code of http1/exit1), at (the moment of `due`/`timer`). Without them the panel names what is not passed.
+// A `resolved` line is a record of the executor like any other: it proves that the journal says so, never a receipt
+// nor a performed effect. Optional fields the model may carry: status (the HTTP status or the exit code of http1/exit1),
+// at (the moment of `due`/`timer`). Without them the panel names what is not passed.
 // effectEvidence(history) is the model; paintEffects(root,history) renders it once into an empty root through textContent only.
 const {effectEvidence,paintEffects}=(()=>{
 const list=v=>Array.isArray(v)?v:[]
 const obj=v=>v&&typeof v==='object'?v:{}
 const safeWord=/^[A-Za-z0-9_-]{1,64}$/
-// A word of the journal as the page may show it: short, plain, no path and no markup.
-const plain=v=>typeof v==='string'&&v.length<=64&&!/[\s/<>"'`\\]/.test(v)?v:''
 const outcomes=['lost','applied','refused','http1','exit1']
 const settled=['applied','refused','http1','exit1']
-const stepNames={intend:'намерение',admit:'допуск',timer:'допуск таймера',due:'срок ожидания',done:'отметка исполнителя',resolved:'квитанция'}
+const stepNames={intend:'намерение',admit:'допуск',timer:'допуск таймера',due:'срок ожидания',done:'отметка исполнителя',resolved:'разрешение журнала'}
 const outcomeNames={lost:'ответ потерян',applied:'подтверждение',refused:'отказ',http1:'ответ HTTP',exit1:'выход процесса'}
 const eventNames={request_ordered:'Запрос заказан',request_sent:'Запрос отправлен',request_repeated:'Запрос отправлен повторно',
   request_closed:'Запрос закрыт',cancel_ordered:'Отмена заказана',cancel_sent:'Отмена отправлена'}
 const eventName=c=>eventNames[c]||(/^[a-z_]{1,40}$/.test(c)?c:'событие без названия')
-const order=['none','unknown','recorded','elapsed','receipt','refused','conflict']
-const groups={none:'только намерение',unknown:'результат неизвестен',recorded:'записано исполнителем без квитанции',
-  elapsed:'срок наступил',receipt:'исход установлен квитанцией',refused:'отказ',conflict:'противоречивых записей'}
+const order=['none','unknown','recorded','resolved','refused','conflict']
+const groups={none:'только намерение',unknown:'результат неизвестен',recorded:'результат записан исполнителем',
+  resolved:'неизвестный исход разрешён записью журнала',refused:'отказ',conflict:'противоречивых записей'}
 // [sign, label, group, what the lines prove]. The sign tells the states apart without color.
 const states={
   intended:['○','Намерение','none','Записано намерение отправки, допуска нет: по журналу отправка не разрешалась. О том, что будет дальше, журнал не говорит.'],
   admitted:['?','Допуск · результат неизвестен','unknown','Записан допуск на отправку. Сама отправка и её результат не доказаны: отметки о результате нет.'],
   waiting:['?','Ожидание срока · результат неизвестен','unknown','Записан срок ожидания. Наступление срока и результат не доказаны.'],
   lost:['?','Результат неизвестен','unknown','Исполнитель записал потерю ответа. Это не отказ и не успех: дошла ли отправка, журнал не говорит.'],
-  applied:['■','Подтверждение получателя · запись исполнителя','recorded','Исполнитель записал, что получатель подтвердил выполнение. Независимой квитанции в журнале нет.'],
+  applied:['■','Подтверждение получателя · запись исполнителя','recorded','Исполнитель записал, что получатель подтвердил выполнение. Это запись исполнителя, а не квитанция получателя.'],
   refused:['×','Отказ получателя · запись исполнителя','refused','Исполнитель записал отказ получателя. Исполнения по этой записи нет.'],
   http:['■','Внешний результат · запись исполнителя','recorded','Исполнитель записал ответ HTTP.'],
   exit:['■','Внешний результат · запись исполнителя','recorded','Исполнитель записал выход процесса.'],
-  'r-applied':['✓','Подтверждено квитанцией','receipt','Неизвестный исход установлен сверкой с получателем по ключу намерения: выполнение подтверждено. Квитанция не опирается на запись отправителя.'],
-  'r-refused':['×','Отказ подтверждён квитанцией','refused','Неизвестный исход установлен сверкой с получателем по ключу намерения: получатель отказал. Исполнения по этой записи нет.'],
-  'r-http':['✓','Внешний результат по квитанции','receipt','Неизвестный исход установлен сверкой с получателем: записан ответ HTTP.'],
-  'r-exit':['✓','Внешний результат по квитанции','receipt','Неизвестный исход установлен сверкой с получателем: записан выход процесса.'],
-  'r-due':['✓','Срок наступил · сверка со сроком','elapsed','Ожидание закрыто сверкой со записанным сроком. Это не квитанция получателя и не внешний эффект.'],
+  'r-applied':['■','Разрешение: подтверждение · запись журнала','resolved','В журнал записано разрешение неизвестного исхода: подтверждение. Это только запись исполнителя: чем она установлена, модель не передаёт, выполнение не доказано.'],
+  'r-refused':['×','Разрешение: отказ · запись журнала','refused','В журнал записано разрешение неизвестного исхода: отказ. Это запись исполнителя: чем она установлена, модель не передаёт, выполнения по этой записи нет.'],
+  'r-http':['■','Разрешение: ответ HTTP · запись журнала','resolved','В журнал записано разрешение неизвестного исхода: ответ HTTP. Это только запись исполнителя, выполнение не доказано.'],
+  'r-exit':['■','Разрешение: выход процесса · запись журнала','resolved','В журнал записано разрешение неизвестного исхода: выход процесса. Это только запись исполнителя, выполнение не доказано.'],
+  'r-due':['■','Разрешение срока · запись журнала','resolved','Для ожидания записано разрешение: подтверждение. Это только запись исполнителя: наступление срока и тем более выполнение не доказаны, это не ответ получателя.'],
   conflict:['!','Журнал противоречив','conflict','']}
 function moment(at){
   const d=new Date(at)
@@ -50,8 +49,8 @@ function fault(l,s){
     case 'due':return !s.admitted?'срок записан без допуска':s.armed?'срок записан повторно':s.kind?'срок записан после результата':''
     case 'done':return !s.admitted?'результат записан без допуска':s.kind?'после результата записан ещё один результат':
       outcomes.includes(l.outcome)?'':'исход отметки не распознан'
-    case 'resolved':return !s.admitted?'квитанция записана без допуска':s.kind!==''&&s.kind!=='lost'?'квитанция записана после известного результата':
-      settled.includes(l.outcome)?'':'исход квитанции не распознан'
+    case 'resolved':return !s.admitted?'разрешение записано без допуска':s.kind!==''&&s.kind!=='lost'?'разрешение записано после известного результата':
+      settled.includes(l.outcome)?'':'исход разрешения не распознан'
     default:return 'строка не относится к протоколу журнала'
   }
 }
@@ -74,7 +73,7 @@ function reduce(entry){
       case 'timer':s.admitted=true;s.armed=true;break
       case 'due':s.armed=true;break
       case 'done':s.kind=step.l.outcome;break
-      case 'resolved':s.kind=step.l.outcome;entry.receipt=true
+      case 'resolved':s.kind=step.l.outcome;entry.resolved=true
     }
   }
   if(!entry.id){
@@ -83,17 +82,16 @@ function reduce(entry){
   }
   const last=entry.steps.at(-1).l,parts=[]
   if(broken){
-    entry.state='conflict';entry.group='conflict';entry.receipt=false
+    entry.state='conflict';entry.group='conflict';entry.resolved=false
     parts.push('Запись №'+broken.step.l.n+' («'+stepName(broken.step.l)+'») '+broken.why+'. По протоколу журнала исполнитель не читает его до проверки человеком; шаги этого идентификатора не доказаны.')
   }else{
-    const k=s.kind,term=entry.receipt&&k==='applied'&&(entry.steps.some(x=>x.l.kind==='timer')||last.evidence.startsWith('due='))
-    entry.state=!s.admitted?'intended':!k?(s.armed?'waiting':'admitted'):k==='lost'?'lost':term?'r-due':entry.receipt?'r-'+short(k):short(k)
+    const k=s.kind,timer=entry.steps.some(x=>x.l.kind==='timer')
+    entry.state=!s.admitted?'intended':!k?(s.armed?'waiting':'admitted'):k==='lost'?'lost':entry.resolved?(timer?'r-due':'r-'+short(k)):short(k)
     parts.push(states[entry.state][3])
     if(k==='http1'||k==='exit1'){
       const word=k==='http1'?'состояния':'выхода'
       parts.push(last.status!==null?'Код '+word+' '+last.status+'.':'Код '+word+' в модель не передан.')
     }
-    if(entry.receipt)parts.push(last.evidence?'Сверка: '+last.evidence+'.':'Слово сверки в модель не передано: чем установлен исход, не показано.')
     if(entry.state==='waiting'){
       const arm=entry.steps.find(x=>x.l.kind==='due'||x.l.kind==='timer').l
       if(arm.at!==null)parts.push('Срок: '+moment(arm.at)+'.')
@@ -117,8 +115,9 @@ function bind(entry,events){
 }
 
 // history.receipts of an outside fixture: [{id,attempt,status}]. `matched` says the fields of a separate receipt equal the
-// outbox; it is not proof of authenticity and never changes what the journal lines prove.
-const receipts={matched:'совпадение полей отдельной квитанции с outbox, подлинность не доказана',
+// outbox. That is a comparison of fields only: neither authenticity nor performance is proven, and it never changes
+// what the journal lines prove.
+const receipts={matched:'поля отдельной квитанции совпадают с outbox; это только сверка полей, подлинность и выполнение не доказаны',
   missing:'отдельная квитанция не найдена',conflict:'поля отдельной квитанции расходятся с outbox'}
 function outer(entry,items){
   if(!entry.id)return
@@ -135,7 +134,6 @@ function effectEvidence(history){
   const h=obj(history),loaded=Array.isArray(h.journal)
   const events=Array.isArray(h.events)?h.events.map(obj):null
   const checks=Array.isArray(h.receipts)?h.receipts.map(obj).filter(r=>typeof r.id==='string'&&safeWord.test(r.id)):null
-  const knownIds=new Set(checks?checks.map(r=>r.id):[])
   // One entry per id in order of first appearance; lines without a recognized id share one entry.
   const entries=[],byId=new Map()
   const lines=list(h.journal).map(obj)
@@ -143,16 +141,16 @@ function effectEvidence(history){
     const id=typeof raw.id==='string'&&safeWord.test(raw.id)?raw.id:''
     let entry=byId.get(id)
     if(!entry){
-      entry={id,state:'conflict',group:'conflict',receipt:false,steps:[],lines:[],label:'',text:'',chain:'',source:'',bound:''}
+      entry={id,state:'conflict',group:'conflict',resolved:false,steps:[],lines:[],label:'',text:'',chain:'',source:'',bound:'',outer:''}
       byId.set(id,entry);entries.push(entry)
     }
-    entry.steps.push({l:{kind:raw.kind,outcome:typeof raw.outcome==='string'?raw.outcome:'',evidence:plain(raw.evidence),
+    entry.steps.push({l:{kind:raw.kind,outcome:typeof raw.outcome==='string'?raw.outcome:'',
       status:Number.isInteger(raw.status)?raw.status:null,at:Number.isSafeInteger(raw.at)&&raw.at>=0?raw.at:null,n:n+1},mark:'ok'})
     entry.lines.push(n+1)
   })
   for(const entry of entries){reduce(entry);bind(entry,events);outer(entry,checks)}
   const loose=checks?checks.filter(r=>!byId.has(r.id)).length:0
-  const looseNote=loose?' Отдельных квитанций без записи в журнале — '+loose+'. Подлинность не доказана.':''
+  const looseNote=loose?' Отдельных квитанций без записи в журнале — '+loose+'. Подлинность и выполнение не доказаны.':''
   const known=entries.filter(e=>e.id),counts={}
   for(const e of known)counts[e.group]=(counts[e.group]||0)+1
   let summary
@@ -165,7 +163,7 @@ function effectEvidence(history){
     summary='Записей в журнале: '+lines.length+'. Идентификаторов: '+known.length+(parts.length?' ('+parts.join(', ')+')':'')+'.'+
       (unnamed?' Без распознанного идентификатора — '+unnamed+'.':'')+looseNote
   }
-  return {loaded,entries,summary,notes:['Допуск, потеря ответа и финиш машины не доказывают исполнение. Отсутствие записи — не отсутствие эффекта.']}
+  return {loaded,entries,summary,notes:['Допуск, потеря ответа, разрешение журнала и финиш машины не доказывают исполнение. Отсутствие записи — не отсутствие эффекта.']}
 }
 
 function paintEffects(root,history){
