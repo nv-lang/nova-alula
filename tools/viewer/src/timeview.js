@@ -60,7 +60,7 @@ function mountTimeview(root,model,cursor,seek){
   const lane=(box,name,width)=>{
     const row=el(box,'div','','tv-row');row.style.display='flex';row.style.alignItems='center';row.style.gap='10px';row.style.minHeight='34px'
     const l=el(row,'span',name,'tv-name');l.style.flex='none';l.style.width=width
-    const t=el(row,'div','','tv-track');t.style.position='relative';t.style.flex='1';t.style.minWidth=width;t.style.height='100%'
+    const t=el(row,'div','','tv-track');t.style.position='relative';t.style.flex='1';t.style.minWidth='0';l.style.overflowWrap='anywhere';t.style.height='100%'
     return t
   }
   const dotStyle=(d,i,active,title)=>{
@@ -78,30 +78,37 @@ function mountTimeview(root,model,cursor,seek){
     const {timed,missing}=split(events),{lanes,broken}=requests(events)
     if(!events.length){el(root,'p','Событий в истории нет.','tv-note');return}
     const lo=timed[0]?.at??0,hi=timed.at(-1)?.at??0
-    const label='10em',width=Math.max(360,timed.length*28)+'px'
+    const label='min(28%, 10em)'
     el(root,'p','С отметкой времени: '+timed.length+' из '+events.length+'. Отметки — record.at полученных записей; время этого экрана не используется.','tv-note')
     if(!timed.length){el(root,'p','Ни одна запись не содержит отметки времени: ось не строится.','tv-note')}
     else{
       el(root,'p',moment(lo)+' → '+moment(hi)+' · '+span(hi-lo),'tv-note')
       const scroll=el(root,'div','','tv-scroll');scroll.style.overflow='auto'
-      const box=el(scroll,'div','','tv-grid');box.style.minWidth='calc('+width+' + '+label+')'
+      const box=el(scroll,'div','','tv-grid');box.style.padding='0 18px'
       const ticks=lane(box,'Время',label)
-      for(const n of timed.length<=10?timed:[timed[0],timed.at(-1)].filter((v,k,a)=>a.indexOf(v)===k)){
-        const t=el(ticks,'span',moment(n.at),'tv-tick');t.style.position='absolute';t.style.top='0';t.style.fontSize='11px';t.style.whiteSpace='nowrap'
-        t.style.transform='translateX(-50%)';t.style.left=share(n.at,lo,hi)+'%'
+      for(const n of [timed[0],timed.at(-1)].filter((v,k)=>!k||hi!==lo)){
+        const t=el(ticks,'span',n.at===lo?'0 с':span(hi-lo),'tv-tick');t.style.position='absolute';t.style.top='0';t.style.fontSize='11px';t.style.whiteSpace='nowrap'
+        t.style.transform=n.at===lo?'none':'translateX(-100%)';t.style.left=share(n.at,lo,hi)+'%'
         ticks.style.height='34px'
       }
       const marks=lane(box,'События',label)
+      // Times are sorted. A queue recycles the oldest available row even
+      // when thousands of events share one timestamp.
+      const occupied=[]
+      let head=0,rows=0
       for(const n of timed){
         const r=obj(obj(events[n.i]).record),code=obj(events[n.i]).code
         const d=el(marks,'button','·','tv-mark');dotStyle(d,n.i,n.i===current,'№'+(n.i+1)+' · шаг '+r.step+' · '+codeName(code))
         dot(d,n.at,lo,hi)
-        const s=el(marks,'span','','tv-step');s.style.position='absolute';s.style.top='18px';s.style.fontSize='11px';s.style.whiteSpace='nowrap'
-        s.style.transform='translateX(-50%)';s.style.left=share(n.at,lo,hi)+'%'
-        s.textContent=Number.isInteger(r.step)?'шаг '+r.step:'—'
-        if(timed.length>20)s.hidden=true
-        marks.style.height='34px'
+        const x=share(n.at,lo,hi)
+        const tier=head<occupied.length&&x-occupied[head].x>=22?occupied[head++].tier:rows++
+        occupied.push({x,tier})
+        d.style.top=(tier*30+4)+'px'
+        d.textContent=String(n.i+1);d.style.fontSize='12px';d.style.lineHeight='18px';d.style.width='30px';d.style.height='24px';d.style.marginLeft='-7px'
+        d.style.color=n.i===current?'white':'#102744'
+        d.setAttribute('aria-label',d.title)
       }
+      marks.style.height=(30*rows+4)+'px'
       const gaps=lane(box,'Интервалы',label)
       const detail=el(root,'ul','','tv-gaps');detail.style.listStyle='none';detail.style.margin='6px 0 0';detail.style.padding='0'
       for(let k=1;k<timed.length;k++){

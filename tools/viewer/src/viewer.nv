@@ -6,7 +6,7 @@ import std.crypto.sha256.{Sha256}
 import std.os.{Os, args, exit_process}
 import std.net.{Net, SocketAddr, TcpListener, TcpStream}
 import std.time.duration
-import ui.{View, attrs, row, column, text, button, render}
+import ui.{View, attrs, Tag, text, button, render}
 
 fn obj(fields [](str, JsonValue)) -> JsonValue {
     mut o = JsonObject.new()
@@ -56,6 +56,40 @@ fn sha(s str) -> str => Sha256.hash_str(s.bytes())
 fn has_path(path str) Fs -> bool => match try_exists(Path.posix(path)) {
     Ok(value) => value
     Err(_) => false
+}
+
+// Reject malformed complete records before dropping private cells. Only the
+// projection crosses the browser boundary. An incomplete final line is pending.
+fn journal_word(s str) -> bool {
+    if s == "" || s.byte_len() > 64 { return false }
+    for c in s.bytes() {
+        if !(c == 45 || c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return false }
+    }
+    true
+}
+fn count_field(s str) -> int {
+    ro n = number(s)
+    if s == "${n}" { n } else { -1 }
+}
+fn stream_part(w []str, i int) -> bool {
+    ro n = count_field(w[i])
+    n >= 0 && count_field(w[i+1]) >= n && digest_id(w[i+2])
+}
+fn journal_shape(w []str) -> bool {
+    if w.len() < 2 || !journal_word(w[1]) { return false }
+    ro kind = w[0]
+    if kind == "intend" || kind == "admit" { return w.len() == 2 }
+    if kind == "timer" { return w.len() == 4 && number(w[2]) > 0 && w[3] == w[1] }
+    if kind == "due" { return w.len() == 4 && number(w[2]) >= 0 && journal_word(w[3]) }
+    if !((kind == "done" && w.len() == 4) || (kind == "resolved" && w.len() == 5)) { return false }
+    for s in w { if s == "" || s.contains("\r") { return false } }
+    ro cell = w[3].split(":").collect()
+    if w[2] == "http1" {
+        ro status = count_field(cell[0])
+        return cell.len() == 4 && status >= 100 && status <= 599 && stream_part(cell,1)
+    }
+    if w[2] == "exit1" { return cell.len() == 7 && count_field(cell[0]) >= 0 && stream_part(cell,1) && stream_part(cell,4) }
+    w[2] == "applied" || w[2] == "refused" || (w[2] == "lost" && kind == "done")
 }
 
 fn evidence(dir str, tree str) Fs -> Result[JsonValue,str] {
@@ -112,22 +146,21 @@ fn evidence(dir str, tree str) Fs -> Result[JsonValue,str] {
         ro entries = file("${dir}/inst.journal")?.split("\n").collect()
         for i in 0..(entries.len()-1) {
             ro w = entries[i].split(" ").collect()
-            if w.len() >= 2 {
-                ro kind = w[0]
-                if kind == "intend" || kind == "admit" || kind == "timer" || kind == "due" || kind == "done" || kind == "resolved" {
-                    mut outcome = ""
-                    if w.len() >= 3 && (kind == "done" || kind == "resolved") {
-                        match w[2] {
-                            "lost" | "applied" | "refused" | "http1" | "exit1" => { outcome = w[2] }
-                            _ => {}
-                        }
-                    }
-                    ro _ = journal.push(obj([("kind",JsonValue.str(kind)),("id",JsonValue.str(w[1])),("outcome",JsonValue.str(outcome))]))
-                }
+            if !journal_shape(w) { return Err("invalid journal line") }
+            ro outcome = if w[0] == "done" || w[0] == "resolved" { w[2] } else { "" }
+            mut entry = JsonObject.new()
+            ro _ = entry.insert("kind",JsonValue.str(w[0]))
+            ro _ = entry.insert("id",JsonValue.str(w[1]))
+            ro _ = entry.insert("outcome",JsonValue.str(outcome))
+            if w[0] == "timer" || w[0] == "due" { ro _ = entry.insert("at",JsonValue.int(number(w[2]))) }
+            if outcome == "http1" || outcome == "exit1" {
+                ro parts = w[3].split(":").collect()
+                ro _ = entry.insert("status",JsonValue.int(number(parts[0])))
             }
+            ro _ = journal.push(JsonValue.object(entry))
         }
     }
-    Ok(obj([("artifact",JsonValue.str(artifact)),("step",JsonValue.int(step)),("state",JsonValue.str(field(state,"state"))),
+    Ok(obj([("trace",JsonValue.str(sha(trace))),("contract",JsonValue.str(contract)),("artifact",JsonValue.str(artifact)),("step",JsonValue.int(step)),("state",JsonValue.str(field(state,"state"))),
         ("events",JsonValue.array(events)),("taken",JsonValue.array(if show_rows { taken } else { []JsonValue.new() })),("journal",JsonValue.array(journal))]))
 }
 
@@ -307,58 +340,334 @@ fn explanation(tree str, path str, m JsonValue, r JsonValue) Fs -> Result[JsonVa
             ("verification",obj([("status",JsonValue.str(status)),("scope",JsonValue.str(scope)),("proves_row",JsonValue.bool(false))]))]))
 }
 
+fn projection(m JsonValue) -> JsonValue {
+    mut states = []JsonValue.new()
+    for s in list(m,"states") {
+        ro _ = states.push(obj([("node",pick(s,["name","kind","party"])),("rows",rows(s,"rows")),("accept",rows(s,"accept"))]))
+    }
+    obj([("meta",pick(m,["machine","initial","revision","alula_version"])),("states",JsonValue.array(states)),
+        ("ends",rows(get(m,"ends"),"rows")),("common",rows(m,"common_events"))])
+}
+
+// Append only projections. A fixture orders segments. No state transfer is proven.
+// Never read a path supplied in a manifest or expose the raw execution trace.
+fn archive_events(raw str, trace str, machine str, contract str, artifact str) -> Result[JsonValue,str] {
+    if !raw.ends_with("\n") { return Err("incomplete archive") }
+    if (artifact != "" || contract != "") && (!digest_id(artifact) || !digest_id(contract)) { return Err("archive pin format") }
+    ro lines = raw.split("\n").collect()
+    mut events = []JsonValue.new()
+    mut pinned = false
+    mut previous = 0
+    for i in 0..(lines.len()-1) {
+        ro e = parse(lines[i])?
+        ro event = get(e,"event")
+        ro code = field(event,"code")
+        ro params = get(event,"params")
+        ro step = get(e,"step").int() ?? -1
+        if field(e,"trace") != trace || step < 1 || step < previous || step - previous > 1 || code == "" { return Err("archive event mismatch") }
+        if i == 0 && (code != "machine_started" || field(params,"machine") != machine) { return Err("archive start mismatch") }
+        if i > 0 && code == "machine_started" { return Err("duplicate archive start") }
+        if code == "instance_pinned" {
+            if i != 1 || artifact == "" || pinned || field(params,"contract") != contract || field(params,"artifact") != artifact { return Err("archive pins mismatch") }
+            pinned = true
+        }
+        previous = step
+        ro _ = events.push(obj([("record",pick(e,["state","step","at","request"])),("code",JsonValue.str(code))]))
+    }
+    if events.len() == 0 || (artifact != "" && !pinned) { return Err("unbound archive") }
+    Ok(JsonValue.array(events))
+}
+
+fn run_children(dir str, parent JsonValue, trace str, links []JsonValue, depth int, mut used []int) Fs -> Result[JsonValue,str] {
+    if depth >= 16 && links.len() > 0 || links.len() > 128 { return Err("family limit") }
+    mut result = []JsonValue.new()
+    mut requests = []str.new()
+    for link in links {
+        if used.len() >= 128 { return Err("family size") }
+        ro n = get(link,"index").int() ?? -1
+        ro request_id = field(link,"request")
+        ro machine = field(link,"machine")
+        if !get(link,"children").is_array() || n < 0 || n >= 128 || used.contains(n) || machine == "" || request_id == "" || request_id.contains("/") ||
+            requests.contains(request_id) { return Err("ambiguous child") }
+        ro _ = used.push(n)
+        ro _ = requests.push(request_id)
+        mut step = -1
+        for e in list(parent,"events") {
+            ro rec = get(e,"record")
+            if field(e,"code") == "request_ordered" && field(rec,"request") == request_id {
+                if step != -1 { return Err("duplicate child request") }
+                step = get(rec,"step").int() ?? -1
+            }
+        }
+        if step < 0 { return Err("child request missing") }
+        ro child_trace = "${trace}/${request_id}"
+        ro raw = file("${dir}/child-${n}.events")?
+        if sha(raw) != field(link,"events_sha256") { return Err("child log mismatch") }
+        ro events = archive_events(raw,child_trace,machine,field(link,"contract"),field(link,"artifact"))?
+        ro id = sha(child_trace)
+        ro h = obj([("trace",JsonValue.str(id)),("events",events)])
+        ro nested = run_children(dir,h,child_trace,list(link,"children"),depth+1,used)?
+        ro child = obj([("meta",pick(link,["machine"])),("history",h),("children",nested)])
+        ro _ = result.push(obj([("id",JsonValue.str(id)),("request",JsonValue.str(request_id)),("step",JsonValue.int(step)),("model",child)]))
+    }
+    Ok(JsonValue.array(result))
+}
+
+fn digest_id(s str) -> bool {
+    if s.byte_len() != 64 { return false }
+    for c in s.bytes() { if (c < 48 || c > 57) && (c < 97 || c > 102) { return false } }
+    true
+}
+
+// Like recover's file adapter, compare the exact four fields, never disclose
+// intent, identity, result or receipt. The request association is fixture data.
+fn receipt_matches(outbox JsonValue, response JsonValue, attempt int) -> bool {
+    ro o = response.object() ?? JsonObject.new()
+    if o.len() != 6 || (get(response,"attempt").int() ?? -1) != attempt { return false }
+    for key in ["identity","key","intent"] {
+        if field(response,key) != field(outbox,key) { return false }
+    }
+    ro result = field(response,"result")
+    field(response,"receipt") != "" && result != "" && !result.contains("\n")
+}
+
+fn compare_receipts(dir str, h JsonValue, links []JsonValue) Fs -> Result[JsonValue,str] {
+    if links.len() > 128 { return Err("receipt limit") }
+    mut result = []JsonValue.new()
+    mut identities = []str.new()
+    mut pairs = []str.new()
+    for i in 0..links.len() {
+        ro link = links[i]
+        ro id = field(link,"request")
+        mut count = 0
+        for e in list(h,"events") {
+            if field(e,"code") == "request_ordered" && field(get(e,"record"),"request") == id { count += 1 }
+        }
+        if !journal_word(id) || count != 1 { return Err("ambiguous receipt request") }
+        ro raw = file("${dir}/outbox-${i}.json")?
+        if sha(raw) != field(link,"outbox_sha256") { return Err("outbox mismatch") }
+        ro item = parse(raw)?
+        ro fields = item.object() ?? JsonObject.new()
+        ro attempt = get(item,"attempt").int() ?? -1
+        ro identity = field(item,"identity")
+        ro pair = "${attempt}:${id}"
+        if fields.len() != 9 || attempt < 1 || (get(item,"revision").int() ?? -1) < 0 ||
+            identities.contains(identity) || pairs.contains(pair) { return Err("invalid attempt") }
+        for key in ["authority","batch","identity","intent","key","owner","scope"] {
+            if field(item,key) == "" { return Err("missing outbox field") }
+        }
+        ro _ = identities.push(identity)
+        ro _ = pairs.push(pair)
+        mut status = "missing"
+        ro path = "${dir}/receipt-${i}.json"
+        if has_path(path) {
+            ro response = parse(file(path)?)?
+            status = if receipt_matches(item,response,attempt) { "matched" } else { "conflict" }
+        }
+        ro _ = result.push(obj([("id",JsonValue.str(id)),("attempt",JsonValue.int(attempt)),("status",JsonValue.str(status))]))
+    }
+    Ok(JsonValue.array(result))
+}
+
+fn archive(dir str, view JsonValue) Fs -> Result[JsonValue,str] {
+    ro index = file("${dir}/viewer.history.json")?
+    ro manifest = parse(index)?
+    ro h = get(view,"history")
+    ro artifact = field(h,"artifact")
+    ro saved = parse(field(parse(file("${dir}/inst.snapshot")?)?,"data"))?
+    ro trace = field(saved,"trace")
+    ro machine = field(get(view,"meta"),"machine")
+    if field(manifest,"format") != "alula-viewer-history-v1" || field(manifest,"artifact") != artifact ||
+        field(manifest,"trace_sha256") != sha(trace) || sha(trace) != field(h,"trace") { return Err("wrong archive run") }
+    if !get(manifest,"previous").is_array() || !get(manifest,"children").is_array() { return Err("archive lists") }
+    mut used = []int.new()
+    ro children = run_children(dir,h,trace,list(manifest,"children"),0,used)?
+    mut events = []JsonValue.new()
+    mut versions = []JsonValue.new()
+    ro past = list(manifest,"previous")
+    if past.len() > 128 { return Err("version limit") }
+    mut seen = [artifact]
+    for i in 0..past.len() {
+        ro pin = past[i]
+        ro old = field(pin,"artifact")
+        ro contract = field(pin,"contract")
+        ro next = if i+1 == past.len() { artifact } else { field(past[i+1],"artifact") }
+        if !digest_id(old) || !digest_id(contract) || seen.contains(old) || field(pin,"to_artifact") != next ||
+            field(pin,"decision") != "migrated" { return Err("invalid fixture sequence") }
+        ro _ = seen.push(old)
+        ro raw = file("${dir}/version-${i}.events")?
+        if sha(raw) != field(pin,"events_sha256") { return Err("version log mismatch") }
+        ro records = archive_events(raw,trace,machine,contract,old)?
+        mut tree = JsonValue.null()
+        ro path = "${dir}/version-${i}.json"
+        if has_path(path) {
+            ro bytes = file(path)?
+            ro registry = file("${dir}/version-${i}.registry.md")?
+            if sha(sha(bytes).concat(sha(registry))) != contract { return Err("old contract mismatch") }
+            ro m = parse(bytes)?
+            if field(m,"machine") != machine || field(m,"kind") != "machine" { return Err("old machine mismatch") }
+            tree = projection(m)
+        }
+        ro _ = versions.push(obj([("start",JsonValue.int(events.len())),("artifact",JsonValue.str(old)),("contract",JsonValue.str(contract)),("tree",tree)]))
+        ro items = records.array() ?? []JsonValue.new()
+        for event in items { ro _ = events.push(event) }
+    }
+    mut output = view.object() ?? JsonObject.new()
+    mut history = h.object() ?? JsonObject.new()
+    ro fields = manifest.object() ?? JsonObject.new()
+    if fields.contains("receipts") {
+        if !get(manifest,"receipts").is_array() { return Err("receipt list") }
+        ro receipts = compare_receipts(dir,h,list(manifest,"receipts"))?
+        ro _ = history.insert("receipts",receipts)
+    }
+    if past.len() > 0 {
+        ro _ = versions.push(obj([("start",JsonValue.int(events.len())),("artifact",get(h,"artifact")),("contract",get(h,"contract")),
+            ("tree",obj([("meta",get(view,"meta")),("states",get(view,"states")),("common",get(view,"common")),("ends",get(view,"ends"))]))]))
+        for event in list(h,"events") { ro _ = events.push(event) }
+        ro _ = history.insert("events",JsonValue.array(events))
+        ro _ = output.insert("versions",JsonValue.array(versions))
+    }
+    ro _ = output.insert("history",JsonValue.object(history))
+    ro _ = output.insert("children",children)
+    if index != file("${dir}/viewer.history.json")? { return Err("archive changed") }
+    Ok(JsonValue.object(output))
+}
+
 fn project(path str, report str) Fs -> Result[JsonValue,str] {
     ro instance = has_path("${path}/machine.alula.json")
     if instance && report != "" { return Err("report has no instance binding") }
     ro tree = file(if instance { "${path}/machine.alula.json" } else { path })?
     ro m = parse(tree)?
     if field(m,"kind") != "machine" { return Err("expected machine") }
-    mut states = []JsonValue.new()
-    for s in list(m,"states") {
-        ro _ = states.push(obj([("node",pick(s,["name","kind","party"])),("rows",rows(s,"rows")),("accept",rows(s,"accept"))]))
-    }
     mut history = JsonValue.null()
     if instance {
         history = evidence(path,tree)?
         if tree != file("${path}/machine.alula.json")? { return Err("machine changed") }
     }
-    ro model = obj([("meta",pick(m,["machine","initial","revision","alula_version"])),("states",JsonValue.array(states)),
-        ("ends",rows(get(m,"ends"),"rows")),("common",rows(m,"common_events")),("history",history)])
     mut shown = JsonValue.null()
     if report != "" { shown = explanation(tree,path,m,parse(file(report)?)?)? }
-    Ok(obj([("meta",get(model,"meta")),("states",get(model,"states")),("ends",get(model,"ends")),("common",get(model,"common")),
-        ("history",get(model,"history")),("explanation",shown)]))
+    mut output = projection(m).object() ?? JsonObject.new()
+    ro _ = output.insert("history",history)
+    ro _ = output.insert("explanation",shown)
+    ro view = JsonValue.object(output)
+    if instance && has_path("${path}/viewer.history.json") { return archive(path,view) }
+    Ok(view)
 }
+// The host pins the exact output from migration-evidence separately. A file
+// in the instance directory, even with its own digest, is never such a pin.
+fn checked_side(path str, id str, side JsonValue) Fs -> Result[JsonValue,str] {
+    ro parts = path.split("/").collect()
+    if parts[parts.len()-1] != id || has_path("${path}/viewer.history.json") { return Err("wrong instance or mixed sources") }
+    ro snapshot = file("${path}/inst.snapshot")?
+    ro log = file("${path}/inst.events")?
+    ro trace = field(parse(field(parse(snapshot)?,"data"))?,"trace")
+    ro view = project(path,"")?
+    ro h = get(view,"history")
+    ro fields = side.object() ?? JsonObject.new()
+    ro dash = trace.find("-") ?? 0
+    if dash < 2 || !trace.starts_with("t") || !digits(trace[1..dash]) || trace[dash+1..] != id { return Err("wrong trace id") }
+    if fields.len() != 7 || sha(trace) != field(h,"trace") ||
+        field(side,"trace_sha256") != sha(trace) || field(side,"snapshot_sha256") != sha(snapshot) ||
+        field(side,"events_sha256") != sha(log) || !log.ends_with("\n") ||
+        field(side,"artifact") != field(h,"artifact") || field(side,"contract") != field(h,"contract") ||
+        get(side,"step").int() != get(h,"step").int() || get(side,"position").int() != Some(list(h,"events").len()) ||
+        snapshot != file("${path}/inst.snapshot")? || log != file("${path}/inst.events")? || get(view,"children").is_array() {
+        return Err("migration boundary mismatch")
+    }
+    Ok(view)
+}
+
+fn boundary_view(path str, old str, report str, trusted str) Fs -> Result[JsonValue,str] {
+    ro raw = file(report)?
+    if sha(raw) != trusted { return Err("untrusted migration report") }
+    ro r = parse(raw)?
+    ro b = get(r,"boundary")
+    ro id = field(b,"instance")
+    ro status = field(r,"status")
+    ro fields = r.object() ?? JsonObject.new()
+    ro sides = b.object() ?? JsonObject.new()
+    if field(r,"format") != "alula-migration-evidence-v1" || sides.len() != 3 || id == "" ||
+        !((status == "attested" && fields.len() == 4 && digest_id(field(r,"receipt_sha256"))) ||
+          (status == "gap" && fields.len() == 3)) { return Err("invalid migration report") }
+    ro a = checked_side(old,id,get(b,"from"))?
+    ro z = checked_side(path,id,get(b,"to"))?
+    if field(get(a,"history"),"artifact") == field(get(z,"history"),"artifact") { return Err("same artifact") }
+    mut events = []JsonValue.new()
+    mut versions = []JsonValue.new()
+    for v in [a,z] {
+        ro h = get(v,"history")
+        ro tree = obj([("meta",get(v,"meta")),("states",get(v,"states")),("common",get(v,"common")),("ends",get(v,"ends"))])
+        ro _ = versions.push(obj([("start",JsonValue.int(events.len())),("artifact",get(h,"artifact")),("contract",get(h,"contract")),("tree",tree)]))
+        for e in list(h,"events") { ro _ = events.push(e) }
+    }
+    if raw != file(report)? || sha(file("${old}/inst.snapshot")?) != field(get(b,"from"),"snapshot_sha256") ||
+        sha(file("${old}/inst.events")?) != field(get(b,"from"),"events_sha256") { return Err("boundary changed") }
+    mut history = get(z,"history").object() ?? JsonObject.new()
+    ro _ = history.insert("events",JsonValue.array(events))
+    mut output = z.object() ?? JsonObject.new()
+    ro _ = output.insert("history",JsonValue.object(history))
+    ro _ = output.insert("versions",JsonValue.array(versions))
+    ro _ = output.insert("migration",obj([("status",JsonValue.str(status)),("report_sha256",JsonValue.str(trusted)),("receipt_sha256",get(r,"receipt_sha256"))]))
+    Ok(JsonValue.object(output))
+}
+
 fn label(cls str, value str) -> View => text(attrs().class(cls),value)
 fn control(cls str, value str) -> View => button(attrs().class(cls),value)
-fn panel() -> View {
-    column(attrs().component("alula").class("app"),[
-        row(attrs().class("head"),[label("brand","Alula UI"), label("mode","Просмотр"),label("status","")]),
-        label("meta",""),label("title",""),
-        row(attrs().class("workspace"),[
-            column(attrs().class("card diagram"),[
-                row(attrs().class("bar"),[label("heading","Граф состояний"),control("farther","−"),control("closer","+"),control("fit","Вписать")]),
-                column(attrs().class("canvas"),[]),label("note","")]),
-            column(attrs().class("card aside"),[
-                row(attrs().class("bar"),[control("info","Состояние"),control("effects","Эффекты")]),
-                column(attrs().class("detail"),[])])]),
-        column(attrs().class("card timeline"),[
-            row(attrs().class("bar"),[label("heading","История событий"),label("number",""),
-                control("back","←"),control("forward","→"),control("follow","К последнему")]),
-            row(attrs().class("track"),[]),label("caption","")])])
+fn App() -> View {
+    Tag("main", attrs().component("alula").class("app")) {
+        Tag("header", attrs().class("head")) {
+            label("brand","Alula UI")
+            label("mode","Просмотр")
+            label("status","")
+        }
+        label("meta","")
+        label("title","")
+        Tag("section", attrs().class("workspace")) {
+            Tag("section", attrs().class("card diagram")) {
+                Tag("div", attrs().class("bar")) {
+                    label("heading","Граф состояний")
+                    control("farther","−")
+                    control("closer","+")
+                    control("fit","Вписать")
+                }
+                Tag("div", attrs().class("canvas")) {}
+                label("note","")
+            }
+            Tag("aside", attrs().class("card aside")) {
+                Tag("div", attrs().class("bar")) {
+                    control("info","Состояние")
+                    control("effects","Эффекты")
+                }
+                Tag("div", attrs().class("detail")) {}
+            }
+        }
+        Tag("section", attrs().class("card timeline")) {
+            Tag("div", attrs().class("bar")) {
+                label("heading","История событий")
+                label("number","")
+                control("back","←")
+                control("forward","→")
+                control("follow","К последнему")
+            }
+            Tag("div", attrs().class("track")) {}
+            label("caption","")
+        }
+    }
 }
 fn page(model JsonValue, live bool) -> str {
-    ro html = render(panel())
+    ro html = render(App())
     ro css = embed_str("screen.css")
     ro graph = embed_str("graph.js")
     ro reader = embed_str("reader.js")
     ro brief = embed_str("brief.js")
     ro family = embed_str("family.js")
     ro timeview = embed_str("timeview.js")
+    ro versions = embed_str("versions.js")
+    ro effects = embed_str("effects.js")
     ro app = embed_str("screen.js")
     ro data = model.to_str().replace("<","\\u003c")
     ro mode = if live { "true" } else { "false" }
-    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};\n${reader}\n${brief}\n${family}\n${timeview}\n${app}\n</script></body></html>"
+    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};\n${reader}\n${brief}\n${family}\n${timeview}\n${versions}\n${effects}\n${app}\n</script></body></html>"
 }
 fn request(mut socket TcpStream, port str) Net -> str {
     mut buf = []u8.new()
@@ -384,16 +693,17 @@ fn request(mut socket TcpStream, port str) Net -> str {
     }
     ""
 }
-fn exchange(mut socket TcpStream,path str,report str,port str) Net Fs -> () {
+fn exchange(mut socket TcpStream,path str,report str,port str,old str,trusted str) Net Fs -> () {
     ro url = request(socket,port)
     if url == "" { return }
-    ro model = match project(path,report) { Ok(v) => v, Err(_) => JsonValue.null() }
+    ro result = if old == "" { project(path,report) } else { boundary_view(path,old,report,trusted) }
+    ro model = match result { Ok(v) => v, Err(_) => JsonValue.null() }
     ro body = if url == "/" { page(model,true) } else { model.to_str() }
     ro mime = if url == "/" { "text/html" } else { "application/json" }
     ro head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.byte_len()}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
     if socket.write_all(head.bytes()).is_ok() { ro _ = socket.write_all(body.bytes()) }
 }
-fn serve(path str,report str,port int) Net Fs Time Io -> () {
+fn serve(path str,report str,port int,old str,trusted str) Net Fs Time Io -> () {
     consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
         Ok(consume value) => value
         Err(_) => { println("bind failed"); return }
@@ -405,17 +715,30 @@ fn serve(path str,report str,port int) Net Fs Time Io -> () {
             Err(_) => { listener.close(); return }
         }
         with Fail[TimeoutError] = |_| interrupt () {
-            supervised(timeout: 3.to_seconds()) { exchange(conn,path,report,port.to_str()) }
+            supervised(timeout: 3.to_seconds()) { exchange(conn,path,report,port.to_str(),old,trusted) }
         }
         conn.close()
     }
 }
 fn main() Fs Os Net Io Time -> () {
     ro a = args()
+    if (a.len() == 8 || a.len() == 10) && a[2] == "--previous" && a[4] == "--evidence" && a[6] == "--trusted-report-sha256" {
+        if a[1] == "" || a[3] == "" || a[5] == "" || !digest_id(a[7]) { exit_process(2) }
+        if a.len() == 10 {
+            ro port = a[9].to_int() ?? 0
+            if a[8] != "--live" || port < 1 || port > 65535 { exit_process(2) }
+            serve(a[1],a[5],port,a[3],a[7])
+            return
+        }
+        match boundary_view(a[1],a[3],a[5],a[7]) {
+            Ok(view) => { println(page(view,false)); return }
+            Err(msg) => { println(msg); exit_process(1) }
+        }
+    }
     if (a.len() == 4 && a[3] == "") || (a.len() == 6 && (a[3] == "" || a[5] == "")) { exit_process(2) }
     if a.len() == 4 && a[2] == "--live" {
         ro port = a[3].to_int() ?? 0
-        if port > 0 && port <= 65535 { serve(a[1],"",port); return }
+        if port > 0 && port <= 65535 { serve(a[1],"",port,"",""); return }
     }
     if a.len() == 2 || (a.len() == 4 && a[2] == "--report") {
         match project(a[1],if a.len() == 4 { a[3] } else { "" }) {
@@ -426,8 +749,9 @@ fn main() Fs Os Net Io Time -> () {
     ro swapped = a.len() == 6 && a[2] == "--live" && a[4] == "--report"
     if a.len() == 6 && (a[2] == "--report" && a[4] == "--live" || swapped) {
         ro port = (if swapped { a[3] } else { a[5] }).to_int() ?? 0
-        if port > 0 && port <= 65535 { serve(a[1],if swapped { a[5] } else { a[3] },port); return }
+        if port > 0 && port <= 65535 { serve(a[1],if swapped { a[5] } else { a[3] },port,"",""); return }
     }
     println("viewer MACHINE.json|INSTANCE [--report PATH] [--live PORT]")
+    println("viewer NEW --previous OLD --evidence REPORT --trusted-report-sha256 HEX [--live PORT]")
     exit_process(2)
 }
