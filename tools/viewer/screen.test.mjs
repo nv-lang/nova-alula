@@ -15,7 +15,7 @@ const css=readFileSync(join(here,'src','screen.css'),'utf8')
 const app=['reader.js','brief.js','family.js','timeview.js','versions.js','effects.js','state.js','diagnosis.js','comparison.js','guide.js','trail.js','paging.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
 // Use the same rendered NovaUI App as offline and live. Only the graph API is stubbed here.
 const panel=readFileSync(join(here,'src','shell.html'),'utf8')
-const stub=`const mountGraph=(box,data,{onSelect})=>{box.innerHTML='<svg></svg>';return{update(){},destroy(){box.replaceChildren()},fit(){},zoomBy(){}}}`
+const stub=`const mountGraph=(box,data,{onSelect})=>{box.innerHTML='<svg></svg>';return{update(){},destroy(){box.replaceChildren()},fit(){},fitWidth(){},zoomBy(){}}}`
 const page=(model,live)=>`<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${panel}<script type='module'>\n${stub}\nconst initial=${JSON.stringify(model).replace(/</g,'\\u003c')},live=${live};\n${app}\n</script></body></html>`
 
 const rows=(name,list)=>list.map(([n,to])=>({n,to,event:'answered',state:name}))

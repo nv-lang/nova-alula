@@ -9,71 +9,31 @@ function add(box,tag,value,cls=''){
 }
 const labels={machine_started:'Старт',instance_pinned:'Закрепление',event_accepted:'Событие принято',request_ordered:'Запрос',request_sent:'Отправка',snapshot_ordered:'Сохранение',engine_resumed:'Возобновление',machine_finished:'Финиш',request_closed:'Закрытие'}
 const viewport=$('canvas')
-let vertical=true, framing='read', magnification=1
-function frameGraph(mode, factor=1, pointer=null){
+let vertical=true, framing='read'
+function frameGraph(mode){
   if(!chart)return
-  const svg=viewport.querySelector('svg')
-  const layer=svg?.firstElementChild
-  if(!layer?.getBBox){chart.fit();return}
-  // A previous zoom may leave scrollbars that shrink the measured fit area.
-  if(mode==='all'||mode==='width'){
-    svg.style.width='100%'
-    svg.style.height='100%'
-    // SVG text bounds can vary with the previous scale due to font hinting.
-    const scale=layer.getCTM()?.a
-    if(scale>0)chart.zoomBy(1/scale)
-  }
-  const box=layer.getBBox()
-  const w=viewport.clientWidth, h=viewport.clientHeight
-  if(!w||!h||!box.width||!box.height)return
-  const rect=viewport.getBoundingClientRect()
-  const x=pointer?pointer.clientX-rect.left:w/2
-  const y=pointer?pointer.clientY-rect.top:h/2
-  const matrix=layer.getScreenCTM()
-  const anchor=matrix?new DOMPoint(rect.left+x,rect.top+y).matrixTransform(matrix.inverse()):null
-  const width=box.width+48,height=box.height+48
-  const target=mode==='all'?Math.min(w/width,h/height,1.5):
-    mode==='width'?w/width:
-    mode==='zoom'?Math.max(.03,Math.min(5,magnification*factor)):
-    Math.min(1.25,Math.max(.9,w/width))
   framing=mode
-  const sw=Math.max(w,Math.ceil(width*target)),sh=Math.max(h,Math.ceil(height*target))
-  svg.style.width=sw+'px'
-  svg.style.height=sh+'px'
-  chart.fit()
-  const base=layer.getCTM().a
-  if(base>0)chart.zoomBy(target/base)
-  magnification=target
-  if(mode==='zoom'&&anchor){
-    const after=anchor.matrixTransform(layer.getScreenCTM())
-    viewport.scrollBy(after.x-rect.left-x,after.y-rect.top-y)
-  }else{
-    viewport.scrollTo((sw-w)/2,0)
-    if(mode==='read'){
-      const initial=svg.querySelector('[data-kind=node][data-active=true]')||svg.querySelector('[data-kind=node]')
-      if(initial){
-        const r=initial.getBoundingClientRect()
-        if(r.left<rect.left||r.right>rect.right)viewport.scrollLeft+=r.left+r.width/2-rect.left-w/2
-        if(r.top<rect.top||r.bottom>rect.bottom)viewport.scrollTop+=r.top-rect.top-32
-      }
-    }
-  }
+  if(mode==='all')return chart.fit()
+  if(mode==='manual')return
+  chart.fitWidth()
+  if(mode!=='read')return
+  // Keep the initial action readable on wide graphs without changing explicit fit modes.
+  const initial=viewport.querySelector('[data-kind=node][data-active=true]')||
+    viewport.querySelector('[data-kind=node]')
+  const height=initial?.getBoundingClientRect().height
+  if(!height)return
+  if(height<45||height>63)chart.zoomBy(Math.max(45,Math.min(63,height))/height)
+  initial.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'})
 }
-viewport.addEventListener('wheel',e=>{
-  if(!chart)return
-  e.stopPropagation()
-  if(!e.ctrlKey&&!e.metaKey)return
-  e.preventDefault()
-  const unit=e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1
-  frameGraph('zoom',Math.exp(-Math.max(-400,Math.min(400,e.deltaY*unit))*.002),e)
-},{capture:true,passive:false})
-viewport.addEventListener('keydown',e=>{
-  if(!chart||e.ctrlKey||e.metaKey||e.altKey)return
-  if(!['0','+','=','-'].includes(e.key))return
-  e.stopPropagation()
-  e.preventDefault()
-  frameGraph(e.key==='0'?'all':'zoom',e.key==='-'?.8:1.25)
-},true)
+function manualZoom(){framing='manual'}
+function trackWheel(event){if(event.ctrlKey)manualZoom()}
+function trackKey(event){
+  if(event.ctrlKey||event.metaKey||event.altKey)return
+  if(event.key==='0')framing='all'
+  else if(['+','=','-'].includes(event.key))manualZoom()
+}
+viewport.addEventListener('wheel',trackWheel,{passive:true})
+viewport.addEventListener('keydown',trackKey)
 function describeTree(tree){
   const first=tree.states.find(s=>s.node.name===tree.meta.initial)
   const names=new Set(tree.states.map(s=>s.node.name))
@@ -210,7 +170,7 @@ function paint(delivery=false){
   }else try{
     if(!chart){
       $('canvas').replaceChildren()
-      chart=mountGraph($('canvas'),{nodes,edges},{onSelect,direction:vertical?'vertical':'horizontal'})
+      chart=mountGraph($('canvas'),{nodes,edges},{onSelect,wheel:'scroll',direction:vertical?'vertical':'horizontal'})
       frameGraph('read')
     }else chart.update({nodes,edges})
   }catch(error){
@@ -509,7 +469,7 @@ for(const [key,factor,title] of [['closer',1.5,'Увеличить граф'],['
   const button=$(key)
   button.setAttribute('aria-label',title)
   button.title=title
-  button.onclick=()=>frameGraph('zoom',factor)
+  button.onclick=()=>{manualZoom();chart?.zoomBy(factor)}
 }
 function bindJump(prefix,count,go){
   const input=$(prefix+'event-no')
@@ -561,7 +521,6 @@ function rotate(){if(model){
     target?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
   }
   if(keepJournal)$('effects').click()
-  frameGraph('read')
 }}
 $('orientation').onclick=()=>{
   vertical=!vertical
@@ -738,6 +697,8 @@ function disposeViewer(event){
   clearTimeout(timer)
   request?.abort()
   resize.disconnect()
+  viewport.removeEventListener('wheel',trackWheel)
+  viewport.removeEventListener('keydown',trackKey)
   $('orientation').onclick=null
   state.destroy()
   chart?.destroy()

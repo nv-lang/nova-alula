@@ -97,6 +97,8 @@ export async function inspectBrowser(binary,viewer,root,endpoint,pilot,cases){
         assert.deepEqual(geometry.issues,[],width+' '+file+' '+JSON.stringify(geometry.issues))
         const zoom=await evaluate('('+measureZoom.toString()+')()')
         assert.ok(zoom.larger>zoom.start && Math.abs(zoom.back-zoom.start)<0.1,'zoom round trip')
+        assert.ok(zoom.native && Math.abs(zoom.plain-zoom.start)<0.1,'ordinary wheel stays native')
+        assert.ok(zoom.handled && zoom.ctrl>zoom.plain,'Ctrl + wheel zooms')
         assert.ok(zoom.widthOverflow<=1,'fit width')
         assert.ok(zoom.overflow<=1 && Math.abs(zoom.fit-zoom.reset)<0.1,'fit entire graph '+width+' '+index+' '+JSON.stringify(zoom))
         summary.push({width,index,...geometry})
@@ -150,18 +152,25 @@ function measure(){
 
 // Reading mode can scroll. Only the explicit fit commands constrain the viewport.
 function measureZoom(){
-  const view=document.querySelector('.canvas')
+  const view=document.querySelector('.canvas > div')
   const width=()=>view.querySelector('[data-kind=node] rect').getBoundingClientRect().width
   function press(key){
     document.querySelector('.'+key).click()
     return width()
   }
   const start=width(),larger=press('closer'),back=press('farther')
+  const target=view.querySelector('[data-kind=node] rect')
+  const box=target.getBoundingClientRect()
+  const wheel=ctrlKey=>target.dispatchEvent(new WheelEvent('wheel',{
+    bubbles:true,cancelable:true,ctrlKey,deltaY:-90,clientX:box.left,clientY:box.top,
+  }))
+  const native=wheel(false),plain=width()
+  const handled=!wheel(true),ctrl=width()
   press('fit-width')
   const widthOverflow=view.scrollWidth-view.clientWidth
   const fit=press('fit')
   press('closer')
   const reset=press('fit')
   const overflow=Math.max(view.scrollHeight-view.clientHeight,view.scrollWidth-view.clientWidth)
-  return {start,larger,back,widthOverflow,fit,reset,overflow}
+  return {start,larger,back,native,plain,handled,ctrl,widthOverflow,fit,reset,overflow}
 }
