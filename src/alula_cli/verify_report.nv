@@ -44,12 +44,17 @@ fn verify_edges(edges []VEdge) -> JsonValue {
     JsonValue.array(path)
 }
 
-fn verify_counterexample(example Option[VExample]) -> JsonValue {
+fn verify_counterexample(example Option[VExample], cut bool) -> JsonValue {
     match example {
         None => JsonValue.null()
         Some(e) => {
             mut details = [("kind", JsonValue.str(e.kind)), ("length", JsonValue.int(e.length)), ("path", verify_edges(e.path))]
-            if e.kind == "cycle" { details.push(("cycle", verify_edges(e.cycle))) }
+            if e.kind == "cycle" {
+                ro status = if e.escape.len() > 0 { "reachable" } else if cut { "unknown" } else { "unreachable" }
+                details.push(("cycle", verify_edges(e.cycle)))
+                details.push(("goal_from_cycle", JsonValue.str(status)))
+                details.push(("escape", verify_edges(e.escape)))
+            }
             if e.kind == "safety" {
                 details.push(("where", JsonValue.str(e.place)))
                 details.push(("rule", JsonValue.int(e.rule)))
@@ -86,7 +91,14 @@ fn verify_text(result JsonValue) -> str {
             detail = "${kind}: no path to a goal from ${verify_field_of(example, "state").str() ?? ""}"
         }
         lines.push("counterexample (${detail}), length ${verify_field_of(example, "length").int() ?? 0}")
-        for part in ["path", "cycle"] {
+        for part in ["path", "cycle", "escape"] {
+            if part == "escape" && kind == "cycle" {
+                match verify_field_of(example, "goal_from_cycle").str() ?? "" {
+                    "reachable" => lines.push("alternative path from cycle entry to a goal:")
+                    "unreachable" => lines.push("no path from cycle entry to a goal in this scenario")
+                    _ => lines.push("path from cycle entry to a goal unknown (budget cut)")
+                }
+            }
             if part == "cycle" && kind == "cycle" { lines.push("repeat from ${verify_field_of(example, "state").str() ?? ""}:") }
             for item in verify_list_of(example, part) {
                 match item {
@@ -118,7 +130,7 @@ fn verify_once(machine AlulaMachine, scenario VScenario, budgets VBudgets, repea
     mut first Option[VOutcome] = None
     for _ in 0..repeat {
         ro outcome = verify_explore(machine, scenario, budgets, show_states)?
-        ro witness_sha = verify_digest(verify_counterexample(outcome.example))
+        ro witness_sha = verify_digest(verify_counterexample(outcome.example, outcome.cutoff.len() > 0))
         runs.push(VRun { order_sha: outcome.order_sha, reports_sha: outcome.reports_sha, witness_sha })
         if first.is_none() { first = Some(outcome) }
     }
@@ -163,7 +175,7 @@ fn verify_report(a Args, scenario_file str, budgets VBudgets, repeat int, show_s
     for run in runs {
         if run.order_sha != runs[0].order_sha || run.reports_sha != runs[0].reports_sha || run.witness_sha != runs[0].witness_sha { identical = false }
     }
-    ro counterexample = verify_counterexample(outcome.example)
+    ro counterexample = verify_counterexample(outcome.example, outcome.cutoff.len() > 0)
     ro verdict = if !identical {
         "error"
     } else if !counterexample.is_null() {

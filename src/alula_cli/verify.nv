@@ -26,7 +26,7 @@ type VEdge {
     index int, label str, transition str, rows JsonValue, orders JsonValue, report_sha str, event JsonValue, state JsonValue
 }
 
-type VExample { kind str, place str, rule int, state str, length int, path []VEdge, cycle []VEdge }
+type VExample { kind str, place str, rule int, state str, length int, path []VEdge, cycle []VEdge, escape []VEdge }
 
 /// A state of the closed scenario graph: its key, the depth, the parent and the transition to it, and the states that reach it.
 type VNode { key str, depth int, parent int, edge Option[VEdge], target bool, terminal bool, back []int }
@@ -322,7 +322,44 @@ fn verify_trace(nodes []VNode, id int) -> []VEdge {
     path
 }
 
-fn verify_unsafe(hit (str, int), path []VEdge) -> VExample => { kind: "safety", place: hit.0, rule: hit.1, state: "", length: path.len(), path, cycle: []VEdge.new() }
+fn verify_unsafe(hit (str, int), path []VEdge) -> VExample => { kind: "safety", place: hit.0, rule: hit.1, state: "", length: path.len(), path, cycle: []VEdge.new(), escape: []VEdge.new() }
+
+// Search from the exact cycle entry, not from another snapshot with the same
+// state name. The first goal in BFS order gives a shortest observed escape.
+fn verify_escape(graph [][](int, int), goals []bool, reports [][]VEdge, base int) -> []VEdge {
+    mut parent = filled(graph.len(), -1)
+    mut via = filled(graph.len(), -1)
+    mut queue = [base]
+    parent[base] = base
+    mut head = 0
+    mut path = []VEdge.new()
+    while head < queue.len() {
+        ro here = queue[head]
+        head += 1
+        if goals[here] {
+            mut reversed = []VEdge.new()
+            mut at = here
+            while at != base {
+                ro prev = parent[at]
+                reversed.push(reports[prev][via[at]])
+                at = prev
+            }
+            mut i = reversed.len()
+            while i > 0 {
+                i -= 1
+                path.push(reversed[i])
+            }
+            break
+        }
+        for arc in graph[here] {
+            if parent[arc.0] >= 0 { continue }
+            parent[arc.0] = here
+            via[arc.0] = arc.1
+            queue.push(arc.0)
+        }
+    }
+    path
+}
 
 fn verify_field(o JsonObject, key str) -> JsonValue => o.get(key) ?? JsonValue.null()
 
@@ -497,7 +534,7 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
                     mut prefix = verify_trace(nodes, here)
                     prefix.push(edge)
                     example = Some(VExample { kind: "unreachable", place: "", rule: 0,
-                        state: verify_name(after) ?? "", length: prefix.len(), path: prefix, cycle: []VEdge.new() })
+                        state: verify_name(after) ?? "", length: prefix.len(), path: prefix, cycle: []VEdge.new(), escape: []VEdge.new() })
                     break
                 }
             }
@@ -536,7 +573,8 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
                 }
                 if at != base || loop_edges.len() == 0 { return Err("invalid cycle closure") }
                 example = Some(VExample { kind: "cycle", state: verify_name(snaps[base]) ?? "", place: "", rule: 0,
-                    length: nodes[base].depth + loop_edges.len(), path: verify_trace(nodes, base), cycle: loop_edges })
+                    length: nodes[base].depth + loop_edges.len(), path: verify_trace(nodes, base), cycle: loop_edges,
+                    escape: verify_escape(graph, goals, reports, base) })
             }
             None => ()
         }
@@ -562,7 +600,7 @@ fn verify_explore(machine AlulaMachine, sc VScenario, budgets VBudgets, show_sta
         for id in 0..nodes.len() {
             if !reachable[id] {
                 example = Some(VExample {
-                    kind: "unreachable", place: "", rule: 0, state: verify_name(snaps[id]) ?? "", length: nodes[id].depth, path: verify_trace(nodes, id), cycle: []VEdge.new() })
+                    kind: "unreachable", place: "", rule: 0, state: verify_name(snaps[id]) ?? "", length: nodes[id].depth, path: verify_trace(nodes, id), cycle: []VEdge.new(), escape: []VEdge.new() })
                 break
             }
         }

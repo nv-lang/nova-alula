@@ -181,6 +181,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert example["kind"] == "cycle" and example["state"] == "Ask" and example["path"] == [], example
     assert [(e["label"], e["transition"]) for e in example["cycle"]] == [("silent", "stay")], example
     assert data["summary"]["accept"] == 0, data
+    assert example["goal_from_cycle"] == "unreachable" and example["escape"] == [], example
     # Control: the shipped scenario reaches the goal, and an ignored event that stays in the appeal
     # is a repeat of the same kind: reported with the goal reached.
     args = [cli, "verify", "retry.alula.md", "--scenario", verify_progress, "--progress", "--repeat", "2", "--json"]
@@ -191,6 +192,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert example["kind"] == "cycle" and example["state"] == "Ask" and example["path"] == [], data
     assert [(e["label"], e["transition"], e["matched_rows"]) for e in example["cycle"]] == [("answer", "stay", [])], example
     assert data["summary"]["accept"] == 1 and data["evidence"]["identical"] is True, data
+    assert example["goal_from_cycle"] == "reachable", example
+    assert [e["label"] for e in example["escape"]] == ["start", "answer", "accept"], example
+    assert example["length"] == 1, example
+    # The first edge exceeds the budget. The second still proves a cycle,
+    # but no conclusion about the missing successor is justified.
+    cut = subprocess.run(args + ["--budget-states", "1"], cwd=directory, capture_output=True, timeout=60)
+    assert cut.returncode == 1, cut
+    partial = json.loads(cut.stdout)
+    assert partial["cutoff"] == ["states"] and partial["evidence"]["identical"], partial
+    witness = partial["counterexample"]
+    assert witness["goal_from_cycle"] == "unknown" and witness["escape"] == [], witness
+    assert [e["label"] for e in witness["cycle"]] == ["answer"], witness
     # Enter Review through actual steps. Give the same snapshot both an
     # explicit self-loop and a successful exit. Only one row changes.
     controls = json.loads(verify_progress.read_text(encoding="utf-8"))["events"]
@@ -218,6 +231,8 @@ with tempfile.TemporaryDirectory() as tmp:
         if code:
             witness = data["counterexample"]
             assert witness["kind"] == "cycle", witness
+            assert witness["goal_from_cycle"] == "reachable", witness
+            assert [e["label"] for e in witness["escape"]] == ["accept"], witness
             assert [(e["label"], e["matched_rows"]) for e in witness["cycle"]] == [("again", ["Review#2"])], witness
         else:
             assert data["verdict"] == "verified" and data["counterexample"] is None, data
