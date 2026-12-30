@@ -80,12 +80,12 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/jname.nv', 'format == "0.36" || ', ''),
             ('src/machine/schema/machine-2.schema.json', ' "0.36",', ''),
             # the former set
-            ('README.md', 'nova-oracle-0.1.19-windows', 'nova-oracle-0.1.13-windows'),
-            ('README.md', 'Nova Oracle [0.1.19]', 'Nova Oracle [0.1.13]'),
-            ('README.md', 'releases/tag/oracle-v0.1.19', 'releases/tag/oracle-v0.1.13'),
-            ('nova.toml', '0.38.0', '0.38.1'),
-            ('src/alula_cli/help.nv', '0.38.0', '0.38.1'),
-            ('README.md', 'version = "0.38.0"', 'version = "0.38.1"'),
+            ('README.md', 'nova-oracle-0.1.20-windows', 'nova-oracle-0.1.13-windows'),
+            ('README.md', 'Nova Oracle [0.1.20]', 'Nova Oracle [0.1.13]'),
+            ('README.md', 'releases/tag/oracle-v0.1.20', 'releases/tag/oracle-v0.1.13'),
+            ('nova.toml', '0.39.0', '0.39.1'),
+            ('src/alula_cli/help.nv', '0.39.0', '0.39.1'),
+            ('README.md', 'version = "0.39.0"', 'version = "0.39.1"'),
             (table, 'ALULA_VERSION = "0.38"', 'ALULA_VERSION = "0.33"'),
             (table, '=> [ALULA_VERSION]', '=> ["0.33"]'),
             (table, ', ALULA_VERSION]', ']'),
@@ -103,7 +103,7 @@ class ReleaseGuard(unittest.TestCase):
             ('src/machine_text/render_states.nv', 'alula_version: $' + '{ALULA_VERSION}', 'alula_version: 0.33'),
             ('src/machine_text/render_states.nv', 'tree_version != ALULA_VERSION', 'tree_version != "0.35"'),
             ('src/machine_text/jname.nv', 'format == ALULA_VERSION {', 'format == "0.35" {'),
-            ('src/machine_manifest/artifact_v2.nv', '0.38.0', '0.38.1'),
+            ('src/machine_manifest/artifact_v2.nv', '0.39.0', '0.39.1'),
             ('src/machine/host.nv', r'\nalula_version: 0.38', r'\nalula_version: 0.33'),
             # the sources out of the former set
             ('src/thin_host/registry.md', 'alula_version: 0.38', 'alula_version: 0.33'),
@@ -145,10 +145,10 @@ class ReleaseGuard(unittest.TestCase):
             ('src/alula_cli/commands.nv', ' && def.alula_version != "0.33"', ' && def.alula_version != "0.33" && def.alula_version != "0.31"'),
             ('src/machine_text/jname.nv', 'format == "0.33" || ', 'format == "0.33" || format == "0.26" || '),
             ('src/machine/schema/machine-2.schema.json', '"0.32"]', '"0.32", "0.31"]'),
-            ('README.md', 'Load the Nova Oracle [0.1.19]', 'Load Nova Oracle 0.1.19 first'),
-            ('README.md', 'Alula 0.38.0 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.38.0 is built with Clang of Nova Oracle 0.1.19.'),
-            ('README.md', 'Alula 0.38.0 targets Nova Oracle 0.1.19 with Clang.', 'Alula 0.38.0 works against Nova Oracle 0.1.19 and Clang.'),
-            ('README.md', 'C:/work/nova/nova-oracle-0.1.19-windows-x86_64/setup-env.ps1', 'D:/sdk/nova-oracle-0.1.19-linux-x86_64/setup-env.ps1'),
+            ('README.md', 'Load the Nova Oracle [0.1.20]', 'Load Nova Oracle 0.1.20 first'),
+            ('README.md', 'Alula 0.39.0 targets Nova Oracle 0.1.20 with Clang.', 'Alula 0.39.0 is built with Clang of Nova Oracle 0.1.20.'),
+            ('README.md', 'Alula 0.39.0 targets Nova Oracle 0.1.20 with Clang.', 'Alula 0.39.0 works against Nova Oracle 0.1.20 and Clang.'),
+            ('README.md', 'C:/work/nova/nova-oracle-0.1.20-windows-x86_64/setup-env.ps1', 'D:/sdk/nova-oracle-0.1.20-linux-x86_64/setup-env.ps1'),
         ]
         for path, old, new in cases:
             with self.subTest(path=path, old=old):
@@ -165,19 +165,19 @@ class ReleaseGuard(unittest.TestCase):
         doc = files['README.md']
         history = '\n## History\nAlula 0.32.0 used Nova Oracle 0.1.13.\n'
         self.assertEqual(errors({**files, 'README.md': doc + history}), [])
-        refused('README.md', doc.replace('Nova Oracle [0.1.19]', 'the environment'))
+        refused('README.md', doc.replace('Nova Oracle [0.1.20]', 'the environment'))
 
     def test_oracle_pin(self):
         """The Oracle of the release is pinned once in oracle.pin: a current instruction that names another release,
         a link to another tag and the pin alone are refused; prose that tells the history is free."""
         doc = files['README.md']
-        link = 'Load the Nova Oracle [0.1.19](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.19)'
+        link = 'Load the Nova Oracle [0.1.20](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.20)'
         self.assertIn(link, doc)
-        refused('README.md', doc.replace(link, 'Load the [Nova Oracle 0.1.19](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.13)'))
-        refused('README.md', doc.replace('0.1.19', '0.1.13'))
+        refused('README.md', doc.replace(link, 'Load the [Nova Oracle 0.1.20](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.13)'))
+        refused('README.md', doc.replace('0.1.20', '0.1.13'))
         self.assertEqual({p for p, _ in errors({**files, 'oracle.pin': '0.1.13\n'})}, {'README.md'})
         self.assertEqual({p for p, _ in errors({**files, 'oracle.pin': 'latest\n'})}, {'oracle.pin'})
-        for bad in ('', '0.1', 'v0.1.19\n', '0.1.19 rc11\n'):
+        for bad in ('', '0.1', 'v0.1.20\n', '0.1.20 rc11\n'):
             self.assertEqual({p for p, _ in errors({**files, 'oracle.pin': bad})}, {'oracle.pin'})
         refused('scripts/build-alula.ps1', files['scripts/build-alula.ps1'].replace('oracle.pin', 'oracle.txt'))
         command = '# Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)'
@@ -188,7 +188,7 @@ class ReleaseGuard(unittest.TestCase):
                 refused(path, files[path].replace(command, '. C:/work/nova/nova-oracle-0.1.18-windows-x86_64/setup-env.ps1'))
                 refused(path, files[path] + '\n## Run the tests (Windows, Nova Oracle 0.1.0)\n')
                 refused(path, files[path] + '\ngh release download oracle-v0.1.18 -R nv-lang/nova\n')
-                self.assertEqual(errors({**files, path: files[path] + '\nThe engine was built by Nova Oracle 0.1.0 in task 091; 0.1.19 RC11 was tried too.\n'}), [])
+                self.assertEqual(errors({**files, path: files[path] + '\nThe engine was built by Nova Oracle 0.1.0 in task 091; 0.1.20 RC11 was tried too.\n'}), [])
         # the notes of the survey and the documents of tasks are history
         self.assertEqual(guard['relevant']('spikes/env/README.md'), False)
         self.assertEqual(guard['relevant']('docs/history.md'), False)

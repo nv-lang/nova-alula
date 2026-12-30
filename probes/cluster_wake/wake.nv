@@ -36,25 +36,25 @@ const PRODUCER str = "host"
 const KEY str = "key"
 
 // Процесс A. Срок = часы + задержка. После записи маркера процесс ждёт kill.
-fn arm(root str, kit str, mark str, delay int) Fs Random Time {
+fn arm(root str, kit str, mark str, delay int) Fs Random Time Io {
     ro now = clock()
     ro due = now + delay
     assert(delay > 500 && delay < LIMIT)
-    mut rt = open_local(root).unwrap()
-    ro def = rt.register(kit, "call_deadline", []str.new(), [PRODUCER], projection: "due/Running/boundary").unwrap()
-    ro s = rt.scope(INSTANCE, 1, PRODUCER).unwrap()
-    ro input = json_encode(DeadlineInput { opening: KEY, deadline: due }).unwrap()
-    ro opened = rt.apply(s, start("begin", def, input), now).unwrap()
+    mut rt = (open_local(root) ?? panic("the profile is not opened in arm"))
+    ro def = (rt.register(kit, "call_deadline", []str.new(), [PRODUCER], projection: "due/Running/boundary") ?? panic("the definition is not registered in arm"))
+    ro s = (rt.scope(INSTANCE, 1, PRODUCER) ?? panic("the scope is not opened in arm"))
+    ro input = (json_encode(DeadlineInput { opening: KEY, deadline: due }) ?? panic("the value is not encoded in arm"))
+    ro opened = (rt.apply(s, start("begin", def, input), now) ?? panic("the event is not applied in arm"))
     assert(opened.fresh && opened.receipt.state == "Running" && opened.receipt.revision == 1)
-    ro index = rt.timers().unwrap()
+    ro index = (rt.timers() ?? panic("the timer index is not read in arm"))
     assert(index.len() == 1)
     ro t = index[0]
     assert(t.unix_ms == due && t.address == opened.receipt.address && t.id == "due/${t.address}")
     assert(t.instance == INSTANCE && t.generation == 1 && t.producer == PRODUCER)
-    assert(rt.timer(s).unwrap().unwrap().id == t.id)
+    assert(((rt.timer(s) ?? panic("timer read failed in arm")) ?? panic("missing timer after arm")).id == t.id)
     // Раннее событие по настоящим часам не срабатывает и не пишет запись.
     assert(problem(rt.apply(s, t.event(), clock())) == "not_due")
-    assert(rt.history(0, 16).unwrap().rows.len() == 1)
+    assert((rt.history(0, 16) ?? panic("the history is not read in arm")).rows.len() == 1)
     save(mark, "TEST HOST armed due=${due} id=${t.id}\n")
     println("TEST HOST arm: due=${due} delay=${delay} id=${t.id}")
     park(LIMIT * 3)
@@ -63,14 +63,14 @@ fn arm(root str, kit str, mark str, delay int) Fs Random Time {
 // Процесс Б. Аргументов времени нет. Срок, адрес и полномочия взяты из журнала.
 fn wake(root str, kit str, mark str, plan str) Fs Random Time Io {
     assert(plan == "expire" || plan == "answer" || plan == "cancel")
-    mut rt = open_local(root).unwrap()
-    ro index = rt.timers().unwrap()
+    mut rt = (open_local(root) ?? panic("the profile is not opened in wake"))
+    ro index = (rt.timers() ?? panic("the timer index is not read in wake"))
     assert(index.len() == 1)
     ro t = index[0]
-    ro s = rt.scope(t.instance, t.generation, t.producer).unwrap()
-    ro again = rt.timer(s).unwrap().unwrap()
+    ro s = (rt.scope(t.instance, t.generation, t.producer) ?? panic("the scope is not opened in wake"))
+    ro again = ((rt.timer(s) ?? panic("timer read failed in wake")) ?? panic("missing timer after restart"))
     assert(again.id == t.id && again.unix_ms == t.unix_ms && again.address == t.address)
-    ro before = rt.history(0, 16).unwrap()
+    ro before = (rt.history(0, 16) ?? panic("the history is not read in wake"))
     assert(before.rows.len() == 1 && before.rows[0].receipt.state == "Running")
     ro tick = t.event()
     assert(clock() < t.unix_ms)
@@ -91,13 +91,13 @@ fn wake(root str, kit str, mark str, plan str) Fs Random Time Io {
                 acted = true
                 ro reply = if plan == "answer" { signal("early-complete", t.address, "complete", KEY) }
                     else { signal("early-cancel", t.address, "cancel", KEY) }
-                ro hit = rt.apply(s, reply, now).unwrap()
+                ro hit = (rt.apply(s, reply, now) ?? panic("the event is not applied in wake"))
                 first = hit.bytes
                 assert(hit.fresh && hit.receipt.revision == 2)
                 assert(hit.receipt.state == (if plan == "answer" { "Done" } else { "Cancelling" }))
                 closed = hit.receipt.address
                 if plan == "cancel" {
-                    ro settled = rt.apply(s, signal("settled", closed, "settled", KEY), now).unwrap()
+                    ro settled = (rt.apply(s, signal("settled", closed, "settled", KEY), now) ?? panic("the event is not applied in wake"))
                     assert(settled.receipt.state == "Cancelled")
                 }
             }
@@ -111,26 +111,26 @@ fn wake(root str, kit str, mark str, plan str) Fs Random Time Io {
     assert(now >= t.unix_ms && now - t.unix_ms < LIMIT)
     mut receipt = ""
     if plan == "expire" {
-        ro hit = rt.apply(s, tick, now).unwrap()
+        ro hit = (rt.apply(s, tick, now) ?? panic("the event is not applied in wake"))
         assert(hit.fresh && hit.receipt.state == "Expiring" && hit.receipt.revision == 2)
-        assert(rt.history(0, 16).unwrap().rows.len() == 2)
+        assert((rt.history(0, 16) ?? panic("the history is not read in wake")).rows.len() == 2)
         // Тот же producer, тот же адрес: вторая подача читает прежнюю квитанцию.
-        ro dup = rt.apply(s, tick, clock()).unwrap()
+        ro dup = (rt.apply(s, tick, clock()) ?? panic("the event is not applied in wake"))
         assert(!dup.fresh && !dup.permit && dup.bytes == hit.bytes)
-        assert(rt.history(0, 16).unwrap().rows.len() == 2)
+        assert((rt.history(0, 16) ?? panic("the history is not read in wake")).rows.len() == 2)
         receipt = hit.bytes
     } else {
         assert(problem(rt.apply(s, tick, now)) == "stale_wait")
         // Повтор ответа или отмены возвращает прежнюю квитанцию без новой записи.
-        ro replay = rt.apply(s, if plan == "answer" { signal("early-complete", t.address, "complete", KEY) }
-            else { signal("early-cancel", t.address, "cancel", KEY) }, now).unwrap()
+        ro replay = (rt.apply(s, if plan == "answer" { signal("early-complete", t.address, "complete", KEY) }
+            else { signal("early-cancel", t.address, "cancel", KEY) }, now) ?? panic("the event is not applied in wake"))
         assert(!replay.fresh && !replay.permit && replay.bytes == first)
-        ro rows = rt.history(0, 16).unwrap().rows
+        ro rows = (rt.history(0, 16) ?? panic("the history is not read in wake")).rows
         assert(rows.len() == (if plan == "answer" { 2 } else { 3 }))
         assert(rows[rows.len()-1].receipt.state == (if plan == "answer" { "Done" } else { "Cancelled" }))
     }
-    ro rows = rt.history(0, 16).unwrap().rows
-    assert(rt.timers().unwrap().len() == 0)
+    ro rows = (rt.history(0, 16) ?? panic("the history is not read in wake")).rows
+    assert((rt.timers() ?? panic("the timer index is not read in wake")).len() == 0)
     assert(rt.shutdown())
     save("${mark}.wake", receipt)
     println("TEST HOST wake: plan=${plan} due=${t.unix_ms} fired_at=${now} early=${early} polls=${polls} rows=${rows.len()}")
@@ -140,12 +140,12 @@ fn wake(root str, kit str, mark str, plan str) Fs Random Time Io {
 // Процесс В. Аргументов времени нет. Срок закрыт, повтор с другим входом
 // конфликтует по ID, ничего не пишет, новых событий срока в журнале нет.
 fn audit(root str, kit str, mark str, plan str) Fs Random Time Io {
-    mut rt = open_local(root).unwrap()
-    assert(rt.timers().unwrap().len() == 0)
-    ro before = rt.history(0, 16).unwrap().rows
+    mut rt = (open_local(root) ?? panic("the profile is not opened in audit"))
+    assert((rt.timers() ?? panic("the timer index is not read in audit")).len() == 0)
+    ro before = (rt.history(0, 16) ?? panic("the history is not read in audit")).rows
     ro expected = if plan == "expire" { 2 } else if plan == "cancel" { 3 } else { 2 }
     assert(before.len() == expected)
-    ro s = rt.scope(INSTANCE, 1, PRODUCER).unwrap()
+    ro s = (rt.scope(INSTANCE, 1, PRODUCER) ?? panic("the scope is not opened in audit"))
     ro address = before[0].receipt.address
     assert(address != "")
     mut tick = signal("due/${address}", address, "expire", "0")
@@ -153,17 +153,17 @@ fn audit(root str, kit str, mark str, plan str) Fs Random Time Io {
     if plan == "expire" {
         ro again = rt.apply(s, tick, clock())
         assert(problem(again) == "event_id_conflict")
-        ro settled = rt.apply(s, signal("settled", before[1].receipt.address, "settled", KEY), clock()).unwrap()
+        ro settled = (rt.apply(s, signal("settled", before[1].receipt.address, "settled", KEY), clock()) ?? panic("the event is not applied in audit"))
         assert(settled.fresh && settled.receipt.state == "Expired" && settled.receipt.revision == 3)
     } else {
         assert(problem(rt.apply(s, tick, clock())) == "stale_wait")
         tick.input = "${clock()}"
         assert(problem(rt.apply(s, tick, clock())) == "stale_wait")
     }
-    ro after = rt.history(0, 16).unwrap().rows
+    ro after = (rt.history(0, 16) ?? panic("the history is not read in audit")).rows
     for i in 0..before.len() { assert(after[i].receipt.event_id == before[i].receipt.event_id) }
     assert(after.len() == (if plan == "expire" { 3 } else { expected }))
-    assert(rt.timers().unwrap().len() == 0)
+    assert((rt.timers() ?? panic("the timer index is not read in audit")).len() == 0)
     assert(rt.shutdown())
     println("PASS audit host: plan=${plan} rows_before=${before.len()} rows_after=${after.len()} timer=refused")
 }
@@ -172,7 +172,10 @@ fn main() Fs Os Random Io Time {
     ro a = args()
     assert(a.len() >= 6)
     println("TEST HOST alula_cluster.wake ${a[1]}")
-    if a[1] == "arm" { arm(a[2], a[3], a[4], a[5].to_int().unwrap()); return }
+    if a[1] == "arm" {
+        ro delay = match a[5].to_int() { Ok(value) => value, Err(_) => panic("TEST HOST: the delay ${a[5]} is not an integer") }
+        arm(a[2], a[3], a[4], delay); return
+    }
     assert(a.len() == 6)
     if a[1] == "wake" { wake(a[2], a[3], a[4], a[5]); return }
     assert(a[1] == "audit")

@@ -4,6 +4,9 @@ Purpose: the history of edits to the specification [spec/alula-spec.en.md](alula
 
 ## 0. What changed
 
+**Package 0.39.0.** The writer still emits format 0.38. This release updates
+the executor, coverage checks and history viewer. [Release notes in Russian](../docs/release-039.ru.md).
+
 Before 0.27 the numbers were written with a leading two: 2.26 is the previous release, after it comes 0.27 (owner, 2026-10-28).
 
 Change labels: the prefix AL- (Alula); before 2.17 the labels were written as Я-NN, the number is the same (the owner's word, 2026-10-22: «AL- — ОК»).

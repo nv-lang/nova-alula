@@ -17,9 +17,10 @@ type WaitView enum
 // Read-only candidate selection. Never repair a journal without its owner lock.
 fn snapshot_wait(dir str, id str, b Bundle, prior Option[Wake]) Fs -> Result[WaitView, str] {
     ro pins = bundle_pins(id, b)
-    if text_file("${dir}/artifact")? != pins.artifact_id ||
-        (prior.is_some() && prior.unwrap().artifact != pins.artifact_id) {
-        return Err("instance artifacts changed")
+    if text_file("${dir}/artifact")? != pins.artifact_id { return Err("instance artifacts changed") }
+    match prior {
+        Some(wake) => { if wake.artifact != pins.artifact_id { return Err("instance artifacts changed") } }
+        None => ()
     }
     ro checked = checked_bundle(b)?
     with Store = file_store(dir, "inst") {
@@ -42,7 +43,10 @@ fn snapshot_wait(dir str, id str, b Bundle, prior Option[Wake]) Fs -> Result[Wai
         // still need the ordinary recovery path, even if a due record exists.
         if prior.is_none() && (engine.suspended || engine.open_requests.len() != 1) { return Ok(ExplicitOnly) }
         for req in engine.open_requests {
-            if prior.is_some() && req.id != prior.unwrap().request { continue }
+            match prior {
+                Some(wake) => { if req.id != wake.request { continue } }
+                None => ()
+            }
             if provider_for(checked.1, req.party) != TimerProvider {
                 if prior.is_some() { return Err("timer opening changed") }
                 return Ok(ExplicitOnly)
@@ -64,8 +68,11 @@ fn timer_progress(dir str, req OpenRequest, artifact str, prior Option[Wake]) Fs
     match indexed_due(index, dir, "inst", req.id) {
         Ok(Some((at, generation))) => {
             ro now = Time.now().unix_millis() as int
-            if term_problem(req.id, at, generation, now).is_some() ||
-                (prior.is_some() && prior.unwrap().at != at) { return Err("timer opening changed") }
+            if term_problem(req.id, at, generation, now).is_some() { return Err("timer opening changed") }
+            match prior {
+                Some(wake) => { if wake.at != at { return Err("timer opening changed") } }
+                None => ()
+            }
             if now >= at { return Ok(None) }
             ro wake = Wake { request: req.id, at, artifact }
             Ok(Some(SleepingRun(wake)))
@@ -111,7 +118,10 @@ fn watch_instance(dir str, id str) Fs Os Io Time -> int {
             Ok(NotTaken(_, _)) => return error("instance already owned")
             Err(_) => return error("cannot acquire instance lock")
         }
-        ro wake = prior.unwrap()
+        ro wake = match prior {
+            Some(wake) => wake
+            None => return error("sleeping instance without a wake")
+        }
         // Bound each sleep to notice clock adjustments without polling the engine.
         loop {
             ro now = Time.now().unix_millis() as int

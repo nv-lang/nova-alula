@@ -1,6 +1,6 @@
 module pilot_jsonl
 
-import std.os.{args}
+import std.os.{Os, args}
 import std.io.{stdout, write_all}
 import std.text
 import alula.host_impls.{jsonl_batch}
@@ -10,16 +10,21 @@ extern "C" fn raise(sig int) -> int
 
 // Fixture reducer: commit cursor and count together under the instance lock.
 fn update(dir str, stage str) Fs -> () {
-    ro prior = match read_opt("${dir}/snapshot").unwrap() {
-        Some(bytes) => bytes.to_str().unwrap()
-        None => "0 0"
+    ro prior = match read_opt("${dir}/snapshot") {
+        Ok(Some(bytes)) => (bytes.to_str() ?? panic("the snapshot is not UTF-8"))
+        Ok(None) => "0 0"
+        Err(e) => panic("the snapshot is not read: ${e.detail}")
     }
     ro fields = prior.split(" ").collect()
-    ro offset = fields[0].to_int().unwrap()
-    ro count = fields[1].to_int().unwrap()
-    ro data = read_opt("${dir}/events").unwrap().unwrap()
+    ro offset = (fields[0].to_int() ?? panic("the snapshot offset is not an integer"))
+    ro count = (fields[1].to_int() ?? panic("the snapshot count is not an integer"))
+    ro data = match read_opt("${dir}/events") {
+        Ok(Some(bytes)) => bytes
+        Ok(None) => panic("the events file is absent")
+        Err(e) => panic("the events file is not read: ${e.detail}")
+    }
     if data.len() < offset { panic("truncated source") }
-    ro batch = jsonl_batch(data[offset..], 256).unwrap()
+    ro batch = (jsonl_batch(data[offset..], 256) ?? panic("the source is not one JSON line in update"))
     if stage == "before" { ro _ = raise(19) }
     ro next = "${offset + batch.consumed} ${count + batch.records.len()}"
     if !on_disk(write_whole("${dir}/snapshot", next.bytes(), "step")) { panic("save") }
@@ -29,17 +34,21 @@ fn update(dir str, stage str) Fs -> () {
 fn main() Fs Os Io -> () {
     ro a = args()
     if a.len() == 3 && a[1] == "frame" {
-        ro data = read_opt(a[2]).unwrap().unwrap()
-        ro batch = jsonl_batch(data, 1048576).unwrap()
+        ro data = match read_opt(a[2]) {
+            Ok(Some(bytes)) => bytes
+            Ok(None) => panic("the source ${a[2]} is absent")
+            Err(e) => panic("the source ${a[2]} is not read: ${e.detail}")
+        }
+        ro batch = (jsonl_batch(data, 1048576) ?? panic("the source is not one JSON line in main"))
         mut out = stdout()
-        write_all(out, "${batch.consumed}\n".bytes()).unwrap()
-        for row in batch.records { write_all(out, "${row}\n".bytes()).unwrap() }
+        ro _ = (write_all(out, "${batch.consumed}\n".bytes()) ?? panic("the standard output is not written in main"))
+        for row in batch.records { ro _ = (write_all(out, "${row}\n".bytes()) ?? panic("the standard output is not written in main")) }
         return
     }
-    match take(a[1], "pilot", "test").unwrap() {
+    match (take(a[1], "pilot", "test") ?? panic("the lock is not taken in main")) {
         Taken(consume lock) => {
             update(a[1], a[2])
-            release(lock).unwrap()
+            ro _ = (release(lock) ?? panic("the lock is not released in main"))
         }
         _ => panic("owned")
     }

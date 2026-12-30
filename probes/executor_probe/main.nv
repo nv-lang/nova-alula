@@ -39,7 +39,7 @@
 module executor_probe
 
 import std.fs.{Path, read_text, try_exists, write_text, create_dir_all}
-import std.os.{args, Os}
+import std.os.{args, Os, Proc}
 import std.fs.{canonicalize}
 import std.os.proc.{Command, Stdio, real_proc}
 import std.io.{stdout}
@@ -97,12 +97,12 @@ fn instance_id(dir str) Fs Io -> Result[str, str] {
 }
 
 // The stable key of a request and of its lookup, or the reason there is none.
-fn key_of(dir str, id str) Fs Io -> Result[str, str] => match instance_id(dir) {
+fn key_of(dir str, id str) Fs Io Os Time -> Result[str, str] => match instance_id(dir) {
     Ok(i) => Ok("${i}-${id}")
     Err(e) => Err(e)
 }
 
-fn kill_point(dir str, id str, point str) -> () {
+fn kill_point(dir str, id str, point str) Fs Io -> () {
     if !has("${dir}/kill-${point}") { return }
     if read_file("${dir}/kill-${point}").trim_ascii() != id { return }
     say("killed ${point} ${id}")
@@ -119,14 +119,14 @@ fn say(text str) Io -> () {
     if n.is_err() { panic("the standard output is closed") }
 }
 
-fn read_file(path str) -> str {
+fn read_file(path str) Fs -> str {
     match read_text(Path.posix(path)) {
         Ok(t) => t
         Err(e) => panic("cannot read ${path}: ${e.to_str()}")
     }
 }
 
-fn has(path str) -> bool => match try_exists(Path.posix(path)) { Ok(yes) => yes, Err(e) => false }
+fn has(path str) Fs -> bool => match try_exists(Path.posix(path)) { Ok(yes) => yes, Err(e) => false }
 
 // The `Link` of the executor. THE SEND IS MADE HERE: the engine committed the step (journal, snapshot) and marks the
 // request `request_sent` when `send` returns — so the request is performed inside `send`, under the admission, and the
@@ -179,7 +179,7 @@ fn alarm(dir str, id str, due int, generation str) Fs Time -> () {
 // The answer of the alarm: the fire is read from the disk after the alarm ended. A fire of another generation is not
 // the answer of this wait. The alarm is a child of the executor and is waited for here (the SDK has no detached child:
 // a child that outlives its scope is killed, D492); killed with 9, the executor leaves it running, and it still writes.
-fn fired(dir str, id str, generation str) -> bool {
+fn fired(dir str, id str, generation str) Fs Io -> bool {
     ro path = "${dir}/timer-fire-${id}"
     if !has(path) { return false }
     ro held = read_file(path).trim_ascii()
@@ -220,7 +220,7 @@ fn timer_plan(dir str, id str, input str) -> Result[(int, str), str] {
 // Starts the alarm for the armed term and waits for it. `Err`: the alarm did not start — nothing is waited for (the
 // result is left to the caller: `Lost`, and the next resume looks the term up).
 fn timer_wait(dir str, program str, id str, due int, generation str) Fs Io Time Proc -> Result[SendResult, str] {
-    ro full = canonicalize(Path.posix(program)).unwrap()
+    ro full = (canonicalize(Path.posix(program)) ?? panic("the alarm program ${program} is not found"))
     ro exe = full.display()
     // Null streams: the alarm says nothing; its answer is the file
     consume child = match Command.new(exe).arg("alarm").arg(dir).arg(id).arg("${due}").arg(generation).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).start() {
@@ -255,7 +255,7 @@ fn unquote(text str) -> str {
 }
 
 // The configuration of the ci provider, or None: there is no configuration file.
-fn ci_config(dir str) -> Option[CiHttp] {
+fn ci_config(dir str) Fs -> Option[CiHttp] {
     ro path = "${dir}/executor.toml"
     if !has(path) { return None }
     mut origin = ""
@@ -290,7 +290,7 @@ fn kind_of(text str) -> str {
 // One GET to a named route of the allowed origin. A status that came is an answer — `applied <body>` for a 2xx, a refusal
 // that names the status for the rest; no status came is a loss. The code of the status is returned beside: it is the
 // evidence of the answer.
-fn http_get(cfg CiHttp, path str) Http Time -> (SendResult, str) {
+fn http_get(cfg CiHttp, path str) Http Time Proc -> (SendResult, str) {
     mut config = HttpConfig.new()
     config.connect_timeout = 3.to_seconds()
     config.total_timeout = 5.to_seconds()
@@ -317,7 +317,7 @@ fn http_get(cfg CiHttp, path str) Http Time -> (SendResult, str) {
 }
 
 // The n-th line of a file (the last one repeats), `""` when the file is not there.
-fn line_n(path str, n int) -> str {
+fn line_n(path str, n int) Fs -> str {
     if !has(path) { return "" }
     ro lines = read_file(path).split("\n").collect()
     mut last = ""
@@ -332,7 +332,7 @@ fn line_n(path str, n int) -> str {
 }
 
 // How many times the ci provider was really called.
-fn ci_calls(dir str) -> int {
+fn ci_calls(dir str) Fs -> int {
     if !has("${dir}/ci-calls") { return 0 }
     match read_file("${dir}/ci-calls").trim_ascii().to_int() { Ok(n) => n, Err(e) => 0 }
 }
@@ -340,7 +340,7 @@ fn ci_calls(dir str) -> int {
 // The answer of ci to the n-th call. The number of the call is recorded under the key of the intention BEFORE the call
 // (`<dir>/ci-call-<id>` = n, written whole): that file is the mapping of the key of the intention to the key of the
 // provider — a lookup for an intention reads only its own file.
-fn ci_answer(dir str, id str, input str, key Option[str]) Fs Io Http Time -> SendResult {
+fn ci_answer(dir str, id str, input str, key Option[str]) Fs Io Http Time Proc -> SendResult {
     match ci_config(dir) {
         Some(c) => {
             ro key = match key {
@@ -391,7 +391,7 @@ fn ci_answer(dir str, id str, input str, key Option[str]) Fs Io Http Time -> Sen
     Applied(answer)
 }
 
-fn file_int(path str) -> Option[int] {
+fn file_int(path str) Fs -> Option[int] {
     if !has(path) { return None }
     match read_file(path).trim_ascii().to_int() { Ok(n) => Some(n), Err(e) => None }
 }
@@ -402,7 +402,7 @@ fn file_int(path str) -> Option[int] {
 //           was not called for this intention;
 //   timer   the term recorded under the id (the `due` line of the admission journal): the answer is due when the moment
 //           passed; a fire already on the disk is taken only with the generation of the wait.
-fn lookup(mut index OwnerIndex, dir str, party str, id str) Http Time -> Option[SendResult] {
+fn lookup(mut index OwnerIndex, dir str, party str, id str) Http Time Fs Io Os Proc -> Option[SendResult] {
     if !has("${dir}/reconcile") { return None }
     if party == "timer" {
         ro (due, generation) = match indexed_due(index, dir, "inst", id) {
@@ -495,7 +495,7 @@ fn feed(mut run Run, request str, kind EventKind, text str) -> () {
 }
 
 // What the provider holds under the key of the intention, as one word for the line of resolution.
-fn evidence_of(mut index OwnerIndex, dir str, party str, id str) -> str {
+fn evidence_of(mut index OwnerIndex, dir str, party str, id str) Fs -> str {
     // the http provider records the status of its answer under the key of the intention: that is the evidence
     if party == "ci" && has("${dir}/ci-http-${id}") { return read_file("${dir}/ci-http-${id}").trim_ascii() }
     ro key = "call"
@@ -533,7 +533,7 @@ fn resolve_and_feed(mut run Run, id str, party str, result SendResult) Fs Io -> 
 
 // An outcome that is not known — admitted without a result, or a lost reply — is settled by the lookup of the provider
 // alone, never by a repeat.
-fn settle_unknown(mut run Run, id str, party str) Fs Io Http Time -> bool {
+fn settle_unknown(mut run Run, id str, party str) Fs Io Http Time Os Proc -> bool {
     match lookup(run.index, run.dir, party, id) {
         None => false
         Some(Applied(answer)) => resolve_and_feed(run, id, party, Applied(answer))
@@ -544,7 +544,7 @@ fn settle_unknown(mut run Run, id str, party str) Fs Io Http Time -> bool {
 
 // The end of a permitted request: the provider answered (`outcome`); the result is recorded and the answer fed.
 // `false`: the outcome is unknown or the disk failed — the run stops here and nothing is fed.
-fn settle_and_feed(mut run Run, id str, outcome SendResult, consume p OwnerPermit) -> bool {
+fn settle_and_feed(mut run Run, id str, outcome SendResult, consume p OwnerPermit) Fs Io -> bool {
     ro dir = run.dir
     kill_point(dir, id, "after-provider")
     // the result must be on the disk before the answer is fed. `settle` answers `false` when its line is not:
@@ -579,7 +579,7 @@ fn settle_and_feed(mut run Run, id str, outcome SendResult, consume p OwnerPermi
 
 // Perform one request under the admission of the owner. `false`: the outcome is unknown, a conflict, or a failure of the
 // disk — the run stops here and nothing is fed.
-fn perform(mut run Run, id str, party str, input str) Fs Io Http Time -> bool {
+fn perform(mut run Run, id str, party str, input str) Fs Io Http Time Os Proc -> bool {
     ro dir = run.dir
     run.done.push(id)
     match indexed_admit(run.index, dir, "inst", id, input.bytes()) {
@@ -642,7 +642,7 @@ fn perform(mut run Run, id str, party str, input str) Fs Io Http Time -> bool {
     }
 }
 
-fn main() Fs Io Time Proc -> () {
+fn main() Fs Io Time Proc Os -> () {
     ro a = args().collect()
     if a.len() == 6 && a[1] == "alarm" { alarm(a[2], a[3], (a[4].to_int() ?? 0), a[5]); return }
     // cancel <dir> <id>: the owner cancels an open wait — a resolution by refusal, as the lookup settles one; nothing is
@@ -681,7 +681,7 @@ fn main() Fs Io Time Proc -> () {
     }
 }
 
-fn run_instance(dir str, program str, machine_text str, registry_text str, input str) Fs Io Time Proc -> () {
+fn run_instance(dir str, program str, machine_text str, registry_text str, input str) Fs Io Time Proc Os -> () {
     ro registry = match load_host(registry_text, "") {
         Ok(r) => r
         Err(errors) => { say("registry refused"); return }
