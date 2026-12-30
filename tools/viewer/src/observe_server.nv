@@ -1,0 +1,100 @@
+module viewer
+
+import std.fs.{Fs, OpenOptions, Path}
+import std.encoding.json.{JsonValue}
+import polaris.{ServerRequest, ServerResponse, StatusCode}
+
+// All names below are generated from validated identifiers. Read complete
+// documents through one descriptor, even when a producer replaces a file.
+fn observation_file(path str, limit int) Fs -> Result[str, str] {
+    consume file = match OpenOptions.new().read(true).regular(true).no_follow_final(true).open(Path.posix(path)) {
+        Ok(consume value) => value
+        Err(_) => return Err("unavailable")
+    }
+    mut data = []u8.new()
+    mut buf = []u8.new()
+    buf.resize(16384, 0 as u8)
+    mut valid = true
+    while valid {
+        match file.read(buf) {
+            Ok(0) => { break }
+            Ok(n) => {
+                if n > limit - data.len() {
+                    valid = false
+                    break
+                }
+                data.append(buf[..n])
+            }
+            Err(e) => {
+                if !e.is_interrupted() { valid = false }
+            }
+        }
+    }
+    match file.close() {
+        Ok(_) => ()
+        Err(_) => return Err("unavailable")
+    }
+    if !valid { return Err("unavailable") }
+    event_text(data, "unavailable")
+}
+
+fn observation_home() -> str {
+    ro shell = embed_str("observe.html")
+    ro css = embed_str("observe.css")
+    ro script = embed_str("observe.js")
+    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Alula UI · Проекты</title><style>${css}</style><body>${shell}<script type='module'>${script}</script></body></html>"
+}
+
+fn observation_lookup(items []JsonValue, id str) -> Result[JsonValue, str] {
+    for item in items {
+        if field(item, "id") == id { return Ok(item) }
+    }
+    Err("not found")
+}
+
+fn observation_graph(dir str, project JsonValue, scenario str, machine str) Fs -> Result[str, str] {
+    ro id = field(project, "project")
+    ro definition = observation_lookup(list(project, "scenarios"), scenario)?
+    ro entry = observation_lookup(list(definition, "machines"), machine)?
+    ro path = "${dir}/${id}.${scenario}.${machine}.alula.json"
+    ro tree = parse(observation_file(path, 4 * 1024 * 1024)?)?
+    if field(tree, "kind") != "machine" || field(tree, "machine") != field(entry, "name") ||
+        get(tree, "revision").int() != get(entry, "revision").int() {
+        return Err("wrong definition")
+    }
+    ro markup = page(projection(tree), false)
+    ro back = "<nav aria-label='Каталог'><a href='/#${id}/${scenario}'>← К проекту</a> · Справочная схема</nav>"
+    Ok(markup.replace("<body>", "<body>${back}"))
+}
+
+fn observation_missing() -> ServerResponse => ServerResponse.new(StatusCode.NOT_FOUND)
+
+fn observation_response(dir str, host str, req ServerRequest) Fs -> ServerResponse {
+    if req.method().str() != "GET" || req.headers().get_all("host").len() != 1 ||
+        req.header("host") != Some("127.0.0.1:${host}") { return refused() }
+    ro url = req.target()
+    if url == "/" { return answer("/", observation_home(), "") }
+    ro segments = url.split("/").collect()
+    ro graph = segments.len() == 5 && segments[1] == "machine"
+    ro source = segments.len() == 3 && segments[1] == "observe"
+    if url != "/catalog" {
+        if (!graph && !source) || segments[0] != "" { return refused() }
+        for i in 2..segments.len() {
+            if !obs_id(segments[i]) { return refused() }
+        }
+    }
+    ro index = observation_file("${dir}/index.json", 65536) ?? ""
+    ro catalog = obs_catalog(index) ?? JsonValue.null()
+    if url == "/catalog" { return answer(url, catalog.to_str(), "") }
+    ro id = segments[2]
+    if observation_lookup(list(catalog, "projects"), id).is_err() { return observation_missing() }
+    ro raw = observation_file("${dir}/${id}.json", 1024 * 1024) ?? ""
+    ro project = obs_project(raw, id) ?? JsonValue.null()
+    if graph {
+        match observation_graph(dir, project, segments[3], segments[4]) {
+            Ok(html) => return answer("/", html, "")
+            Err(_) => return observation_missing()
+        }
+    }
+    answer(url, project.to_str(), "")
+}

@@ -1,0 +1,253 @@
+module viewer
+
+import std.encoding.json.{JsonValue, JsonObject}
+
+// Observation v1 sources are rebuilt field by field. Nothing from the parsed
+// document reaches the response except through the checks below, so extra
+// fields are dropped and no raw value, path or URL can leak.
+const OBS_RAW_LIMIT = 4194304
+const OBS_LABEL_LIMIT = 160
+const OBS_SHORT_LIMIT = 80
+const OBS_EPOCH_LIMIT = 4102444800
+const OBS_COUNT_LIMIT = 2147483647
+const OBS_PROJECTS_LIMIT = 4096
+const OBS_SCENARIOS_LIMIT = 1024
+const OBS_MACHINES_LIMIT = 1024
+const OBS_RUNS_LIMIT = 4096
+const OBS_METRICS_LIMIT = 256
+const OBS_EVENTS_LIMIT = 20000
+
+fn obs_id(id str) -> bool {
+    ro bytes = id.bytes()
+    if bytes.len() == 0 || bytes.len() > 48 { return false }
+    ro first = bytes[0]
+    if first < 97 || first > 122 { return false }
+    for c in bytes {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) { return false }
+    }
+    true
+}
+
+// Public plain label: bounded UTF-8, no control, markup, slash or backslash.
+fn obs_text(s str, limit int) -> bool {
+    if s.byte_len() > limit { return false }
+    // C1, Arabic letter mark, bidi marks, line separators, overrides and isolates.
+    ro b = s.bytes()
+    for i in 0..b.len() {
+        if i + 1 < b.len() {
+            if b[i] == 194 && b[i + 1] <= 159 { return false }
+            if b[i] == 216 && b[i + 1] == 156 { return false }
+        }
+        if i + 2 < b.len() && b[i] == 226 {
+            ro last = b[i + 2]
+            if b[i + 1] == 128 && ((last >= 142 && last <= 143) ||
+                (last >= 168 && last <= 174)) { return false }
+            if b[i + 1] == 129 && last >= 166 && last <= 169 { return false }
+        }
+    }
+    for c in s.bytes() {
+        if c < 32 || c == 127 { return false }
+        if c == 47 || c == 92 || c == 60 || c == 62 || c == 38 { return false }
+        if c == 34 || c == 39 || c == 96 || c == 123 || c == 125 { return false }
+    }
+    true
+}
+
+fn obs_members(v JsonValue) -> Result[JsonObject, str] => match v.object() {
+    Some(o) => Ok(o)
+    None => Err("expected object")
+}
+
+fn obs_word(v JsonValue, k str, empty bool, limit int) -> Result[str, str] {
+    ro o = obs_members(v)?
+    if !o.contains(k) { return Err("missing field") }
+    match (o.get(k) ?? JsonValue.null()).str() {
+        Some(s) => if s == "" && !empty { Err("empty field") } else if obs_text(s, limit) { Ok(s) } else { Err("invalid label") }
+        _ => Err("expected string")
+    }
+}
+
+// Absent or null means unset; a present value must be a valid short label.
+fn obs_optional(v JsonValue, k str, limit int) -> Result[str, str] {
+    ro o = obs_members(v)?
+    if !o.contains(k) { return Ok("") }
+    ro x = o.get(k) ?? JsonValue.null()
+    if x == JsonValue.null() { return Ok("") }
+    match x.str() {
+        Some(s) => if s != "" && obs_text(s, limit) { Ok(s) } else { Err("invalid optional label") }
+        None => Err("expected string")
+    }
+}
+
+fn obs_number(v JsonValue, k str, low int, high int) -> Result[int, str] {
+    ro o = obs_members(v)?
+    if !o.contains(k) { return Err("missing field") }
+    match (o.get(k) ?? JsonValue.null()).int() {
+        Some(n) => if n < low || n > high { Err("number out of range") } else { Ok(n) }
+        None => Err("expected integer")
+    }
+}
+
+fn obs_array(v JsonValue, k str, limit int) -> Result[[]JsonValue, str] {
+    ro o = obs_members(v)?
+    if !o.contains(k) { return Err("missing array") }
+    ro x = o.get(k) ?? JsonValue.null()
+    if !x.is_array() { return Err("expected array") }
+    ro items = x.array() ?? []JsonValue.new()
+    if items.len() > limit { return Err("array limit") }
+    Ok(items)
+}
+
+fn obs_enum(v JsonValue, k str, allowed []str) -> Result[str, str] {
+    ro s = obs_word(v, k, false, OBS_LABEL_LIMIT)?
+    for a in allowed { if a == s { return Ok(s) } }
+    Err("unknown value")
+}
+
+fn obs_raw(raw str) -> Result[JsonValue, str] {
+    if raw.byte_len() > OBS_RAW_LIMIT { return Err("source limit") }
+    parse(raw)?
+}
+
+fn obs_catalog(raw str) -> Result[JsonValue, str] {
+    ro v = obs_raw(raw)?
+    if obs_number(v, "version", 1, 1)? != 1 { return Err("unsupported version") }
+    mut out = []JsonValue.new()
+    mut seen = []str.new()
+    ro projects = obs_array(v, "projects", OBS_PROJECTS_LIMIT)?
+    if projects.len() == 0 { return Err("no projects") }
+    for p in projects {
+        ro id = obs_word(p, "id", false, 48)?
+        if !obs_id(id) || seen.contains(id) { return Err("invalid project id") }
+        ro _ = seen.push(id)
+        ro _ = out.push(obj([
+            ("id", JsonValue.str(id)),
+            ("name", JsonValue.str(obs_word(p, "name", false, OBS_LABEL_LIMIT)?))
+        ]))
+    }
+    Ok(obj([
+        ("version", JsonValue.int(1)),
+        ("projects", JsonValue.array(out))
+    ]))
+}
+
+fn obs_metric(m JsonValue) -> Result[JsonValue, str] => Ok(obj([
+    ("name", JsonValue.str(obs_word(m, "name", false, OBS_LABEL_LIMIT)?)),
+    ("value", JsonValue.int(obs_number(m, "value", 0, OBS_COUNT_LIMIT)?))
+]))
+
+fn obs_event(e JsonValue) -> Result[JsonValue, str] {
+    ro state = obs_optional(e, "state", OBS_SHORT_LIMIT)?
+    mut fields = [
+        ("seq", JsonValue.int(obs_number(e, "seq", 1, OBS_COUNT_LIMIT)?)),
+        ("label", JsonValue.str(obs_word(e, "label", false, OBS_LABEL_LIMIT)?)),
+        ("at", JsonValue.int(obs_number(e, "at", 1, OBS_EPOCH_LIMIT)?))
+    ]
+    if state != "" { ro _ = fields.push(("state", JsonValue.str(state))) }
+    Ok(obj(fields))
+}
+
+fn obs_run(r JsonValue) -> Result[JsonValue, str] {
+    ro machine = obs_optional(r, "machine", 48)?
+    if machine != "" && !obs_id(machine) { return Err("invalid machine link") }
+    ro parent = obs_optional(r, "parent", 48)?
+    if parent != "" && !obs_id(parent) { return Err("invalid parent link") }
+    ro issue = obs_optional(r, "issue", OBS_SHORT_LIMIT)?
+    ro rule = obs_optional(r, "rule", OBS_SHORT_LIMIT)?
+    mut fields = [
+        ("id", JsonValue.str(obs_word(r, "id", false, 48)?)),
+        ("label", JsonValue.str(obs_word(r, "label", false, OBS_LABEL_LIMIT)?)),
+        ("status", JsonValue.str(obs_enum(r, "status", ["running", "waiting", "finished", "failed", "unknown", "external"])?)),
+        ("stage", JsonValue.str(obs_word(r, "stage", true, OBS_LABEL_LIMIT)?)),
+        ("detail", JsonValue.str(obs_word(r, "detail", true, OBS_LABEL_LIMIT)?))
+    ]
+    if machine != "" { ro _ = fields.push(("machine", JsonValue.str(machine))) }
+    if parent != "" { ro _ = fields.push(("parent", JsonValue.str(parent))) }
+    if issue != "" { ro _ = fields.push(("issue", JsonValue.str(issue))) }
+    if rule != "" { ro _ = fields.push(("rule", JsonValue.str(rule))) }
+    mut metrics = []JsonValue.new()
+    for m in obs_array(r, "metrics", OBS_METRICS_LIMIT)? { ro _ = metrics.push(obs_metric(m)?) }
+    ro _ = fields.push(("metrics", JsonValue.array(metrics)))
+    mut events = []JsonValue.new()
+    mut previous = 0
+    for e in obs_array(r, "events", OBS_EVENTS_LIMIT)? {
+        ro row = obs_event(e)?
+        ro seq = (get(row, "seq").int() ?? 0)
+        if seq <= previous { return Err("event sequence") }
+        previous = seq
+        ro _ = events.push(row)
+    }
+    ro _ = fields.push(("events", JsonValue.array(events)))
+    Ok(obj(fields))
+}
+
+fn obs_scenario(s JsonValue) -> Result[JsonValue, str] {
+    mut machines = []JsonValue.new()
+    mut machine_ids = []str.new()
+    for m in obs_array(s, "machines", OBS_MACHINES_LIMIT)? {
+        ro id = obs_word(m, "id", false, 48)?
+        if !obs_id(id) || machine_ids.contains(id) { return Err("invalid machine id") }
+        ro _ = machine_ids.push(id)
+        ro _ = machines.push(obj([
+            ("id", JsonValue.str(id)),
+            ("name", JsonValue.str(obs_word(m, "name", false, OBS_LABEL_LIMIT)?)),
+            ("revision", JsonValue.int(obs_number(m, "revision", 0, OBS_COUNT_LIMIT)?))
+        ]))
+    }
+    mut runs = []JsonValue.new()
+    mut run_ids = []str.new()
+    for r in obs_array(s, "runs", OBS_RUNS_LIMIT)? {
+        ro row = obs_run(r)?
+        ro id = field(row, "id")
+        if !obs_id(id) || run_ids.contains(id) { return Err("invalid run id") }
+        ro _ = run_ids.push(id)
+        ro _ = runs.push(row)
+    }
+    // Links are only to exact ids in this scenario; a parent is one level only.
+    for row in runs {
+        ro machine = field(row, "machine")
+        if machine != "" && !machine_ids.contains(machine) { return Err("unknown machine link") }
+        ro parent = field(row, "parent")
+        if parent != "" {
+            if parent == field(row, "id") || !run_ids.contains(parent) { return Err("invalid parent link") }
+            mut found = false
+            for other in runs {
+                if field(other, "id") == parent {
+                    if field(other, "parent") != "" { return Err("nested parent link") }
+                    found = true
+                }
+            }
+            if !found { return Err("invalid parent link") }
+        }
+    }
+    Ok(obj([
+        ("id", JsonValue.str(obs_word(s, "id", false, 48)?)),
+        ("name", JsonValue.str(obs_word(s, "name", false, OBS_LABEL_LIMIT)?)),
+        ("machines", JsonValue.array(machines)),
+        ("runs", JsonValue.array(runs))
+    ]))
+}
+
+fn obs_project(raw str, id str) -> Result[JsonValue, str] {
+    if !obs_id(id) { return Err("invalid project id") }
+    ro v = obs_raw(raw)?
+    if obs_number(v, "version", 1, 1)? != 1 { return Err("unsupported version") }
+    if obs_word(v, "project", false, 48)? != id { return Err("project mismatch") }
+    mut scenarios = []JsonValue.new()
+    mut seen = []str.new()
+    for s in obs_array(v, "scenarios", OBS_SCENARIOS_LIMIT)? {
+        ro row = obs_scenario(s)?
+        ro sid = field(row, "id")
+        if !obs_id(sid) || seen.contains(sid) { return Err("invalid scenario id") }
+        ro _ = seen.push(sid)
+        ro _ = scenarios.push(row)
+    }
+    Ok(obj([
+        ("version", JsonValue.int(1)),
+        ("project", JsonValue.str(id)),
+        ("mode", JsonValue.str(obs_enum(v, "mode", ["live", "snapshot", "manual"])?)),
+        ("sampled_at", JsonValue.int(obs_number(v, "sampled_at", 1, OBS_EPOCH_LIMIT)?)),
+        ("ttl", JsonValue.int(obs_number(v, "ttl", 1, 86400)?)),
+        ("scenarios", JsonValue.array(scenarios))
+    ]))
+}
