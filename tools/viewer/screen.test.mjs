@@ -12,7 +12,7 @@ const here=fileURLToPath(new URL('.',import.meta.url))
 const binary=process.argv[2]||process.env.CHROMIUM
 assert.ok(binary,'usage: node screen.test.mjs /absolute/chrome')
 const css=readFileSync(join(here,'src','screen.css'),'utf8')
-const app=['reader.js','brief.js','family.js','waits.js','timeview.js','versions.js','effects.js','state.js','diagnosis.js','comparison.js','run-diff.js','guide.js','trail.js','routes.js','paging.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
+const app=['reader.js','brief.js','family.js','waits.js','timeview.js','versions.js','effects.js','state.js','diagnosis.js','comparison.js','run-diff.js','guide.js','trail.js','routes.js','paging.js','branch-compare.js','branches.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
 // Use the same rendered NovaUI App as offline and live. Only the graph API is stubbed here.
 const panel=readFileSync(join(here,'src','shell.html'),'utf8')
 const stub=`const mountGraph=(box,data,{onSelect})=>{box.innerHTML='<svg></svg>';return{update(){},destroy(){box.replaceChildren()},fit(){},fitWidth(){},zoomBy(){}}}`

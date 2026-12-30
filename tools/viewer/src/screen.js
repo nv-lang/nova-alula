@@ -970,29 +970,22 @@ function mountSimulation(){
   navigation.before(box)
   overviewTitle.textContent='Что если…'
   overviewText.textContent='Выберите входные данные. Шаги вычислены Алулой заранее, внешние действия не выполнялись.'
-  const group=add(box,'div','','sim-buttons')
-  const result=add(box,'div','','sim-answer')
-  result.setAttribute('role','status')
-  const labels={send:'отправить запрос',cancel:'отменить',save:'сохранить',journal:'записать в журнал',finish:'завершить',signal:'подать сигнал',refusal:'отказ'}
-  const buttons=examples.map((example,index)=>{
-    const choice=add(group,'button',example.title)
-    choice.onclick=()=>{
-      buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)))
-      result.replaceChildren()
-      const last=example.steps.at(-1)
-      add(result,'strong',example.expected!==undefined?'Результат · '+example.expected:'Состояние · '+last.to)
-      for(const step of example.steps){
-        const line=add(result,'div','','sim-step')
-        add(line,'span',step.from===step.to?'Состояние · '+step.to:step.from+' → '+step.to)
-        if(step.rows.length)add(line,'code',step.rows.join(' · '))
-        if(step.orders.length)add(line,'span','План · '+step.orders.map(k=>labels[k]||k).join(' → '))
-      }
-      const node=[...$('canvas').querySelectorAll('[data-kind=node]')].find(el=>el.dataset.id===last.to)
-      node?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
-      if(document.activeElement!==document.body)choice.focus({preventScroll:true})
+  mountBranches(box,examples,(id,focus)=>{
+    if(focus&&chart?.focusNode?.(id))return
+    const node=[...viewport.querySelectorAll('[data-kind=node]')].find(el=>el.dataset.id===id)
+    node?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+    if(focus)node?.focus()
+  },id=>{
+    const edge=()=>[...viewport.querySelectorAll('[data-kind=edge]')].find(el=>el.dataset.id===id)
+    if(!edge())return null
+    return ()=>{
+      const link=edge()
+      if(!link)return
+      if(link.getAttribute('aria-pressed')!=='true')link.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+      else {state.select({kind:'edge',id});journal=false;$('info').click()}
+      const heading=$('detail').querySelector('.edge-summary h2')
+      if(heading){heading.tabIndex=-1;heading.focus()}
     }
-    return choice
   })
-  buttons[0].click()
 }
 mountSimulation()

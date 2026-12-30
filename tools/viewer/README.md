@@ -423,6 +423,8 @@ node tools/viewer/simulate.mjs /abs/alula /abs/viewer examples/retry.alula.json 
 node tools/viewer/check-simulation.mjs /abs/alula /abs/viewer
 ```
 
+[Сравнение A и B и переход к первому различию](../../docs/tasks/195/branches.ru.md)
+
 Откройте simulation.html и выберите «Ответить да». Увидите переход Ask → Review, строку Ask#1 и план действий. Для браузерной проверки второй командой задайте CHROMIUM.
 
 Каждый вариант начинается с чистого состояния. Поле input задаёт JSON начального входа. Массив events содержит последующие события в формате alula inspect. Для событий по умолчанию заданы trace simulation, порядковые номера шагов с 1 и время с 1000 мс с шагом в миллисекунду. Задайте реальные координаты в самих событиях, если это важно. Необязательное поле expected сверяет текст успешного finish. До 64 вариантов по 64 шага с учётом старта.
