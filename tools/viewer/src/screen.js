@@ -26,6 +26,21 @@ const xp={}
 let xpKey,xpPrev=null
 const events=()=>model?.history?.events||[]
 const current=()=>events()[cursor]?.record
+// One polite region for the whole screen. receive() joins its parts into a single message and a
+// message equal to the previous one is not repeated.
+let parts=null,said='',saidStatus=''
+function announce(text,force){
+  if(!text)return
+  if(parts){parts.push(text);return}
+  if(force||text!==said){xp.live.textContent=text;said=text}
+}
+function flush(){
+  if(!parts)return
+  const text=[...new Set(parts)].join('. ')
+  parts=null
+  announce(text)
+}
+let replaced=false
 function seek(i){
   cursor=Math.min(events().length-1,Math.max(i,0))
   follow=false
@@ -42,6 +57,8 @@ function segment(m,v){
 }
 let selectedStart
 function paint(){
+  // Whatever a repaint removes takes focus with it; the end of paint() decides where that focus goes.
+  const held=document.activeElement
   const h=model.history
   const v=versionAt(model,cursor)
   const tree=model.versions?.length?v?.tree:model
@@ -50,9 +67,16 @@ function paint(){
     chart?.destroy();chart=null;selection=null
     selectedStart=v?.start
   }
-  const focus=[...versionPanel.querySelectorAll('button')].indexOf(document.activeElement)
+  // The focused version button keeps its node: same step, then same position. A replaced run owes nothing.
+  const heldVersion=versionPanel.contains(held)?held.title:null
+  const focus=heldVersion===null?-1:[...versionPanel.querySelectorAll('button')].indexOf(held)
   paintVersions(versionPanel,model,cursor,seek)
-  if(focus>=0)versionPanel.querySelectorAll('button')[focus]?.focus({preventScroll:true})
+  if(!replaced){
+    const buttons=[...versionPanel.querySelectorAll('button')]
+    const again=heldVersion&&buttons.find(b=>b.title===heldVersion)
+    if(again)again.focus({preventScroll:true})
+    else if(focus>=0)buttons[focus]?.focus({preventScroll:true})
+  }
   const ev=current()
   const confirmed=ev && cursor===events().length-1 && ev.step===h.step && ev.state===h.state &&
     events()[cursor].code==="snapshot_ordered"
@@ -150,7 +174,9 @@ function paint(){
   $('info').onclick=()=>{journal=false;details()}
   $('effects').onclick=()=>{journal=true;details()}
   const track=$('track')
-  const keepFocus=track.contains(document.activeElement)
+  // The focused event button keeps its own event while the run is the same; it follows the cursor otherwise.
+  const heldStep=!replaced&&track.contains(document.activeElement)?Number(document.activeElement.dataset.step):-1
+  const keepFocus=heldStep>=0||(track.contains(document.activeElement)&&!replaced)
   track.replaceChildren()
   const total=events().length
   put('number',total?(cursor+1)+' / '+total:'')
@@ -161,16 +187,20 @@ function paint(){
   const start=Math.max(0,Math.min(cursor-12,total-25))
   events().slice(start,start+25).forEach(({record,code},i)=>{
     const n=start+i
-    if(n&&model.versions?.some(v=>v.start===n))add(track,'span',model.migration?.status==='attested'?'Перенос · квитанция хозяина':'Разрыв · перенос не подтверждён','track-gap')
+    if(n&&model.versions?.some(v=>v.start===n))add(track,'span',migrationBoundary(model,n)==='attested'?'Перенос · квитанция хозяина':'Разрыв · перенос не подтверждён','track-gap')
     const b=add(track,'button',record.state||'—',cursor===n?'chosen':'')
     add(b,'div','№'+(n+1)+' · '+(labels[code]||code))
+    b.dataset.step=n
     b.onclick=()=>seek(n)
     if(n===cursor)b.setAttribute('aria-current','step')
   })
   const chosen=track.querySelector('.chosen')
-  if(keepFocus)chosen?.focus({preventScroll:true})
+  if(keepFocus)(heldStep>=0&&track.querySelector('[data-step="'+heldStep+'"]')||chosen)?.focus({preventScroll:true})
   if(chosen)track.scrollLeft=chosen.offsetLeft-(track.clientWidth-chosen.offsetWidth)/2
   put('caption',ev?['Шаг '+ev.step,events()[cursor].code,ev.request].filter(Boolean).join(' · '):'Для истории откройте каталог экземпляра')
+  // Focus that a replaced or vanished run took away lands on the persistent history control, never on a namesake.
+  if(replaced)replaced=false
+  if(held!==document.body&&document.activeElement===document.body&&!$('follow').disabled)$('follow').focus({preventScroll:true})
 }
 function mountExplanation(){
   const make=(tag,cls,value,place)=>{
@@ -217,7 +247,8 @@ function explain(){
   const name=ok?v[0]||'Статус неизвестен: '+(x.verification?.status??'нет данных'):''
   const summary=ok?'шаг '+x.step+' · сторона '+x.side+' · '+name:null
   if(!first){
-    xp.live.textContent=ok?(xpPrev?'Отчёт разбора обновлён: '+summary:'Получен отчёт разбора: '+summary):'Отчёт разбора больше недоступен'
+    // Without a run the panel is simply cleared; the loss of the run is announced by receive().
+    if(model)announce(ok?(xpPrev?'Отчёт разбора обновлён: '+summary:'Получен отчёт разбора: '+summary):'Отчёт разбора больше недоступен')
     xp.change.textContent=xpPrev?'Предыдущий отчёт: '+xpPrev:ok?'Отчёт получен':''
   }
   xpKey=key
@@ -252,8 +283,12 @@ function explain(){
 }
 function receive(next){
   const key=JSON.stringify(next)
-  put('mode',live?'В эфире':'Автономно')
+  const restored=$('mode').textContent==='Обрыв · повтор'
+  if(restored)announce('Связь восстановлена',true)
+  if(stamp!==key||restored)put('mode',live?'В эфире':'Автономно')
   if(stamp===key)return
+  parts=[]
+  const held=document.activeElement
   const latest=next&&segment(next,next.versions?.at(-1))
   const report=next?describeRun(latest):{title:'Источник недоступен',description:'Дождитесь подтверждения связи с экземпляром.'}
   overviewTitle.textContent=report.title
@@ -266,21 +301,38 @@ function receive(next){
   updateFamily(familyPanel.hidden?null:latest)
   if(!next){
     paintVersions(versionPanel,null,-1,seek);$('canvas').replaceChildren()
-    chart?.destroy();chart=null;model=null;stamp=null;selection=null
+    chart?.destroy();chart=null;model=null;stamp=key;selection=null;journal=false
+    xpKey=undefined;xpPrev=null;xp.change.textContent=''
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
     put('status','Нет подтверждённой привязки')
     explain()
     displayTime()
     for(const k of ['back','forward','follow','effects','info'])$(k).disabled=true
+    if(held!==document.body&&!held.isConnected)openDoc.focus({preventScroll:true})
+    announce('Показанный запуск недоступен. '+$('status').textContent)
+    flush()
     return
   }
   for(const k of ['effects','info'])$(k).disabled=false
   const reset=!model||model.migration?.report_sha256!==next.migration?.report_sha256||model.history?.trace!==next.history?.trace||JSON.stringify(model.versions)!==JSON.stringify(next.versions)||model.history?.artifact!==next.history?.artifact||
     events().some((e,i)=>JSON.stringify(e)!==JSON.stringify(next.history?.events[i]))
-  if(reset){chart?.destroy();chart=null;selection=null;follow=true}
+  if(reset){
+    chart?.destroy();chart=null;selection=null;follow=true
+    // The report of the previous run is not a "previous report" of this one.
+    // Another trace or another pinned report is another run; a changed tail of the same trace is not.
+    if(model){
+      journal=false
+      xpKey=undefined;xpPrev=null;xp.change.textContent='';announce('Показанный запуск заменён другим');replaced=true
+    }
+  }
+  const firstModel=!model
   model=next
   if(follow)cursor=events().length-1
   paint()
+  const status=$('status').textContent
+  if(!firstModel&&status!==saidStatus)announce(status)
+  saidStatus=status
+  flush()
   stamp=key
 }
 for(const [key,factor,title] of [['closer',1.5,'Увеличить граф'],['farther',1/1.5,'Уменьшить граф']]){
@@ -380,7 +432,11 @@ async function poll(){
     const response=await fetch('/model',{cache:'no-store',signal:AbortSignal.timeout(6000)})
     if(!response.ok)throw Error()
     receive(await response.json())
-  }catch{put('mode','Обрыв · повтор')}
+  }catch{
+    const broke=$('mode').textContent!=='Обрыв · повтор'
+    put('mode','Обрыв · повтор')
+    if(broke)announce('Связь с экземпляром прервана. Повтор запроса',true)
+  }
   setTimeout(poll,400)
 }
 if(live)poll()

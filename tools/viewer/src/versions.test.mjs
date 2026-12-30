@@ -254,17 +254,18 @@ test('seeking keeps the same buttons so the focused one is not replaced',()=>{
   assert.deepEqual(boxes.map(b=>b.getAttribute('data-active')),['true',null])
   assert.deepEqual(after.map(b=>b.getAttribute('aria-current')),[null,'step',null,null])
   assert.deepEqual(after.map(b=>b.textContent),['◇ A · вход 1 · №1','● B · вход 1 · №2','◇ A · вход 1 · №3','◇ C · вход 1 · №4'])
-  paintVersions(root,m,3,()=>{})
+  paintVersions(root,m,3,i=>sought.push(i))
   assert.deepEqual(find(root,'vx-go'),before)
   assert.deepEqual(boxes.map(b=>b.getAttribute('data-active')),[null,'true'])
   assert.deepEqual(after.map(b=>b.getAttribute('aria-current')),[null,null,null,'step'])
   assert.match(text(boxes[1]),/события №3–№4 · курсор здесь/)
   assert.doesNotMatch(text(boxes[0]),/курс здесь/)
   after[3].onclick()
-  assert.deepEqual(sought,[1,3],'the kept buttons still seek')
+  assert.deepEqual(sought,[1,3],'the kept buttons still seek through the latest seek')
   paintVersions(root,m,-1,()=>{})
   assert.deepEqual(find(root,'vx-go'),before)
   assert.equal(find(root,'vx-go').filter(b=>b.getAttribute('aria-current')==='step').length,0)
+  assert.equal(sought.length,2,'the other seek of the last paint is used from now on')
 })
 
 test('a changed history or version rebuilds the container and drops the stale plan',()=>{
@@ -299,6 +300,61 @@ test('the fixture is named as the source and no migration is claimed as confirme
     assert.equal(b.parent,bounds[0].parent)
   }
   assert.match(paint(model([], [version(0)])).root.textContent,/Внешняя фикстура\./)
+})
+
+test('a kept button seeks through the seek of the latest paint, not a stale one',()=>{
+  const root=element('div')
+  const m=model([ev('A'),ev('B')],[version(0)])
+  paintVersions(root,m,0,()=>{throw new Error('stale seek was called')})
+  const button=find(root,'vx-go')[1]
+  const sought=[]
+  paintVersions(root,m,1,i=>sought.push(i))
+  assert.equal(find(root,'vx-go')[1],button,'same structure keeps the node')
+  button.onclick()
+  assert.deepEqual(sought,[1])
+})
+
+const migration=(extra={})=>({status:'attested',report_sha256:'a'.repeat(64),receipt_sha256:'b'.repeat(64),...extra})
+
+test('an attested migration confirms only boundaries a version claims; a gap stays a break',()=>{
+  // Starts cover the journal from 0; only a doubled claim opens a gap between versions.
+  const m=model([ev('A'),ev('B'),ev('C'),ev('D')],[version(0,{artifact:'old'}),version(1),version(1,{artifact:'dup'}),version(3)],{migration:migration()})
+  const {root}=paint(m,1)
+  assert.match(text(root),/Закреплённый отчёт migration-evidence · SHA256 a{64}/)
+  assert.doesNotMatch(text(root),/Квитанция хозяина · SHA256 b{64}/)
+  const segs=find(root,'vx-seg')
+  assert.equal(segs.length,3,'version, gap, version')
+  assert.match(text(segs[1]),/Версия не подтверждена/)
+  const bounds=find(root,'vx-bound')
+  assert.equal(bounds.length,2,'one break mark before each segment after the first')
+  assert.match(bounds[0].textContent,/│ Разрыв · перенос состояния не подтверждён · до события №1 и с события №2\./)
+  assert.match(bounds[1].textContent,/Разрыв/)
+  assert.doesNotMatch(bounds[1].textContent,/засвидетельствован/)
+  const full=paint(model([ev('A'),ev('B')],[version(0),version(1)],{migration:migration()}),1).root
+  assert.equal(find(full,'vx-bound').length,1)
+  assert.match(find(full,'vx-bound')[0].textContent,/Перенос состояния засвидетельствован хозяином/)
+  const plain=paint(model([ev('A'),ev('B')],[version(0),version(1)],{migration:{status:'failed',report_sha256:'a'.repeat(64)}}),1).root
+  assert.match(find(plain,'vx-bound')[0].textContent,/│ Разрыв/)
+})
+
+test('an attestation is not drawn from an unpinned report and no hash is invented',()=>{
+  const events=[ev('A'),ev('B')]
+  for(const bad of [{status:'attested'},{status:'attested',receipt_sha256:'b'.repeat(64)},{status:'attested',report_sha256:'  '}]){
+    const {root}=paint(model(events,[version(0),version(1)],{migration:bad}),1)
+    assert.match(find(root,'vx-bound')[0].textContent,/│ Разрыв/,'no pinned report, no attestation')
+    assert.doesNotMatch(root.textContent,/Квитанция хозяина|засвидетельствован/)
+  }
+  const noReceipt=paint(model(events,[version(0),version(1)],{migration:migration({receipt_sha256:undefined})}),1).root
+  assert.doesNotMatch(find(noReceipt,'vx-bound')[0].textContent,/засвидетельствован/)
+  assert.doesNotMatch(noReceipt.textContent,/Квитанция хозяина/)
+  for(const bad of [null,7,{}].map(v=>({report_sha256:v,receipt_sha256:v}))){
+    const {root}=paint(model(events,[version(0)],{migration:bad}),0)
+    assert.doesNotMatch(root.textContent,/undefined|null|NaN|\[object/)
+    assert.match(root.textContent,/migration-evidence · SHA256 не указан/)
+  }
+  const odd=paint(model(events,[version(0)],{migration:{report_sha256:'x'}}),0).root
+  assert.match(odd.textContent,/Некорректное свидетельство/)
+  assert.doesNotMatch(odd.textContent,/Квитанция хозяина/)
 })
 
 test('visits are list items of buttons and titles count events from one',()=>{

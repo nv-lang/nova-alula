@@ -4,6 +4,15 @@
 // through textContent only. paintVersions(root,model,cursor,seek) touches nothing but root.
 // at()/paint() stay inside the closure: embedded in the shared module scope with other viewer
 // parts, only versionTools and the two exported names are visible to the host.
+function migrationBoundary(model,index){
+  const m=model?.migration
+  const sha=x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x)
+  if(!m)return 'gap'
+  if(!sha(m.report_sha256))return 'invalid'
+  if(m.status==='gap'&&m.receipt_sha256==null)return 'gap'
+  if(m.status!=='attested'||!sha(m.receipt_sha256))return 'invalid'
+  return index>0&&versionAt(model,index-1)&&versionAt(model,index)?.start===index?'attested':'gap'
+}
 const versionTools=(()=>{
 const obj=v=>v&&typeof v==='object'?v:{}
 const list=v=>Array.isArray(v)?v:[]
@@ -93,8 +102,9 @@ function paint(root,model,cursor,seek){
   const inside=(a,b)=>here(cursor,events.length)&&cursor>=a&&cursor<=b
   const plan=out.map((seg,i)=>({kind:seg.kind,bound:i>0,from:seg.from,to:seg.to,
     facts:factsOf(seg),visits:visitsOf(events,seg.from,seg.to)}))
-  const migration=obj(model).migration
-  const attested=migration?.status==='attested'
+  // A report is pinned by its hash; without one nothing can attest. The receipt needs its own.
+  const migration=obj(obj(model).migration)
+  const proof=migrationBoundary(model,plan[1]?.from)
   const key=JSON.stringify([events.length>0,plan,migration])
 
   if(painted.get(root)===key){
@@ -107,9 +117,10 @@ function paint(root,model,cursor,seek){
         boxes[i].getElementsByClassName('vx-range')[0].textContent=seg.facts[3][1]+(active?' · курсор здесь':'')
       }
       for(const v of seg.visits){
-        const b=buttons[n++],current=inside(v[1],v[2])
-        b.textContent=(current?'● ':'◇ ')+visitName(v)
-        if(current)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')
+      const b=buttons[n++],current=inside(v[1],v[2])
+      b.textContent=(current?'● ':'◇ ')+visitName(v)
+      if(current)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')
+      b.onclick=()=>seek(v[1])
       }
     })
     return
@@ -122,16 +133,19 @@ function paint(root,model,cursor,seek){
   const itemStyle={minWidth:'0',maxWidth:'100%'}
   const goStyle={minHeight:'44px',minWidth:'0',maxWidth:'100%',overflowWrap:'anywhere',textAlign:'left'}
   el(root,'p','Версии сценария','vx-title').style.fontWeight='700'
-  if(migration){
-    style(el(root,'p','Закреплённый отчёт migration-evidence · SHA256 '+migration.report_sha256,'vx-note'),notes)
-    if(attested)style(el(root,'p','Квитанция хозяина · SHA256 '+migration.receipt_sha256,'vx-note'),notes)
+  // The migration object is always present here: an empty one names the source as the fixture.
+  if(Object.keys(migration).length){
+    style(el(root,'p','Закреплённый отчёт migration-evidence · SHA256 '+(typeof migration.report_sha256==='string'&&/^[0-9a-f]{64}$/.test(migration.report_sha256)?migration.report_sha256:'не указан'),'vx-note'),notes)
+    if(proof==='invalid')el(root,'p','Некорректное свидетельство переноса','vx-note')
+    if(proof==='attested')style(el(root,'p','Квитанция хозяина · SHA256 '+migration.receipt_sha256,'vx-note'),notes)
   }else style(el(root,'p',events.length
     ?'Внешняя фикстура. Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
     :'Внешняя фикстура. Событий в истории нет: участки версий не построены.','vx-note'),notes)
   const row=el(root,'div','','vx-row')
   style(row,{display:'flex',flexWrap:'wrap',gap:'8px',alignItems:'stretch'})
   plan.forEach(seg=>{
-    if(seg.bound)style(el(row,'p',attested?'Перенос состояния засвидетельствован хозяином после события №'+seg.from+'.':'│ Разрыв · перенос состояния не подтверждён · до события №'+seg.from+' и с события №'+(seg.from+1)+'.','vx-bound'),
+    // Nobody claims the start of a gap, so the migration has no boundary to attest there.
+    if(seg.bound)style(el(row,'p',migrationBoundary(model,seg.from)==='attested'?'Перенос состояния засвидетельствован хозяином после события №'+seg.from+'.':'│ Разрыв · перенос состояния не подтверждён · до события №'+seg.from+' и с события №'+(seg.from+1)+'.','vx-bound'),
       {flexBasis:'100%',minWidth:'0',margin:'0',fontWeight:'700',borderTop:'2px solid currentColor',paddingTop:'6px',overflowWrap:'anywhere'})
     const box=el(row,'div','','vx-seg')
     style(box,{flex:'1 1 260px',minWidth:'0',padding:'8px',border:'1px solid currentColor',borderStyle:seg.kind==='version'?'solid':'dashed',overflowWrap:'anywhere'})
