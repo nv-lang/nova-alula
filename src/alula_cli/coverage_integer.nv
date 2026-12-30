@@ -1,0 +1,75 @@
+module alula.alula_cli
+
+import alula.machine_table.{MachineDef, StateDef, find_data}
+import alula.machine.{Expr, BinOp}
+
+fn coverage_bound(e Expr) -> Option[int] {
+    match e {
+        Lit(Int(n)) => Some(n)
+        Negate(Lit(Int(n))) => if n == LOW_INT { None } else { Some(-n) }
+        _ => None
+    }
+}
+
+fn coverage_comparison(e Expr) -> Option[(str,BinOp,int)] {
+    match e {
+        Binary { op, left, right } => {
+            match left {
+                Name(x) => return Some((x, op, coverage_bound(right)?))
+                _ => ()
+            }
+            match right {
+                Name(x) => Some((x, flipped(op), coverage_bound(left)?))
+                _ => None
+            }
+        }
+        _ => None
+    }
+}
+
+// Intersect the complements of the guards. The remaining set is an
+// interval minus finitely many points. It describes the declared type,
+// independently of which data values a particular execution can reach.
+fn coverage_integer(machine MachineDef, st StateDef) -> Option[(str,str,str)] {
+    mut subject = ""
+    mut lo = LOW_INT
+    mut hi = HIGH_INT
+    mut excluded = []int.new()
+    for row in st.rows {
+        if row.is_else || row.cond.len() != 1 { return None }
+        ro term = coverage_comparison(row.cond[0])?
+        if subject == "" {
+            subject = term.0
+            ro at = find_data(machine, subject)
+            if at < 0 { return None }
+            match machine.data[at].spec {
+                IntType => ()
+                IntMin(v) => { lo = v }
+                _ => return None
+            }
+        }
+        if term.0 != subject { return None }
+        ro n = term.2
+        match term.1 {
+            Lt => if lo < n { lo = n }
+            Gt => if hi > n { hi = n }
+            Le => if n == HIGH_INT { return Some((st.name, "verified", "all integers")) }
+                  else if lo <= n { lo = n + 1 }
+            Ge => if n == LOW_INT { return Some((st.name, "verified", "all integers")) }
+                  else if hi >= n { hi = n - 1 }
+            Eq => excluded.push(n)
+            Ne => {
+                if lo < n { lo = n }
+                if hi > n { hi = n }
+            }
+            _ => return None
+        }
+    }
+    if subject == "" { return None }
+    while lo <= hi {
+        if !excluded.contains(lo) { return Some((st.name, "violation", "uncovered ${subject} = ${lo}")) }
+        if lo == HIGH_INT { break }
+        lo += 1
+    }
+    Some((st.name, "verified", "all declared values of ${subject}"))
+}

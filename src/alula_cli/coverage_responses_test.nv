@@ -1,0 +1,82 @@
+// Task 196. The structural coverage of the response variants: the rows of the state, the common events before them, the conditions and the missing cases.
+// Every report is read from the table alone; no test says that a case comes or that a row is reached.
+module alula.alula_cli
+
+import alula.machine_table.{parse_machine}
+
+const CRT_DONE str = `{"n":1,"event":{"kind":"answer_variant","variant":"Done"},"actions":[],"to":"Fin"}`
+const CRT_RETRY str = `{"n":2,"event":{"kind":"answer_variant","variant":"Retry"},"actions":[],"to":"@same"}`
+const CRT_SIGNAL str = `{"n":1,"event":{"kind":"signal","name":"stop"},"cond":{"op":"lit","value":true},"actions":[],"to":"@same"}`
+
+// One appeal to an agent whose result is the variant Outcome { Done, Retry, Fail }; the rows of the appeal are the argument.
+fn crt_machine(rows str, common str) -> str => `{"kind":"machine","alula_version":"0.38","machine":"Crt","revision":1,"title":"Crt","types":{"variants":[{"name":"Outcome","cases":[{"name":"Done"},{"name":"Retry"},{"name":"Fail"}]}]},"data":[{"name":"tries","type":"int>=0","initial":{"expr":{"op":"lit","value":0}}}],"parties":[{"name":"agent","id":"agent","kind":"agent","result":"Outcome","counter":"agent_attempt"}],"initial":"Ask","common_events":[COMMON_ROWS],"states":[{"name":"Ask","kind":"appeal","reads":[],"party":"agent","inputs":[],"accept":[],"rows":[OWN_ROWS]},{"name":"Fin","kind":"end","reads":[]}],"ends":{"result":"str","rows":[{"state":"Fin","n":1,"when":{"op":"lit","value":true},"answer":{"kind":"answer","value":{"op":"lit","value":""}}}]}}`.replace("COMMON_ROWS", common).replace("OWN_ROWS", rows)
+
+fn crt_of(text str) -> [](str,str,str) {
+    match parse_machine(text) {
+        Ok(def) => coverage_responses(def)
+        Err(_) => panic("invalid coverage fixture")
+    }
+}
+
+fn crt_at(report [](str,str,str), i int) -> (str,str,str) {
+    if i >= report.len() { return ("-", "-", "-") }
+    report[i]
+}
+
+test "fn coverage_responses verifies a case with its own row and names the missing case" {
+    ro report = crt_of(crt_machine("${CRT_DONE},${CRT_RETRY}", ""))
+    assert(report.len() == 3)
+    ro done = crt_at(report, 0)
+    assert(done.0 == "Ask" && done.1 == "verified")
+    assert(done.2.contains("case Done of Outcome") && done.2.contains("Ask#1"))
+    ro retry = crt_at(report, 1)
+    assert(retry.0 == "Ask" && retry.1 == "verified" && retry.2.contains("Ask#2"))
+    ro fail = crt_at(report, 2)
+    assert(fail.0 == "Ask" && fail.1 == "violation")
+    assert(fail.2.contains("missing case Fail"))
+}
+
+test "fn coverage_responses counts a common row without a condition and is tried before the rows of the state" {
+    ro whole = `{"n":1,"event":{"kind":"answer"},"actions":[],"to":"Fin"}`
+    ro report = crt_of(crt_machine("${CRT_DONE},${CRT_RETRY}", whole))
+    assert(report.len() == 3)
+    for i in 0..3 {
+        ro r = crt_at(report, i)
+        assert(r.1 == "verified" && r.2.contains("common#1"))
+    }
+    assert(report[0].2.contains("Ask#1"))
+    ro one = `{"n":1,"event":{"kind":"answer_variant","variant":"Fail"},"actions":[],"to":"Fin"}`
+    ro by_case = crt_of(crt_machine(CRT_DONE, one))
+    assert(by_case.len() == 3 && by_case[0].2.contains("Ask#1"))
+    assert(by_case[1].1 == "violation" && by_case[1].2.contains("missing case Retry"))
+    assert(by_case[2].1 == "verified" && by_case[2].2.contains("common#1"))
+}
+
+test "fn coverage_responses leaves a case unproven when only a row under a condition fits it" {
+    ro guarded = `{"n":1,"event":{"kind":"answer_variant","variant":"Fail"},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"}`
+    ro report = crt_of(crt_machine("${CRT_DONE},${CRT_RETRY}", guarded))
+    assert(report[0].1 == "verified" && report[1].1 == "verified")
+    ro fail = crt_at(report, 2)
+    assert(fail.1 == "unproven" && fail.2.contains("common#1"))
+    ro own = crt_of(crt_machine(`{"n":1,"event":{"kind":"answer_variant","variant":"Done"},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"},${CRT_RETRY}`, ""))
+    assert(own[0].1 == "unproven" && own[0].2.contains("Ask#1") && own[1].1 == "verified")
+}
+
+test "fn coverage_responses keeps a verified row verified beside a common row under a condition and ignores common signals" {
+    ro guarded = `{"n":1,"event":{"kind":"answer"},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"}`
+    ro report = crt_of(crt_machine("${CRT_DONE},${CRT_RETRY}", guarded))
+    assert(report[0].1 == "verified" && report[0].2.contains("Ask#1") && report[0].2.contains("common#1 has a condition"))
+    assert(report[2].1 == "unproven")
+    ro signals = crt_of(crt_machine("${CRT_DONE},${CRT_RETRY}", CRT_SIGNAL))
+    assert(signals.len() == 3 && signals[0].1 == "verified" && !signals[0].2.contains("common#1"))
+    assert(signals[2].1 == "violation")
+}
+
+test "fn coverage_responses names a row that takes the whole answer and skips results that are not variants" {
+    ro whole = `{"n":3,"event":{"kind":"answer","bind":"all"},"actions":[],"to":"Fin"}`
+    ro report = crt_of(crt_machine("${CRT_DONE},${whole}", ""))
+    assert(report[1].1 == "verified" && report[1].2.contains("Ask#3 takes the whole answer"))
+    assert(report[2].1 == "verified" && report[2].2.contains("Ask#3"))
+    ro text = crt_machine(CRT_DONE, "").replace(`"result":"Outcome"`, `"result":"str"`).replace(`"kind":"answer_variant","variant":"Done"`, `"kind":"answer","bind":"x"`)
+    assert(crt_of(text).len() == 0)
+}

@@ -148,6 +148,7 @@ check process-plan-input python3 -I probes/process039/plan_control.py "$cli"
 check process-plan-refusals "$cli" test probes/check_plan
 check process-plan python3 -I probes/check_plan/proof.py "$cli"
 check agent-manifest python3 -I probes/agent039/proof.py "$cli"
+check transition-coverage python3 -I probes/coverage/proof.py "$cli"
 check inspect python3 -I probes/inspect/proof.py "$cli"
 check explain python3 -I probes/explain/proof.py "$cli"
 check compare-history env ALULA_CLI="$cli" python3 -I tools/test_alula_compare.py

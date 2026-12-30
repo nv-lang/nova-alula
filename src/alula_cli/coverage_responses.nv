@@ -1,0 +1,156 @@
+// Task 196. Structural coverage of the response variants of an appeal: which cases of the result type of the party have a row, what the common events
+// do to them and where a condition leaves the question open. The report is made from the table alone: it names the rows that fit a case, never whether
+// a case comes, a row runs or a state is entered (spec 4.2 "Condition", 4.3; step.nv: the common events come first, then the first row of the state that fits).
+module alula.alula_cli
+
+import alula.machine_table.{MachineDef, StateDef, PartyDef, EventPat, TableRow, find_party}
+import alula.machine.{TypeSpec}
+
+/// What a row does with a case of the answer: nothing, any answer, this case.
+type CrFit enum
+    | CrNo
+    | CrAny
+    | CrCase
+
+type CrRow { id str, fit CrFit, guarded bool }
+
+// The result type of the answer of a party from the tree alone: the type after `->` of `parse`, else the `result` of the party.
+fn cr_answer_spec(party PartyDef) -> Option[TypeSpec] {
+    if party.parse.len() > 0 {
+        match party.parse[0].result {
+            Some(r) => return Some(r)
+            None => ()
+        }
+    }
+    if party.result_spec.len() > 0 { return Some(party.result_spec[0]) }
+    None
+}
+
+// The cases of a variant type declared in the tree; none when the machine does not declare the type.
+fn cr_cases(machine MachineDef, type_name str) -> Option[[]str] {
+    for v in machine.types.variants {
+        if v.name == type_name {
+            mut out = []str.new()
+            for c in v.cases { out.push(c.name) }
+            return Some(out)
+        }
+    }
+    None
+}
+
+fn cr_fit(ev EventPat, case_name str) -> CrFit {
+    match ev {
+        AnswerEv { bind } => CrAny
+        AnswerVariantEv { variant, binds } => if variant == case_name { CrCase } else { CrNo }
+        _ => CrNo
+    }
+}
+
+// The rows of one list that fit the case, in the order of the list. A row with a condition (or `else`) is guarded: whether it takes the case is not in the table.
+fn cr_rows(rows []TableRow, prefix str, case_name str) -> []CrRow {
+    mut out = []CrRow.new()
+    for r in rows {
+        ro fit = cr_fit(r.event, case_name)
+        if match fit { CrNo => true, _ => false } { continue }
+        out.push(CrRow { id: "${prefix}#${r.n}", fit, guarded: r.cond.len() > 0 || r.is_else })
+    }
+    out
+}
+
+fn cr_has_fit(rows []CrRow) -> bool {
+    for r in rows {
+        if match r.fit { CrNo => false, _ => true } { return true }
+    }
+    false
+}
+
+fn cr_push(mut out [](str,str,str), state str, status str, detail str) -> () {
+    out.push((state, status, detail))
+}
+
+fn cr_state(machine MachineDef, st StateDef, mut out [](str,str,str)) -> () {
+    ro pi = find_party(machine, st.party)
+    if pi < 0 { return }
+    ro spec = match cr_answer_spec(machine.parties[pi]) {
+        Some(s) => s
+        None => return
+    }
+    ro type_name = match spec {
+        VariantType(n) => n
+        _ => return
+    }
+    ro cases = match cr_cases(machine, type_name) {
+        Some(c) => c
+        None => { cr_push(out, st.name, "unproven", "the result type ${type_name} of the party ${st.party} is not declared in the tree: the cases are not known"); return }
+    }
+    for case_name in cases {
+        ro own = cr_rows(st.rows, st.name, case_name)
+        ro common = cr_rows(machine.common, "common", case_name)
+        // The first common row that fits without a condition is tried before any row of the state.
+        mut taken = ""
+        mut common_guarded = ""
+        for r in common {
+            if !r.guarded && taken == "" { taken = r.id }
+            if r.guarded && common_guarded == "" { common_guarded = r.id }
+        }
+        if taken != "" {
+            // The common row takes the case or the whole answer; a row of the state that fits is behind it in the order of the choice.
+            ro behind = if cr_has_fit(own) { "; the rows of the state that fit (${cr_ids(own)}) are tried after it" } else { "" }
+            cr_push(out, st.name, "verified", "case ${case_name} of ${type_name}: ${taken} fits without a condition and comes first${behind}")
+            continue
+        }
+        ro plain = cr_plain(own)
+        if plain != "" {
+            ro note = if common_guarded == "" { "" } else { "; ${common_guarded} has a condition and is tried before the row" }
+            ro whole = match cr_whole(own) {
+                Some(id) => " (${id} takes the whole answer)"
+                None => ""
+            }
+            cr_push(out, st.name, "verified", "case ${case_name} of ${type_name}: row ${plain}${whole}${note}")
+            continue
+        }
+        if cr_has_fit(own) || common_guarded != "" {
+            // Only guarded rows fit: a condition decides whether anything takes the case.
+            mut ids = cr_ids(own)
+            if common_guarded != "" { ids = if ids == "" { common_guarded } else { "${ids}, ${common_guarded}" } }
+            cr_push(out, st.name, "unproven", "case ${case_name} of ${type_name}: every row that fits is under a condition (${ids}); a false condition drops the case")
+            continue
+        }
+        cr_push(out, st.name, "violation", "missing case ${case_name} of ${type_name}: no row of the state and no common event fits it")
+    }
+}
+
+// The first row without a condition, "" when there is none.
+fn cr_plain(rows []CrRow) -> str {
+    for r in rows {
+        if !r.guarded { return r.id }
+    }
+    ""
+}
+
+// A row without a condition that takes the whole answer.
+fn cr_whole(rows []CrRow) -> Option[str] {
+    for r in rows {
+        if !r.guarded && match r.fit { CrAny => true, _ => false } { return Some(r.id) }
+    }
+    None
+}
+
+fn cr_ids(rows []CrRow) -> str {
+    mut out = ""
+    for r in rows {
+        out = if out == "" { r.id } else { "${out}, ${r.id}" }
+    }
+    out
+}
+
+/// Coverage of the response variants of every appeal whose party has a variant result: one row per case, in the order of the states and of the cases.
+/// `verified` - a row fits the case without a condition; `violation` - no row fits it; `unproven` - only rows under a condition fit, or the type has no known cases.
+/// The report is structural: it does not say that a case comes or that a row or a state is reached.
+export fn coverage_responses(machine MachineDef) -> [](str,str,str) {
+    mut out [](str,str,str) = []
+    for st in machine.states {
+        if st.kind == AppealKind { cr_state(machine, st, out) }
+    }
+    out
+}

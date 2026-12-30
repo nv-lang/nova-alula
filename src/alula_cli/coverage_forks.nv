@@ -1,0 +1,102 @@
+module alula.alula_cli
+
+import alula.machine.{Expr, BinOp, TypeSpec}
+import alula.machine_table.{MachineDef, StateDef, find_data}
+import std.text
+
+// Subject, domain (empty for text, # for bool), value.
+fn cfk_value(x str, op BinOp, v Expr) -> Option[(str,str,str)] {
+    match v {
+        Lit(Bool(b)) => {
+            if op != Eq && op != Ne { return None }
+            Some((x, "#", if b == (op == Eq) { "true" } else { "false" }))
+        }
+        Lit(Text(s)) => if op == Eq { Some((x, "", s)) } else { None }
+        VariantLit { type_name, name, fields } => {
+            if op != Eq || fields.len() != 0 { return None }
+            Some((x, type_name, name))
+        }
+        _ => None
+    }
+}
+
+fn cfk_term(e Expr) -> Option[(str,str,str)] {
+    match e {
+        Name(x) => Some((x, "#", "true"))
+        Not(Name(x)) => Some((x, "#", "false"))
+        Binary { op, left, right } => {
+            match left {
+                Name(x) => return cfk_value(x, op, right)
+                _ => ()
+            }
+            match right {
+                Name(x) => cfk_value(x, op, left)
+                _ => None
+            }
+        }
+        _ => None
+    }
+}
+
+fn cfk_domain(machine MachineDef, spec TypeSpec, domain str) -> Option[[]str] {
+    match spec {
+        BoolType => if domain == "#" { Some(["false", "true"]) } else { None }
+        TextSet(words) => if domain == "" { Some(words) } else { None }
+        VariantType(n) => {
+            if domain != n { return None }
+            for v in machine.types.variants {
+                if v.name != n { continue }
+                mut names = []str.new()
+                for c in v.cases {
+                    if c.fields.len() != 0 { return None }
+                    names.push(c.name)
+                }
+                return Some(names)
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+fn cfk_closed(machine MachineDef, st StateDef) -> Option[(str,str,str)] {
+    mut x = ""
+    mut domain = ""
+    mut named = []str.new()
+    for row in st.rows {
+        if row.cond.len() != 1 { return None }
+        ro t = cfk_term(row.cond[0])?
+        if x == "" { x = t.0; domain = t.1 }
+        if t.0 != x || domain != t.1 { return None }
+        named.push(t.2)
+    }
+    ro at = find_data(machine, x)
+    if at < 0 { return None }
+    ro values = cfk_domain(machine, machine.data[at].spec, domain)?
+    mut missing = []str.new()
+    for v in values {
+        if !named.contains(v) { missing.push(v) }
+    }
+    if missing.len() > 0 { return Some((st.name, "violation", "missing ${missing.join(", ")}")) }
+    Some((st.name, "verified", "all declared values of ${x}"))
+}
+
+fn cfk_check(machine MachineDef, st StateDef) -> (str,str,str) {
+    for row in st.rows {
+        if row.is_else { return (st.name, "verified", "explicit fallback") }
+    }
+    ro unknown = (st.name, "unproven", "cannot establish coverage from the declared type")
+    if st.entry.len() != 0 { return unknown }
+    match cfk_closed(machine, st) {
+        Some(result) => result
+        None => coverage_integer(machine, st) ?? unknown
+    }
+}
+
+export fn coverage_forks(machine MachineDef) -> [](str,str,str) {
+    mut out [](str,str,str) = []
+    for st in machine.states {
+        if st.kind == ForkKind { out.push(cfk_check(machine, st)) }
+    }
+    out
+}
