@@ -290,7 +290,7 @@ test('a changed history or version rebuilds the container and drops the stale pl
 test('the fixture is named as the source and no migration is claimed as confirmed',()=>{
   const m=model([ev('A'),ev('B'),ev('A')],[version(0),version(1),version(2)])
   const {root}=paint(m,1)
-  assert.match(text(root),/^Версии сценария \| Источник: Внешняя фикстура\./)
+  assert.match(text(root),/^Версии сценария \| Внешняя фикстура\./)
   assert.doesNotMatch(root.textContent,/миграц|Граница смены версии|действует следующая версия/i)
   const bounds=find(root,'vx-bound')
   assert.equal(bounds.length,2,'one break mark before each segment after the first')
@@ -298,7 +298,7 @@ test('the fixture is named as the source and no migration is claimed as confirme
     assert.match(b.textContent,/│ Разрыв · перенос состояния не подтверждён · до события №\d+ и с события №\d+\./)
     assert.equal(b.parent,bounds[0].parent)
   }
-  assert.match(paint(model([], [version(0)])).root.textContent,/Источник: Внешняя фикстура\./)
+  assert.match(paint(model([], [version(0)])).root.textContent,/Внешняя фикстура\./)
 })
 
 test('visits are list items of buttons and titles count events from one',()=>{

@@ -26,22 +26,14 @@ function layout(model){
   }
   const starts=[...found.keys()].sort((a,b)=>a-b)
   const out=[]
-  let at=0
-  for(const start of starts){
-    const v=found.get(start)
-    if(v){
-      if(start>at)out.push({kind:'gap',from:at,to:start})
-      out.push({kind:'version',from:start,version:v})
-      at=Infinity
-      continue
-    }
-    out.push({kind:'gap',from:Math.min(at,start),to:start})
-    at=start+1
+  if(events.length&&starts[0]!==0)starts.unshift(0)
+  for(const [i,from] of starts.entries()){
+    const version=found.get(from)
+    const to=(starts[i+1]??events.length)-1
+    if(version)out.push({kind:'version',from,to,version})
+    else if(out.at(-1)?.kind==='gap')out.at(-1).to=to
+    else out.push({kind:'gap',from,to})
   }
-  if(events.length&&at<events.length)out.push({kind:'gap',from:at})
-  out.forEach((s,i)=>{s.to=(out[i+1]?.from??events.length)-1})
-  // Neighbouring gaps form one unconfirmed stretch.
-  for(let i=out.length-1;i>0;i--)if(out[i].kind==='gap'&&out[i-1].kind==='gap'){out[i-1].to=out[i].to;out.splice(i,1)}
   return {events,out}
 }
 
@@ -106,13 +98,13 @@ function paint(root,model,cursor,seek){
   const key=JSON.stringify([events.length>0,plan])
 
   if(painted.get(root)===key){
-    const boxes=[...root.getElementsByClassName('vx-seg')],buttons=[...root.getElementsByClassName('vx-go')],ranges=[...root.getElementsByClassName('vx-range')]
+    const boxes=[...root.getElementsByClassName('vx-seg')],buttons=[...root.getElementsByClassName('vx-go')]
     let n=0
     plan.forEach((seg,i)=>{
       const active=inside(seg.from,seg.to)
       if(seg.kind==='version'){
         if(active)boxes[i].setAttribute('data-active','true');else boxes[i].removeAttribute('data-active')
-        ranges[i].textContent=seg.facts[3][1]+(active?' · курсор здесь':'')
+        boxes[i].getElementsByClassName('vx-range')[0].textContent=seg.facts[3][1]+(active?' · курсор здесь':'')
       }
       for(const v of seg.visits){
         const b=buttons[n++],current=inside(v[1],v[2])
@@ -131,8 +123,8 @@ function paint(root,model,cursor,seek){
   const goStyle={minHeight:'44px',minWidth:'0',maxWidth:'100%',overflowWrap:'anywhere',textAlign:'left'}
   el(root,'p','Версии сценария','vx-title').style.fontWeight='700'
   style(el(root,'p',events.length
-    ?'Источник: Внешняя фикстура. Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
-    :'Источник: Внешняя фикстура. Событий в истории нет: участки версий не построены.','vx-note'),notes)
+    ?'Внешняя фикстура. Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
+    :'Внешняя фикстура. Событий в истории нет: участки версий не построены.','vx-note'),notes)
   const row=el(root,'div','','vx-row')
   style(row,{display:'flex',flexWrap:'wrap',gap:'8px',alignItems:'stretch'})
   plan.forEach(seg=>{
@@ -160,7 +152,7 @@ function paint(root,model,cursor,seek){
       const current=inside(v[1],v[2]),li=el(ul,'li'),b=el(li,'button',(current?'● ':'◇ ')+visitName(v),'vx-go')
       style(li,itemStyle)
       style(b,goStyle)
-      b.title='№'+(v[1]+1)+' · '+v[0]+' · вход '+v[3]+seg.facts[2]?.[2]
+      b.title='№'+(v[1]+1)+' · '+v[0]+' · вход '+v[3]+(seg.facts[2]||seg.facts[0])[2]
       b.onclick=()=>seek(v[1])
       if(current)b.setAttribute('aria-current','step')
     }
