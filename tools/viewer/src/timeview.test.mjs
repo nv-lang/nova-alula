@@ -22,12 +22,29 @@ const text=e=>walk(e).filter(x=>x._text).map(x=>x._text).join(' | ')
 const find=(e,cls)=>walk(e).filter(x=>x.className===cls)
 const near=(a,b)=>assert.ok(Math.abs(parseFloat(a)-b)<0.01,a+' ≉ '+b)
 
-function mount(model,cursor=-1){
+// pixel is the width of every track the stub reports; 0 is a track that cannot be measured.
+function mount(model,cursor=-1,pixel=0){
   const root=element('div')
   const sought=[]
-  globalThis.document={createElement:element}
+  globalThis.document={createElement:tag=>{const e=element(tag);e.clientWidth=pixel;return e}}
   const view=mountTimeview(root,model,cursor,i=>sought.push(i))
-  return {root,sought,view}
+  return {root,sought,view,box:root.children[0]}
+}
+const key=(target,key)=>({target,key,prevented:0,stopped:0,preventDefault(){this.prevented++},stopPropagation(){this.stopped++}})
+// Boxes of the marks in track pixels, from the styles the view wrote.
+const boxes=(root,width)=>find(root,'tv-mark').map(m=>{
+  const left=m.style.left,ml=parseFloat(m.style.marginLeft)
+  const x=left.startsWith('calc')?width*parseFloat(left.slice(5))/100-8+ml:parseFloat(left)+ml
+  return {x,y:parseFloat(m.style.top),w:parseFloat(m.style.width),h:parseFloat(m.style.height)}
+})
+const disjoint=b=>b.every((a,i)=>b.slice(i+1).every(c=>a.x+a.w<=c.x||c.x+c.w<=a.x||a.y+a.h<=c.y||c.y+c.h<=a.y))
+const firstMark=root=>find(root,'tv-mark')[0].textContent
+// The host mounts the view again for every seek with the new cursor; keys go through that cycle.
+function driver(events,cursor=-1,pixel=0){
+  const root=element('div'),sought=[]
+  globalThis.document={createElement:tag=>{const e=element(tag);e.clientWidth=pixel;return e}}
+  const draw=()=>{mountTimeview(root,model(events),cursor,i=>{sought.push(i);cursor=i});return root.children[0]}
+  return {sought,draw,press:(k,from='mark')=>{const box=draw();box.onkeydown(key({dataset:{tv:from}},k));return box}}
 }
 const ev=(step,at,code,request)=>({record:{state:'S',step,...(request?{request}:{}),...(at===undefined?{}:{at})},code})
 const model=(events,extra={})=>({meta:{machine:'M',initial:'S'},states:[],history:{artifact:'a',step:0,state:'S',events,taken:[],journal:[],...extra}})
@@ -169,12 +186,205 @@ test('hostile fields stay text and never reach markup',()=>{
 })
 
 test('coincident timestamps share one tick and leave every three-digit mark selectable',()=>{
-  const {root,sought}=mount(model(Array.from({length:105},(_,i)=>ev(i,42,'event_accepted'))))
+  const {root,sought,box}=mount(model(Array.from({length:105},(_,i)=>ev(i,42,'event_accepted'))))
   const marks=find(root,'tv-mark')
+  assert.equal(marks.length,105)
   assert.equal(find(root,'tv-tick').length,1)
-  assert.equal(new Set(marks.map(m=>m.style.top)).size,105)
+  assert.ok(new Set(marks.map(m=>m.style.top)).size<=12,'a coincident run becomes a grid, not a row per event')
   assert.equal(marks[99].textContent,'100')
   assert.match(marks[99].getAttribute('aria-label'),/^№100 · шаг 99/)
   marks[99].onclick()
   assert.deepEqual(sought,[99])
+  const keys=driver(Array.from({length:105},(_,i)=>ev(i,42,'event_accepted')),99)
+  keys.press('End')
+  assert.deepEqual(keys.sought,[104])
+  const beyond=keys.press('ArrowRight')
+  assert.deepEqual(keys.sought,[104],'the last event has no next one')
+  assert.equal(find(beyond,'tv-mark')[104].getAttribute('aria-current'),'step','the cursor mark is there to refocus')
+})
+
+test('every mark owns a box: sparse times sit by time, dense and equal times become a grid',()=>{
+  const sparse=Array.from({length:60},(_,i)=>ev(i,i*1000,'event_accepted'))
+  const burst=Array.from({length:150},(_,i)=>ev(i,1000+Math.floor(i/30),'event_accepted'))
+  const equal=Array.from({length:150},(_,i)=>ev(i,7,'event_accepted'))
+  for(const width of [230,1200])for(const [events,byTime] of [[sparse,true],[burst,false],[equal,false]]){
+    const {root}=mount(model(events),-1,width)
+    assert.equal(find(root,'tv-mark').length,events.length,width+'px')
+    assert.ok(disjoint(boxes(root,width)),'no two marks overlap at '+width+'px')
+    assert.ok(boxes(root,width).every(b=>b.x>=-(byTime?15:0.01)&&b.x+b.w<=width+(byTime?15:0.01)),
+      'marks stay inside the track at '+width+'px (a timed mark may reach 15px past the last instant)')
+    assert.equal(find(root,'tv-note').some(n=>n.textContent.startsWith('Отметки времени в окне тесные')),!byTime,width+'px')
+  }
+  const {root}=mount(model(sparse),-1,1200)
+  assert.deepEqual(find(root,'tv-mark').slice(0,3).map(m=>m.style.left),['calc(0% - 8px)','calc(1.694915254237288% - 8px)','calc(3.389830508474576% - 8px)'])
+})
+
+test('six-digit numbers get wider marks in the grid, by pitch and when sparse',()=>{
+  const equal=Array.from({length:100000},(_,i)=>ev(i,7,'event_accepted'))
+  const sparse=Array.from({length:100000},(_,i)=>ev(i,i*7,'event_accepted'))
+  for(const width of [230,1200])for(const events of [equal,sparse]){
+    const {root}=mount(model(events),-1,width)
+    const marks=find(root,'tv-mark')
+    assert.equal(marks.length,150)
+    assert.ok(marks.every(m=>m.style.width==='54px'),'width '+width)
+    assert.ok(disjoint(boxes(root,width)),'no two marks overlap at '+width+'px')
+    assert.ok(boxes(root,width).every(b=>b.x>=-(events===sparse?27:0.01)&&b.x+b.w<=width+(events===sparse?27:0.01)),'inside the track at '+width+'px')
+  }
+  const chosen=mount(model([...equal.slice(0,99850),ev(99850,undefined,'progress')]),99850).root
+  assert.equal(find(chosen,'tv-mark').at(-1).textContent,'99850')
+  assert.equal(find(chosen,'tv-mark').at(-1).dataset.step,99849)
+  assert.equal(find(chosen,'tv-missing-item')[0].getAttribute('aria-current'),'step')
+  assert.equal(find(chosen,'tv-missing-item')[0].dataset.step,99850)
+  assert.equal(find(chosen,'tv-mark')[0].dataset.step,99700,'the window shows the latest events; the unstamped cursor is listed below')
+})
+
+test('a long journal is indexed once and a seek costs the window, not the history',()=>{
+  const measure=(n,cursor)=>{
+    let reads=0
+    const events=Array.from({length:n},(_,i)=>ev(i,1000+Math.floor(i/50),'event_accepted',i%3?'r'+(i%3):undefined))
+    const proxy=new Proxy(events,{get(t,p){if(/^\d+$/.test(p))reads++;return t[p]}})
+    const opening=mount(model(proxy),-1).root
+    const first={reads,nodes:walk(opening).length}
+    reads=0
+    const again=mount(model(proxy),cursor)
+    return {first,seek:{reads,nodes:walk(again.root).length,marks:find(again.root,'tv-mark').length},root:again.root}
+  }
+  const small=measure(1000,500),large=measure(100000,50000)
+  for(const m of [small,large]){
+    assert.ok(m.first.reads>=1000,'the first mount reads the history')
+    assert.equal(m.seek.marks,150)
+    assert.ok(m.seek.reads<=6*150,'a seek reads only its window, read '+m.seek.reads)
+    assert.ok(m.seek.nodes<900,'a seek builds a bounded number of nodes, built '+m.seek.nodes)
+  }
+  assert.deepEqual(large.seek,small.seek,'the cost of a seek does not depend on the length of the history')
+  assert.match(text(large.root),/Окно по времени: №49926 → №50075 из 100000 с отметками/)
+})
+
+test('the keyboard reaches every event of a long journal in time order',()=>{
+  const events=Array.from({length:2000},(_,i)=>ev(i,i*10,'event_accepted'))
+  const {press,sought}=driver(events,0)
+  press('ArrowRight');assert.equal(sought.at(-1),1)
+  press('End');assert.equal(sought.at(-1),1999)
+  press('Home');assert.equal(sought.at(-1),0)
+  const hops=[]
+  for(let k=0;k<16;k++)press('PageDown'),hops.push(sought.at(-1))
+  assert.deepEqual(hops,[150,300,450,600,750,900,1050,1200,1350,1500,1650,1800,1950,1999,1999,1999],'a page is the window, clamped at the end')
+  press('PageUp');assert.equal(sought.at(-1),1849)
+  press('ArrowLeft');assert.equal(sought.at(-1),1848)
+  press('End','span')
+  assert.equal(sought.at(-1),1999,'the same keys work from an interval')
+  const late=driver(events)
+  late.press('ArrowRight')
+  assert.equal(late.sought.length,1,'without a cursor the right arrow enters the shown window')
+  assert.equal(late.sought[0],1850)
+})
+
+test('the window stays while the cursor is inside it and recentres otherwise',()=>{
+  const events=Array.from({length:1000},(_,i)=>ev(i,i*10,'event_accepted'))
+  assert.equal(firstMark(mount(model(events),400).root),'326')
+  assert.equal(firstMark(mount(model(events),330).root),'326','still inside: the window does not slide')
+  assert.equal(firstMark(mount(model(events),100).root),'26')
+  assert.equal(firstMark(mount(model(events),-1).root),'851','without a cursor the window shows the latest events')
+})
+
+test('the index belongs to one array: a new array is indexed again even when one record differs',()=>{
+  const events=Array.from({length:1000},(_,i)=>ev(i,i*10,'event_accepted'))
+  assert.equal(firstMark(mount(model(events),400).root),'326')
+  assert.equal(firstMark(mount(model(events.slice()),330).root),'256','the same records in a new array do not inherit the window')
+  const swapped=events.slice()
+  swapped[500]=ev(500,-1000,'event_accepted')
+  const other=mount(model(swapped),-1).root
+  assert.match(text(other),/1969-12-31 23:59:59\.000 UTC → /,'a single replaced record outside any window is not missed')
+  assert.equal(find(other,'tv-mark').at(-1).textContent,'1000')
+})
+
+test('a monotonic tail without requests extends the index; any other tail is indexed again',()=>{
+  let reads=0
+  const events=Array.from({length:1000},(_,i)=>ev(i,i*10,'event_accepted'))
+  const proxy=new Proxy(events,{get(t,p){if(/^\d+$/.test(p))reads++;return t[p]}})
+  mount(model(proxy),-1)
+  for(let k=0;k<10;k++)events.push(ev(1000+k,1e6+k,'event_accepted'))
+  reads=0
+  const grown=mount(model(proxy),-1).root
+  assert.equal(find(grown,'tv-mark').at(-1).textContent,'1010')
+  assert.match(text(grown),/из 1010/)
+  assert.ok(reads<=6*150+10,'the tail costs the tail, read '+reads)
+  for(let k=0;k<40;k++){
+    events.push(ev(2000+k,2e6+k,'event_accepted',''))
+    reads=0
+    const root=mount(model(proxy),-1).root
+    assert.equal(find(root,'tv-mark').at(-1).textContent,String(events.length),'append '+k)
+    assert.ok(reads<=6*150+1,'append '+k+' costs one event, read '+reads)
+  }
+  events.length=500
+  assert.match(text(mount(model(proxy),-1).root),/из 500\./,'a shorter array is indexed again')
+  for(const tail of [[ev(1000,undefined,'progress')],[ev(1000,5,'event_accepted')],[ev(1000,1e9,'request_sent','r')],[ev(1000,1e9,'request_closed')]]){
+    const copy=[...events,...tail],[last]=tail,late=last.record.at
+    const root=mount(model(copy),-1).root
+    assert.match(text(root),new RegExp('из '+copy.length+'\\.'))
+    assert.equal(find(root,'tv-missing-item').length,late===undefined?1:0)
+    assert.equal(find(root,'tv-mark').at(-1).textContent,late===undefined||late===5?String(copy.length-1):String(copy.length))
+    assert.equal(find(mount(model(copy),0).root,'tv-mark')[1].textContent,late===5?String(copy.length):'2','only an event earlier than the whole rest comes second in time after №1')
+  }
+})
+
+test('a tail out of order inside itself is indexed again, history order breaking ties',()=>{
+  const events=Array.from({length:1000},(_,i)=>ev(i,i*10,'event_accepted'))
+  let reads=0
+  const proxy=new Proxy(events,{get(t,p){if(/^\d+$/.test(p))reads++;return t[p]}})
+  mount(model(proxy),1)
+  events.push(ev(1000,10,'event_accepted'),ev(1001,9,'event_accepted'))
+  reads=0
+  const marks=find(mount(model(proxy),1).root,'tv-mark')
+  assert.ok(reads>2000,'[10, 9] is not a monotonic tail')
+  assert.deepEqual(marks.slice(0,5).map(m=>m.textContent),['1','1002','2','1001','3'])
+  events.push(ev(1002,3e6,'event_accepted'),ev(1003,2e6,'event_accepted'))
+  assert.deepEqual(find(mount(model(proxy),1).root,'tv-mark').slice(0,5).map(m=>m.textContent),['1','1002','2','1001','3'])
+})
+
+test('unstamped events are windowed too and take the same keys',()=>{
+  const events=Array.from({length:400},(_,i)=>i%7===3?ev(i,undefined,'progress'):ev(i,i*10,'event_accepted'))
+  const unstamped=events.flatMap((e,i)=>e.record.at===undefined?[i]:[]),stamped=events.flatMap((e,i)=>e.record.at!==undefined?[i]:[])
+  assert.equal(unstamped.length,57)
+  const {root}=mount(model(events),353)
+  assert.equal(find(root,'tv-missing-item').length,57)
+  assert.match(text(root),/Без отметки времени \(57\), в порядке истории — на оси не показаны:/)
+  assert.equal(find(root,'tv-missing-item').filter(b=>b.getAttribute('aria-current')==='step').length,1)
+  const grown=[...events,...Array.from({length:400},(_,i)=>ev(400+i,undefined,'progress'))]
+  const many=mount(model(grown),753)
+  assert.equal(find(many.root,'tv-missing-item').length,150)
+  assert.match(text(many.root),/показаны 308–457 из 457; ← → и PageUp, PageDown листают этот список/)
+  assert.equal(find(many.root,'tv-missing-item')[410-307].getAttribute('aria-current'),'step','the 410th unstamped event is the cursor')
+  assert.equal(find(many.root,'tv-missing-item').filter(b=>b.getAttribute('aria-current')==='step').length,1)
+  const {press,sought}=driver(grown,353)
+  press('PageDown','missing');press('PageDown','missing');press('PageDown','missing')
+  assert.deepEqual(sought,[543,693,799],'pages of 150 unstamped events, the last page stops at the end')
+  press('Home','missing');assert.equal(sought.at(-1),unstamped[0])
+  press('ArrowRight','missing');assert.equal(sought.at(-1),unstamped[1])
+  press('End','missing');assert.equal(sought.at(-1),799)
+  press('ArrowRight')
+  assert.equal(sought.at(-1),stamped[stamped.length-150],'with the cursor outside the stamped events the right arrow enters their shown window')
+  const timed=driver(grown,396)
+  timed.press('ArrowRight')
+  assert.equal(timed.sought.at(-1),397,'from a mark the keys follow time order')
+  timed.press('PageUp')
+  assert.equal(timed.sought.at(-1),stamped[stamped.indexOf(397)-150])
+})
+
+test('request lanes are drawn for the window only and are capped',()=>{
+  const events=[ev(0,0,'machine_started')]
+  for(let r=0;r<60;r++)for(const [c,dt] of [['request_ordered',0],['request_sent',1],['request_closed',2]])events.push(ev(1,r*10+dt,c,'r'+r))
+  events.push(ev(2,1000,'machine_finished'))
+  const {root}=mount(model(events),-1)
+  assert.equal(find(root,'tv-name').length,33,'the three axis lanes and at most 30 request lanes')
+  assert.match(text(root),/Окно по времени: №33 → №182 из 182 с отметками/)
+  assert.match(text(root),/Дорожек запросов в окне: 50, показано первых 30\./)
+  find(root,'tv-expand')[0].onclick()
+  assert.equal(find(root,'tv-name').length,53,'every request in this window is reachable')
+  assert.equal(find(root,'tv-expand')[0].getAttribute('aria-expanded'),'true')
+  find(root,'tv-expand')[0].onclick()
+  assert.equal(find(root,'tv-name').length,33)
+  const few=mount(model(events.slice(0,4)),1).root
+  assert.equal(find(few,'tv-name').length,4,'lanes outside the window are not drawn')
+  assert.doesNotMatch(text(few),/Дорожек запросов в окне/)
 })

@@ -31,6 +31,11 @@ async function model(){
 }
 let browser
 try{
+  async function changes(revision){
+    const r=await fetch(endpoint+'/model',{headers:{'X-Viewer-Revision':revision},signal:AbortSignal.timeout(6000)})
+    assert.equal(r.status,200)
+    return r.json()
+  }
   const before=capture()
   const a=await model()
   assert.equal(a.history.state,'Wait')
@@ -38,10 +43,23 @@ try{
     const {inspectBrowser}=await import('./browser.mjs')
     browser=await inspectBrowser(process.env.CHROMIUM,viewer,root,endpoint,process.env.PILOT_INSTANCE)
   }
+  const source=await (await fetch(endpoint+'/')).text()
+  const revision=source.match(/const liveRevision='([a-f0-9]{64})'/)?.[1]
+  assert.ok(revision,'live HTML carries revision')
+  assert.deepEqual(await changes(revision),{kind:'unchanged',revision})
   assert.deepEqual(capture(),before)
   assert.match(run(cli,'resume','live195'),/finished Done/)
   const after=capture()
+  const delta=await changes(revision)
+  assert.equal(delta.kind,'append')
+  assert.equal(delta.base,revision)
   const b=await model()
+  const next=delta.model
+  assert.equal(delta.count,b.history.events.length)
+  assert.equal(next.history.events.length,delta.count-a.history.events.length)
+  next.history.events=a.history.events.concat(next.history.events)
+  assert.deepEqual(next,b)
+  assert.deepEqual(await changes(delta.revision),{kind:'unchanged',revision:delta.revision})
   assert.equal(b.history.state,'Done')
   assert.deepEqual(b.history.events.slice(0,a.history.events.length),a.history.events)
   assert.equal(b.history.journal.filter(x=>x.kind==='resolved'&&x.outcome==='applied').length,1)
@@ -69,6 +87,19 @@ try{
     return live
   }
   assert.ok(b.history.taken.includes('Wait#1'))
+  const snapshot=join(dir,'inst.snapshot')
+  const originalFrame=readFileSync(snapshot,'utf8'),frame=JSON.parse(originalFrame),saved=JSON.parse(frame.data)
+  saved.state.taken=[]
+  frame.data=JSON.stringify(saved)
+  writeFileSync(snapshot,JSON.stringify(frame))
+  const metadata=await changes(delta.revision)
+  assert.equal(metadata.kind,'append')
+  assert.deepEqual(metadata.model.history.events,[])
+  assert.deepEqual(metadata.model.history.taken,[])
+  writeFileSync(snapshot,originalFrame)
+  const restore=await changes(metadata.revision)
+  assert.equal(restore.revision,delta.revision)
+  assert.deepEqual(restore.model.history.taken,b.history.taken)
   assert.equal(await change(es=>{for(const e of es)e.trace='unrelated'}),null)
   assert.equal(await change(es=>{es.at(-1).state='Wait'}),null)
   for(const mutate of [

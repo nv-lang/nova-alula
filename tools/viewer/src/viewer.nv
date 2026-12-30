@@ -106,7 +106,42 @@ fn journal_shape(w []str) -> bool {
     w[2] == "applied" || w[2] == "refused" || (w[2] == "lost" && kind == "done")
 }
 
-fn evidence(dir str, tree str) Fs -> Result[JsonValue, str] {
+// A revision is useful only with the exact prefix validated by this process.
+// Keep no raw data in the response. A stale tab gets a complete projection.
+type LivePrefix {
+    revision str, source str, prefix str, last JsonValue, count int, fingerprint str, blocks str, offset int
+}
+fn copy_prefix(mut dst LivePrefix, src LivePrefix) -> () {
+    dst.revision = src.revision
+    dst.source = src.source
+    dst.prefix = src.prefix
+    dst.last = src.last
+    dst.count = src.count
+    dst.fingerprint = src.fingerprint
+    dst.blocks = src.blocks
+    dst.offset = src.offset
+}
+fn blank_prefix() -> LivePrefix => {
+    revision: "", source: "", prefix: "", last: JsonValue.null(), count: 0, fingerprint: "", blocks: "", offset: 0
+}
+// Internal revision only. The block boundaries are fixed so an old tab
+// and a fresh projection agree regardless of how writes were grouped.
+// Reuse follows an exact byte-for-byte comparison, never a length check.
+fn refresh_revision(mut cache LivePrefix) -> () {
+    if cache.fingerprint != "" { return }
+    ro bytes = cache.prefix.bytes()
+    mut offset = cache.offset
+    mut blocks = cache.blocks
+    while offset + 65536 <= bytes.len() {
+        ro end = offset + 65536
+        blocks = sha(blocks.concat(Sha256.hash_str(bytes[offset..end])))
+        offset = end
+    }
+    cache.blocks = blocks
+    cache.offset = offset
+    cache.fingerprint = sha(blocks.concat(Sha256.hash_str(bytes[offset..])))
+}
+fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str] {
     ro contract = sha(sha(tree).concat(sha(file("${dir}/registry.md")?)))
     ro config = sha(file("${dir}/executor.toml")?)
     ro input_hash = sha(file("${dir}/input.json")?)
@@ -132,23 +167,22 @@ fn evidence(dir str, tree str) Fs -> Result[JsonValue, str] {
     mut taken = []JsonValue.new()
     for item in list(state, "taken") { if item.is_str() { ro _ = taken.push(item) } }
     mut events = []JsonValue.new()
-    mut pinned = false
     ro trace = field(saved, "trace")
     if trace == "" { return Err("missing snapshot trace") }
-    mut show_rows = false
-    ro lines = file("${dir}/inst.events")?.split("\n").collect()
+    ro raw = file("${dir}/inst.events")?
+    ro source = artifact.concat(sha(trace))
+    ro reuse = cache.source == source && raw.starts_with(cache.prefix)
+    if !reuse { copy_prefix(cache,blank_prefix()) }
+    ro start = cache.prefix.byte_len()
+    ro tail = if start == 0 { raw } else { match raw.bytes()[start..].to_str() { Ok(v) => v, Err(_) => return Err("invalid event tail") } }
+    ro lines = tail.split("\n").collect()
+    mut pinned = reuse
+    mut last = cache.last
     for i in 0..(lines.len() - 1) {
         ro e = parse(lines[i])?
         if trace != field(e, "trace") { return Err("trace mismatch") }
         ro event = get(e, "event")
-        // Resume retains the previous taken list. Only a final Save of this
-        // snapshot can label the current step, never a later restart.
-        ro same_step = get(e, "step").int() == Some(step)
-        if i == lines.len() - 2 && same_step && field(e, "state") != field(state, "state") {
-            return Err("snapshot state mismatch")
-        }
-        show_rows = same_step && field(event, "code") == "snapshot_ordered" &&
-            field(get(event, "params"), "step") == "${step}"
+        last = e
         if field(event, "code") == "instance_pinned" {
             ro params = get(event, "params")
             if field(params, "contract") != contract || field(params, "artifact") != artifact {
@@ -162,6 +196,22 @@ fn evidence(dir str, tree str) Fs -> Result[JsonValue, str] {
         ]))
     }
     if !pinned { return Err("unbound") }
+    // A snapshot can change even when no new line is complete.
+    ro same_step = get(last,"step").int() == Some(step)
+    if same_step && field(last,"state") != field(state,"state") {
+        return Err("snapshot state mismatch")
+    }
+    ro final_event = get(last,"event")
+    ro show_rows = same_step && field(final_event,"code") == "snapshot_ordered" &&
+        field(get(final_event,"params"),"step") == "${step}"
+    cache.source = source
+    cache.last = last
+    if lines.len() > 1 {
+        ro end = raw.byte_len() - lines[lines.len()-1].byte_len()
+        cache.prefix = if end == raw.byte_len() { raw } else { match raw.bytes()[..end].to_str() { Ok(v) => v, Err(_) => return Err("invalid event prefix") } }
+        cache.count += lines.len()-1
+        cache.fingerprint = ""
+    }
     mut journal = []JsonValue.new()
     if has_path("${dir}/inst.journal") {
         ro entries = file("${dir}/inst.journal")?.split("\n").collect()
@@ -637,6 +687,10 @@ fn archive(dir str, view JsonValue) Fs -> Result[JsonValue, str] {
 }
 
 fn project(path str, report str) Fs -> Result[JsonValue, str] {
+    mut cache = blank_prefix()
+    project_live(path,report,cache)
+}
+fn project_live(path str, report str, mut cache LivePrefix) Fs -> Result[JsonValue, str] {
     ro instance = has_path("${path}/machine.alula.json")
     if instance && report != "" { return Err("report has no instance binding") }
     ro tree = file(if instance { "${path}/machine.alula.json" } else { path })?
@@ -644,7 +698,7 @@ fn project(path str, report str) Fs -> Result[JsonValue, str] {
     if field(m, "kind") != "machine" { return Err("expected machine") }
     mut history = JsonValue.null()
     if instance {
-        history = evidence(path, tree)?
+        history = evidence(path, tree,cache)?
         if tree != file("${path}/machine.alula.json")? { return Err("machine changed") }
     }
     mut shown = JsonValue.null()
@@ -653,7 +707,10 @@ fn project(path str, report str) Fs -> Result[JsonValue, str] {
     ro _ = output.insert("history", history)
     ro _ = output.insert("explanation", shown)
     ro view = JsonValue.object(output)
-    if instance && has_path("${path}/viewer.history.json") { return archive(path, view) }
+    if instance && has_path("${path}/viewer.history.json") {
+        if cache.revision != "" { return Err("history source changed") }
+        return archive(path, view)
+    }
     Ok(view)
 }
 // The host pins the exact output from migration-evidence separately. A file
@@ -738,6 +795,35 @@ fn boundary_view(path str, old str, report str, trusted str) Fs -> Result[JsonVa
 
 fn label(cls str, value str) -> View => text(attrs().class(cls), value)
 fn control(cls str, value str) -> View => button(attrs().class(cls), value)
+fn Overview() -> View {
+    Tag("section", attrs().class("card overview-panel")) {
+        Tag("strong", attrs().class("overview-title")) {}
+        Tag("p", attrs().class("overview-text")) {}
+        Tag("details", attrs().class("overview-more")) {
+            Tag("summary", attrs()) { label("more-title", "Что подтверждено и чего мы не знаем") }
+            Tag("p", attrs().class("more-text")) {}
+        }
+        Tag("nav", attrs().class("overview-nav").attr("aria-label", "Разделы просмотра")) {
+            control("go-workspace", "Исполнение")
+            control("go-timeline", "История")
+            control("go-xp", "Диагностика")
+            control("open-doc", "Открыть файл машины")
+        }
+        Tag("section", attrs().class("version-panel")) {}
+        Tag("section", attrs().class("family-panel")) {
+            Tag("p", attrs()) { label("family-label", "Внешняя фикстура · связанные запуски текущей версии") }
+            Tag("div", attrs().class("family-body")) {}
+        }
+        Tag("details", attrs().class("time-panel")) {
+            Tag("summary", attrs()) { label("time-title", "Временная шкала") }
+            Tag("section", attrs().class("time-body")) {}
+        }
+        Tag("details", attrs().class("diagnosis-panel")) {
+            Tag("summary", attrs()) { label("diagnosis-title", "Почему выбран переход") }
+            Tag("section", attrs().class("diagnosis-body")) {}
+        }
+    }
+}
 fn App() -> View {
     Tag("main", attrs().component("alula").class("app")) {
         Tag("header", attrs().class("head")) {
@@ -747,6 +833,7 @@ fn App() -> View {
         }
         label("meta", "")
         label("title", "")
+        Overview()
         Tag("section", attrs().class("workspace")) {
             Tag("section", attrs().class("card diagram")) {
                 Tag("div", attrs().class("bar")) {
@@ -774,12 +861,19 @@ fn App() -> View {
                 control("forward", "→")
                 control("follow", "К последнему")
             }
+            Tag("div", attrs().class("event-jump")) {
+                Tag("label", attrs().attr("for", "event-no")) { label("jump-title", "Событие №") }
+                Tag("input", attrs().id("event-no").class("event-no").attr("inputmode", "numeric")) {}
+                control("jump", "Перейти")
+                Tag("span", attrs().class("jump-error").attr("role", "status")) {}
+            }
             Tag("div", attrs().class("track")) {}
             label("caption", "")
         }
     }
 }
-fn page(model JsonValue, live bool) -> str {
+fn page(model JsonValue, live bool) -> str => revision_page(model,live,"")
+fn revision_page(model JsonValue, live bool, revision str) -> str {
     ro html = render(App())
     ro css = embed_str("screen.css")
     ro graph = embed_str("graph.js")
@@ -789,10 +883,12 @@ fn page(model JsonValue, live bool) -> str {
     ro timeview = embed_str("timeview.js")
     ro versions = embed_str("versions.js")
     ro effects = embed_str("effects.js")
+    ro controller = embed_str("state.js")
+    ro diagnosis = embed_str("diagnosis.js")
     ro app = embed_str("screen.js")
     ro data = model.to_str().replace("<", "\\u003c")
     ro mode = if live { "true" } else { "false" }
-    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};\n${reader}\n${brief}\n${family}\n${timeview}\n${versions}\n${effects}\n${app}\n</script></body></html>"
+    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};const liveRevision='${revision}';\n${reader}\n${brief}\n${family}\n${timeview}\n${versions}\n${effects}\n${controller}\n${diagnosis}\n${app}\n</script></body></html>"
 }
 fn request(mut socket TcpStream, port str) Net -> str {
     mut buf = []u8.new()
@@ -810,7 +906,15 @@ fn request(mut socket TcpStream, port str) Net -> str {
                 if s.contains("\r\n\r\n") {
                     if !s.to_ascii_lower().contains("\r\nhost: 127.0.0.1:${port}\r\n") { return "" }
                     if s.starts_with("GET / HTTP/1.1\r\n") { return "/" }
-                    if s.starts_with("GET /model HTTP/1.1\r\n") { return "/model" }
+                    if s.starts_with("GET /model HTTP/1.1\r\n") {
+                        for header in s.to_ascii_lower().split("\r\n").collect() {
+                            if header.starts_with("x-viewer-revision: ") {
+                                ro words = header.split(" ").collect()
+                                if words.len() == 2 && digest_id(words[1]) { return words[1] }
+                            }
+                        }
+                        return "/model"
+                    }
                     return ""
                 }
             }
@@ -818,12 +922,42 @@ fn request(mut socket TcpStream, port str) Net -> str {
     }
     ""
 }
-fn exchange(mut socket TcpStream, path str, report str, port str, old str, trusted str) Net Fs -> () {
-    ro url = request(socket, port)
-    if url == "" { return }
-    ro result = if old == "" { project(path, report) } else { boundary_view(path, old, report, trusted) }
+fn exchange(mut socket TcpStream, path str, report str, url str, old str, trusted str, mut cache LivePrefix) Net Fs -> () {
+    ro local = old == "" && report == "" && has_path("${path}/machine.alula.json") &&
+        !has_path("${path}/viewer.history.json")
+    mut work = blank_prefix()
+    if local && url == cache.revision { copy_prefix(work,cache) }
+    ro result = if local { project_live(path,report,work) } else if old == "" {
+        project(path,report)
+    } else { boundary_view(path,old,report,trusted) }
     ro model = match result { Ok(v) => v, Err(_) => JsonValue.null() }
-    ro body = if url == "/" { page(model, true) } else { model.to_str() }
+    mut body = ""
+    if local && work.source != "" && get(model,"history").object().is_some() &&
+        !has_path("${path}/viewer.history.json") {
+        refresh_revision(work)
+        ro h = get(model,"history")
+        ro meta = obj([("step",get(h,"step")),("state",get(h,"state")),
+            ("taken",get(h,"taken")),("journal",get(h,"journal"))])
+        ro revision = sha(work.source.concat(work.fingerprint).concat(meta.to_str()))
+        ro base = work.revision
+        work.revision = revision
+        copy_prefix(cache,work)
+        if url == "/" {
+            body = revision_page(model,true,revision)
+        } else if url == "/model" {
+            body = model.to_str()
+        } else if base == revision {
+            body = obj([("kind",JsonValue.str("unchanged")),("revision",JsonValue.str(revision))]).to_str()
+        } else {
+            body = obj([("kind",JsonValue.str(if base == "" { "reset" } else { "append" })),
+                ("revision",JsonValue.str(revision)),("base",JsonValue.str(base)),
+                ("count",JsonValue.int(work.count)),("model",model)]).to_str()
+        }
+    } else {
+        copy_prefix(cache,blank_prefix())
+        ro visible = if local { JsonValue.null() } else { model }
+        body = if url == "/" { page(visible,true) } else { visible.to_str() }
+    }
     ro mime = if url == "/" { "text/html" } else { "application/json" }
     ro head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.byte_len()}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
     if socket.write_all(head.bytes()).is_ok() { ro _ = socket.write_all(body.bytes()) }
@@ -834,13 +968,18 @@ fn serve(path str, report str, port int, old str, trusted str) Net Fs Time Io ->
         Err(_) => { println("bind failed"); return }
     }
     println("http://127.0.0.1:${port}/")
+    mut cache = blank_prefix()
     while true {
         consume conn = match listener.accept() {
             Ok(consume value) => value
             Err(_) => { listener.close(); return }
         }
         with Fail[TimeoutError] = |_| interrupt () {
-            supervised(timeout: 3.to_seconds()) { exchange(conn, path, report, port.to_str(), old, trusted) }
+            mut url = ""
+            supervised(timeout: 3.to_seconds()) { url = request(conn, port.to_str()) }
+            if url != "" {
+                supervised(timeout: 20.to_seconds()) { exchange(conn, path, report, url, old, trusted, cache) }
+            }
         }
         conn.close()
     }

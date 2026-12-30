@@ -9,6 +9,7 @@ function add(box,tag,value,cls=''){
 }
 const labels={machine_started:'Старт',instance_pinned:'Закрепление',event_accepted:'Событие принято',request_ordered:'Запрос',request_sent:'Отправка',snapshot_ordered:'Сохранение',engine_resumed:'Возобновление',machine_finished:'Финиш',request_closed:'Закрытие'}
 const portrait=matchMedia('(max-width:520px)')
+const state=createViewerState({live})
 let model,chart,selection,cursor=-1,follow=true,journal=false,stamp
 // Step report panel. Only the contract fields are read; anything else is ignored.
 const outcomes={chosen:'выбрана',guard_true:'условие истинно',guard_false:'условие ложно',guard_error:'ошибка вычисления условия',
@@ -42,21 +43,27 @@ function flush(){
 }
 let replaced=false
 function seek(i){
-  cursor=Math.min(events().length-1,Math.max(i,0))
-  follow=false
+  if(!state.seek(i))return
   journal=false
   $('canvas').querySelector('svg')?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
-  selection=null
   paint()
 }
+// Archive projections are immutable. Never reuse a slice across deliveries.
+const portions=new WeakMap()
 function segment(m,v){
   if(!m.versions?.length)return m
   if(!v)return {...m,history:null}
-  const next=m.versions[m.versions.indexOf(v)+1]
-  return {...m,history:{...m.history,events:m.history.events.slice(v.start,next?.start)}}
+  let part=portions.get(m)
+  if(part?.version!==v){
+    const next=m.versions[m.versions.indexOf(v)+1]
+    const events=m.history.events.slice(v.start,next?.start)
+    part={version:v,model:{...m,history:{...m.history,events}}}
+    portions.set(m,part)
+  }
+  return part.model
 }
 let selectedStart
-function paint(){
+function paint(delivery=false){
   // Whatever a repaint removes takes focus with it; the end of paint() decides where that focus goes.
   const held=document.activeElement
   const h=model.history
@@ -64,7 +71,7 @@ function paint(){
   const tree=model.versions?.length?v?.tree:model
   const {meta,states,common,ends}=tree||{meta:{machine:model.meta.machine},states:[],common:[],ends:[]}
   if(selectedStart!==v?.start){
-    chart?.destroy();chart=null;selection=null
+    chart?.destroy();chart=null;state.select(null)
     selectedStart=v?.start
   }
   // The focused version button keeps its node: same step, then same position. A replaced run owes nothing.
@@ -113,7 +120,7 @@ function paint(){
     }
   }
   let routed=true
-  const onSelect=item=>{selection=item;journal=false;$('info').click()}
+  const onSelect=item=>{state.select(item);journal=false;$('info').click()}
   if(!tree){
     routed=false
     $('canvas').replaceChildren()
@@ -170,33 +177,69 @@ function paint(){
   }
   details()
   explain()
-  displayTime()
+  displayTime(delivery)
+  displayDiagnosis()
   $('info').onclick=()=>{journal=false;details()}
   $('effects').onclick=()=>{journal=true;details()}
   const track=$('track')
   // The focused event button keeps its own event while the run is the same; it follows the cursor otherwise.
   const heldStep=!replaced&&track.contains(document.activeElement)?Number(document.activeElement.dataset.step):-1
   const keepFocus=heldStep>=0||(track.contains(document.activeElement)&&!replaced)
-  track.replaceChildren()
+  const left=track.scrollLeft
+  const previousStep=track.querySelector('.chosen')?.dataset.step
+  if(replaced)track.replaceChildren()
   const total=events().length
+  $('event-jump').hidden=total<=25
+  if(replaced||total<=25)clearJump()
   put('number',total?(cursor+1)+' / '+total:'')
   $('back').disabled=cursor<=0
   $('forward').disabled=cursor>=total-1
   $('follow').disabled=!h
   put('follow',live&&follow?'Пауза':'К последнему')
+  // Keep the focused event reachable even if a large delivery moves
+  // the current window beyond it. The window still contains the cursor.
   const start=Math.max(0,Math.min(cursor-12,total-25))
-  events().slice(start,start+25).forEach(({record,code},i)=>{
-    const n=start+i
-    if(n&&model.versions?.some(v=>v.start===n))add(track,'span',migrationBoundary(model,n)==='attested'?'Перенос · квитанция хозяина':'Разрыв · перенос не подтверждён','track-gap')
-    const b=add(track,'button',record.state||'—',cursor===n?'chosen':'')
-    add(b,'div','№'+(n+1)+' · '+(labels[code]||code))
-    b.dataset.step=n
-    b.onclick=()=>seek(n)
+  const positions=Array.from({length:Math.min(25,total)},(_,i)=>start+i)
+  if(heldStep>=0&&heldStep<total&&!positions.includes(heldStep)){
+    if(heldStep<start)positions.unshift(heldStep)
+    else positions.push(heldStep)
+  }
+  // Keys are positions in a verified prefix, scoped to this run.
+  // Removing only expired positions leaves a focused button mounted.
+  const buttons=new Map()
+  for(const node of [...track.children]){
+    const n=Number(node.dataset.step)
+    if(!positions.includes(n))node.remove()
+    else buttons.set(n,node)
+  }
+  let previous=null
+  for(const n of positions){
+    let b=buttons.get(n)
+    if(!b){
+      const {record,code}=events()[n]
+      b=add(track,'button',record.state||'—')
+      add(b,'div','№'+(n+1)+' · '+(labels[code]||code))
+      b.dataset.step=n
+      b.onclick=()=>seek(n)
+      const before=previous?previous.nextSibling:track.firstChild
+      if(before!==b)track.insertBefore(b,before)
+    }
+    if(n&&model.versions?.some(v=>v.start===n)){
+      const gap=add(track,'span',migrationBoundary(model,n)==='attested'?'Перенос · квитанция хозяина':'Разрыв · перенос не подтверждён','track-gap')
+      b.before(gap)
+    }
+    b.classList.toggle('chosen',n===cursor)
     if(n===cursor)b.setAttribute('aria-current','step')
-  })
+    else b.removeAttribute('aria-current')
+    previous=b
+  }
   const chosen=track.querySelector('.chosen')
   if(keepFocus)(heldStep>=0&&track.querySelector('[data-step="'+heldStep+'"]')||chosen)?.focus({preventScroll:true})
-  if(chosen)track.scrollLeft=chosen.offsetLeft-(track.clientWidth-chosen.offsetWidth)/2
+  if(!replaced&&!follow&&previousStep===String(cursor))track.scrollLeft=left
+  else if(chosen){
+    const target=keepFocus&&track.contains(document.activeElement)?document.activeElement:chosen
+    track.scrollLeft=target.offsetLeft-(track.clientWidth-target.offsetWidth)/2
+  }
   put('caption',ev?['Шаг '+ev.step,events()[cursor].code,ev.request].filter(Boolean).join(' · '):'Для истории откройте каталог экземпляра')
   // Focus that a replaced or vanished run took away lands on the persistent history control, never on a namesake.
   if(replaced)replaced=false
@@ -281,16 +324,29 @@ function explain(){
   }
   if(!checks.length)add(xp.checks,'li','Причины выбора не известны: отчёт не содержит проверенных строк')
 }
-function receive(next){
-  const key=JSON.stringify(next)
-  const restored=$('mode').textContent==='Обрыв · повтор'
-  if(restored)announce('Связь восстановлена',true)
-  if(stamp!==key||restored)put('mode',live?'В эфире':'Автономно')
+function connected(){
+  if($('mode').textContent==='Обрыв · повтор')announce('Связь восстановлена',true)
+  const mode=live?'В эфире':'Автономно'
+  if($('mode').textContent!==mode)put('mode',mode)
+}
+// Only accepted appends keep the events array. A full delivery replaces it.
+const finishCounts=new WeakMap()
+function finishes(events){
+  if(!events)return 0
+  const saved=finishCounts.get(events)||{index:0,total:0}
+  while(saved.index<events.length){
+    if(events[saved.index++].code==='machine_finished')saved.total++
+  }
+  finishCounts.set(events,saved)
+  return saved.total
+}
+function renderDelivery(next,key,reset){
+  connected()
   if(stamp===key)return
   parts=[]
   const held=document.activeElement
   const latest=next&&segment(next,next.versions?.at(-1))
-  const report=next?describeRun(latest):{title:'Источник недоступен',description:'Дождитесь подтверждения связи с экземпляром.'}
+  const report=next?describeRun(latest,finishes(latest?.history?.events)):{title:'Источник недоступен',description:'Дождитесь подтверждения связи с экземпляром.'}
   overviewTitle.textContent=report.title
   const first=report.description.indexOf('. ')
   const boundary=next?.history?.events?.length?report.description.indexOf('. ',first+2):first
@@ -304,9 +360,12 @@ function receive(next){
     chart?.destroy();chart=null;model=null;stamp=key;selection=null;journal=false
     xpKey=undefined;xpPrev=null;xp.change.textContent=''
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
+    $('event-jump').hidden=true
+    clearJump()
     put('status','Нет подтверждённой привязки')
     explain()
     displayTime()
+    displayDiagnosis()
     for(const k of ['back','forward','follow','effects','info'])$(k).disabled=true
     if(held!==document.body&&!held.isConnected)openDoc.focus({preventScroll:true})
     announce('Показанный запуск недоступен. '+$('status').textContent)
@@ -314,10 +373,8 @@ function receive(next){
     return
   }
   for(const k of ['effects','info'])$(k).disabled=false
-  const reset=!model||model.migration?.report_sha256!==next.migration?.report_sha256||model.history?.trace!==next.history?.trace||JSON.stringify(model.versions)!==JSON.stringify(next.versions)||model.history?.artifact!==next.history?.artifact||
-    events().some((e,i)=>JSON.stringify(e)!==JSON.stringify(next.history?.events[i]))
   if(reset){
-    chart?.destroy();chart=null;selection=null;follow=true
+    chart?.destroy();chart=null;selection=null
     // The report of the previous run is not a "previous report" of this one.
     // Another trace or another pinned report is another run; a changed tail of the same trace is not.
     if(model){
@@ -327,8 +384,7 @@ function receive(next){
   }
   const firstModel=!model
   model=next
-  if(follow)cursor=events().length-1
-  paint()
+  paint(true)
   const status=$('status').textContent
   if(!firstModel&&status!==saidStatus)announce(status)
   saidStatus=status
@@ -341,16 +397,37 @@ for(const [key,factor,title] of [['closer',1.5,'Увеличить граф'],['
   button.title=title
   button.onclick=()=>chart?.zoomBy(factor)
 }
+function clearJump(){
+  $('event-no').value=''
+  $('event-no').removeAttribute('aria-invalid')
+  put('jump-error','')
+}
+function jumpToEvent(){
+  const raw=$('event-no').value.trim(),n=Number(raw)
+  if(!/^[0-9]+$/.test(raw)||!Number.isSafeInteger(n)||n<1||n>events().length){
+    $('event-no').setAttribute('aria-invalid','true')
+    put('jump-error','Введите номер от 1 до '+events().length)
+    $('event-no').focus()
+    return
+  }
+  clearJump()
+  seek(n-1)
+  $('track').querySelector('.chosen')?.focus()
+}
+$('jump').onclick=jumpToEvent
+$('event-no').onkeydown=e=>{
+  if(e.key==='Enter'&&!e.isComposing){e.preventDefault();jumpToEvent()}
+}
 $('fit').onclick=()=>chart?.fit()
 $('back').onclick=()=>seek(cursor-1)
 $('forward').onclick=()=>seek(cursor+1)
 $('follow').onclick=()=>{
-  follow=!(live&&follow)
-  if(follow)cursor=events().length-1
+  state.follow(!(live&&follow))
   paint()
 }
-new ResizeObserver(()=>chart?.fit()).observe($('canvas'))
-portrait.addEventListener('change',()=>{if(model){
+const resize=new ResizeObserver(()=>chart?.fit())
+resize.observe($('canvas'))
+function rotate(){if(model){
   const keepJournal=journal
   chart?.destroy();chart=null;paint()
   if(selection){
@@ -359,51 +436,63 @@ portrait.addEventListener('change',()=>{if(model){
   }
   if(keepJournal)$('effects').click()
   chart?.fit()
-}})
+}}
+portrait.addEventListener('change',rotate)
 mountExplanation()
-const overviewPanel=document.createElement('section')
-overviewPanel.className='card overview-panel'
-$('workspace').before(overviewPanel)
-const overviewTitle=document.createElement('strong'),overviewText=document.createElement('p')
-const openDoc=document.createElement('button'),pickDoc=document.createElement('input')
-openDoc.textContent='Открыть файл машины'
+const overviewTitle=$('overview-title'),overviewText=$('overview-text')
+const openDoc=$('open-doc'),pickDoc=document.createElement('input')
 pickDoc.type='file';pickDoc.accept='.md';pickDoc.hidden=true
 openDoc.onclick=()=>pickDoc.click()
-const moreInfo=document.createElement('details'),moreLabel=document.createElement('summary'),moreText=document.createElement('p')
-moreLabel.textContent='Что подтверждено и чего мы не знаем'
-moreInfo.append(moreLabel,moreText)
-overviewPanel.append(overviewTitle,overviewText,moreInfo)
-const navigation=document.createElement('nav')
-navigation.setAttribute('aria-label','Разделы просмотра')
-overviewPanel.append(navigation)
-for(const [key,label] of [['workspace','Исполнение'],['timeline','История'],['xp','Диагностика']]){
- const jump=document.createElement('button')
- jump.textContent=label
- jump.onclick=()=>{
-   const section=$(key)
-   section.tabIndex=-1
-   section.focus({preventScroll:true})
-   section.scrollIntoView({block:'start'})
- }
- navigation.append(jump)
+const moreInfo=$('overview-more'),moreText=$('more-text')
+const navigation=$('overview-nav')
+for(const key of ['workspace','timeline','xp']){
+  $('go-'+key).onclick=()=>{
+    const section=$(key)
+    section.tabIndex=-1
+    section.focus({preventScroll:true})
+    section.scrollIntoView({block:'start'})
+  }
 }
-navigation.append(openDoc,pickDoc)
+navigation.append(pickDoc)
 installFamily(navigation)
-const versionPanel=add(overviewPanel,'section','','version-panel')
-const familyPanel=add(overviewPanel,'section','','family-panel')
-add(familyPanel,'p','Внешняя фикстура · связанные запуски текущей версии')
-const updateFamily=mountRunFamily(add(familyPanel,'div',''))
-const timePanel=add(overviewPanel,'details','','time-panel')
-add(timePanel,'summary','Временная шкала')
-const timeBody=add(timePanel,'section','')
-function displayTime(){
+const versionPanel=$('version-panel'),familyPanel=$('family-panel')
+const updateFamily=mountRunFamily($('family-body'))
+const timePanel=$('time-panel'),timeBody=$('time-body')
+const diagnosisPanel=$('diagnosis-panel'),diagnosisBody=$('diagnosis-body')
+function displayDiagnosis(){
+  const focused=diagnosisBody.contains(document.activeElement)?document.activeElement:null
+  const positions=new Map()
+  if(!replaced)for(const list of diagnosisBody.querySelectorAll('ul'))positions.set(list.className,list.scrollTop)
+  diagnosisBody.replaceChildren()
+  if(model&&diagnosisPanel.open){
+    diagnosisTools.paintDiagnosis(diagnosisBody,diagnosisTools.diagnose(model,cursor))
+    for(const list of diagnosisBody.querySelectorAll('ul')){
+      if(positions.has(list.className))list.scrollTop=positions.get(list.className)
+      if(!replaced&&list.className===focused?.className)list.focus({preventScroll:true})
+    }
+  }
+}
+diagnosisPanel.ontoggle=displayDiagnosis
+let timeline,offsetShown
+function displayTime(delivery=false){
   const focused=timeBody.contains(document.activeElement)
-  timeBody.replaceChildren()
-  if(!timePanel.open||!model)return
+  const keep=delivery===true&&!replaced&&focused?document.activeElement.dataset.step:null
+  if(!timePanel.open||!model){
+    timeline?.destroy();timeline=null;timeBody.replaceChildren()
+    return
+  }
   const v=versionAt(model,cursor),offset=v?.start||0
-  if(v)add(timeBody,'p','Время только выбранного участка. Нумерация внутри участка с №1.')
-  mountTimeview(timeBody,segment(model,v),cursor-offset,i=>seek(i+offset))
-  if(focused)timeBody.querySelector('[aria-current]')?.focus({preventScroll:true})
+  if(!timeline||offsetShown!==v?.start||replaced){
+    timeline?.destroy();timeBody.replaceChildren()
+    if(v)add(timeBody,'p','Время только выбранного участка. Нумерация внутри участка с №1.')
+    timeline=mountTimeview(add(timeBody,'div',''),segment(model,v),cursor-offset,i=>seek(i+offset))
+    offsetShown=v?.start
+  }else timeline(segment(model,v),cursor-offset)
+  if(focused&&!replaced){
+    const same=keep!=null&&timeBody.querySelector('[data-step="'+keep+'"]')
+    const next=same||timeBody.querySelector('[aria-current]')||timePanel.querySelector('summary')
+    next.focus({preventScroll:true})
+  }
 }
 timePanel.ontoggle=displayTime
 const dialog=document.createElement('dialog'),closeDoc=document.createElement('button'),localDoc=document.createElement('div')
@@ -417,26 +506,67 @@ let disposeDoc
 dialog.onclose=()=>{if(typeof disposeDoc==='function')disposeDoc();disposeDoc=null;localDoc.replaceChildren();openDoc.focus()}
 pickDoc.onchange=async()=>{
  const file=pickDoc.files[0];pickDoc.value=''
- if(!file)return
+ if(!file||disposed)return
  dialog.showModal()
  const target=document.createElement('div');localDoc.replaceChildren(target)
  try{
  if(file.size>4194304){target.textContent='Файл больше 4 МиБ';return}
  const source=await file.text()
- if(target.isConnected)disposeDoc=mountReader(target,source,file.name)
+ if(!disposed&&target.isConnected)disposeDoc=mountReader(target,source,file.name)
  }catch{target.textContent='Не удалось прочитать файл'}
 }
-receive(initial)
+let previousRun,revision='',timer,disposed=false,request
+state.subscribe(snapshot=>{
+  cursor=snapshot.cursor
+  follow=snapshot.follow
+  selection=snapshot.selection
+})
+function deliver(message){
+  const key=message.revision||(!live?'offline':JSON.stringify(message.model))
+  if(key===stamp&&message.kind==='full'){revision=message.revision||'';connected();return}
+  const outcome=state.receive(message)
+  if(outcome==='resync'||outcome==='reject'){
+    revision=''
+    throw Error('projection requires a full refresh')
+  }
+  revision=message.revision||''
+  const snapshot=state.snapshot()
+  renderDelivery(snapshot.model,key,previousRun!==snapshot.run)
+  previousRun=snapshot.run
+}
+deliver({kind:'full',model:initial,revision:typeof liveRevision==='string'?liveRevision:''})
 async function poll(){
+  if(disposed)return
+  request=new AbortController()
   try{
-    const response=await fetch('/model',{cache:'no-store',signal:AbortSignal.timeout(6000)})
+    const headers={'X-Viewer-Revision':revision||'0'.repeat(64)}
+    const signal=AbortSignal.any([request.signal,AbortSignal.timeout(25000)])
+    const response=await fetch('/model',{headers,cache:'no-store',signal})
     if(!response.ok)throw Error()
-    receive(await response.json())
+    const value=await response.json()
+    if(disposed||signal.aborted)return
+    deliver(['append','reset','unchanged'].includes(value?.kind)?value:{kind:'full',model:value,revision:''})
   }catch{
+    if(disposed)return
     const broke=$('mode').textContent!=='Обрыв · повтор'
     put('mode','Обрыв · повтор')
     if(broke)announce('Связь с экземпляром прервана. Повтор запроса',true)
+  }finally{
+    if(!disposed)timer=setTimeout(poll,400)
   }
-  setTimeout(poll,400)
 }
+function disposeViewer(event){
+  if(event.persisted||disposed)return
+  disposed=true
+  clearTimeout(timer)
+  request?.abort()
+  resize.disconnect()
+  portrait.removeEventListener('change',rotate)
+  state.destroy()
+  chart?.destroy()
+  timeline?.destroy()
+  updateFamily.destroy()
+  if(typeof disposeDoc==='function')disposeDoc()
+}
+window.addEventListener('pagehide',disposeViewer)
 if(live)poll()

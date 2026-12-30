@@ -12,17 +12,25 @@ const here=fileURLToPath(new URL('.',import.meta.url))
 const binary=process.argv[2]||process.env.CHROMIUM
 assert.ok(binary,'usage: node screen.test.mjs /absolute/chrome')
 const css=readFileSync(join(here,'src','screen.css'),'utf8')
-const app=['reader.js','brief.js','family.js','timeview.js','versions.js','effects.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
+const app=['reader.js','brief.js','family.js','timeview.js','versions.js','effects.js','state.js','diagnosis.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
 const host=readFileSync(join(here,'src','viewer.nv'),'utf8')
 
 // The HTML skeleton mirrors App() in viewer.nv; the NovaUI graph client is replaced by a stub.
 const panel=`<div class="app">
 <div class="head"><span class="brand">Alula UI</span><span class="mode">Просмотр</span><span class="status"></span></div>
 <span class="meta"></span><span class="title"></span>
+<section class="card overview-panel">
+<strong class="overview-title"></strong><p class="overview-text"></p>
+<details class="overview-more"><summary>Что подтверждено и чего мы не знаем</summary><p class="more-text"></p></details>
+<nav class="overview-nav" aria-label="Разделы просмотра"><button class="go-workspace">Исполнение</button><button class="go-timeline">История</button><button class="go-xp">Диагностика</button><button class="open-doc">Открыть файл машины</button></nav>
+<section class="version-panel"></section><section class="family-panel"><div class="family-body"></div></section>
+<details class="time-panel"><summary>Временная шкала</summary><section class="time-body"></section></details>
+<details class="diagnosis-panel"><summary>Почему выбран переход</summary><section class="diagnosis-body"></section></details></section>
 <div class="workspace"><div class="card diagram"><div class="bar"><span class="heading">Граф состояний</span><button class="farther">−</button><button class="closer">+</button><button class="fit">Вписать</button></div>
 <div class="canvas"></div><span class="note"></span></div>
 <div class="card aside"><div class="bar"><button class="info">Состояние</button><button class="effects">Эффекты</button></div><div class="detail"></div></div></div>
 <div class="card timeline"><div class="bar"><span class="heading">История событий</span><span class="number"></span><button class="back">←</button><button class="forward">→</button><button class="follow">К последнему</button></div>
+<div class="event-jump"><label for="event-no">Событие №</label><input id="event-no" class="event-no" inputmode="numeric"><button class="jump">Перейти</button><span class="jump-error" role="status"></span></div>
 <div class="track"></div><span class="caption"></span></div></div>`
 const stub=`const mountGraph=(box,data,{onSelect})=>{box.innerHTML='<svg></svg>';return{update(){},destroy(){box.replaceChildren()},fit(){},zoomBy(){}}}`
 const page=(model,live)=>`<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${panel}<script type='module'>\n${stub}\nconst initial=${JSON.stringify(model).replace(/</g,'\\u003c')},live=${live};\n${app}\n</script></body></html>`
@@ -100,6 +108,10 @@ const server=createServer((req,res)=>{
   const live=new URL(req.url,'http://x').searchParams.has('live')
   const body=req.url==='/model'?JSON.stringify(served.model):page(JSON.parse(JSON.stringify(served.model)),live)
   res.writeHead(200,{'content-type':req.url==='/model'?'application/json':'text/html; charset=utf-8','cache-control':'no-store'})
+  if(req.url==='/model'&&served.hold){
+    served.release=()=>res.end(body)
+    return
+  }
   res.end(body)
 })
 await new Promise(ok=>server.listen(0,'127.0.0.1',ok))
@@ -215,6 +227,11 @@ try{
       assert.equal(await text('xp-change'),'')
       assert.equal(await fits(),true,width+' '+status+' overflow')
       assert.equal(await evaluate('document.querySelector(".xp").getAttribute("aria-labelledby")'),'xp-title')
+      await evaluate("document.querySelector('.diagnosis-panel summary').click()")
+      await until(async()=>!!await text('diagnosis-body'),'diagnosis')
+      assert.match(await text('diagnosis-body'),/отдельно от события/i)
+      assert.match(await text('diagnosis-body'),/Ask#1/)
+      assert.equal(await fits(),true,width+' diagnosis overflow')
       views++
     }
     // Unchanged report: seeking never rebuilds the list; the checks region is keyboard focusable.
@@ -313,7 +330,7 @@ try{
   const historyA={...history,trace:'one',events:events.slice(0,2),state:'Review',step:1}
   served.model=withReport(null,historyA)
   await until(async()=>await text('number')==='2 / 2','restore')
-  await evaluate("document.querySelector('.track button').focus()")
+  await evaluate("window.focusedEvent=document.querySelector('.track button');window.focusedEvent.focus()")
   served.model=withReport(null,{...history,trace:'one'})
   await until(async()=>await text('number')==='3 / 3','append')
   assert.equal(await evaluate("document.activeElement===document.querySelector('.track button')"),true,'append stole keyboard focus')
@@ -322,6 +339,32 @@ try{
   served.model=withReport(null,{...history,trace:'two'})
   await until(async()=>await text('number')==='3 / 3','new trace resets selection')
   assert.equal(await evaluate("document.querySelector('.track').contains(document.activeElement)"),false,'focus crossed trace')
+  await evaluate("window.focusedEvent=document.querySelector('.track button');window.focusedEvent.focus()")
+  const batch=[...events,...Array.from({length:60},()=>events[2])]
+  served.model=withReport(null,{...history,trace:'two',events:batch})
+  await until(async()=>await text('number')==='63 / 63','batch')
+  assert.equal(await evaluate('document.activeElement.dataset.step'),'0')
+  assert.equal(await evaluate('document.activeElement===window.focusedEvent'),true,'focused button was remounted')
+  assert.ok(await evaluate("document.querySelectorAll('.track button').length<=26"))
+  await enter('Enter')
+  assert.equal(await text('number'),'1 / 63')
+  await evaluate("document.querySelector('.event-no').value='64';document.querySelector('.jump').click()")
+  assert.equal(await text('number'),'1 / 63')
+  assert.match(await text('jump-error'),/1 до 63/)
+  served.hold=true
+  served.model=null
+  await until(()=>!!served.release,'pending delivery before disposal')
+  await evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")
+  served.hold=false
+  served.release()
+  await wait(900)
+  assert.equal(await text('number'),'1 / 63','delivery after unmount')
+  for(const tree of [machine,{...machine,history:undefined}]){
+    await open(tree)
+    assert.equal(await text('title'),'Retry')
+    assert.equal(await text('number'),'')
+    assert.ok(await evaluate("document.querySelector('.follow').disabled"))
+  }
   console.log('Screen PASS',views,'views, no event binding, stable list, keyboard, absence, leaks, live change and loss')
   await call('Browser.close').catch(()=>{})
 }catch(error){
@@ -330,6 +373,7 @@ try{
   process.exitCode=1
   child.kill()
 }finally{
+  server.closeAllConnections()
   server.close()
   await exited
   rmSync(profile,{recursive:true,force:true,maxRetries:3})

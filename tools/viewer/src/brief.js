@@ -21,7 +21,7 @@ const verdicts={
   partial:['Сверено частично','Состояние сверено с записью только для части шагов, для остальных записи нет.']}
 const quotes=s=>'«'+s+'»'
 
-function describeRun(model){
+function describeRun(model,finishCount){
   if(!model||typeof model!=='object')return {title:'Нет подтверждённых данных',
     description:'Модель не получена или привязка экземпляра не подтверждена. О запуске ничего не известно.'}
   const meta=obj(model.meta)
@@ -52,7 +52,7 @@ function describeRun(model){
     const label=labels[code]||(/^[a-z_]{1,40}$/.test(code)?'неизвестное событие':'событие без названия')
     out.push('В полученной истории '+events.length+' '+plural(events.length,['событие','события','событий'])+'. Последнее записанное событие — '+label+
       (step!==null?' на шаге '+step:'')+(state?' в состоянии '+quotes(state):'')+'.')
-    const finished=count(events,'machine_finished')
+    const finished=finishCount??count(events,'machine_finished')
     if(finished===0)out.push('Событие финиша в полученной истории отсутствует. Это не означает, что запуск идёт сейчас.')
     else if(code==='machine_finished')out.push('Финиш — последнее полученное событие. О событиях после него экран не знает.')
     else out.push('Событие финиша записано ('+finished+'), но после него есть другие события; текущим считается последнее.')
