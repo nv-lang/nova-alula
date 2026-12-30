@@ -11,13 +11,15 @@ function element(tag){
     set textContent(v){e._text=String(v);kids.length=0},
     append(...n){for(const x of n){x.parent=e;kids.push(x)}},
     replaceChildren(...n){for(const x of kids)x.parent=null;kids.length=0;e._text='';e.append(...n)},
-    setAttribute(k,v){attrs[k]=String(v)},getAttribute:k=>attrs[k]??null,
+    setAttribute(k,v){attrs[k]=String(v)},getAttribute:k=>attrs[k]??null,removeAttribute(k){delete attrs[k]},
+    getElementsByClassName(c){return walk(e).filter(x=>x!==e&&x.className===c)},
     get title(){return attrs.title??''},set title(v){attrs.title=String(v)},
     get className(){return attrs.class??''},set className(v){attrs.class=String(v)}}
   return e
 }
 const source=readFileSync(new URL('./versions.js',import.meta.url),'utf8')
-const walk=e=>[e,...e.children.flatMap(walk)]
+// Descendants first so a method on the element itself can use it.
+function walk(e){return [e,...e.children.flatMap(walk)]}
 const text=e=>walk(e).filter(x=>x._text).map(x=>x._text).join(' | ')
 const find=(e,cls)=>walk(e).filter(x=>x.className===cls)
 
@@ -56,6 +58,7 @@ test('versions that start outside the journal bind nothing and say so',()=>{
   assert.match(text(root),/Версия не подтверждена/)
   assert.equal(find(root,'vx-bound').length,0)
   assert.deepEqual(find(root,'vx-go').map(b=>b.textContent),['● A · вход 1 · №1'])
+  assert.match(root.textContent,/события №1–№1\. События показаны из журнала, строки не привязаны/s)
 })
 
 test('the container is shown again after a paint without versions',()=>{
@@ -157,7 +160,7 @@ test('an unconfirmed lead is a gap that offers its events without a tree claim',
   const {root,sought}=paint(model(events,[version(2)]),1)
   const segs=find(root,'vx-seg')
   assert.equal(segs.length,2)
-  assert.match(text(segs[0]),/Версия не подтверждена .* строки не привязаны ни к одному дереву\. события №1–№2/s)
+  assert.match(text(segs[0]),/Версия не подтверждена .* события №1–№2\. События показаны из журнала, строки не привязаны ни к одному дереву\./s)
   assert.equal(segs[0].getAttribute('data-active'),null)
   assert.equal(find(root,'vx-bound').length,0,'a gap is not a migration boundary')
   assert.deepEqual(segs[0].children.at(-1).children.map(b=>b.textContent),['◇ X · вход 1 · №1','● Y · вход 1 · №2'])
@@ -220,4 +223,66 @@ test('painting into the same root replaces the previous content and keeps one cu
   assert.equal(find(root,'vx-go').filter(b=>b.getAttribute('aria-current')==='step').length,1)
   assert.equal(find(root,'vx-seg').length,2)
   assert.equal(root.children.length,3)
+})
+
+test('review: starts [0,3] on 14 events own the tail without gaps',()=>{
+  const events=Array.from({length:14},(_,i)=>ev('AB'[(i/4|0)%2]))
+  const v0=version(0,{artifact:'old'}),v3=version(3,{artifact:'new'})
+  const m=model(events,[v3,v0])
+  assert.deepEqual([0,1,2,3,4,12,13].map(c=>versionAt(m,c)?.artifact),['old','old','old','new','new','new','new'])
+  const {root}=paint(m,13)
+  const segs=find(root,'vx-seg')
+  assert.equal(segs.length,2)
+  assert.equal(find(root,'vx-gap').length,0,'no unconfirmed stretch')
+  assert.match(text(segs[0]),/Участок \| события №1–№3/)
+  assert.match(text(segs[1]),/Участок \| события №4–№14 · текущая версия/)
+  assert.equal(find(root,'vx-bound').length,1)
+})
+
+test('seeking keeps the same buttons so the focused one is not replaced',()=>{
+  const root=element('div')
+  const m=model([ev('A'),ev('B'),ev('A'),ev('C')],[version(0),version(2)])
+  const sought=[]
+  paintVersions(root,m,0,i=>sought.push(i))
+  const before=find(root,'vx-go'),boxes=find(root,'vx-seg'),children=[...root.children]
+  assert.deepEqual(before.map(b=>b.getAttribute('aria-current')),['step',null,null,null])
+  before[1].onclick()
+  paintVersions(root,m,1,i=>sought.push(i))
+  const after=find(root,'vx-go')
+  assert.deepEqual(after,before,'same button nodes after the repaint')
+  assert.deepEqual([...root.children],children,'nothing outside the segments is rebuilt')
+  assert.deepEqual(boxes.map(b=>b.getAttribute('data-active')),['true',null])
+  assert.deepEqual(after.map(b=>b.getAttribute('aria-current')),[null,'step',null,null])
+  assert.deepEqual(after.map(b=>b.textContent),['◇ A · вход 1 · №1','● B · вход 1 · №2','◇ A · вход 1 · №3','◇ C · вход 1 · №4'])
+  paintVersions(root,m,3,()=>{})
+  assert.deepEqual(find(root,'vx-go'),before)
+  assert.deepEqual(boxes.map(b=>b.getAttribute('data-active')),[null,'true'])
+  assert.deepEqual(after.map(b=>b.getAttribute('aria-current')),[null,null,null,'step'])
+  assert.match(text(boxes[1]),/события №3–№4 · текущая версия/)
+  assert.doesNotMatch(text(boxes[0]),/текущая версия/)
+  after[3].onclick()
+  assert.deepEqual(sought,[1,3],'the kept buttons still seek')
+  paintVersions(root,m,-1,()=>{})
+  assert.deepEqual(find(root,'vx-go'),before)
+  assert.equal(find(root,'vx-go').filter(b=>b.getAttribute('aria-current')==='step').length,0)
+})
+
+test('a changed history or version rebuilds the container and drops the stale plan',()=>{
+  const root=element('div')
+  const a=model([ev('A'),ev('B')],[version(0)])
+  paintVersions(root,a,0,()=>{})
+  const first=find(root,'vx-go')[0]
+  paintVersions(root,model([ev('A'),ev('B'),ev('C')],[version(0)]),0,()=>{})
+  const grown=find(root,'vx-go')
+  assert.notEqual(grown[0],first,'a new event is a new structure')
+  assert.equal(grown.length,3)
+  paintVersions(root,model([ev('A'),ev('B'),ev('C')],[version(0,{artifact:'renamed'})]),0,()=>{})
+  assert.notEqual(find(root,'vx-go')[0],grown[0],'a changed version record is a new structure')
+  assert.match(text(root),/Артефакт \| renamed/)
+  paintVersions(root,{},0,()=>{})
+  assert.equal(root.hidden,true)
+  assert.equal(root.children.length,0)
+  paintVersions(root,a,0,()=>{})
+  assert.equal(root.hidden,false)
+  assert.equal(find(root,'vx-go').length,2)
 })

@@ -8,10 +8,11 @@
 const versionTools=(()=>{
 const obj=v=>v&&typeof v==='object'?v:{}
 const list=v=>Array.isArray(v)?v:[]
-const record=e=>obj(obj(e).record)
-const stateOf=e=>{const r=record(e),s=r.state??obj(e).state;return typeof s==='string'&&s?s:''}
+const stateOf=e=>{const r=obj(obj(e).record),s=r.state??obj(e).state;return typeof s==='string'&&s?s:''}
 const label=(v,fallback)=>{const s=typeof v==='string'?v.trim():'';return s||fallback}
+const here=(cursor,n)=>Number.isSafeInteger(cursor)&&cursor>=0&&cursor<n
 
+// A version owns every event from its start up to the next boundary, the tail included.
 // Journal order of versions: valid starts only, ascending. Positions nobody claims stay a gap.
 // Two records claiming one start are not a confirmed binding, so that start becomes a gap too.
 function layout(model){
@@ -45,10 +46,44 @@ function layout(model){
 
 function at(model,cursor){
   const {events,out}=layout(model)
-  if(!Number.isSafeInteger(cursor)||cursor<0||cursor>=events.length)return null
+  if(!here(cursor,events.length))return null
   const seg=out.find(s=>cursor>=s.from&&cursor<=s.to)
   return seg?.kind==='version'?seg.version:null
 }
+
+// Everything the track shows except the cursor marks: [term, value, note for visit titles].
+function factsOf(seg){
+  const range='события №'+(seg.from+1)+'–№'+(seg.to+1)
+  if(seg.kind==='gap')return [['Участок',range+'. События показаны из журнала, строки не привязаны ни к одному дереву.',' · версия не подтверждена']]
+  const v=obj(seg.version),tree=obj(v.tree),hasTree=!!v.tree&&typeof v.tree==='object'
+  return [
+    ['Артефакт',label(v.artifact,'не указан'),''],
+    ['Контракт',label(v.contract,'не указан'),''],
+    ['Дерево',!v.tree?'отсутствует: события сохранены, строки к другой версии не привязаны':hasTree?'закреплено · состояний: '+(Array.isArray(tree.states)?tree.states.length:'неизвестно'):'неизвестного вида: строки не привязаны',hasTree?'':' · дерево отсутствует'],
+    ['Участок',range,'']]
+}
+
+// Consecutive events of one state form a visit [state, first, last, entry]; returning to the state
+// later counts as a new entry. Events without a state stay in their segment and are no visit.
+function visitsOf(events,from,to){
+  const out=[],seen=new Map()
+  let s='',a=from
+  const close=b=>{if(s)out.push([s,a,b,seen.get(s)])}
+  for(let i=from;i<=to;i++){
+    const cur=stateOf(events[i])
+    if(cur===s)continue
+    close(i-1)
+    if(cur)seen.set(cur,(seen.get(cur)??0)+1)
+    s=cur;a=i
+  }
+  close(to)
+  return out
+}
+
+// The same plan for a new cursor means the same structure: only the cursor marks move and the
+// focused button keeps its node. Any other change rebuilds the container.
+const painted=new WeakMap()
+const visitName=v=>v[0]+' · вход '+v[3]+(v[2]>v[1]?' · №'+(v[1]+1)+'–№'+(v[2]+1):' · №'+(v[1]+1))
 
 function paint(root,model,cursor,seek){
   const doc=root.ownerDocument||document
@@ -59,90 +94,75 @@ function paint(root,model,cursor,seek){
     p.append(e)
     return e
   }
+  const style=(e,rules)=>{for(const [k,v] of Object.entries(rules))e.style[k]=v}
   const {events,out}=layout(model)
-  root.replaceChildren()
   const versions=list(obj(model).versions).filter(v=>Number.isSafeInteger(obj(v).start))
   root.hidden=!versions.length
-  if(!versions.length)return
-  const style=(e,rules)=>{for(const [k,v] of Object.entries(rules))e.style[k]=v}
-  const here=Number.isSafeInteger(cursor)&&cursor>=0&&cursor<events.length
-  const inside=(a,b)=>here&&cursor>=a&&cursor<=b
-  const segment=out.find(s=>inside(s.from,s.to))
+  if(!versions.length){root.replaceChildren();painted.delete(root);return}
+  const inside=(a,b)=>here(cursor,events.length)&&cursor>=a&&cursor<=b
+  const plan=out.map((seg,i)=>({kind:seg.kind,bound:seg.kind==='version'&&out[i-1]?.kind==='version',from:seg.from,to:seg.to,
+    facts:factsOf(seg),visits:visitsOf(events,seg.from,seg.to)}))
+  const key=JSON.stringify([events.length>0,plan])
 
+  if(painted.get(root)===key){
+    const boxes=[...root.getElementsByClassName('vx-seg')],buttons=[...root.getElementsByClassName('vx-go')],ranges=[...root.getElementsByClassName('vx-range')]
+    let n=0
+    plan.forEach((seg,i)=>{
+      const active=inside(seg.from,seg.to)
+      if(seg.kind==='version'){
+        if(active)boxes[i].setAttribute('data-active','true');else boxes[i].removeAttribute('data-active')
+        ranges[i].textContent=seg.facts[3][1]+(active?' · текущая версия':'')
+      }
+      for(const v of seg.visits){
+        const b=buttons[n++],current=inside(v[1],v[2])
+        b.textContent=(current?'● ':'◇ ')+visitName(v)
+        if(current)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')
+      }
+    })
+    return
+  }
+  root.replaceChildren()
+  painted.set(root,key)
+
+  const notes={fontSize:'13px',overflowWrap:'anywhere'}
+  const listStyle={listStyle:'none',margin:'6px 0 0',padding:'0',display:'flex',flexWrap:'wrap',gap:'6px'}
+  const goStyle={minHeight:'44px',minWidth:'0',maxWidth:'100%',overflowWrap:'anywhere',textAlign:'left'}
   el(root,'p','Версии сценария','vx-title').style.fontWeight='700'
-  const note=el(root,'p',events.length
+  style(el(root,'p',events.length
     ?'Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
-    :'Событий в истории нет: участки версий не построены.','vx-note')
-  style(note,{fontSize:'13px',overflowWrap:'anywhere'})
-
+    :'Событий в истории нет: участки версий не построены.','vx-note'),notes)
   const row=el(root,'div','','vx-row')
   style(row,{display:'flex',flexWrap:'wrap',gap:'8px',alignItems:'stretch'})
-  const button=(p,name,title,current,go)=>{
-    const b=el(p,'button',(current?'● ':'◇ ')+name,'vx-go')
-    style(b,{minHeight:'44px',minWidth:'0',maxWidth:'100%',overflowWrap:'anywhere',textAlign:'left'})
-    b.title=title
-    b.onclick=()=>go()
-    if(current)b.setAttribute('aria-current','step')
-    return b
-  }
-  for(const seg of out){
-    if(seg.kind==='version'&&out[out.indexOf(seg)-1]?.kind==='version'){
-      const line=el(row,'p','│ Граница смены версии: после события №'+seg.from+' действует следующая версия.','vx-bound')
-      style(line,{flexBasis:'100%',minWidth:'0',margin:'0',fontWeight:'700',borderTop:'2px solid currentColor',paddingTop:'6px',overflowWrap:'anywhere'})
-    }
+  plan.forEach(seg=>{
+    if(seg.bound)style(el(row,'p','│ Граница смены версии: после события №'+seg.from+' действует следующая версия.','vx-bound'),
+      {flexBasis:'100%',minWidth:'0',margin:'0',fontWeight:'700',borderTop:'2px solid currentColor',paddingTop:'6px',overflowWrap:'anywhere'})
     const box=el(row,'div','','vx-seg')
     style(box,{flex:'1 1 260px',minWidth:'0',padding:'8px',border:'1px solid currentColor',borderStyle:seg.kind==='version'?'solid':'dashed',overflowWrap:'anywhere'})
-    const n=seg.from+1,k=seg.to+1,range='события №'+n+'–№'+k
-    if(seg.kind==='gap'){
-      el(box,'p','Версия не подтверждена','vx-gap').style.fontWeight='700'
-      el(box,'p','События показаны из журнала, строки не привязаны ни к одному дереву. '+range+'.','vx-note').style.fontSize='13px'
-      const ul=el(box,'ul','','vx-visits')
-      visits(events,seg.from,seg.to,(s,a,b,entry)=>{
-        button(ul,s+' · вход '+entry+(b>a?' · №'+(a+1)+'–№'+(b+1):' · №'+(a+1)),'№'+a+' · '+s+' · вход '+entry+' · версия не подтверждена',inside(a,b),()=>seek(a))
-      })
-      style(ul,{listStyle:'none',margin:'6px 0 0',padding:'0',display:'flex',flexWrap:'wrap',gap:'6px'})
-      continue
-    }
-    const v=obj(seg.version),tree=obj(v.tree),hasTree=!!v.tree&&typeof v.tree==='object'
-    const current=segment===seg
-    if(current)box.setAttribute('data-active','true')
-    const head=el(box,'p','Версия с события №'+n,'vx-head')
-    style(head,{margin:'0',fontWeight:'700'})
+    const active=inside(seg.from,seg.to)
+    if(seg.kind==='version'){
+      if(active)box.setAttribute('data-active','true')
+      style(el(box,'p','Версия с события №'+(seg.from+1),'vx-head'),{margin:'0',fontWeight:'700'})
+    }else el(box,'p','Версия не подтверждена','vx-gap').style.fontWeight='700'
     const facts=el(box,'dl','','vx-facts')
     style(facts,{margin:'4px 0',fontSize:'13px'})
-    for(const [name,value] of [
-      ['Артефакт',label(v.artifact,'не указан')],
-      ['Контракт',label(v.contract,'не указан')],
-      ['Дерево',!v.tree?'отсутствует: события сохранены, строки к другой версии не привязаны':hasTree?'закреплено · состояний: '+(Array.isArray(tree.states)?tree.states.length:'неизвестно'):'неизвестного вида: строки не привязаны'],
-      ['Участок',range+(current?' · текущая версия':'')]]){
+    seg.facts.forEach(([term,value,note],k)=>{
       const pair=el(facts,'div','','vx-fact')
       style(pair,{display:'flex',flexWrap:'wrap',gap:'6px'})
-      el(pair,'dt',name).style.fontWeight='700'
-      el(pair,'dd',value).style.margin='0'
-    }
-    const ul=el(box,'ul','','vx-visits')
-    style(ul,{listStyle:'none',margin:'6px 0 0',padding:'0',display:'flex',flexWrap:'wrap',gap:'6px'})
-    visits(events,seg.from,seg.to,(s,a,b,entry)=>{
-      button(ul,s+' · вход '+entry+(b>a?' · №'+(a+1)+'–№'+(b+1):' · №'+(a+1)),'№'+a+' · '+s+' · вход '+entry+(hasTree?'':' · дерево отсутствует'),inside(a,b),()=>seek(a))
+      el(pair,'dt',term).style.fontWeight='700'
+      const dd=el(pair,'dd',k===3&&seg.kind==='version'&&active?value+' · текущая версия':value,k===3?'vx-range':'')
+      dd.style.margin='0'
     })
-    if(!ul.children.length)el(box,'p','Входов в состояние в участке нет.','vx-note').style.fontSize='13px'
-  }
-}
-
-// Consecutive events of one state form a visit; returning to the state later counts as a new entry.
-// Events without a state stay in their segment and are not a visit of their own.
-function visits(events,from,to,put){
-  const seen=new Map()
-  let s='',a=from
-  const close=b=>{if(s)put(s,a,b,seen.get(s))}
-  for(let i=from;i<=to;i++){
-    const cur=stateOf(events[i])
-    if(cur===s)continue
-    close(i-1)
-    if(cur)seen.set(cur,(seen.get(cur)??0)+1)
-    s=cur;a=i
-  }
-  close(to)
+    const ul=el(box,'ul','','vx-visits')
+    style(ul,listStyle)
+    for(const v of seg.visits){
+      const current=inside(v[1],v[2]),b=el(ul,'button',(current?'● ':'◇ ')+visitName(v),'vx-go')
+      style(b,goStyle)
+      b.title='№'+v[1]+' · '+v[0]+' · вход '+v[3]+seg.facts[2]?.[2]
+      b.onclick=()=>seek(v[1])
+      if(current)b.setAttribute('aria-current','step')
+    }
+    if(!seg.visits.length)style(el(box,'p','Входов в состояние в участке нет.','vx-note'),notes)
+  })
 }
 return {versionAt:at,paintVersions:paint}
 })()
