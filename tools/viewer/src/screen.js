@@ -535,6 +535,43 @@ function deliver(message){
   previousRun=snapshot.run
 }
 deliver({kind:'full',model:initial,revision:typeof liveRevision==='string'?liveRevision:''})
+// Only /model advances the cursor. A notification, even with a matching
+// Last-Event-ID, is never proof of a transition.
+let channel, watchdog, pending = false
+function wake(){
+  if(disposed)return
+  clearTimeout(timer)
+  if(request)pending=true
+  else poll()
+}
+function fallback(){
+  clearTimeout(watchdog)
+  channel?.close()
+  channel=undefined
+  wake()
+}
+function subscribe(){
+  if(!revision || typeof EventSource==='undefined')return poll()
+  try{
+    channel=new EventSource('/events')
+    const resetWatchdog=()=>{
+      clearTimeout(watchdog)
+      watchdog=setTimeout(fallback,6500)
+    }
+    const refresh=()=>{
+      resetWatchdog()
+      wake()
+    }
+    channel.addEventListener('change',refresh)
+    channel.addEventListener('heartbeat',refresh)
+    channel.onerror=()=>{
+      // EOF after one frame reconnects automatically. A rejected endpoint
+      // closes the channel permanently, so keep older viewers functional.
+      if(channel?.readyState===EventSource.CLOSED)fallback()
+    }
+    resetWatchdog()
+  }catch{fallback()}
+}
 async function poll(){
   if(disposed)return
   request=new AbortController()
@@ -548,16 +585,23 @@ async function poll(){
     deliver(['append','reset','unchanged'].includes(value?.kind)?value:{kind:'full',model:value,revision:''})
   }catch{
     if(disposed)return
+    clearTimeout(watchdog)
+    channel?.close()
+    channel=undefined
     const broke=$('mode').textContent!=='Обрыв · повтор'
     put('mode','Обрыв · повтор')
     if(broke)announce('Связь с экземпляром прервана. Повтор запроса',true)
   }finally{
-    if(!disposed)timer=setTimeout(poll,400)
+    request=undefined
+    if(!disposed && (pending || !channel))timer=setTimeout(poll,pending?0:400)
+    pending=false
   }
 }
 function disposeViewer(event){
   if(event.persisted||disposed)return
   disposed=true
+  clearTimeout(watchdog)
+  channel?.close()
   clearTimeout(timer)
   request?.abort()
   resize.disconnect()
@@ -569,4 +613,4 @@ function disposeViewer(event){
   if(typeof disposeDoc==='function')disposeDoc()
 }
 window.addEventListener('pagehide',disposeViewer)
-if(live)poll()
+if(live)subscribe()

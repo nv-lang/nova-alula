@@ -5,7 +5,7 @@ import std.encoding.json.{Json, JsonValue, JsonObject}
 import std.crypto.sha256.{Sha256}
 import std.os.{Os, args, exit_process}
 import std.net.{Net, SocketAddr, TcpListener}
-import std.runtime.sync.{Mutex, Semaphore, Permit}
+import std.runtime.sync.{Mutex, Semaphore}
 import std.time.duration
 import polaris.{Log, Handler, MethodRouter, Router, ServerRequest, ServerResponse, StatusCode}
 import polaris.net.{ServerPolicy}
@@ -886,9 +886,9 @@ fn LiveCache.new() -> LiveCache => {
     count: 0, fingerprint: "", blocks: "", offset: 0
 }
 
-fn LiveCache @snapshot(url str) -> (str, LivePrefix, str) {
+fn LiveCache @snapshot(url str, route str) -> (str, LivePrefix, str) {
     consume guard = @lock.lock()
-    if @revision != url && @full_route != url { return (@revision, blank_prefix(), "null") }
+    if @revision != url && @full_route != route { return (@revision, blank_prefix(), "null") }
     mut work = blank_prefix()
     work.revision = @revision
     work.source = @source
@@ -906,11 +906,11 @@ fn LiveCache @cached(url str, base str) -> str {
     ""
 }
 
-fn LiveCache mut @publish(base str, work LivePrefix, last str, url str, body str) {
+fn LiveCache mut @publish(base str, work LivePrefix, last str, route str, body str) {
     consume guard = @lock.lock()
     if @revision != base { return }
-    if work.revision != "" && url != base && body.byte_len() <= 16777216 {
-        @full_route = url
+    if work.revision != "" && route != "" && body.byte_len() <= 16777216 {
+        @full_route = route
         @full_body = body
     } else if work.revision != base {
         @full_route = ""
@@ -927,11 +927,14 @@ fn LiveCache mut @publish(base str, work LivePrefix, last str, url str, body str
 }
 
 fn LiveCache mut @respond(path str, report str, url str, old str, trusted str) Fs Time -> str {
-    mut pair = @snapshot(url)
+    // Reset has an empty base. Different stale revisions can share its bytes.
+    // Never share an append or unchanged packet across client revisions.
+    ro route = if digest_id(url) { "reset" } else { url }
+    mut pair = @snapshot(url, route)
     mut cache = pair.1
     cache.last = parse(pair.2) ?? JsonValue.null()
     ro hit = if cache.revision != "" && cache.revision != url {
-        @cached(url, pair.0)
+        @cached(route, pair.0)
     } else { "" }
     mut body = ""
     with Fail[TimeoutError] = |_| interrupt () {
@@ -951,7 +954,10 @@ fn LiveCache mut @respond(path str, report str, url str, old str, trusted str) F
             }
         }
     }
-    if body != "" { @publish(pair.0, cache, cache.last.to_str(), url, body) }
+    if body != "" {
+        ro full = if pair.0 == url { "" } else { route }
+        @publish(pair.0, cache, cache.last.to_str(), full, body)
+    }
     body
 }
 
@@ -964,6 +970,10 @@ fn admitted(req ServerRequest, port str) -> str {
     if req.header("host") != Some("127.0.0.1:${port}") { return "" }
     ro target = req.target()
     if target == "/" { return "/" }
+    if target == "/events" {
+        if req.headers().get_all("last-event-id").len() > 1 { return "" }
+        return target
+    }
     if target != "/model" { return "" }
     match req.header("x-viewer-revision") {
         Some(id) => if digest_id(id) { id } else { "/model" }
@@ -989,11 +999,23 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
     println("http://127.0.0.1:${port}/")
     mut live = LiveCache.new()
     mut projection = Semaphore.new(1)
+    mut watchers = Semaphore.new(4)
     ro host = port.to_str()
     ro gate Handler[Fs Time] = fn(_req ServerRequest) Fs Time -> ServerResponse => refused()
     ro read_view Handler[Fs Time] = fn(req ServerRequest) Fs Time -> ServerResponse {
         ro url = admitted(req, host)
         if url == "" { return refused() }
+        if url == "/events" {
+            if old != "" || report != "" || !has_path("${path}/machine.alula.json") {
+                return refused()
+            }
+            match watchers.try_acquire() {
+                Some(consume slot) => {
+                    consume slot { return watch_events(path, req) }
+                }
+                None => return ServerResponse.new(StatusCode.SERVICE_UNAVAILABLE)
+            }
+        }
         mut body = ""
         match projection.acquire_for(15.to_seconds()) {
             Some(consume slot) => {
@@ -1009,8 +1031,9 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
         .fallback(gate)
         .route("/", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
         .route("/model", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+        .route("/events", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
     mut policy = ServerPolicy.new()
-    policy.max_inflight(4)
+    policy.max_inflight(8)
     policy.max_body_bytes(0)
     policy.max_requests_per_conn(1)
     policy.max_header_bytes(16384)

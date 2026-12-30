@@ -66,9 +66,10 @@ try{
   row('start','GC warnings so far',warnings.length)
 
   // Four concurrent cold resets, then each tab's unchanged check against its own revision.
-  const reset=async()=>{
+  const reset=async(_,index)=>{
     const t=performance.now()
-    const r=await fetch(url+'/model',{headers:{'X-Viewer-Revision':'0'.repeat(64)},signal:AbortSignal.timeout(60000)})
+    const revision = String(process.env.DIVERSE === '1' ? index : 0).repeat(64)
+    const r=await fetch(url+'/model',{headers:{'X-Viewer-Revision':revision},signal:AbortSignal.timeout(60000)})
     assert.ok(r.ok,'reset '+r.status)
     const body=await r.text(),packet=JSON.parse(body)
     return {packet,bytes:Buffer.byteLength(body),ms:performance.now()-t}

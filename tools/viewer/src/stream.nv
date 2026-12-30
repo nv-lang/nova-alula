@@ -1,0 +1,47 @@
+module viewer
+
+import std.fs.{Fs, Path, symlink_metadata}
+import std.time.duration
+import polaris.{ServerRequest, ServerResponse, StreamBody, sse_event}
+
+// This cursor is a wake hint, never a model revision or evidence of a step.
+// The client revalidates the full binding on heartbeats too, so preserved
+// timestamps and same-length replacements cannot hide behind this shortcut.
+fn watch_hint(path str) Fs -> str {
+    mut stamp = ""
+    for name in ["inst.events", "inst.snapshot", "inst.journal", "machine.alula.json", "artifact", "prepared"] {
+        match symlink_metadata(Path.posix("${path}/${name}")) {
+            Ok(meta) => {
+                if !meta.is_file() { return sha("unavailable") }
+                ro size = meta.len()
+                ro nanos = match meta.modified() {
+                    Some(time) => time.unix_nanos()
+                    None => return sha("unavailable")
+                }
+                stamp = "${stamp}:${size}:${nanos}"
+            }
+            Err(_) => { stamp = "${stamp}:-" }
+        }
+    }
+    sha(stamp)
+}
+
+// Polaris 0.4 producers are pure. Wait in the handler for one bounded
+// notification and let EventSource resume with Last-Event-ID after EOF.
+fn watch_events(path str, req ServerRequest) Fs Time -> ServerResponse {
+    ro held = req.header("last-event-id") ?? ""
+    mut current = watch_hint(path)
+    for tick in 0..12 {
+        if current != held { break }
+        250.to_millis().sleep()
+        current = watch_hint(path)
+    }
+    ro kind = if held == current { "heartbeat" } else { "change" }
+    mut response = ServerResponse.sse(StreamBody.from_chunks([
+        "retry: 400\nid: ${current}\n".bytes(),
+        sse_event(kind, "{}")
+    ]))
+    response.header("X-Content-Type-Options", "nosniff")
+    response.header("Cache-Control", "no-store")
+    response
+}
