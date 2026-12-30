@@ -15,8 +15,11 @@
 // and, here, setuid, setgid and sticky bits (never copied), and a destination that is not an
 // absolute clean path beside a canonical parent that does not exist yet. The copy is built in
 // `.<name>.alula-publish` (mode 0700, kept: the published root is private to its owner) next to the
-// destination, every file and folder of it synced before the rename, and it is
-// removed on every failure: a failure publishes nothing. Tests: copy_test.nv.
+// destination, every file and folder of it synced before the rename. The manifest and the two
+// inventories are read only after they are shown to make `expected` together (no A, B, A between the
+// reads). A failure before the rename removes that staging tree and publishes nothing; the one
+// failure after it removes nothing - the staging path is gone or another publisher's. Tests:
+// copy_test.nv.
 
 module alula.process_snapshot
 
@@ -121,6 +124,13 @@ fn new_file(full str, data []u8, mode int) Fs -> Result[(), str] {
         Err(_) => Err("chmod ${full}")
     }
 }
+
+// A failure of `build`: `Refused` leaves the staging tree of this call in place for the cleanup;
+// `Uncertain` comes after the rename, when the staging path is gone or another publisher's - nothing
+// is removed under it.
+type CopyFailure enum
+    | Refused(str)
+    | Uncertain(str)
 
 // A folder of the copy and the mode bits it takes once everything is in place.
 export type CopiedDir { rel str, mode int }
@@ -255,6 +265,9 @@ export fn publish_copy(source str, destination str, program str, expected str) F
         Ok(ls) => ls
         Err(_) => return Err("unsupported metadata")
     }
+    // The three reads are one moment only if they make the identity that was proven: a tree that
+    // moved between them and back (A, B, A) is not the snapshot the grant names.
+    if bound_id(logical.text, meta) != expected { return Err("snapshot changed") }
     // Refused before anything is made: a bit the copy must not carry.
     for line in work {
         if (line.mode & 0o7000) != 0 { return Err("special permission bits ${line.path}") }
@@ -264,85 +277,86 @@ export fn publish_copy(source str, destination str, program str, expected str) F
     }
     // A staging name that exists is another publisher's: it is never used and never removed.
     if unsafe { mkdir(c_str(staging).ptr(), 0o700) } != 0 { return Err("staging exists") }
-    ro id = build(source, staging, destination, program, expected, logical, work, meta)
-    match id {
+    match build(source, staging, destination, program, expected, logical, work, meta) {
         Ok(id) => Ok(id)
-        Err(e) => {
+        Err(Refused(e)) => {
             remove_tree(staging)
             Err(e)
         }
+        // The rename is done: the staging path is no longer this call's to remove.
+        Err(Uncertain(e)) => Err(e)
     }
 }
 
 // Everything from the staging folder of this call to the rename. The value is the identity of the
 // destination; after the rename nothing is read.
-fn build(source str, staging str, destination str, program str, expected str, logical Sealed, work []TreeLine, meta []TreeLine) Fs -> Result[str, str] {
+fn build(source str, staging str, destination str, program str, expected str, logical Sealed, work []TreeLine, meta []TreeLine) Fs -> Result[str, CopyFailure] {
     mut folders = []CopiedDir.new()
     match copy_lines(source, staging, work, "", folders) {
         Ok(_) => ()
-        Err(e) => return Err(e)
+        Err(e) => return Err(Refused(e))
     }
     ro git_mode = match symlink_metadata(Path.posix("${source}/.git")) {
         Ok(m) => m.mode & 0o7777
-        Err(_) => return Err("missing metadata")
+        Err(_) => return Err(Refused("missing metadata"))
     }
-    if unsafe { mkdir(c_str("${staging}/.git").ptr(), 0o700) } != 0 { return Err("mkdir ${staging}/.git") }
+    if unsafe { mkdir(c_str("${staging}/.git").ptr(), 0o700) } != 0 { return Err(Refused("mkdir ${staging}/.git")) }
     folders.push(CopiedDir { rel: ".git", mode: git_mode })
     match copy_lines(source, staging, meta, ".git/", folders) {
         Ok(_) => ()
-        Err(e) => return Err(e)
+        Err(e) => return Err(Refused(e))
     }
     // The folders take the mode bits of the source while the staging root still keeps them private.
     for folder in folders {
         match set_permissions(Path.posix("${staging}/${folder.rel}"), Permissions.from_mode(folder.mode)) {
             Ok(_) => ()
-            Err(_) => return Err("chmod ${staging}/${folder.rel}")
+            Err(_) => return Err(Refused("chmod ${staging}/${folder.rel}"))
         }
     }
     // The copy against the source: every kind, mode bit, size and digest, and every link target.
     ro now_work = match tree_lines(staging) {
         Ok(ls) => tree_section(ls)
-        Err(_) => return Err("copy differs")
+        Err(_) => return Err(Refused("copy differs"))
     }
     ro now_meta = match tree_lines("${staging}/.git") {
         Ok(ls) => tree_section(ls)
-        Err(_) => return Err("copy differs")
+        Err(_) => return Err(Refused("copy differs"))
     }
-    if now_work != tree_section(work) || now_meta != tree_section(meta) { return Err("copy differs") }
+    if now_work != tree_section(work) || now_meta != tree_section(meta) { return Err(Refused("copy differs")) }
     // The staged manifest is the manifest of the source under the root of the staging tree: HEAD,
     // the index and the program are read again by the rules of `observe`.
     ro staged = match observe(staging, program) {
         Ok(s) => s
-        Err(_) => return Err("copy differs")
+        Err(_) => return Err(Refused("copy differs"))
     }
     ro staged_text = match rebound(logical.text, source, staging) {
         Ok(t) => t
-        Err(e) => return Err(e)
+        Err(e) => return Err(Refused(e))
     }
-    if staged.text != staged_text { return Err("copy differs") }
+    if staged.text != staged_text { return Err(Refused("copy differs")) }
     // The source is proven again: nothing moved under the copy while it was made.
     match snapshot_identity(source, program) {
-        Ok(id) => if id != expected { return Err("snapshot changed") }
-        Err(_) => return Err("snapshot changed")
+        Ok(id) => if id != expected { return Err(Refused("snapshot changed")) }
+        Err(_) => return Err(Refused("snapshot changed"))
     }
     // Every folder of the copy, the deepest first, then the staging root: the names are on the disk.
     mut i = folders.len()
     while i > 0 {
         i -= 1
-        if unsafe { fs_fsync_dir(c_str("${staging}/${folders[i].rel}").ptr()) } != 0 { return Err("sync ${staging}/${folders[i].rel}") }
+        if unsafe { fs_fsync_dir(c_str("${staging}/${folders[i].rel}").ptr()) } != 0 { return Err(Refused("sync ${staging}/${folders[i].rel}")) }
     }
-    if unsafe { fs_fsync_dir(c_str(staging).ptr()) } != 0 { return Err("sync ${staging}") }
+    if unsafe { fs_fsync_dir(c_str(staging).ptr()) } != 0 { return Err(Refused("sync ${staging}")) }
     // The identity of the destination, from the bytes that are about to carry its name.
     ro destination_text = match rebound(logical.text, source, destination) {
         Ok(t) => t
-        Err(e) => return Err(e)
+        Err(e) => return Err(Refused(e))
     }
     ro id = bound_id(destination_text, meta)
     ro moved = unsafe { renameat2(AT_FDCWD, c_str(staging).ptr(), AT_FDCWD, c_str(destination).ptr(), RENAME_NOREPLACE) }
     if moved != 0 {
         match symlink_metadata(Path.posix(destination)) {
-            Ok(_) => return Err("destination exists")
-            Err(_) => return Err("rename failed")
+            Ok(_) => return Err(Refused("destination exists"))
+            Err(_) => return Err(Refused("rename failed"))
         }
     }
     // The rename is done and the copy is published; only its name may not be on the disk yet.
@@ -350,7 +364,7 @@ fn build(source str, staging str, destination str, program str, expected str, lo
         Some(p) => p.to_str().unwrap()
         None => destination
     }
-    if unsafe { fs_fsync_dir(c_str(folder).ptr()) } != 0 { return Err("published; parent sync failed") }
+    if unsafe { fs_fsync_dir(c_str(folder).ptr()) } != 0 { return Err(Uncertain("published; parent sync failed")) }
     Ok(id)
 }
 

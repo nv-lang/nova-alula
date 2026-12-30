@@ -49,7 +49,10 @@ and is moved by `renameat2(RENAME_NOREPLACE)`. Nothing is read after the rename.
 | `sync <path>`, `rename failed` | the disk or the filesystem refused (no `renameat2` on it) |
 | `published; parent sync failed` | the copy IS published under its destination; only the sync of the parent folder failed |
 
-A failure publishes nothing and removes only the staging this call made. The program is one absolute
+Before the copy the manifest and the two inventories must make `expected` together (a tree that
+moved between the reads and back is `snapshot changed`). A failure before the rename publishes
+nothing and removes only the staging this call made; `published; parent sync failed` is the one
+failure after it - the copy is at the destination - and nothing is removed under the staging path. The program is one absolute
 file outside the checkout (the host's git): the copy binds the same file under its own root, so the
 returned identity differs from `expected` only by the root it names. The published root is `0700`
 whatever the mode of the source root (the root mode is not bound). Hard links are not kept (each
