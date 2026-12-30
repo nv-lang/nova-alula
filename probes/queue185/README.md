@@ -101,6 +101,9 @@ systemd-run --user --scope -q -p Delegate=yes python3 -IB probes/queue185/proof.
 python3 -IB probes/queue185/supply.py /absolute/path/to/alula
 ```
 
-The second probe runs a declarative decision table on 28 fixed input records,
-checks the ordered answers and repeats the pass without service admissions.
+The second probe uses 28 fixed input records. Append `--validate-input` to
+prepare to check the captured input and its invariants before publication.
+The evaluator denies tool calls. Failed input checks return 2 even when the
+same ID already exists. The probe checks nine rejections without publication,
+then verifies the other 19 ordered answers and repeats without service admissions.
 It tests policy decisions independently of OS process observation.

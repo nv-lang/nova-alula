@@ -13,6 +13,8 @@
 | pending | int | one if work is ready |
 | repair | str | empty for ordinary work |
 
+- Invariant: input.free >= 0 && input.pending >= 0
+
 ## Data
 
 | name | type | initial | non_decreasing |

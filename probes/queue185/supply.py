@@ -33,12 +33,24 @@ def check(cli, root):
     here = Path(__file__).resolve().parent
     (root / "empty").write_bytes(b"")
     items = []
-    expected = list(cases())
-    for n, (free, pending, repair, _) in enumerate(expected):
+    expected = []
+    rejected = 0
+    for n, (free, pending, repair, decision) in enumerate(cases()):
         key = f"supply-{n}"
         (root / "facts").write_text(json.dumps(dict(free=free, pending=pending, repair=repair)))
-        run("prepare", here / "supply.alula.md", "--id", key,
-            "--registry", here.parent / "nested185/registry.md", "--config", "empty", "--input", "facts")
+        args = ["prepare", here / "supply.alula.md", "--id", key,
+                "--registry", here.parent / "nested185/registry.md", "--config", "empty",
+                "--input", "facts", "--validate-input"]
+        if free < 0 or pending < 0:
+            failed = subprocess.run([cli, *args], cwd=root, capture_output=True, timeout=30)
+            assert failed.returncode == 2 and b"invalid start input" in failed.stderr and not failed.stdout, failed
+            assert not (root / ".alula" / key).exists()
+            assert not (root / ".alula" / (".prepare-" + key)).exists()
+            rejected += 1
+            print(free, pending, repair, "Invalid", "Invalid", sep="\t")
+            continue
+        run(*args)
+        expected.append((free, pending, repair, decision))
         artifact = (root / ".alula" / key / "artifact").read_text()
         items.append(dict(id=key, action="run", artifact=artifact))
     data = json.dumps(dict(version=1, items=items)).encode()
@@ -46,7 +58,7 @@ def check(cli, root):
     args = ("queue", "plan", "--sha256", hashlib.sha256(data).hexdigest())
     report = run(*args)
     rows = json.loads(report)["items"]
-    assert len(rows) == len(expected) == 28
+    assert len(rows) == len(expected) == 19 and rejected == 9
     for case, row, item in zip(expected, rows, items):
         assert row["id"] == item["id"] and row["artifact"] == item["artifact"]
         assert row["status"] == "completed" and row["state"] == case[3], (case, row)
