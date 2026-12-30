@@ -1,4 +1,5 @@
 // Linux, real Chromium over private pipes. JS heap samples are not browser RSS.
+import {watchReads} from './read-volume.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {once} from 'node:events'
@@ -42,6 +43,7 @@ try{
   const url='http://127.0.0.1:'+port
   const [ready]=await once(server.stdout,'data',{signal:AbortSignal.timeout(10000)})
   assert.equal(ready.toString().trim(),url+'/')
+  const volume=watchReads(server.pid,log)
   const start=performance.now()
   const elapsed=()=>Math.round(performance.now()-start)
   async function screen(selector,value,limit){
@@ -58,7 +60,7 @@ try{
     const heap=await call('Runtime.getHeapUsage')
     const peakKiB=Number(status.match(/VmHWM:\s+(\d+)/)[1])
     assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true)
-    console.log(JSON.stringify({phase,count,ms,peakKiB,jsHeapBytes:heap.usedSize}))
+    console.log(JSON.stringify({phase,count,ms,peakKiB,jsHeapBytes:heap.usedSize,...volume()}))
   }
   await call('Page.navigate',{url:url+'/paged'})
   await screen('.page-code','progress',25000)

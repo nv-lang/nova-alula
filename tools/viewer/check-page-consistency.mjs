@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
 import {once} from 'node:events'
-import {copyFileSync,mkdtempSync,readFileSync,rmSync,statSync,utimesSync,writeFileSync} from 'node:fs'
+import {copyFileSync,mkdtempSync,readFileSync,renameSync,rmSync,statSync,utimesSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 
@@ -113,6 +113,57 @@ try {
   lines[index]=line(index,at+index)
   publish()
   assert.equal(await get(generation),null,'completed reader must notice a prefix change')
+  // The old handle still points to a consistent run when the name is replaced.
+  // Change only a timestamp in the already delivered prefix of the new file.
+  const current=await get()
+  check(current,0)
+  assert.equal(current.model.history.events[index].record.at,at+index)
+  const prior=statSync(log,{bigint:true})
+  const replacement=log+'.replacement'
+  lines[index]=line(index,changed)
+  writeFileSync(replacement,initial+lines.slice(2).join('\n')+'\n')
+  utimesSync(replacement,stamp,stamp)
+  renameSync(replacement,log)
+  const replaced=statSync(log,{bigint:true})
+  assert.notEqual(replaced.ino,prior.ino)
+  assert.equal(replaced.size,prior.size)
+  assert.equal(replaced.mtimeNs,prior.mtimeNs)
+  assert.equal(await get(current.next),null,'cursor must not follow a replaced path')
+  const fresh=await get()
+  check(fresh,0)
+  assert.notEqual(fresh.generation,current.generation)
+  assert.equal(fresh.model.history.events[index].record.at,changed)
+  // The cut at the first page must distinguish 1024 complete lines from 1025.
+  // An unfinished line, including an incomplete UTF-8 character, participates
+  // in the generation but must not be shown or counted.
+  const prefix=initial+lines.slice(2,1024).join('\n')+'\n'
+  writeFileSync(log,prefix)
+  const exact=await get()
+  assert.equal(exact.complete,true)
+  assert.equal(exact.count,1024)
+  assert.equal(exact.next,'')
+  const broken=Buffer.concat([Buffer.from(prefix+'{"partial":"'),Buffer.from([0xd0])])
+  writeFileSync(log,broken)
+  assert.equal(await get(exact.generation),null)
+  const incomplete=await get()
+  assert.equal(incomplete.complete,true)
+  assert.equal(incomplete.count,1024)
+  assert.notEqual(incomplete.generation,exact.generation)
+  assert.deepEqual(incomplete.model.history.events,exact.model.history.events)
+  writeFileSync(log,prefix+lines[1024]+'\n')
+  assert.equal(await get(incomplete.generation),null)
+  const expanded=await get()
+  assert.equal(expanded.count,1024)
+  assert.equal(expanded.complete,false)
+  const last=await get(expanded.next)
+  assert.equal(last.generation,expanded.generation)
+  assert.equal(last.start,1024)
+  assert.equal(last.count,1025)
+  assert.equal(last.complete,true)
+  assert.equal(last.model.history.events.length,1)
+  assert.equal(last.model.history.events[0].record.at,at+1024)
+  console.log('PASS exact first page, incomplete UTF-8 tail and 1025th line')
+  console.log('PASS atomic replacement with same size and mtime')
   console.log('PASS two readers, lost response, same-size rewrite, reload and completed revision')
 } finally {
   if(server?.pid&&server.exitCode===null&&server.signalCode===null){

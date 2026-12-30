@@ -1,4 +1,5 @@
 // Linux. Measure the real Chromium path separately from check-pages.mjs (server)
+import {watchReads} from './read-volume.mjs'
 // and check-paged-ui.mjs (deterministic interruption of transport).
 import {execFileSync,spawn} from 'node:child_process'
 import {readFileSync,appendFileSync,mkdtempSync,copyFileSync,rmSync,statfsSync} from 'node:fs'
@@ -48,8 +49,52 @@ try{
   const [ready]=await once(server.stdout,'data',{signal:AbortSignal.timeout(10000)})
   assert.equal(ready.toString().trim(),'http://127.0.0.1:'+port+'/')
   // Start after listener readiness. No model or page data have been requested.
+  // Page-local times from navigation. Frame callbacks precede paint, the next
+  // callback is a second observation, not a timestamp from the compositor.
+  await tab.addInitScript(target=>{
+    const frames=window.__pagedFrames={}
+    const find=key=>document.querySelector('.'+key)
+    const laidOut=el=>!!el&&el.checkVisibility({opacityProperty:true,visibilityProperty:true})&&
+      el.getClientRects().length>0
+    const inViewport=el=>{
+      if(!laidOut(el))return false
+      const r=el.getBoundingClientRect()
+      return r.width>0&&r.height>0&&r.left<innerWidth&&r.right>0&&r.top<innerHeight&&r.bottom>0
+    }
+    const now=()=>Math.round(performance.now())
+    function mark(key){
+      const entry=frames[key]={ms:now()}
+      requestAnimationFrame(()=>{entry.afterMs=now()})
+    }
+    let pending=false
+    const observer=new MutationObserver(()=>{
+      if(pending)return
+      pending=true
+      requestAnimationFrame(()=>{
+        pending=false
+        const progress=find('page-progress'),number=find('number'),workspace=find('workspace')
+        if(!progress||!workspace)return
+        if(laidOut(number)&&number.textContent===target+' / '+target&&
+           !laidOut(progress)&&laidOut(workspace)){
+          observer.disconnect()
+          mark('full')
+          return
+        }
+        if(frames.first||laidOut(workspace))return
+        const code=find('page-code'),index=find('page-index'),count=find('page-count')
+        if(![code,index,count].every(inViewport)||code.textContent!=='progress')return
+        const n=Number(index.textContent.slice(1))
+        if(!Number.isSafeInteger(n)||n<=0||n>=target||index.textContent!=='№'+n||
+           count.textContent!=='Загружено событий: '+n+' · история неполная')return
+        mark('first')
+        frames.first.index=n
+      })
+    })
+    observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true})
+  },count)
+  const volume=watchReads(server.pid,log)
   const start=performance.now()
-  const stats=()=>({ms:Math.round(performance.now()-start),
+  const stats=()=>({...volume(),ms:Math.round(performance.now()-start),
     viewerPeakKiB:Number(readFileSync('/proc/'+server.pid+'/status','utf8').match(/VmHWM:\s+(\d+)/)[1]),warnings})
   await tab.goto(url)
   await tab.locator('.page-code:text-is("progress")').waitFor({timeout:25000})
@@ -57,6 +102,16 @@ try{
   assert.equal(await tab.locator('.workspace').isVisible(),false)
   await tab.locator('.number:text-is("'+count+' / '+count+'")').waitFor({timeout:240000})
   console.log('full',stats())
+  await tab.waitForFunction(()=>window.__pagedFrames.full?.afterMs,undefined,{timeout:5000})
+  const frames=await tab.evaluate(()=>{
+    const firstPage=performance.getEntriesByName(location.origin+'/page','resource')[0]
+    return {...window.__pagedFrames,responseEndMs:Math.round(firstPage?.responseEnd)}
+  })
+  console.log('frames',frames)
+  assert.ok(frames.first,'partial frame missing before full delivery')
+  assert.ok(frames.responseEndMs>0&&frames.responseEndMs<=frames.first.ms)
+  assert.ok(frames.first.afterMs>=frames.first.ms&&frames.first.afterMs<=frames.full.ms)
+  assert.ok(frames.full.afterMs>=frames.full.ms)
   assert.deepEqual(errors,[])
   assert.equal(await tab.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
 }finally{

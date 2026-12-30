@@ -6,15 +6,16 @@ import std.runtime.sync.{Mutex}
 import std.time.duration
 
 // Access is serialized by the same admission permit as /model. The book
-// keeps only server-issued offsets, never event payloads or client state.
+// holds server-issued offsets and at most one bounded raw journal image.
 #share
 type PageBook value priv {
     ro lock Mutex
+    image []str, digest str, recheck bool
     generation str, marks str, finished bool
 }
 
 fn PageBook.new() -> PageBook => {
-    lock: Mutex.new(), generation: "", marks: "", finished: false
+    lock: Mutex.new(), image: []str.new(), digest: "", recheck: false, generation: "", marks: "", finished: false
 }
 
 fn PageBook @lookup(token str) -> Result[(str, int, int), str] {
@@ -30,8 +31,21 @@ fn PageBook @lookup(token str) -> Result[(str, int, int), str] {
     Err("unknown page")
 }
 
-fn PageBook mut @remember(generation str, token str, offset int, count int) -> () {
+fn PageBook @prior() -> ([]str, str, bool, bool) {
     consume guard = @lock.lock()
+    (@image.clone(), @digest, @recheck, @generation == "")
+}
+
+fn PageBook mut @require_digest() -> () {
+    consume guard = @lock.lock()
+    @recheck = true
+}
+
+fn PageBook mut @remember(chunk EventSlice, generation str, token str, offset int, count int) -> () {
+    consume guard = @lock.lock()
+    @image = chunk.image.clone()
+    @digest = chunk.digest
+    @recheck = false
     if generation != @generation {
         @generation = generation
         @marks = ""
@@ -60,11 +74,21 @@ fn PageBook mut @read_page(path str, token str, mut timing str) Fs Time -> Resul
     ro started = Monotonic.now()
     ro mark = @lookup(token)?
     ro binding = page_binding(path)?
-    ro chunk = event_slice("${path}/inst.events", mark.1)?
+    ro prior = @prior()
+    ro chunk = match event_slice("${path}/inst.events", mark.1, prior.0, prior.1, prior.2, prior.3) {
+        Ok(page) => page
+        Err(reason) => {
+            ro changed = reason == "changed bytes" || reason == "changed length"
+            if token != "" || prior.0.len() == 0 || !changed { return Err(reason) }
+            // Validate a replacement before allocating a second journal-sized image.
+            event_slice("${path}/inst.events", 0, []str.new(), "", true, false)?
+        }
+    }
     ro generation = sha("viewer-page-v1:${binding}:${chunk.digest}")
     if token != "" && generation != mark.0 { return Err("changed generation") }
     if mark.2 < 0 {
         if binding != page_binding(path)? { return Err("changed source") }
+        @remember(chunk, generation, "", 0, 0)
         return Ok(obj([("kind", JsonValue.str("unchanged")), ("generation", JsonValue.str(generation))]).to_str())
     }
     ro loaded = Monotonic.now()
@@ -96,7 +120,7 @@ fn PageBook mut @read_page(path str, token str, mut timing str) Fs Time -> Resul
     if binding != page_binding(path)? || has_path("${path}/viewer.history.json") {
         return Err("changed source")
     }
-    @remember(generation, next, offset, count)
+    @remember(chunk, generation, next, offset, count)
     ro load_ms = loaded.elapsed_since(started).millis()
     ro project_ms = projected.elapsed_since(loaded).millis()
     ro encode_ms = encoded.elapsed_since(projected).millis()
@@ -112,5 +136,6 @@ fn PageBook mut @respond_page(path str, token str, mut timing str) Fs Time -> st
             body = @read_page(path, token, timing) ?? "null"
         }
     }
+    if body == "" || body == "null" { @require_digest() }
     body
 }

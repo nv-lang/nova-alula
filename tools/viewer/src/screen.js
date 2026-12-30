@@ -430,27 +430,38 @@ for(const [key,factor,title] of [['closer',1.5,'Увеличить граф'],['
   button.title=title
   button.onclick=()=>chart?.zoomBy(factor)
 }
-function clearJump(){
-  $('event-no').value=''
-  $('event-no').removeAttribute('aria-invalid')
-  put('jump-error','')
-}
-function jumpToEvent(){
-  const raw=$('event-no').value.trim(),n=Number(raw)
-  if(!/^[0-9]+$/.test(raw)||!Number.isSafeInteger(n)||n<1||n>events().length){
-    $('event-no').setAttribute('aria-invalid','true')
-    put('jump-error','Введите номер от 1 до '+events().length)
-    $('event-no').focus()
-    return
+function bindJump(prefix,count,go){
+  const input=$(prefix+'event-no')
+  function resetError(){
+    input.removeAttribute('aria-invalid')
+    put(prefix+'jump-error','')
   }
-  clearJump()
-  seek(n-1)
+  input.oninput=resetError
+  function clear(){
+    input.value=''
+    resetError()
+  }
+  function jump(){
+    const raw=input.value.trim(),n=Number(raw),limit=count()
+    if(!/^[0-9]+$/.test(raw)||!Number.isSafeInteger(n)||n<1||n>limit){
+      input.setAttribute('aria-invalid','true')
+      put(prefix+'jump-error','Введите номер от 1 до '+limit)
+      input.focus()
+      return
+    }
+    clear()
+    go(n-1)
+  }
+  $(prefix+'jump').onclick=jump
+  input.onkeydown=e=>{
+    if(e.key==='Enter'&&!e.isComposing){e.preventDefault();jump()}
+  }
+  return {clear,resetError}
+}
+const {clear:clearJump}=bindJump('',()=>events().length,i=>{
+  seek(i)
   $('track').querySelector('.chosen')?.focus()
-}
-$('jump').onclick=jumpToEvent
-$('event-no').onkeydown=e=>{
-  if(e.key==='Enter'&&!e.isComposing){e.preventDefault();jumpToEvent()}
-}
+})
 $('fit').onclick=()=>chart?.fit()
 $('back').onclick=()=>seek(cursor-1)
 $('forward').onclick=()=>seek(cursor+1)
@@ -652,6 +663,12 @@ window.addEventListener('pagehide',disposeViewer)
 function openPages(){
   const pages=createPageReader(),panel=$('page-progress'),pause=$('page-pause')
   let selected=-1,paused=false,complete=false,attempt=0,restarts=0
+  let painted=-1
+  const partialJump=bindJump('page-',pages.count,i=>{
+    selected=i
+    show($('page-phase').textContent)
+    $('page-event-no').focus()
+  })
   function show(message){
     if($('page-phase').textContent!==message)put('page-phase',message)
     panel.hidden=false
@@ -659,8 +676,10 @@ function openPages(){
     put('mode',paused?'Пауза':'Чтение')
     const count=pages.count()
     put('page-count',count?'Загружено событий: '+count+' · история неполная':'Полная история пока недоступна')
-    for(const name of ['page-prev','page-next','page-tail','page-current','page-detail'])$(name).hidden=!count
+    for(const name of ['page-prev','page-next','page-tail','page-event-jump','page-current','page-detail'])$(name).hidden=!count
     if(!count){
+      partialJump.clear()
+      painted=-1
       $('page-detail').replaceChildren()
       put('page-code','')
       put('page-index','')
@@ -671,6 +690,8 @@ function openPages(){
     $('page-prev').disabled=i===0
     $('page-next').disabled=i===count-1
     $('page-tail').disabled=selected<0
+    if(painted===i)return
+    painted=i
     put('page-index','№'+(i+1))
     const diagnosis=diagnosisTools.partial(event,i)
     put('page-code',diagnosis.record.code||'Код не распознан')
@@ -709,10 +730,14 @@ function openPages(){
       signal.throwIfAborted()
       const result=pages.receive(ticket,packet)
       if(result.kind==='partial'){
+        partialJump.resetError()
         show('Чтение истории · итог ещё не проверен')
         delay=0
       }else if(result.kind==='full'){
         const focus=panel.contains(document.activeElement)
+        const editing=focus&&$('page-event-jump').contains(document.activeElement)
+        const draft=$('page-event-no').value
+        partialJump.clear()
         $('app').classList.remove('reading-pages')
         panel.hidden=true
         $('page-detail').replaceChildren()
@@ -720,7 +745,10 @@ function openPages(){
         complete=true
         restarts=0
         if(selected>=0)seek(selected)
-        if(focus)$('go-timeline').focus()
+        if(editing&&!$('event-jump').hidden){
+          $('event-no').value=draft
+          $('event-no').focus()
+        }else if(focus)$('go-timeline').focus()
       }else if(result.kind==='unchanged'){
         connected()
       }else if(result.kind==='clear'){

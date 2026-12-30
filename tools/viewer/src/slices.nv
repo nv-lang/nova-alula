@@ -1,24 +1,98 @@
 module viewer
 
-import std.fs.{Fs, Path, OpenOptions}
+import std.fs.{Fs, Path, OpenOptions, symlink_metadata}
 import std.crypto.sha256.{Sha256}
 import std.encoding.hex.{Hex}
 
 // A page of a growing event file: whole lines only, never the incomplete tail.
 type EventSlice {
     digest str
+    image []str
     text str
     more bool
 }
 
+const FIRST_EVENTS int = 1024
 const SLICE_LIMIT int = 4 * 1024 * 1024
 const SLICE_CHUNK int = 64 * 1024
+
+// A bounded image is an equality witness only. Every byte is reread.
+// Larger inputs and incomplete UTF-8 use the ordinary streaming digest.
+const IMAGE_LIMIT int = 160 * 1024 * 1024
+
+fn image_capacity(path str) Fs -> int {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) => if m.is_file() && m.len() > 0 && m.len() <= IMAGE_LIMIT { m.len() } else { 0 }
+        Err(_) => 0
+    }
+}
+
+// Split only at LF. A read may end inside a UTF-8 character or anywhere
+// in a record. Invalid UTF-8 disables the image, preserving the streaming hash.
+type ImageBuilder {
+    blocks []str
+    tail []u8
+    enabled bool
+}
+
+fn ImageBuilder mut @feed(bytes []u8) -> () {
+    if !@enabled { return }
+    mut end = bytes.len()
+    while end > 0 && bytes[end - 1] != (10 as u8) { end -= 1 }
+    if end > 0 {
+        @tail.append(bytes[..end])
+        match @tail.to_str() {
+            Ok(block) => { ro _ = @blocks.push(block) }
+            Err(_) => { @enabled = false; return }
+        }
+        @tail.resize(0, 0 as u8)
+    }
+    if @tail.len() + bytes.len() - end > SLICE_LIMIT {
+        @enabled = false
+        return
+    }
+    @tail.append(bytes[end..])
+}
+
+type ImageCursor { index int, offset int }
+
+fn ImageCursor mut @matches(blocks []str, bytes []u8) -> bool {
+    mut start = 0
+    while start < bytes.len() {
+        if @index >= blocks.len() { return false }
+        ro block = blocks[@index].bytes()
+        ro left = block.len() - @offset
+        ro take = if left < bytes.len() - start { left } else { bytes.len() - start }
+        for i in 0..take {
+            if block[@offset + i] != bytes[start + i] { return false }
+        }
+        @offset += take
+        start += take
+        if @offset == block.len() {
+            @index += 1
+            @offset = 0
+        }
+    }
+    true
+}
 
 // One pass over the exact raw bytes of the file in bounded chunks: the digest
 // covers the whole file whatever the offset, and the page is cut from the same
 // bytes. A short read is only data: the loop goes on until a read returns 0.
-fn event_slice(path str, offset int) Fs -> Result[EventSlice, str] {
+fn event_slice(path str, offset int, previous []str, prior_digest str,
+    recheck bool, cold bool) Fs -> Result[EventSlice, str] {
     if offset < 0 { return Err("offset") }
+    ro compare = previous.len() > 0 && prior_digest != ""
+    ro capacity = if compare || recheck { 0 } else { image_capacity(path) }
+    // On replacement use bounded chunks so two contiguous file-sized
+    // allocations do not compete with the previous generation.
+    ro reserve_image = if cold { capacity } else { 0 }
+    mut image = ImageBuilder {
+        blocks: [],
+        tail: []u8.new(cap: reserve_image),
+        enabled: capacity > 0
+    }
+    mut cursor = ImageCursor { index: 0, offset: 0 }
     consume file = match OpenOptions.new().read(true).regular(true).no_follow_final(true).open(Path.posix(path)) {
         Ok(consume f) => f
         Err(_) => return Err("file unavailable")
@@ -26,7 +100,9 @@ fn event_slice(path str, offset int) Fs -> Result[EventSlice, str] {
     mut state = Sha256.new()
     mut chunk []u8 = []u8.new()
     chunk.resize(SLICE_CHUNK, 0 as u8)
-    mut out []u8 = []u8.new(cap: SLICE_LIMIT)
+    ro reserve = if offset == 0 { 256 * 1024 } else { SLICE_LIMIT }
+    mut out []u8 = []u8.new(cap: reserve)
+    mut lines = 0
     mut pos = 0
     // Relative to the offset: the exclusive end of the text, at most SLICE_LIMIT.
     mut page_end = 0
@@ -42,13 +118,35 @@ fn event_slice(path str, offset int) Fs -> Result[EventSlice, str] {
         match got {
             Ok(0) => { done = true }
             Ok(n) => {
-                state.update(chunk[..n])
+                if !compare || recheck { state.update(chunk[..n]) }
+                if compare {
+                    if !cursor.matches(previous, chunk[..n]) {
+                        failed = true
+                        failure = "changed bytes"
+                        break
+                    }
+                } else {
+                    if pos + n <= capacity {
+                        if cold { image.tail.append(chunk[..n]) } else { image.feed(chunk[..n]) }
+                    }
+                }
                 if scanning && pos + n > offset {
                     for i in 0..n {
                         ro at = pos + i - offset
                         if at < 0 { continue }
+                        // A torn next line does not justify a continuation token.
+                        // Keep hashing even after we know there is another page.
+                        if offset == 0 && lines == FIRST_EVENTS {
+                            if chunk[i] == (10 as u8) {
+                                more = true
+                                scanning = false
+                                break
+                            }
+                            continue
+                        }
                         if at < SLICE_LIMIT { out.push(chunk[i]) }
                         if chunk[i] == (10 as u8) {
+                            lines += 1
                             if first_lf < 0 {
                                 first_lf = at
                                 // The line the page starts in is complete and longer than a page.
@@ -85,12 +183,27 @@ fn event_slice(path str, offset int) Fs -> Result[EventSlice, str] {
         Err(_) => return Err("close failed")
     }
     if failed { return Err(failure) }
+    if compare && cursor.index != previous.len() { return Err("changed length") }
+    ro saved = if compare { previous } else if !image.enabled || pos > capacity {
+        []str.new()
+    } else if cold || image.tail.len() > 0 {
+        match image.tail.to_str() {
+            Ok(last) => {
+                if last != "" { ro _ = image.blocks.push(last) }
+                image.blocks
+            }
+            Err(_) => []str.new()
+        }
+    } else {
+        image.blocks
+    }
     ro text = match out[..page_end].to_str() {
         Ok(s) => s
         Err(_) => return Err("invalid encoding")
     }
     Ok(EventSlice {
-        digest: Hex.encode(state.finalize()[..32]),
+        image: saved,
+        digest: if compare && !recheck { prior_digest } else { Hex.encode(state.finalize()[..32]) },
         text,
         more
     })

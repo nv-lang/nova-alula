@@ -1,6 +1,6 @@
 // Linux. Exercise a static synthetic log on a real local-v1 instance without retaining prior responses.
 import {createHash} from 'node:crypto'
-import {openSync,closeSync,writeSync} from 'node:fs'
+import {truncateSync,renameSync,utimesSync,openSync,closeSync,writeSync} from 'node:fs'
 import assert from 'node:assert/strict'
 import {spawn,execFileSync} from 'node:child_process'
 import {once} from 'node:events'
@@ -62,6 +62,10 @@ try {
   for(let i=2;i<count;i+=1000){
     appendFileSync(log,Array.from({length:Math.min(1000,count-i)},(_,k)=>line(i+k)).join(''))
   }
+  const fixed=1700000000
+  utimesSync(log,fixed,fixed)
+  const readBytes=()=>Number(readFileSync('/proc/'+server.pid+'/io','utf8').match(/^rchar: +([0-9]+)/m)[1])
+  const before=readBytes()
   const began=performance.now()
   const hex=/^[a-f0-9]{64}$/
   let generation,seen=0,cursor='',firstNext
@@ -97,7 +101,7 @@ try {
     firstNext??=cursor
   }while(cursor)
   assert.equal(seen,count)
-  console.log('PASS page sequence',seen,'ms',Math.round(performance.now()-began))
+  console.log('PASS page sequence',seen,'ms',Math.round(performance.now()-began),'rchar',readBytes()-before)
   assert.deepEqual(await get(generation),{kind:'unchanged',generation})
   const first=await get('',false)
   assert.equal(first.next,firstNext)
@@ -107,7 +111,49 @@ try {
     assert.equal(repeat.start,first.count)
     assert.equal(repeat.generation,generation)
   }
+  // A missed observation must invalidate the byte witness. A later
+  // request must still check a previously read byte, even with fixed metadata.
+  const original=statSync(log,{bigint:true})
+  const probe=firstNext || generation
+  const offset=Buffer.byteLength(initialText)+Buffer.byteLength(line(2).split('"at":')[0]+'"at":')
+  const digit=String(at+2)[0]
+  const change=value=>{
+    const f=openSync(log,'r+')
+    try { assert.equal(writeSync(f,Buffer.from(value),0,1,offset),1) }
+    finally { closeSync(f) }
+    utimesSync(log,fixed,fixed)
+    const current=statSync(log,{bigint:true})
+    for(const key of ['ino','mtimeNs','size'])assert.equal(current[key],original[key])
+  }
+  for(const gap of [false,true]){
+    if(gap){
+      renameSync(log,log+'.held')
+      try { assert.equal(await get(probe),null) }
+      finally { renameSync(log+'.held',log) }
+    }
+    change(digit==='1'?'2':'1')
+    assert.equal(await get(probe),null)
+    change(digit)
+    const startRead=readBytes()
+    const restored=await get(probe)
+    assert.ok(readBytes()-startRead>=Number(original.size),'incomplete revalidation')
+    assert.equal(restored.generation,generation)
+    assert.equal(restored.kind,firstNext?'page':'unchanged')
+  }
+  console.log('PASS equal inode, mtime and length, including lost observation')
   const size=statSync(log).size
+  appendFileSync(log,'{')
+  assert.equal(await get(probe),null)
+  if(count===1024){
+    const torn=await get('')
+    assert.equal(torn.complete,true)
+    assert.equal(torn.next,'')
+    assert.equal(torn.count,1024)
+    assert.notEqual(torn.generation,generation)
+  }
+  truncateSync(log,size)
+  if(count===1024)assert.equal((await get('')).generation,generation)
+  assert.equal((await get(generation)).kind,'unchanged')
   const pos=Buffer.byteLength(initialText)+Buffer.byteLength(line(2).split(trace)[0])
   const fd=openSync(log,'r+')
   try {
@@ -117,7 +163,39 @@ try {
   if(firstNext)assert.equal(await get(firstNext),null)
   assert.equal(await get(generation),null)
   assert.equal(await get(''),null)
-  console.log('PASS replay, rewrite and stale generation, GC warnings',warnings)
+  const restoredFd=openSync(log,'r+')
+  try { assert.equal(writeSync(restoredFd,Buffer.from(trace[0]),0,1,pos),1) }
+  finally { closeSync(restoredFd) }
+  let prior=generation
+  for(const [label,value] of [['B',digit==='1'?'2':'1'],['A',digit]]){
+    change(value)
+    const begin=performance.now()
+    const startBytes=readBytes()
+    const replacement=await get('')
+    console.log('first replacement',label,'ms',Math.round(performance.now()-begin),'rchar',readBytes()-startBytes)
+    assert.notEqual(replacement.generation,prior)
+    if(label==='A')assert.equal(replacement.generation,generation)
+    const expected=Number(value+String(at+2).slice(1))
+    assert.equal(replacement.model.history.events[2].record.at,expected)
+    assert.equal(await get(prior),null)
+    let current=replacement
+    while(current.next){
+      const following=await get(current.next)
+      assert.equal(following.start,current.count)
+      assert.ok(following.count>following.start)
+      assert.equal(following.generation,replacement.generation)
+      current=following
+    }
+    assert.equal(current.count,count)
+    assert.equal(current.complete,true)
+    console.log('complete replacement',label,'ms',Math.round(performance.now()-begin),'rchar',readBytes()-startBytes)
+    prior=replacement.generation
+    for(let i=0;i<2;i++){
+      assert.deepEqual(await get(prior),{kind:'unchanged',generation:prior})
+    }
+    console.log('PASS replacement',label,'ms',Math.round(performance.now()-begin),'rchar',readBytes()-startBytes)
+  }
+  console.log('PASS valid replacement, replay, rewrite and stale generation, GC warnings',warnings)
 } finally {
   if(server?.pid && server.exitCode===null){
     server.kill('SIGKILL')
