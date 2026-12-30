@@ -20,6 +20,26 @@
 Предварительные проверки на разных ревизиях Oracle учитывать отдельно.
 После публикации проверить установку по тегу из пустого каталога зависимостей.
 
+### Предварительная проверка b72766a7
+
+Дерево src на обеих системах совпало с `5a1ae1847154fd11c90974436ccebea8b264fd4b`.
+SHA-256 файла nova.lock.toml равен `2febef7f88ba0de6f82ceac098f19c75bc08973a0fb43d3e34c72150fa78f6b1`.
+Оба CLI вывели `alula 0.39.0 (Алула 0.38)`. На каждой системе прошли 113
+примеров, 3 теста check_plan и probes/coverage/proof.py.
+
+| Система | Oracle | nova test src с Clang, --strict-effects и --timeout 900 | SHA-256 журнала |
+|---|---|---|---|
+| Linux | 59674084c | 2 jobs, 41 PASS, 0 FAIL, 4 SKIP | `9c3ab8eb6c00c4fb6054a6afd45bcbaecc5473bc666d7cbfffb5af663eb77d2c` |
+| Windows | fc1c07475 | 3 jobs, 40 PASS, 0 FAIL, 5 SKIP | `4eab602f438343489c8eae32e12dabe8b138bfa06e166e01c8766f6f3fe76544` |
+
+Без самостоятельного запуска остались examples, local_identity, machine_gateway
+и batch_host. На Windows дополнительно пропущен callback. На Linux прошли
+проверки migration197, liveness, nested185, process039 (phase, index_control,
+pack_checks) и queue185 (supply, nested, proof, --pool, --tasks).
+Архив Linux подготовлен до последних правок документации. Сборки использовали
+разные предварительные версии Oracle и существующие кэши зависимостей.
+Повтор из чистого клона для выпуска остаётся открытым.
+
 ## Обработка нештатных исходов
 
 В [AWS Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/concepts-error-handling.html)
