@@ -232,6 +232,27 @@ test('the panel is one accessible list of labelled entries',()=>{
   assert.ok(walk(root).every(x=>!('onclick' in x)),'the panel sends nothing and opens nothing')
 })
 
+test('an outside receipt is reported beside the lines and proves nothing',()=>{
+  const journal=[line('intend','job-2'),line('admit','job-2'),line('done','job-2','applied'),line('intend','job-3')]
+  const bare=effectEvidence(history(journal))
+  const receipts=[{id:'job-2',attempt:1,status:'matched'},{id:'job-3',attempt:2,status:'conflict'},{id:'job-9',attempt:1,status:'missing'},
+    {id:'job-2',status:'weird'},{id:'x/y',status:'matched'},{id:'job-3',status:'missing'}]
+  const m=effectEvidence(history(journal,[],{receipts}))
+  assert.deepEqual(m.entries.map(e=>[e.state,e.group,e.label]),bare.entries.map(e=>[e.state,e.group,e.label]))
+  assert.equal(m.entries[0].receipt,false,'a fixture never turns a record into a receipt')
+  assert.equal(m.entries[0].outer,'Отдельная квитанция (внешняя фикстура): попытка 1 — совпадение полей отдельной квитанции с outbox, подлинность не доказана; попытка не указана — статус не распознан.')
+  assert.equal(m.entries[1].outer,'Отдельная квитанция (внешняя фикстура): попытка 2 — поля отдельной квитанции расходятся с outbox; попытка не указана — отдельная квитанция не найдена.')
+  assert.match(m.summary,/ Отдельных квитанций без записи в журнале — 1\. Подлинность не доказана\./)
+  const page=paint(history(journal,[],{receipts}))
+  assert.doesNotMatch(m.summary+text(page),/weird|job-9|x\/y/)
+  assert.equal(has(page,'fx-outer').length,2)
+  assert.equal(has(paint(history(journal)),'fx-outer').length,0)
+  assert.equal(effectEvidence(history(journal,[],{receipts:'x'})).summary,bare.summary)
+  const lost=effectEvidence(history([line('intend','a-1'),line('admit','a-1')],[],{receipts:[{id:'a-1',attempt:1,status:'matched'}]}))
+  assert.equal(lost.entries[0].state,'admitted','matched alone does not settle an admitted request')
+  assert.match(lost.summary,/Идентификаторов: 1 \(результат неизвестен — 1\)\./)
+})
+
 test('output is pure and redelivery does not double it',()=>{
   const h=history([line('intend','job-2'),line('admit','job-2'),line('done','job-2','lost'),line('resolved','job-2','applied')],[ev('request_sent','job-2')])
   const before=JSON.stringify(h),m=effectEvidence(h)

@@ -116,9 +116,26 @@ function bind(entry,events){
     (found.some(f=>f.code==='request_sent'||f.code==='request_repeated')?' Отметка отправки двигателем не доказывает результат.':'')
 }
 
+// history.receipts of an outside fixture: [{id,attempt,status}]. `matched` says the fields of a separate receipt equal the
+// outbox; it is not proof of authenticity and never changes what the journal lines prove.
+const receipts={matched:'совпадение полей отдельной квитанции с outbox, подлинность не доказана',
+  missing:'отдельная квитанция не найдена',conflict:'поля отдельной квитанции расходятся с outbox'}
+function outer(entry,items){
+  if(!entry.id)return
+  if(!items){entry.outer='';return}
+  const own=items.filter(r=>obj(r).id===entry.id)
+  if(!own.length){entry.outer='';return}
+  entry.outer='Отдельная квитанция (внешняя фикстура): '+own.map(r=>{
+    const attempt=Number.isInteger(r.attempt)?'попытка '+r.attempt:'попытка не указана'
+    return attempt+' — '+(receipts[r.status]||'статус не распознан')
+  }).join('; ')+'.'
+}
+
 function effectEvidence(history){
   const h=obj(history),loaded=Array.isArray(h.journal)
   const events=Array.isArray(h.events)?h.events.map(obj):null
+  const checks=Array.isArray(h.receipts)?h.receipts.map(obj).filter(r=>typeof r.id==='string'&&safeWord.test(r.id)):null
+  const knownIds=new Set(checks?checks.map(r=>r.id):[])
   // One entry per id in order of first appearance; lines without a recognized id share one entry.
   const entries=[],byId=new Map()
   const lines=list(h.journal).map(obj)
@@ -133,7 +150,9 @@ function effectEvidence(history){
       status:Number.isInteger(raw.status)?raw.status:null,at:Number.isSafeInteger(raw.at)&&raw.at>=0?raw.at:null,n:n+1},mark:'ok'})
     entry.lines.push(n+1)
   })
-  for(const entry of entries){reduce(entry);bind(entry,events)}
+  for(const entry of entries){reduce(entry);bind(entry,events);outer(entry,checks)}
+  const loose=checks?checks.filter(r=>!byId.has(r.id)).length:0
+  const looseNote=loose?' Отдельных квитанций без записи в журнале — '+loose+'. Подлинность не доказана.':''
   const known=entries.filter(e=>e.id),counts={}
   for(const e of known)counts[e.group]=(counts[e.group]||0)+1
   let summary
@@ -144,7 +163,7 @@ function effectEvidence(history){
     const parts=order.filter(g=>counts[g]).map(g=>groups[g]+' — '+counts[g])
     const unnamed=byId.has('')?byId.get('').steps.length:0
     summary='Записей в журнале: '+lines.length+'. Идентификаторов: '+known.length+(parts.length?' ('+parts.join(', ')+')':'')+'.'+
-      (unnamed?' Без распознанного идентификатора — '+unnamed+'.':'')
+      (unnamed?' Без распознанного идентификатора — '+unnamed+'.':'')+looseNote
   }
   return {loaded,entries,summary,notes:['Допуск, потеря ответа и финиш машины не доказывают исполнение. Отсутствие записи — не отсутствие эффекта.']}
 }
@@ -176,6 +195,7 @@ function paintEffects(root,history){
     item.append(line,el('div','fx-why',entry.text))
     if(entry.id){
       item.append(el('div','fx-chain','Путь: '+entry.chain),el('small','fx-src',entry.source),el('small','fx-events',entry.bound))
+      if(entry.outer)item.append(el('small','fx-outer',entry.outer))
     }
     list.append(item)
   }
