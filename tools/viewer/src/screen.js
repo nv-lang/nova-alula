@@ -652,6 +652,7 @@ for(const key of ['workspace','timeline','xp']){
 navigation.append(pickDoc)
 installFamily(navigation)
 compareReplay.mount(navigation)
+runDiff.mount(navigation, () => model)
 const versionPanel=$('version-panel'),familyPanel=$('family-panel')
 const updateFamily=mountRunFamily($('family-body'))
 const timePanel=$('time-panel'),timeBody=$('time-body')
