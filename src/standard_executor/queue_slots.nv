@@ -1,16 +1,18 @@
 module alula.standard_executor
 
+import std.fs.{Path, canonicalize}
+import std.time.duration
 import std.os.{Os}
 import alula.durable.{take, release, read_opt}
 
 // One admission ledger per owner root. Keep the instance lock across the
 // effect, but hold the allocator only for the durable compare-and-set.
 // A crashed runner leaves its claim for the SAME instance and artifact.
-fn slot_update(key str, finish bool, source str, pin str) Fs -> Result[bool, str] {
+fn slot_update(key str, finish bool, source str, pin str, pool str) Fs -> Result[bool, str] {
     mut available = ""
     mut owned = ""
     for i in 1..4 {
-        ro path = ".alula/.queue-${i}"
+        ro path = "${pool}/.queue-${i}"
         ro cell = match read_opt(path) {
             Ok(None) => "free"
             Ok(Some(bytes)) => match bytes.to_str() {
@@ -32,22 +34,32 @@ fn slot_update(key str, finish bool, source str, pin str) Fs -> Result[bool, str
         if owned != "" { save(owned, "free")? }
         return Ok(true)
     }
-    if digest(queue_source(source)?) != pin { return Err("queue changed") }
+    if source != "" && digest(queue_source(source)?) != pin { return Err("queue changed") }
     if owned != "" { return Ok(true) }
     if available == "" { return Ok(false) }
     save(available, key)?
     Ok(true)
 }
 
-fn queue_slot(item QueueItem, finish bool, source str, pin str) Fs Os -> Result[bool, str] {
-    ro key = digest("queue-v1:${item.id}:${item.artifact}")
-    match take(".alula", ".queue", item.id) {
-        Ok(Taken(consume lock)) => {
-            ro result = slot_update(key, finish, source, pin)
-            if release(lock).is_err() { return Err("slot unlock failed") }
-            result
+fn queue_slot(item QueueItem, finish bool, source str, pin str, pool str) Fs Os Time -> Result[bool, str] {
+    ro root = if pool == "" { ".alula" } else { pool }
+    ro key = if pool == "" { digest("queue-v1:${item.id}:${item.artifact}") } else {
+        if !queue_present(pool)? || canonicalize(Path.posix(pool)).ok().ok_or("missing pool")?.display() != pool {
+            return Err("invalid slot root")
         }
-        Ok(NotTaken(_, _)) => Ok(false)
-        Err(_) => Err("slot lock failed")
+        ro here = canonicalize(Path.posix(".alula")).ok().ok_or("missing root")?.display()
+        digest("pool-v1:${digest(here)}:${item.id}:${item.artifact}")
     }
+    for attempt in 0..50 {
+        match take(root, ".queue", item.id) {
+            Ok(Taken(consume lock)) => {
+                ro result = slot_update(key, finish, source, pin, root)
+                if release(lock).is_err() { return Err("slot unlock failed") }
+                return result
+            }
+            Ok(NotTaken(_, _)) => { Time.sleep(5.to_millis()) }
+            Err(_) => return Err("slot lock failed")
+        }
+    }
+    Err("slot lock busy")
 }

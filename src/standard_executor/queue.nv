@@ -6,12 +6,12 @@ import std.io.{ErrorKind}
 import std.encoding.json.{JsonValue, JsonObject}
 import alula.machine_table.{MachineDef, find_state, find_party, FreeInputParty}
 import alula.machine_run.{AlulaMachine, AlulaState}
-import alula.engine.{Time, Store, decode_snapshot}
-import alula.durable.{take, release, file_store}
+import alula.engine.{Time, Store, decode_snapshot, parse_journal_line}
+import alula.durable.{take, release, file_store, unsettled_send}
 
-type QueueResult { status str, state str, reason str }
+type QueueResult { request str, status str, state str, reason str }
 
-fn qr(status str, state str, reason str) -> QueueResult => { status, state, reason }
+fn qr(status str, state str, reason str) -> QueueResult => { request: "", status, state, reason }
 
 fn queue_present(dir str) Fs -> Result[bool, str] {
     match symlink_metadata(Path.posix(dir)) {
@@ -56,6 +56,18 @@ fn queue_idle(dir str, id str, b Bundle) Fs -> Result[Option[RunOutcome], str] {
         ro state = e.state.name
         if e.final_kind == "answer" { return Ok(Some(CompletedRun { state, result: e.final_text })) }
         if e.final_kind == "refusal" { return Ok(Some(RefusedRun { state, reason: e.final_text })) }
+        // A missing child snapshot cannot settle an admitted request. An
+        // ordinary resume here would only write another engine_resumed.
+        if e.open_requests.len() == 1 {
+            ro req = e.open_requests[0]
+            ro child = child_party(checked.1.children, req.party)
+            ro process = provider_for(checked.1, req.party) == ProcessProvider && (operation(req.input) ?? ("", "")).0 == "RunIt"
+            if (child || process) && unsettled_send("${dir}/inst.journal", req.id)? {
+                if process || absent_child(dir, req.id)? {
+                    return Ok(Some(StoppedRun("unknown ${req.id} waiting ${state}")))
+                }
+            }
+        }
         if e.suspended { return Ok(Some(StoppedRun("suspended"))) }
         if e.state.started && e.open_requests.len() == 0 {
             ro machine = checked.0.def
@@ -71,6 +83,38 @@ fn queue_idle(dir str, id str, b Bundle) Fs -> Result[Option[RunOutcome], str] {
     }
 }
 
+fn absent_child(dir str, id str) Fs -> Result[bool, str] {
+    if !word(id) { return Err("invalid child request") }
+    match symlink_metadata(Path.posix("${dir}/child-${id}.snapshot")) {
+        Err(e) if e.kind == ErrorKind.NotFound => Ok(true)
+        Ok(meta) if meta.is_file() => Ok(false)
+        _ => Err("invalid child snapshot")
+    }
+}
+
+// A machine refusal can be final while process termination is still unknown.
+fn quarantine(dir str, id str, b Bundle) Fs -> Result[str, str] {
+    ro cfg = settings(b.config)?
+    if cfg.authority == "" { return Ok("") }
+    ro events = status_file(dir, "inst.events")?
+    if !events.ends_with("\n") { return Err("event tail") }
+    for line in events[..events.byte_len()-1].split("\n") {
+        ro entry = parse_journal_line(line).ok_or("invalid event")?
+        if entry.event.code != "request_closed" || status_field(entry.event, "how") != "refused" { continue }
+        ro rid = entry.request
+        ro at = rid.rfind("-") ?? -1
+        if at <= 0 || !word(rid) { return Err("invalid request") }
+        if provider_for(cfg, rid[..at]) != ProcessProvider { continue }
+        ro body = status_file(dir, "inst.${rid}.body")?
+        if operation(body).ok_or("invalid process body")?.0 != "RunIt" { continue }
+        match status_read(dir, id, rid) {
+            Ok(view) if view.phase == "before_start" => ()
+            _ => return Ok(rid)
+        }
+    }
+    Ok("")
+}
+
 fn queue_outcome(outcome RunOutcome) -> QueueResult {
     match outcome {
         CompletedRun { state, result: _ } => qr("completed", state, "answer")
@@ -81,7 +125,11 @@ fn queue_outcome(outcome RunOutcome) -> QueueResult {
                 ro parts = detail.split(" ").collect()
                 return qr("stopped", parts[1], "pending")
             }
-            if detail.starts_with("unknown ") { return qr("stopped", "", "unknown") }
+            if detail.starts_with("unknown ") {
+                ro fields = detail.split(" ").collect()
+                ro state = if fields.len() == 4 && fields[2] == "waiting" { fields[3] } else { "" }
+                return QueueResult { request: fields[1], status: "stopped", state, reason: "unknown" }
+            }
             qr("stopped", "", "reconcile")
         }
     }
@@ -91,20 +139,37 @@ fn queue_locked(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result
     ro dir = ".alula/${item.id}"
     if !confirm_publication(".alula", item.id) { return Err("unconfirmed publication") }
     ro b = queue_bundle(item, gate)?
+    ro pool = settings(b.config)?.slot_root
     ro idle = queue_idle(dir, item.id, b)?
     ro outcome = match idle {
         Some(value) => value
         None => {
             if digest(queue_source(path)?) != pin { return Err("queue changed") }
-            if !queue_slot(item, false, path, pin)? { return Ok(qr("stopped", "", "capacity")) }
+            if !queue_slot(item, false, path, pin, pool)? { return Ok(qr("stopped", "", "capacity")) }
             // No signal, approval, decision or merge can be synthesized here.
             // A timer yields; a process runs to its own configured deadline.
-            drive_instance(dir, item.id, b, false, false, true)?
+            drive_core(dir, item.id, b, false, false, true, ordinary_resume())?
         }
     }
     ro row = queue_outcome(outcome)
+    ro held = quarantine(dir, item.id, b)?
+    if idle.is_some() && (held != "" || row.reason == "unknown" || row.reason == "reconcile") {
+        if !queue_slot(item, false, path, pin, pool)? { return Err("quarantine capacity") }
+    }
+    if held != "" {
+        return Ok(QueueResult { status: "stopped", state: row.state, reason: "termination_unconfirmed", request: held })
+    }
+    if row.reason == "unknown" && row.state == "" {
+        match queue_idle(dir, item.id, b)? {
+            Some(observed) => {
+                ro detail = queue_outcome(observed)
+                if detail.reason == "unknown" { return Ok(detail) }
+            }
+            None => ()
+        }
+    }
     if row.reason != "unknown" && row.reason != "reconcile" {
-        if !queue_slot(item, true, path, pin)? { return Err("slot release pending") }
+        if !queue_slot(item, true, path, pin, pool)? { return Err("slot release pending") }
     }
     Ok(row)
 }
@@ -136,6 +201,7 @@ fn queue_row(item QueueItem, row QueueResult) -> JsonValue {
     o.insert("artifact", JsonValue.str(item.artifact))
     o.insert("status", JsonValue.str(row.status))
     o.insert("state", JsonValue.str(row.state))
+    o.insert("request", JsonValue.str(row.request))
     o.insert("reason", JsonValue.str(row.reason))
     JsonValue.object(o)
 }

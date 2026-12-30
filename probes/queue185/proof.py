@@ -38,7 +38,7 @@ def check(root, cli):
     """).encode(), check=True, timeout=30)
     pins = {}
 
-    def pack(name, mode="normal", timeout=30000):
+    def pack(name, mode="normal", timeout=30000, pool=None, cwd=None):
         marker = root / ("effect-" + name)
         target = root / f"pack-{name}"
         grant = dict(program=str(exe), argv=[mode, str(marker)], stdin="")
@@ -48,12 +48,15 @@ def check(root, cli):
         profile.write_bytes(json.dumps(owner).encode())
         p = run(root, ["pack-checks", profile, target])
         assert p.returncode == 0 and p.programs == [str(cli)], (p.returncode, p.stderr)
-        p = run(root, ["prepare", f"{target}/check_plan.alula.md", "--id", name, "--registry",
+        if pool:
+            with (target / "executor.toml").open("a") as out:
+                out.write('\nslot_root = ' + json.dumps(str(pool)) + '\n')
+        p = run(cwd or root, ["prepare", f"{target}/check_plan.alula.md", "--id", name, "--registry",
                        f"{target}/registry.md", "--config", f"{target}/executor.toml",
                        "--input", f"{target}/input.json"])
         assert p.returncode == 0, (p.returncode, p.stderr)
         assert p.programs == [str(cli)], p.stderr
-        pins[name] = (instance(name) / "artifact").read_text()
+        pins[name] = ((cwd or root) / ".alula" / name / "artifact").read_text()
         return target
 
     def instance(name):
@@ -233,6 +236,47 @@ def check(root, cli):
     assert launches("alpha") == 0 and not effects("alpha")
     print("PASS plan withdrawn between effects")
 
+    pool = root / "pool"
+    second = root / "second"
+    pool.mkdir()
+    second.mkdir()
+    pack("expired", "sleep", 1500, pool)
+    pack("neighbor", pool=pool, cwd=second)
+    pack("direct", pool=pool, cwd=second)
+    expired = plan(item("expired"))
+    p = queue(expired)
+    row, = items(p, "stopped")
+    assert p.returncode == 3 and row["reason"] == "termination_unconfirmed", p.stdout
+    assert row["request"] == "process-1" and effects("expired") == b"x"
+    assert queue(expired).stdout == p.stdout
+    journal = instance("expired") / "inst.journal"
+    saved = journal.read_bytes()
+    journal.unlink()
+    assert queue(expired).stdout == p.stdout
+    journal.write_bytes(saved)
+    held = []
+    try:
+        for name in ("left", "right"):
+            pack(name, str(root / "release-pair"), pool=pool)
+            held.append(start([name])[0])
+        assert run(second, ["resume", "direct"]).returncode == 3
+        assert not effects("direct")
+        cross = plan(item("neighbor"))
+        manifest.write_bytes(json.dumps(cross).encode())
+        def other_queue():
+            return run(second, ["queue", manifest, "--sha256", sha(manifest.read_bytes())])
+        blocked = other_queue()
+        assert blocked.returncode == 3 and b"capacity" in blocked.stdout and not effects("neighbor")
+    finally:
+        (root / "release-pair").touch()
+        for w in held:
+            assert w.wait(timeout=25) == 0
+    assert run(second, ["resume", "direct"]).returncode == 0
+    assert other_queue().returncode == 0
+    assert effects("direct") == effects("neighbor") == effects("expired") == b"x"
+    assert sum(f.read_text() != "free" for f in pool.glob(".queue-[123]")) == 1
+    print("PASS quarantine, shared capacity across roots, direct resume and queue")
+
     pack("lost", "lost")
     proc, path = start(["lost"])
     proc.kill()
@@ -241,7 +285,12 @@ def check(root, cli):
         p = queue(plan(item("lost"), item("other")))
         assert p.returncode == 3, (p.stdout, p.stderr)
         rows = items(p, "stopped", "completed")
-        assert rows[0]["reason"] == "unknown", rows
+        assert rows[0]["reason"] == "unknown" and rows[0]["request"] == "process-1", rows
+        assert rows[0]["state"], rows
+        if _ == 0:
+            lost_files = inventory(instance("lost"))
+        else:
+            assert inventory(instance("lost")) == lost_files
         assert launches("lost") == launches("other") == 1
         assert effects("lost") == effects("other") == b"x"
         claims = [f.read_text() for f in (root / ".alula").glob(".queue-[123]")]

@@ -27,12 +27,33 @@ trusted owner directory for parallel work. Three durable claims limit admission
 across passes. Each dispatch rechecks the plan under the allocator lock.
 Withdrawing it cannot undo an effect already admitted. Lost replies retain a
 claim for reconciliation by the same ID and artifact. Keep the claim files intact.
-Direct resume and other roots do not share this limit. A terminal refusal
-releases the claim even when OS descendant termination is unconfirmed.
+By default direct resume and other roots do not share this limit.
 The queue never supplies a signal, review or merge confirmation.
 
+For prepared foreground process checks without children, set the following
+in each executor.toml before prepare. Use the same existing canonical directory
+owned by the operator across all participating roots. The config is pinned.
+
+```toml
+slot_root = "/absolute/path/to/shared-pool"
+```
+
+With this option queue and direct resume share three claims. The key binds the
+canonical instance root, ID and artifact. Use prepare instead of start. Keep
+the pool and instance directories in place. Unconfigured callers are outside
+the pool. The limit covers admissions, not OS descendants.
+
+An unconfirmed foreground refusal keeps the claim. Queue reports
+`termination_unconfirmed` until evidence permits release. There is no automatic
+expiry or administrative clearance command. An operator must investigate.
+For a single outstanding admitted foreground command or a child with missing
+settlement and missing snapshot, queue returns `unknown` with state and request
+without restarting the engine. A restored child snapshot goes through ordinary
+reconciliation. Run `python3 -IB probes/queue185/nested.py /absolute/path/to/alula`
+to check that recovery path.
+
 The JSON response has version 1, sha256 and ordered items with id, artifact,
-status, state and reason. Exit 0 covers completed and held items. A completed
+status, state, request and reason. Exit 0 covers completed and held items. A completed
 machine can answer Failed. Check the actual outcome before acceptance.
 Exit 3 means missing or stopped work, including pending input, a timer, a busy
 instance, capacity or uncertainty. Exit 1 takes priority for errors and refusals.
