@@ -1,0 +1,97 @@
+module viewer
+
+import std.fs.{Fs, Path, OpenOptions}
+import std.crypto.sha256.{Sha256}
+import std.encoding.hex.{Hex}
+
+// A page of a growing event file: whole lines only, never the incomplete tail.
+type EventSlice {
+    digest str
+    text str
+    more bool
+}
+
+const SLICE_LIMIT int = 4 * 1024 * 1024
+const SLICE_CHUNK int = 64 * 1024
+
+// One pass over the exact raw bytes of the file in bounded chunks: the digest
+// covers the whole file whatever the offset, and the page is cut from the same
+// bytes. A short read is only data: the loop goes on until a read returns 0.
+fn event_slice(path str, offset int) Fs -> Result[EventSlice, str] {
+    if offset < 0 { return Err("offset") }
+    consume file = match OpenOptions.new().read(true).regular(true).no_follow_final(true).open(Path.posix(path)) {
+        Ok(consume f) => f
+        Err(_) => return Err("file unavailable")
+    }
+    mut state = Sha256.new()
+    mut chunk []u8 = []u8.new()
+    chunk.resize(SLICE_CHUNK, 0 as u8)
+    mut out []u8 = []u8.new(cap: SLICE_LIMIT)
+    mut pos = 0
+    // Relative to the offset: the exclusive end of the text, at most SLICE_LIMIT.
+    mut page_end = 0
+    // Relative to the offset: the first LF, or -1 while none is seen.
+    mut first_lf = -1
+    mut more = false
+    mut scanning = true
+    mut done = false
+    mut failed = false
+    mut failure = ""
+    while !done {
+        ro got = file.read(chunk)
+        match got {
+            Ok(0) => { done = true }
+            Ok(n) => {
+                state.update(chunk[..n])
+                if scanning && pos + n > offset {
+                    for i in 0..n {
+                        ro at = pos + i - offset
+                        if at < 0 { continue }
+                        if at < SLICE_LIMIT { out.push(chunk[i]) }
+                        if chunk[i] == (10 as u8) {
+                            if first_lf < 0 {
+                                first_lf = at
+                                // The line the page starts in is complete and longer than a page.
+                                if at >= SLICE_LIMIT {
+                                    failed = true
+                                    failure = "line too long"
+                                    scanning = false
+                                    break
+                                }
+                            }
+                            if at < SLICE_LIMIT {
+                                page_end = at + 1
+                            } else {
+                                more = true
+                                scanning = false
+                                break
+                            }
+                        }
+                    }
+                }
+                pos += n
+            }
+            Err(e) => {
+                if !e.is_interrupted() {
+                    failed = true
+                    failure = "read failed"
+                    done = true
+                }
+            }
+        }
+    }
+    match file.close() {
+        Ok(_) => ()
+        Err(_) => return Err("close failed")
+    }
+    if failed { return Err(failure) }
+    ro text = match out[..page_end].to_str() {
+        Ok(s) => s
+        Err(_) => return Err("invalid encoding")
+    }
+    Ok(EventSlice {
+        digest: Hex.encode(state.finalize()[..32]),
+        text,
+        more
+    })
+}

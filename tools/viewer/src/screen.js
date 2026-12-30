@@ -649,7 +649,108 @@ function disposeViewer(event){
   if(typeof disposeDoc==='function')disposeDoc()
 }
 window.addEventListener('pagehide',disposeViewer)
-if(live)subscribe()
+function openPages(){
+  const pages=createPageReader(),panel=$('page-progress'),pause=$('page-pause')
+  let selected=-1,paused=false,complete=false,attempt=0,restarts=0
+  function show(message){
+    if($('page-phase').textContent!==message)put('page-phase',message)
+    panel.hidden=false
+    $('app').classList.add('reading-pages')
+    put('mode',paused?'Пауза':'Чтение')
+    const count=pages.count()
+    put('page-count',count?'Загружено событий: '+count+' · история неполная':'Полная история пока недоступна')
+    for(const name of ['page-prev','page-next','page-tail','page-current','page-detail'])$(name).hidden=!count
+    if(!count){
+      $('page-detail').replaceChildren()
+      put('page-code','')
+      put('page-index','')
+      return
+    }
+    const i=selected<0?count-1:selected
+    const event=pages.event(i)
+    $('page-prev').disabled=i===0
+    $('page-next').disabled=i===count-1
+    $('page-tail').disabled=selected<0
+    put('page-index','№'+(i+1))
+    const diagnosis=diagnosisTools.partial(event,i)
+    put('page-code',diagnosis.record.code||'Код не распознан')
+    const detail=$('page-detail')
+    detail.replaceChildren()
+    diagnosisTools.paintPartial(detail,diagnosis)
+  }
+  function move(delta){
+    selected=delta===0?-1:(selected<0?pages.count()-1:selected)+delta
+    show($('page-phase').textContent)
+  }
+  $('page-prev').onclick=()=>move(-1)
+  $('page-next').onclick=()=>move(1)
+  $('page-tail').onclick=()=>move(0)
+  pause.onclick=()=>{
+    paused=!paused
+    attempt++
+    clearTimeout(timer)
+    request?.abort()
+    put('page-pause',paused?'Продолжить':'Приостановить')
+    show(paused?'Загрузка приостановлена':'Чтение истории')
+    if(!paused){restarts=0;read()}
+  }
+  async function read(){
+    if(disposed||paused)return
+    const turn=++attempt,ticket=pages.ticket()
+    request=new AbortController()
+    let delay=1500
+    try{
+      const headers=ticket.token?{'X-Viewer-Page':ticket.token}:{}
+      const signal=AbortSignal.any([request.signal,AbortSignal.timeout(25000)])
+      const response=await fetch('/page',{headers,cache:'no-store',signal})
+      if(response.status>=500)throw Error()
+      const packet=response.status===200?await response.json().catch(()=>null):null
+      if(disposed||turn!==attempt)return
+      signal.throwIfAborted()
+      const result=pages.receive(ticket,packet)
+      if(result.kind==='partial'){
+        show('Чтение истории · итог ещё не проверен')
+        delay=0
+      }else if(result.kind==='full'){
+        const focus=panel.contains(document.activeElement)
+        $('app').classList.remove('reading-pages')
+        panel.hidden=true
+        $('page-detail').replaceChildren()
+        deliver(result)
+        complete=true
+        restarts=0
+        if(selected>=0)seek(selected)
+        if(focus)$('go-timeline').focus()
+      }else if(result.kind==='unchanged'){
+        connected()
+      }else if(result.kind==='clear'){
+        complete=false
+        selected=-1
+        deliver({kind:'full',model:null,revision:''})
+        if(++restarts>=3){
+          paused=true
+          put('page-pause','Начать заново')
+          show('Привязка не подтверждена после трёх попыток. Дождитесь стабильной версии журнала.')
+        }else show('Привязка не подтверждена · читаем заново')
+      }
+    }catch{
+      if(disposed||turn!==attempt)return
+      if(complete)put('mode','Обрыв · повтор')
+      else show('Нет ответа · повторяем запрос')
+    }finally{
+      if(turn===attempt&&!disposed&&!paused){
+        request=undefined
+        timer=setTimeout(read,delay)
+      }
+    }
+  }
+  show('Чтение истории')
+  read()
+}
+if(live){
+  if(location.pathname==='/paged')openPages()
+  else subscribe()
+}
 
 // The offline generator supplies only public names and verified expected answers.
 function mountSimulation(){

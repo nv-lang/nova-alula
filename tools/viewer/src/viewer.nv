@@ -173,6 +173,13 @@ fn event_text(bytes []u8, error str) -> Result[str, str] => match bytes.to_str()
 }
 
 fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str] {
+    event_projection(dir, tree, cache, "", false, false, false, file("${dir}/inst.snapshot")?)
+}
+
+// Pages use the same local-v1 checks and redaction as /model. continuation
+// is only true for a cursor minted after validating instance_pinned.
+fn event_projection(dir str, tree str, mut cache LivePrefix, chunk str, paged bool,
+    continuation bool, more bool, snapshot_text str) Fs -> Result[JsonValue, str] {
     ro contract = sha(sha(tree).concat(sha(file("${dir}/registry.md")?)))
     ro config = sha(file("${dir}/executor.toml")?)
     ro input_hash = sha(file("${dir}/input.json")?)
@@ -189,7 +196,7 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
         ro words = file("${dir}/prepared")?.split(" ").collect()
         if words.len() != 2 || words[1] != artifact { return Err("prepared mismatch") }
     }
-    ro frame = parse(file("${dir}/inst.snapshot")?)?
+    ro frame = parse(snapshot_text)?
     ro saved = parse(field(frame, "data"))?
     ro pins = get(saved, "pins")
     ro step = get(frame, "step").int() ?? -1
@@ -202,7 +209,7 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     ro keys = ["state", "step", "at", "request"]
     ro trace = field(saved, "trace")
     if trace == "" { return Err("missing snapshot trace") }
-    ro raw = file("${dir}/inst.events")?
+    ro raw = if paged { chunk } else { file("${dir}/inst.events")? }
     ro source = artifact.concat(sha(trace))
     ro reuse = cache.source == source && raw.starts_with(cache.prefix)
     if !reuse { copy_prefix(cache, blank_prefix()) }
@@ -212,10 +219,11 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     }
     mut consumed = 0
     mut parsed = 0
-    mut pinned = reuse
+    mut pinned = reuse || continuation
     mut last = cache.last
     // A live writer may still be appending the final line.
     for line in tail.split("\n") {
+        if paged && parsed == (if continuation { 50000 } else { 1024 }) { break }
         if consumed + line.byte_len() >= tail.byte_len() { break }
         consumed += line.byte_len() + 1
         parsed += 1
@@ -234,7 +242,8 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     }
     if !pinned { return Err("unbound") }
     // A snapshot can change even when no new line is complete.
-    ro same_step = get(last,"step").int() == Some(step)
+    ro complete = !paged || (!more && consumed == tail.byte_len())
+    ro same_step = complete && get(last, "step").int() == Some(step)
     if same_step && field(last,"state") != field(state,"state") {
         return Err("snapshot state mismatch")
     }
@@ -252,7 +261,7 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
         cache.fingerprint = ""
     }
     mut journal = []JsonValue.new()
-    if has_path("${dir}/inst.journal") {
+    if complete && has_path("${dir}/inst.journal") {
         ro entries = file("${dir}/inst.journal")?.split("\n").collect()
         for i in 0..(entries.len() - 1) {
             ro w = entries[i].split(" ").collect()
@@ -643,10 +652,11 @@ fn revision_page(model JsonValue, live bool, revision str) -> str {
     ro comparison = embed_str("comparison.js")
     ro guide = embed_str("guide.js")
     ro trail = embed_str("trail.js")
+    ro paging = embed_str("paging.js")
     ro app = embed_str("screen.js")
     ro data = model.to_str().replace("<", "\\u003c")
     ro mode = if live { "true" } else { "false" }
-    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};const liveRevision='${revision}';\n${reader}\n${brief}\n${family}\n${timeview}\n${versions}\n${effects}\n${controller}\n${diagnosis}\n${comparison}\n${guide}\n${trail}\n${app}\n</script></body></html>"
+    "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};const liveRevision='${revision}';\n${reader}\n${brief}\n${family}\n${timeview}\n${versions}\n${effects}\n${controller}\n${diagnosis}\n${comparison}\n${guide}\n${trail}\n${paging}\n${app}\n</script></body></html>"
 }
 // The body of one admitted request; `serve` puts it on the wire.
 fn exchange(path str, report str, url str, old str, trusted str, mut cache LivePrefix) Fs -> str {
@@ -785,6 +795,14 @@ fn admitted(req ServerRequest, port str) -> str {
     if req.headers().get_all("x-viewer-revision").len() > 1 { return "" }
     if req.header("host") != Some("127.0.0.1:${port}") { return "" }
     ro target = req.target()
+    if target == "/page" {
+        if req.headers().get_all("x-viewer-page").len() > 1 { return "" }
+        if Some(token) = req.header("x-viewer-page") {
+            if !digest_id(token) { return "" }
+        }
+        return target
+    }
+    if target == "/paged" { return target }
     if target == "/" { return "/" }
     if target == "/events" {
         if req.headers().get_all("last-event-id").len() > 1 { return "" }
@@ -796,7 +814,7 @@ fn admitted(req ServerRequest, port str) -> str {
         None => "/model"
     }
 }
-fn answer(url str, body str) -> ServerResponse {
+fn answer(url str, body str, timing str) -> ServerResponse {
     if body == "" { return ServerResponse.new(StatusCode.SERVICE_UNAVAILABLE) }
     mut resp = ServerResponse.new(StatusCode.OK)
     ro mime = if url == "/" { "text/html" } else { "application/json" }
@@ -804,6 +822,7 @@ fn answer(url str, body str) -> ServerResponse {
     resp.header("Cache-Control", "no-store")
     resp.header("X-Content-Type-Options", "nosniff")
     resp.header("Content-Security-Policy", "default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+    if timing != "" { resp.header("Server-Timing", timing) }
     resp.body(body.bytes())
 }
 fn refused() -> ServerResponse => ServerResponse.new(StatusCode.FORBIDDEN)
@@ -814,6 +833,7 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
     }
     println("http://127.0.0.1:${port}/")
     mut live = LiveCache.new()
+    mut pages = PageBook.new()
     mut projection = Semaphore.new(1)
     mut watchers = Semaphore.new(4)
     ro host = port.to_str()
@@ -821,6 +841,11 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
     ro read_view Handler[Fs Time] = fn(req ServerRequest) Fs Time -> ServerResponse {
         ro url = admitted(req, host)
         if url == "" { return refused() }
+        if url == "/page" || url == "/paged" {
+            if old != "" || report != "" || !has_path("${path}/machine.alula.json") ||
+                has_path("${path}/viewer.history.json") { return refused() }
+            if url == "/paged" { return answer("/", page(JsonValue.null(), true), "") }
+        }
         if url == "/events" {
             if old != "" || report != "" || !has_path("${path}/machine.alula.json") {
                 return refused()
@@ -833,19 +858,32 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
             }
         }
         mut body = ""
+        mut timing = ""
+        ro queued = Monotonic.now()
         match projection.acquire_for(15.to_seconds()) {
             Some(consume slot) => {
                 consume slot {
-                    body = live.respond(path, report, url, old, trusted)
+                    if url == "/page" {
+                        ro wait_ms = Monotonic.now().elapsed_since(queued).millis()
+                        mut phases = ""
+                        body = pages.respond_page(path, req.header("x-viewer-page") ?? "", phases)
+                        if req.header("x-viewer-timing") == Some("1") && phases != "" {
+                            timing = "queue;dur=${wait_ms}, ${phases}"
+                        }
+                    } else {
+                        body = live.respond(path, report, url, old, trusted)
+                    }
                 }
             }
             None => return ServerResponse.new(StatusCode.SERVICE_UNAVAILABLE)
         }
-        answer(url, body)
+        answer(url, body, timing)
     }
     ro app = Router[Fs Time].new()
         .fallback(gate)
         .route("/", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+        .route("/page", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+        .route("/paged", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
         .route("/model", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
         .route("/events", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
     mut policy = ServerPolicy.new()

@@ -11,7 +11,7 @@ const source=readFileSync(new URL('./diagnosis.js',import.meta.url),'utf8')
 assert.doesNotMatch(source,/^\s*(import|export)\s/m)
 const context=vm.createContext({})
 vm.runInContext(source+'\nglobalThis.out=diagnosisTools',context,{filename:'diagnosis.js'})
-const {diagnose,paintDiagnosis}=context.out
+const {diagnose,paintDiagnosis,partial,paintPartial}=context.out
 const D=(...a)=>plain(diagnose(...a))
 assert.equal(typeof diagnose,'function')
 
@@ -36,6 +36,13 @@ const paint=d=>{
   paintDiagnosis(root,d)
   return root
 }
+const paintP=r=>{
+  const root=element('div')
+  context.document={createElement:element}
+  paintPartial(root,r)
+  return root
+}
+const P=(...a)=>plain(partial(...a))
 
 const row=(n,to,event,guard)=>({n,to,event:{kind:'event',secret:'RAW'},state:'Mid',guard,restart:n===1})
 const tree=()=>({meta:{machine:'Probe',initial:'Ask',revision:'r1'},states:[
@@ -361,4 +368,238 @@ test('the paint shows the guard shape for a confirmed taken row in every place t
   const owners=lines.map(l=>l.parent.getAttribute('aria-label'))
   assert.deepEqual([...new Set(owners)].sort(),[...wanted].sort())
   for(const l of lines)assert.match(l.textContent,/форма условия: >= && != \(без значений\)/)
+})
+
+// The clean mode: one record of an incomplete history, by the projection of viewer.nv ({code, record:{state, step, at, request}}).
+const rec=(code,record)=>({code,record})
+const lines=root=>walk(root).filter(x=>x.className.split(' ').includes('dg-partial')).map(x=>[x.dataset.kind,x.textContent])
+const caveat=root=>walk(root).filter(x=>x.className.split(' ').includes('dg-partial-caveat')).map(x=>x.textContent)
+const paintLines=r=>lines(paintP(r))
+
+test('partial reads one record only: time, step, state and the explicit request; a damaged value is not an absent one',()=>{
+  const e=rec('request_sent',{at:1700000000000,step:7,state:'Mid',request:'q-1'})
+  Object.freeze(e);Object.freeze(e.record)
+  const r=P(e,4)
+  assert.equal(r.kind,'partial')
+  assert.equal(r.valid,true)
+  assert.equal(r.reason,'read')
+  assert.deepEqual(r.record,{n:5,code:'request_sent',label:'Отправка',time:1700000000000,step:7,state:'Mid',request:'q-1'})
+  assert.deepEqual(r.status,{code:'read',time:'read',step:'read',state:'read',request:'read'})
+  assert.deepEqual(r.fields.map(f=>[f.label,f.status,f.text]),[['время','read','время: 2023-11-14T22:13:20.000Z (1700000000000 мс)'],
+    ['шаг','read','шаг: 7'],['состояние','read','состояние: «Mid»'],['запрос','read','запрос: q-1']])
+  assert.match(r.text,/^Запись №5 · Отправка · время: .* · шаг: 7 · состояние: «Mid» · запрос: q-1\.$/)
+  // One short caveat: the cause, the conditions and the result are unknown, the whole is unchecked. It is kept apart from the fields.
+  assert.match(r.caveat,/История проверена не полностью.*причину, условия перехода и результат/)
+  for(const f of r.fields)assert.doesNotMatch(f.text,/не известны|не проверено/)
+  // No report, snapshot, journal, tree or summary of the full diagnosis: only the keys of the clean mode.
+  assert.deepEqual(Object.keys(r).sort(),['caveat','fields','kind','reason','record','status','text','valid'])
+  for(const k of ['report','taken','journal','receipts','versions','tree','summary','gaps','position','explanation','payload','params','unknown','binding','facts'])
+    assert.equal(Object.hasOwn(r,k),false,k)
+  assert.doesNotMatch(JSON.stringify(r),/RAW|secret|undefined|\[object/)
+  const started=P(rec('machine_started',{at:0,step:0,state:'Ask'}),0)
+  assert.deepEqual(started.record,{n:1,code:'machine_started',label:'Старт',time:0,step:0,state:'Ask',request:''})
+  assert.deepEqual(started.status,{code:'read',time:'read',step:'read',state:'read',request:'absent'})
+  assert.equal(started.fields[3].text,'запрос · нет данных')
+  assert.equal(P(rec('machine_started',{}),0).record.time,null)
+  // A damaged identifier is named as damaged, never as absent and never echoed.
+  const damaged=P(rec('request_sent',{at:5,step:1,state:'Mid',request:'bad id'}),0)
+  assert.equal(damaged.status.request,'damaged')
+  assert.equal(damaged.record.request,'')
+  assert.match(damaged.fields[3].text,/запрос · неверный формат/)
+  assert.doesNotMatch(damaged.fields[3].text,/не названо|bad id/)
+  assert.match(damaged.text,/запрос · неверный формат/)
+  assert.equal(P(rec('e',{request:''}),0).status.request,'absent')
+  assert.equal(P(rec('e',{}),0).status.request,'absent')
+})
+
+test('partial is the clean mode: no raw payload, no other field of the record, no access to the rest of the model',()=>{
+  const seen=[]
+  const trap=name=>({get(){seen.push(name);throw new Error('read '+name)}})
+  // Every field outside the projection refuses to be read; the clean mode must not touch any of them.
+  const record={get at(){seen.push('at');return 5},get step(){seen.push('step');return 1},get state(){seen.push('state');return 'Mid'},
+    get request(){seen.push('request');return 'q'},params:trap('params'),payload:trap('payload'),body:trap('body'),secret:trap('secret'),
+    contract:trap('contract'),artifact:trap('artifact'),result:trap('result'),guard:trap('guard')}
+  const event={code:'request_ordered',record,payload:trap('payload'),raw:trap('raw'),meta:trap('meta')}
+  const r=P(event,0)
+  assert.deepEqual([...new Set(seen)].sort(),['at','request','state','step'])
+  assert.equal(r.valid,true)
+  assert.equal(r.record.request,'q')
+  assert.equal(r.record.state,'Mid')
+  assert.doesNotMatch(JSON.stringify(r),/RAW|secret|params|payload/)
+  // Only the four projected keys are named anywhere in the result.
+  const whole=JSON.stringify(r)
+  for(const k of ['body','contract','artifact','result','guard'])assert.equal(whole.includes('"'+k+'"'),false,k)
+  // Unfit values are damaged or absent, never an echo: separators, markup, control characters, overlong words, wrong kinds.
+  const unfit=[
+    [{at:'5',step:'1',state:'Mid',request:'q'},['time','step']],
+    [{at:1.5,step:1.5,state:'Mid',request:'q'},['time','step']],
+    [{at:NaN,step:NaN,state:'Mid',request:'q'},['time','step']],
+    [{at:9e15,step:Number.MAX_SAFE_INTEGER+1,state:'Mid',request:'q'},['time','step']],
+    [{at:5,step:1,state:'Mid',request:'a/b'},['request']],
+    [{at:5,step:1,state:'Mid',request:'bad id'},['request']],
+    [{at:5,step:1,state:'Mid',request:'x'.repeat(65)},['request']],
+    [{at:5,step:1,state:'Mid',request:'q\n'},['request']],
+    [{at:5,step:1,state:'<b>RAW</b>',request:'q'},['state']],
+    [{at:5,step:1,state:'RAW\u0000',request:'q'},['state']],
+    [{at:5,step:1,state:{secret:'RAW'},request:{id:'q'}},['state','request']],
+    [{at:null,step:null,state:null,request:null},[]],
+    [{at:true,step:true,state:true,request:true},['time','step','state','request']],
+    [{params:{secret:'RAW'},at:5,step:1,state:'Mid',request:'q'},[]]]
+  for(const [record,damaged] of unfit){
+    const r=P({code:'request_sent',record,params:{secret:'RAW'},secret:'RAW'},2)
+    assert.equal(r.valid,true)
+    assert.deepEqual(Object.keys(r.record).sort(),['code','label','n','request','state','step','time'])
+    assert.deepEqual(Object.keys(r.status).sort(),['code','request','state','step','time'])
+    assert.equal(r.record.n,3)
+    assert.equal(r.record.code,'request_sent')
+    assert.doesNotMatch(JSON.stringify(r),/RAW|secret|<b>|a\/b|bad id/)
+    for(const [k,v] of [['time',record.at],['step',record.step],['state',record.state],['request',record.request]]){
+      const absent=v===null||v===undefined||v===''
+      assert.equal(r.status[k],damaged.includes(k)?'damaged':absent?'absent':'read',JSON.stringify(record)+' '+k)
+      if(damaged.includes(k)||absent)assert.equal([null,''].includes(r.record[k]),true,k+' '+JSON.stringify(r.record[k]))
+    }
+    const source={'время':'at','шаг':'step','состояние':'state','запрос':'request'}
+    for(const f of r.fields){
+      const key=source[f.label],v=record[key],absent=v===null||v===undefined||v===''
+      const expect=damaged.includes(f.label)?f.label+' · неверный формат':absent?f.label+' · нет данных':null
+      if(expect)assert.equal(f.text,expect,JSON.stringify(record)+' '+f.label)
+    }
+  }
+  const empty=P({code:'request_sent',record:null},0)
+  assert.deepEqual([empty.record.time,empty.record.step,empty.record.state,empty.record.request],[null,null,'',''])
+  assert.deepEqual(empty.fields.map(f=>f.text),['время · нет данных','шаг · нет данных','состояние · нет данных','запрос · нет данных'])
+  assert.equal(P({code:'request_sent'},0).record.step,null)
+  assert.equal(P({code:'request_sent',record:'RAW'},0).valid,true)
+  assert.doesNotMatch(JSON.stringify(P({code:'request_sent',record:'RAW'},0)),/RAW/)
+  assert.equal(P({code:'request_sent',record:'RAW'},0).status.state,'absent')
+  // A code is shown only as the projection's word; anything else is a damaged code and never echoed.
+  for(const code of ['Request Sent','request sent','<script>','x'.repeat(41),'request_sent\nRAW',5,{},['request_sent']]){
+    const r=P({code,record:{step:1}},0)
+    assert.equal(r.record.code,'')
+    assert.equal(r.record.label,'')
+    assert.equal(r.status.code,'damaged')
+    assert.doesNotMatch(JSON.stringify(r),/RAW|script|Request/)
+    assert.match(r.text,/код не назван/)
+  }
+  for(const code of [null,undefined,''])assert.equal(P({code,record:{step:1}},0).status.code,'absent')
+  const odd=P({code:'some_new_code',record:{}},0)
+  assert.equal(odd.record.label,'some_new_code')
+  assert.match(odd.text,/№1 · some_new_code/)
+  // The label is read by an own key of the table: an inherited name never becomes a label.
+  assert.equal(P({code:'valueOf',record:{}},0).status.code,'damaged')
+  for(const code of ['constructor','tostring','__proto__','hasownproperty','valueof']){
+    const r=P({code,record:{}},0)
+    assert.equal(typeof r.record.label,'string')
+    assert.equal(r.record.label,code)
+  }
+  // Time is shown as recorded, negative and far values included, without a clock of the screen.
+  assert.equal(P(rec('e',{at:-1}),0).record.time,-1)
+  assert.match(P(rec('e',{at:-1}),0).fields[0].text,/1969-12-31T23:59:59\.999Z/)
+  // The input is never changed.
+  const source={code:'request_sent',record:{at:5,step:1,state:'Mid',request:'q',params:{secret:'RAW'}}}
+  const copy=JSON.stringify(source)
+  P(source,0)
+  assert.equal(JSON.stringify(source),copy)
+})
+
+test('partial refuses what it cannot show: the reason is named and nothing is claimed',()=>{
+  const bad=[null,undefined,'x',5,true,()=>{},[]]
+  for(const event of bad){
+    const r=P(event,0)
+    assert.equal(r.kind,'partial')
+    assert.equal(r.valid,false)
+    assert.equal(r.reason,'no_event')
+    assert.equal(r.record,null)
+    assert.deepEqual([r.fields,r.caveat,r.status.time,r.status.request],[[],'','absent','absent'])
+    assert.match(r.text,/Запись №1 не получена/)
+    assert.doesNotMatch(JSON.stringify(r),/undefined|\[object/)
+  }
+  for(const index of [-1,1.5,0.5,'0','',null,undefined,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,{},[],true]){
+    const r=P(rec('request_sent',{at:5,step:1,state:'Mid',request:'q'}),index)
+    assert.equal(r.valid,false)
+    assert.equal(r.reason,'no_index')
+    assert.equal(r.record,null)
+    assert.deepEqual([r.fields,r.caveat],[[],''])
+    assert.match(r.text,/Номер записи не назван/)
+    assert.doesNotMatch(JSON.stringify(r),/Mid|request_sent|"q"/)
+  }
+  const zero=P(rec('request_sent',{step:1}),0)
+  assert.equal(zero.record.n,1)
+  assert.equal(P(rec('request_sent',{step:1}),Number.MAX_SAFE_INTEGER).valid,false)
+})
+
+test('paintPartial is a compact screen: four lines and one caveat, no number, no code, no lists, text only',()=>{
+  const r=P(rec('request_sent',{at:1700000000000,step:7,state:'Mid',request:'q-1'}),4)
+  const page=paintP(r)
+  // The page already shows the number and the code: neither is repeated here, and there are no lists, regions or caps.
+  assert.deepEqual(walk(page).map(x=>x.tagName),['DIV','P','P','P','P','P'])
+  assert.deepEqual(lines(page),[['fact','время: 2023-11-14T22:13:20.000Z (1700000000000 мс)'],['fact','шаг: 7'],['fact','состояние: «Mid»'],['fact','запрос: q-1']])
+  assert.deepEqual(caveat(page),[r.caveat])
+  const shown=text(page)
+  assert.doesNotMatch(shown,/№5|№|request_sent|Отправка/)
+  assert.doesNotMatch(shown,/[А-ЯЁ]{4,}/)
+  assert.equal(walk(page).some(x=>['UL','H3','SMALL'].includes(x.tagName)||x.tabIndex!==undefined&&x.tabIndex===0||x.getAttribute?.('role')),false)
+  assert.equal(walk(page).filter(x=>x.className.split(' ').includes('dg-item')).length,0)
+  // Damaged and absent fields are painted as such, never as their values.
+  const sparse=paintP(P({code:'<b>RAW</b>',record:{step:'x',state:'<b>RAW</b>',request:'bad id'}},0))
+  assert.deepEqual(lines(sparse),[['unknown','время · нет данных'],['unknown','шаг · неверный формат'],['unknown','состояние · неверный формат'],['unknown','запрос · неверный формат']])
+  assert.equal(caveat(sparse).length,1)
+  assert.doesNotMatch(text(sparse),/RAW|<b>|bad id|undefined/)
+  // A refused record says why and claims nothing: no fields, no caveat.
+  for(const [event,index,why] of [[null,3,/Запись №4 не получена/],[rec('e',{}),-1,/Номер записи не назван/]]){
+    const page=paintP(P(event,index))
+    assert.deepEqual(walk(page).map(x=>[x.tagName,x.className]),[['DIV',''],['P','dg-foot']])
+    assert.match(text(page),why)
+    assert.deepEqual([lines(page),caveat(page)],[[],[]])
+  }
+  // A result that is not the clean mode, or not a valid record, is not painted as a record.
+  for(const bad of [null,undefined,5,'x',{},[],{kind:'diagnosis',summary:[]},{kind:'partial',valid:'yes',text:'x',fields:[{text:'RAW'}]},
+    {valid:true,text:'x',fields:[{text:'RAW'}]},{kind:'partial',text:'x',fields:[{text:'RAW'}]},{kind:'partial',valid:true,reason:'no_event',fields:null},
+    {kind:'partial',valid:true,fields:[{status:'read',text:{secret:'RAW'}}]}]){
+    const page=paintP(bad)
+    assert.deepEqual(walk(page).map(x=>[x.tagName,x.className]),[['DIV',''],['P','dg-foot']])
+    assert.equal(lines(page).length,0)
+    assert.doesNotMatch(text(page),/undefined|\[object/)
+  }
+  // Values of a wrong kind in a result never reach the page as text.
+  const hostile=paintP({kind:'partial',valid:true,text:'x',fields:[{status:'fact',label:{},text:{secret:'RAW'}},{status:'read',label:'a',text:'RAW'},null,5],caveat:{a:'RAW'}})
+  assert.deepEqual(lines(hostile),[['unknown',''],['fact','RAW']])
+  assert.deepEqual(caveat(hostile),[''])
+  // Hostile roots are left alone, and painting does not change the result.
+  paintPartial(null,r)
+  paintPartial({},r)
+  paintPartial({replaceChildren:5},r)
+  const copy=JSON.stringify(r)
+  paintP(r)
+  assert.equal(JSON.stringify(r),copy)
+})
+
+test('the clean mode leaves the full diagnosis as it was',()=>{
+  assert.equal(typeof partial,'function')
+  assert.equal(typeof paintPartial,'function')
+  assert.deepEqual(Object.keys(context.out).sort(),['diagnose','paintDiagnosis','paintPartial','partial'])
+  const m=model(report([check('Mid#1','chosen'),check('Mid#2','guard_false')]),saved,{taken:['Mid#1']})
+  const d=D(m)
+  assert.deepEqual(Object.keys(d).sort(),['gaps','kind','position','report','request','summary','taken'])
+  assert.equal(d.kind,'diagnosis')
+  const page=paint(d)
+  assert.match(text(page),/ПОЧЕМУ ЭТА СТРОКА/)
+  assert.doesNotMatch(text(page),/История проверена не полностью/)
+  // The same event in the clean mode says less on purpose: no restored item, no report, no journal, no taken rows.
+  const r=P(m.history.events[1],1)
+  assert.equal(r.kind,'partial')
+  assert.equal(r.record.step,2)
+  assert.equal(r.record.state,'Mid')
+  assert.deepEqual(kinds(paintP(r)),[])
+  assert.deepEqual(paintLines(r).map(x=>x[0]),['unknown','fact','fact','unknown'])
+})
+
+test('full and partial labels ignore inherited names',()=>{
+  for(const code of ['constructor','__proto__']){
+    const row=ev(code,2,'Mid')
+    const shown=text(paint(D(model(null,[row]))))
+    assert.ok(shown.includes(code))
+    assert.doesNotMatch(shown,/native code|object Object/)
+    assert.equal(P(row,0).record.label,code)
+  }
 })

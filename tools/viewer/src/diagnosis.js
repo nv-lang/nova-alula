@@ -6,6 +6,10 @@
 // event identity, so the binding says so for each field separately and the report stays aside.
 // paintDiagnosis(root,diagnosis) renders it once into an empty root through textContent only.
 // The event range of a request is the version segment of the cursor: an id may repeat in another version.
+// partial(event,index) is the clean mode for one record of a still incomplete history: it receives the record alone
+// (never the model), reads only what viewer.nv projects for an event row (code, record.{at,step,state,request}) and keeps
+// the record apart from the unknown cause, condition and result and from the binding of the whole prefix, which stays
+// unverified. paintPartial(root,result) renders a compact screen of it once into an empty root through textContent only.
 const diagnosisTools=(()=>{
 const list=v=>Array.isArray(v)?v:[]
 const obj=v=>v&&typeof v==='object'?v:{}
@@ -30,7 +34,7 @@ const journalSteps={intend:'намерение',admit:'допуск',timer:'до
 const eventLabels={machine_started:'Старт',instance_pinned:'Закрепление',event_accepted:'Событие принято',request_ordered:'Запрос',
   request_sent:'Отправка',request_repeated:'Отправка повторно',cancel_ordered:'Отмена заказана',cancel_sent:'Отмена отправлена',
   snapshot_ordered:'Сохранение',engine_resumed:'Возобновление',machine_finished:'Финиш',request_closed:'Закрытие'}
-const eventName=c=>eventLabels[c]||(/^[a-z_]{1,40}$/.test(c)?c:'событие без названия')
+const eventName=c=>has(eventLabels,c)?eventLabels[c]:(/^[a-z_]{1,40}$/.test(c)?c:'событие без названия')
 const outcomeName=o=>({lost:'ответ потерян',applied:'подтверждение',refused:'отказ',http1:'ответ HTTP',exit1:'выход процесса'})[o]||'исход не распознан'
 
 // Same layout as versions.js: a version owns its start up to the next valid start; an unclaimed or twice claimed start is a gap.
@@ -325,7 +329,7 @@ function paintDiagnosis(root,d){
   const p=m=>root.append(el('p','dg-part',m))
   const pos=d.position
   if(!pos){p('История не загружена: открытое событие отсутствует, разбор относится только к отчёту и снимку.')}
-  else p('Открытое событие №'+pos.n+' из '+pos.total+' · '+(eventLabels[pos.code]||pos.code)+' · шаг '+(pos.step??'—')+' · '+(pos.state||'—')+'.'+(!pos.request?' Идентификатор запроса не назван.':''))
+  else p('Открытое событие №'+pos.n+' из '+pos.total+' · '+labelOf(pos.code)+' · шаг '+(pos.step??'—')+' · '+(pos.state||'—')+'.'+(!pos.request?' Идентификатор запроса не назван.':''))
   const say=(cls,label,lines)=>{const box=ul(root,cls,label);for(const x of lines||[])item(box,x.kind,x.label,x.text);return box}
   say('dg-summary','Коротко',d.summary)
   const r=d.report
@@ -366,5 +370,68 @@ function paintDiagnosis(root,d){
   say('dg-gaps','Чего не хватает до доказательства',d.gaps.map((text,n)=>({kind:'unknown',label:'Разрыв №'+(n+1),text})))
   root.append(el('p','dg-foot','Факты — записи снимка и журнала. Восстановленное — повторное вычисление по отчёту, не прочитанное из журнала. Неизвестное экран не доказывает и не предполагает.'))
 }
-return {diagnose,paintDiagnosis}
+// A name is shown only as a plain short word of the projection; control characters, markup and anything else make it unfit.
+const plainName=(v,max=80)=>{const t=text(v,max);return t&&!/[\u0000-\u001f\u007f<>]/.test(t)?t:''}
+const labelOf=code=>has(eventLabels,code)?eventLabels[code]:code
+// One record of the history, by the real projection of viewer.nv: an event row is {code, record:{state, step, at, request}}.
+// Nothing else of the record is read: params, payload and any other field stay out, so a raw value never reaches the result.
+// A field is 'read', 'absent' (not named by the record) or 'damaged' (present in an unfit kind: never echoed).
+function partial(event,index){
+  const absent={code:'absent',time:'absent',step:'absent',state:'absent',request:'absent'}
+  const fail=(reason,text)=>({kind:'partial',valid:false,reason,record:null,status:absent,fields:[],caveat:'',text})
+  if(!Number.isSafeInteger(index)||index<0||index>=Number.MAX_SAFE_INTEGER)return fail('no_index','Номер записи не назван: запись для отдельного просмотра не выбрана.')
+  if(!event||typeof event!=='object'||Array.isArray(event))return fail('no_event','Запись №'+(index+1)+' не получена: сведений о ней нет.')
+  const r=obj(event.record)
+  let code='',status={...absent}
+  if(event.code!==null&&event.code!==undefined&&event.code!==''){
+    if(typeof event.code==='string'&&/^[a-z_]{1,40}$/.test(event.code)){code=event.code;status.code='read'}else status.code='damaged'
+  }
+  let time=null
+  if(Number.isSafeInteger(r.at)&&Math.abs(r.at)<=8.64e15){time=r.at;status.time='read'}else if(r.at!==null&&r.at!==undefined&&r.at!=='')status.time='damaged'
+  let step=null
+  if(Number.isSafeInteger(r.step)){step=r.step;status.step='read'}else if(r.step!==null&&r.step!==undefined&&r.step!=='')status.step='damaged'
+  const state=plainName(r.state,80)
+  status.state=r.state===null||r.state===undefined||r.state===''?'absent':state?'read':'damaged'
+  // A damaged identifier is not an absent one: the record names something that this screen refuses to show.
+  let request=''
+  if(typeof r.request==='string'&&safeWord.test(r.request)){request=r.request;status.request='read'}
+  else status.request=r.request===null||r.request===undefined||r.request===''?'absent':'damaged'
+  // One line per projected field: what it says, or that it is not named, or that it is present but unfit to show.
+  const field=(label,status,read)=>({label,status,text:status==='read'?read:label+(status==='damaged'?' · неверный формат':' · нет данных')})
+  const fields=[
+    field('время',status.time,'время: '+new Date(time).toISOString()+' ('+time+' мс)'),
+    field('шаг',status.step,'шаг: '+step),
+    field('состояние',status.state,'состояние: «'+state+'»'),
+    field('запрос',status.request,'запрос: '+request)]
+  const record={n:index+1,code,label:code?labelOf(code):'',time,step,state,request}
+  // The record is kept apart from what it does not carry and this mode does not read, and from the unchecked whole.
+  const caveat='История проверена не полностью. По одной записи нельзя установить причину, условия перехода и результат действия.'
+  return {kind:'partial',valid:true,reason:'read',record,status,fields,caveat,text:'Запись №'+record.n+' · '+(code?labelOf(code):'код не назван')+' · '+fields.map(f=>f.text).join(' · ')+'.'}
+}
+// A compact screen of one record: the number and the code are shown by the page itself, so only the time, the step, the
+// state, the request and one caveat are painted, as plain paragraphs through textContent only.
+function paintPartial(root,result){
+  if(!root||typeof root.replaceChildren!=='function')return
+  const el=(tag,cls,value)=>{
+    const item=document.createElement(tag)
+    item.className=cls
+    item.textContent=value
+    return item
+  }
+  const r=obj(result)
+  if(r.kind!=='partial'||r.valid!==true||typeof r.text!=='string'){
+    root.replaceChildren(el('p','dg-foot',r.kind==='partial'&&typeof r.text==='string'?r.text:'Результат отдельного просмотра не распознан.'))
+    return
+  }
+  root.replaceChildren()
+  for(const x of list(r.fields)){
+    if(!x||typeof x!=='object')continue
+    const status=['read','damaged'].includes(x.status)?x.status:'absent'
+    const line=el('p','dg-part dg-partial',typeof x.text==='string'?x.text:'')
+    line.dataset.kind=status==='read'?'fact':'unknown'
+    root.append(line)
+  }
+  root.append(el('p','dg-foot dg-partial-caveat',typeof r.caveat==='string'?r.caveat:''))
+}
+return {diagnose,paintDiagnosis,partial,paintPartial}
 })()

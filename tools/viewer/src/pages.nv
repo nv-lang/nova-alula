@@ -1,0 +1,116 @@
+module viewer
+
+import std.fs.{Fs}
+import std.encoding.json.{JsonValue}
+import std.runtime.sync.{Mutex}
+import std.time.duration
+
+// Access is serialized by the same admission permit as /model. The book
+// keeps only server-issued offsets, never event payloads or client state.
+#share
+type PageBook value priv {
+    ro lock Mutex
+    generation str, marks str, finished bool
+}
+
+fn PageBook.new() -> PageBook => {
+    lock: Mutex.new(), generation: "", marks: "", finished: false
+}
+
+fn PageBook @lookup(token str) -> Result[(str, int, int), str] {
+    consume guard = @lock.lock()
+    if token == "" { return Ok(("", 0, 0)) }
+    if token == @generation && @finished { return Ok((@generation, 0, -1)) }
+    for line in @marks.split("\n") {
+        ro parts = line.split(" ").collect()
+        if parts.len() == 3 && parts[0] == token {
+            return Ok((@generation, number(parts[1]), number(parts[2])))
+        }
+    }
+    Err("unknown page")
+}
+
+fn PageBook mut @remember(generation str, token str, offset int, count int) -> () {
+    consume guard = @lock.lock()
+    if generation != @generation {
+        @generation = generation
+        @marks = ""
+        @finished = false
+    }
+    if token == "" {
+        @finished = true
+    } else if !@marks.contains(token) {
+        @marks = @marks.concat("${token} ${offset} ${count}\n")
+    }
+}
+
+fn page_binding(path str) Fs -> Result[str, str] {
+    mut identity = ""
+    for name in ["machine.alula.json", "artifact", "registry.md", "executor.toml", "input.json", "inst.snapshot"] {
+        identity = identity.concat(sha(file("${path}/${name}")?))
+    }
+    for name in ["environment", "prepared", "inst.journal"] {
+        ro item = "${path}/${name}"
+        identity = identity.concat(if has_path(item) { sha(file(item)?) } else { "-" })
+    }
+    Ok(sha(identity))
+}
+
+fn PageBook mut @read_page(path str, token str, mut timing str) Fs Time -> Result[str, str] {
+    ro started = Monotonic.now()
+    ro mark = @lookup(token)?
+    ro binding = page_binding(path)?
+    ro chunk = event_slice("${path}/inst.events", mark.1)?
+    ro generation = sha("viewer-page-v1:${binding}:${chunk.digest}")
+    if token != "" && generation != mark.0 { return Err("changed generation") }
+    if mark.2 < 0 {
+        if binding != page_binding(path)? { return Err("changed source") }
+        return Ok(obj([("kind", JsonValue.str("unchanged")), ("generation", JsonValue.str(generation))]).to_str())
+    }
+    ro loaded = Monotonic.now()
+    ro tree = file("${path}/machine.alula.json")?
+    ro machine = parse(tree)?
+    if field(machine, "kind") != "machine" { return Err("invalid tree") }
+    ro frame = file("${path}/inst.snapshot")?
+    mut work = blank_prefix()
+    ro history = event_projection(path, tree, work, chunk.text, true, mark.2 > 0, chunk.more, frame)?
+    if work.count == 0 { return Err("empty page") }
+    ro count = mark.2 + work.count
+    ro offset = mark.1 + work.prefix.byte_len()
+    ro complete = !chunk.more && work.prefix.byte_len() == chunk.text.byte_len()
+    ro next = if complete { "" } else { sha("cursor:${generation}:${offset}:${count}") }
+    mut model = projection(machine).object() ?? JsonObject.new()
+    ro _ = model.insert("history", history)
+    ro _ = model.insert("explanation", JsonValue.null())
+    ro projected = Monotonic.now()
+    ro packet = obj([
+        ("kind", JsonValue.str("page")),
+        ("generation", JsonValue.str(generation)),
+        ("start", JsonValue.int(mark.2)),
+        ("count", JsonValue.int(count)),
+        ("complete", JsonValue.bool(complete)),
+        ("next", JsonValue.str(next)),
+        ("model", JsonValue.object(model))
+    ]).to_str()
+    ro encoded = Monotonic.now()
+    if binding != page_binding(path)? || has_path("${path}/viewer.history.json") {
+        return Err("changed source")
+    }
+    @remember(generation, next, offset, count)
+    ro load_ms = loaded.elapsed_since(started).millis()
+    ro project_ms = projected.elapsed_since(loaded).millis()
+    ro encode_ms = encoded.elapsed_since(projected).millis()
+    ro check_ms = Monotonic.now().elapsed_since(encoded).millis()
+    timing = "read;dur=${load_ms}, project;dur=${project_ms}, encode;dur=${encode_ms}, verify;dur=${check_ms}"
+    Ok(packet)
+}
+
+fn PageBook mut @respond_page(path str, token str, mut timing str) Fs Time -> str {
+    mut body = ""
+    with Fail[TimeoutError] = |_| interrupt () {
+        supervised(timeout: 20.to_seconds()) {
+            body = @read_page(path, token, timing) ?? "null"
+        }
+    }
+    body
+}
