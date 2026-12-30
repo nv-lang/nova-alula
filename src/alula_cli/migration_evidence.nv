@@ -1,0 +1,150 @@
+// Task 197. A host attests the boundary. The reader never executes or repairs an instance.
+module alula.alula_cli
+
+import std.encoding.json.{Json, JsonObject, JsonValue}
+import std.crypto.sha256.{Sha256}
+import std.fs.{symlink_metadata}
+import std.io.{ErrorKind}
+import std.text
+import alula.engine.{Snapshot, Pins, parse_journal_line, decode_snapshot}
+import alula.machine.{load_host}
+import alula.machine_run.{AlulaState, AlulaMachine, load_alula_machine}
+import alula.local_identity.{local_pins}
+
+fn me_hash(s str) -> str => Sha256.hash_str(s.bytes())
+
+fn me_file(path str, optional bool) Fs -> Result[str,str] {
+    match symlink_metadata(path_of(path)) {
+        Ok(meta) => if !meta.kind.is_file() { return Err("expected regular file") }
+        Err(e) => {
+            if optional && e.kind == ErrorKind.NotFound { return Ok("") }
+            return Err("missing or unreadable file")
+        }
+    }
+    ro text = read_file(path).ok_or("unreadable file")?
+    if optional && text == "" { return Err("empty environment pin") }
+    Ok(text)
+}
+
+fn me_object(text str) -> Result[JsonObject,str] =>
+    Json.parse(text).ok().ok_or("invalid JSON")?.object().ok_or("expected object")
+
+fn me_id(trace str) -> Result[str,str] {
+    ro dash = trace.find("-") ?? 0
+    if dash < 2 || !trace.starts_with("t") { return Err("invalid trace") }
+    for c in trace[1..dash].chars() {
+        if !c.is_ascii_digit() { return Err("invalid trace time") }
+    }
+    ro id = trace[dash + 1..]
+    if id == "" || id.byte_len() > 128 { return Err("invalid instance") }
+    for c in id.chars() {
+        if !c.is_ascii_lowercase() && !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '-' && c != '_' {
+            return Err("invalid instance")
+        }
+    }
+    Ok(id)
+}
+
+fn me_position(events str, trace str, high int, pins Pins, machine str) -> Result[int,str] {
+    if !events.ends_with("\n") { return Err("incomplete event journal") }
+    ro lines = events.split("\n").collect()
+    mut last = 0
+    for i in 0..lines.len() - 1 {
+        ro row = parse_journal_line(lines[i]).ok_or("invalid journal line")?
+        if row.trace != trace || row.step < 1 || row.step < last || row.step > high || row.step - last > 1 {
+            return Err("journal trace or position mismatch")
+        }
+        last = row.step
+        if i == 0 {
+            if row.event.code != "machine_started" || row.cause != "start-1" { return Err("missing start") }
+            mut found = false
+            for p in row.event.params { if p.name == "machine" && p.value == machine { found = true } }
+            if !found { return Err("wrong machine") }
+        } else if i == 1 {
+            if row.event.code != "instance_pinned" || row.cause != "pin" || last != 1 { return Err("missing pin") }
+            mut contract = ""
+            mut artifact = ""
+            for p in row.event.params {
+                if p.name == "contract" { contract = p.value }
+                if p.name == "artifact" { artifact = p.value }
+            }
+            if contract != pins.contract_id || artifact != pins.artifact_id { return Err("wrong journal pin") }
+        } else if row.event.code == "instance_pinned" || row.event.code == "machine_started" {
+            return Err("repeated start or pin")
+        }
+    }
+    if lines.len() < 3 || last != high { return Err("journal does not meet snapshot") }
+    Ok(lines.len() - 1)
+}
+
+fn me_side(dir str) Fs -> Result[(str, JsonValue),str] {
+    ro raw = me_file("${dir}/inst.snapshot", false)?
+    ro events = me_file("${dir}/inst.events", false)?
+    ro tree = me_file("${dir}/machine.alula.json", false)?
+    ro registry = me_file("${dir}/registry.md", false)?
+    ro host = load_host(registry, "").ok().ok_or("invalid registry")?
+    ro machine = load_alula_machine(tree, host).ok().ok_or("invalid machine")?
+    ro env = me_object(raw)?
+    ro step = lineage_whole(env.get("step") ?? JsonValue.null()).ok_or("invalid step")?
+    ro snapshot = Snapshot { step, data: compare_text(env, "data") }
+    ro state = decode_snapshot[AlulaState, AlulaMachine](machine, snapshot).ok_or("invalid snapshot")?
+    ro id = me_id(state.trace)?
+    ro pins = local_pins(id, tree, registry, me_file("${dir}/executor.toml", false)?,
+        me_file("${dir}/input.json", false)?, me_file("${dir}/environment", true)?)
+    if pins.artifact_id != me_file("${dir}/artifact", false)? || pins.artifact_id != state.pins.artifact_id ||
+        pins.contract_id != state.pins.contract_id { return Err("bundle or snapshot pin mismatch") }
+    ro position = me_position(events, state.trace, step, pins, machine.def.name)?
+    Ok((id, verify_obj([("artifact", JsonValue.str(pins.artifact_id)), ("contract", JsonValue.str(pins.contract_id)),
+        ("trace_sha256", JsonValue.str(me_hash(state.trace))), ("snapshot_sha256", JsonValue.str(me_hash(raw))),
+        ("events_sha256", JsonValue.str(me_hash(events))), ("step", JsonValue.int(step)), ("position", JsonValue.int(position))])))
+}
+
+fn me_boundary(a str, b str) Fs -> Result[JsonValue,str] {
+    ro old = me_side(a)?
+    ro next = me_side(b)?
+    if old.0 != next.0 { return Err("different instances") }
+    if compare_text(old.1.object().unwrap(), "artifact") == compare_text(next.1.object().unwrap(), "artifact") {
+        return Err("same artifact")
+    }
+    Ok(verify_obj([("instance", JsonValue.str(old.0)), ("from", old.1), ("to", next.1)]))
+}
+
+fn me_report(args []str) Fs -> Result[JsonValue,str] {
+    ro boundary = me_boundary(args[0], args[1])?
+    mut fields = [("format", JsonValue.str("alula-migration-evidence-v1")), ("boundary", boundary)]
+    if args.len() == 6 {
+        ro raw = me_file(args[3], false)?
+        if me_hash(raw) != args[5] { return Err("receipt digest mismatch") }
+        ro receipt = me_object(raw)?
+        ro commit = compare_text(receipt, "commit")
+        if receipt.len() != 4 || compare_text(receipt, "format") != "alula-migration-receipt-v1" ||
+            compare_text(receipt, "decision") != "migrated" || commit.trim() == "" ||
+            !compare_equal(receipt.get("boundary") ?? JsonValue.null(), boundary) { return Err("receipt mismatch") }
+        fields.push(("receipt_sha256", JsonValue.str(args[5])))
+        fields.push(("status", JsonValue.str("attested")))
+    } else {
+        fields.push(("status", JsonValue.str("gap")))
+    }
+    if !compare_equal(boundary, me_boundary(args[0], args[1])?) { return Err("instance changed") }
+    Ok(verify_obj(fields))
+}
+
+fn migration_command(args []str) Fs Io -> int {
+    if args.len() != 2 && (args.len() != 6 || args[2] != "--receipt" || args[4] != "--trusted-sha256") {
+        return usage_error("migration-evidence", "expected two directories and an optional pinned receipt")
+    }
+    match me_report(args) {
+        Err(why) => {
+            ro invalid = verify_obj([("format", JsonValue.str("alula-migration-evidence-v1")),
+                ("status", JsonValue.str("invalid")), ("reason", JsonValue.str(why))])
+            stdout_binary()
+            put_out("${analysis_json(invalid, 0)}\n")
+            1
+        }
+        Ok(report) => {
+            stdout_binary()
+            put_out("${analysis_json(report, 0)}\n")
+            if args.len() == 6 { 0 } else { 3 }
+        }
+    }
+}
