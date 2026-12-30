@@ -1,0 +1,201 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonValue}
+import std.fs.{Path, symlink_metadata}
+import alula.machine.{NamedText, Registry}
+import alula.machine_table.{MachineParty, FreeInputParty, find_party, find_state}
+import alula.machine_text.{translate_checked_with, error_text}
+import alula.machine_run.{AlulaMachine, AlulaState, NestedRegistry, check_registry, load_alula_machine, call_start, call_reply}
+import alula.engine.{Time, Journal, Store, Link, Incoming, EventKind, PartyRequest, OpenRequest, Snapshot, decode_snapshot, Pins, start_engine_pinned_in}
+import alula.durable.{file_store, file_journal, indexed_admit, SendResult, read_opt}
+
+type ChildBinding { party str, contract str, machine AlulaMachine }
+
+fn child_party(children []ChildBinding, party str) -> bool {
+    for c in children { if c.party == party { return true } }
+    false
+}
+
+// Only closed leaves can run in this profile. No host capabilities are
+// inherited. The config containing the complete sources is artifact-pinned.
+fn bind_children(parent AlulaMachine, sources []NamedText, host Registry) -> Result[[]ChildBinding, str] {
+    mut children = []ChildBinding.new()
+    mut registry = NestedRegistry.empty()
+    for source in sources {
+        ro report = translate_checked_with(source.text, host, []NamedText.new())
+        if report.errors.len() > 0 { return Err(error_text(report.errors[0], source.name)) }
+        ro leaf = match load_alula_machine(report.json, host) {
+            Ok(m) => m
+            Err(_) => return Err("invalid child tree")
+        }
+        if source.name != "${leaf.def.name}.alula.md" || leaf.def.parties.len() != 0 {
+            return Err("expected a matching leaf machine: ${source.name}")
+        }
+        mut used = false
+        for p in parent.def.parties {
+            if p.kind == MachineParty && p.nested == leaf.def.name {
+                children.push(ChildBinding { party: p.id, contract: digest(report.json), machine: leaf })
+                used = true
+            }
+        }
+        if !used { return Err("unused child ${source.name}") }
+        registry = registry.add(leaf.def.name, leaf)
+    }
+    for p in parent.def.parties {
+        if p.kind == MachineParty && !child_party(children, p.id) { return Err("missing child ${p.id}") }
+    }
+    if children.len() > 0 {
+        ro issues = check_registry(parent, registry)
+        if issues.len() > 0 { return Err(issues[0]) }
+    }
+    Ok(children)
+}
+
+fn leaf_link() -> Effect[Link] {
+    effect Link {
+        send(request) -> () {}
+        receive() -> Option[Incoming] { None }
+        cancel(request_id) -> () {}
+        ack(source) -> () {}
+    }
+}
+
+fn leaf_result(dir str, parent str, machine AlulaMachine, request PartyRequest[str], pins Pins) Fs Time -> SendResult {
+    ro key = "child-${request.id}"
+    for ext in ["events", "snapshot"] {
+        match read_opt("${dir}/${key}.${ext}") {
+            Ok(None) => ()
+            _ => return Lost("existing-child")
+        }
+    }
+    with Journal = file_journal(dir, key), Store = file_store(dir, key), Link = leaf_link() {
+        mut child = start_engine_pinned_in[AlulaState, AlulaMachine](machine, "${parent}/${request.id}", "${request.trace}/${request.id}", pins)
+        child.feed(call_start(request))
+        match call_reply(request.id, child.outcome()) {
+            Some(reply) => {
+                if reply.kind == EventKind.Answered { return Applied(reply.input) }
+                return Refused(reply.input)
+            }
+            None => return Lost("pending-child")
+        }
+    }
+}
+
+// Reading a finished leaf never sends start or appends engine_resumed.
+fn saved_leaf(dir str, machine AlulaMachine, id str, trace str, pins Pins) Fs -> Option[SendResult] {
+    ro raw = text_file("${dir}/child-${id}.snapshot").ok()?
+    ro o = Json.parse(raw).ok()?.object()?
+    ro step = o.get("step")?.int()?
+    ro data = o.get("data")?.str()?
+    ro state = decode_snapshot[AlulaState, AlulaMachine](machine, Snapshot { step, data })?
+    if state.pins.artifact_id != pins.artifact_id || state.pins.contract_id != pins.contract_id { return None }
+    if state.trace != "${trace}/${id}" || state.final_step != step { return None }
+    if state.final_kind == "answer" { return Some(Applied(state.final_text)) }
+    if state.final_kind == "refusal" { return Some(Refused(state.final_code)) }
+    None
+}
+
+fn deliver_child(mut run Session, children []ChildBinding, r OpenRequest, trace str, pause bool) Fs Time -> () {
+    for c in children {
+        if c.party != r.party { continue }
+        ro id = r.id
+        ro pins = Pins { contract_id: c.contract, artifact_id: digest("leaf-v1:${run.artifact}:${c.contract}:${id}:${digest(r.input)}") }
+        run.done.push(id)
+        match indexed_admit(run.index, run.dir, "inst", id, r.input.bytes()) {
+            Ok(OwnerPermitted(mut permit)) => {
+                ro request PartyRequest[str] = { id, attempt: r.attempt, party: r.party, input: r.input, idle_term: 0, trace, step: r.step }
+                ro answer = leaf_result(run.dir, run.id, c.machine, request, pins)
+                match permit.settle(answer) {
+                    Ok(true) => {
+                        enqueue(run, id, answer)
+                        if pause && run.stop == "" { run.stop = "child ready ${id}" }
+                    }
+                    _ => { run.stop = "unknown ${id} child publication" }
+                }
+            }
+            Ok(AlreadyDone(answer)) => {
+                ro saved = saved_leaf(run.dir, c.machine, id, trace, pins)
+                ro matches = match (saved, answer) {
+                    (Some(Applied(a)), Applied(b)) => a == b
+                    (Some(Refused(a)), Refused(b)) => a == b
+                    _ => false
+                }
+                if matches { enqueue(run, id, answer) }
+                else { run.stop = "unknown ${id} inconsistent child outcome" }
+            }
+            Ok(Unknown) => {
+                match saved_leaf(run.dir, c.machine, id, trace, pins) {
+                    Some(answer) => finish_lookup(run, id, answer, "child=${id}")
+                    None => { run.stop = "unknown ${id} child outcome" }
+                }
+            }
+            _ => { run.stop = "child admission error ${id}" }
+        }
+        return
+    }
+}
+
+fn free_signal(machine AlulaMachine, state AlulaState, name str) -> bool {
+    ro i = find_state(machine.def, state.name)
+    if i < 0 { return false }
+    ro party = find_party(machine.def, machine.def.states[i].party)
+    if party < 0 || machine.def.parties[party].kind != FreeInputParty { return false }
+    for signal in machine.def.parties[party].signals {
+        if signal.name == name { return machine.accepts_signal(state, name) }
+    }
+    false
+}
+
+type ResumeOptions { signal str, file str, snapshot str, pause bool }
+
+fn ordinary_resume() -> ResumeOptions => { signal: "", file: "", snapshot: "", pause: false }
+
+fn resume_options(a []str) -> Option[ResumeOptions] {
+    if a.len() == 3 { return Some(ordinary_resume()) }
+    if a[1] != "resume" { return None }
+    ro pause = a[a.len() - 1] == "--yield-child"
+    ro n = if pause { a.len() - 1 } else { a.len() }
+    if n == 3 { return Some(ResumeOptions { signal: "", file: "", snapshot: "", pause }) }
+    if n != 8 || a[3] != "--signal" || !word(a[4]) || a[6] != "--snapshot" || a[7].byte_len() != 64 { return None }
+    Some(ResumeOptions { signal: a[4], file: a[5], snapshot: a[7], pause })
+}
+
+// Resolve explicit sibling files once, before prepare takes the identity
+// of the bundle. Resume only reads the expanded, pinned config.
+fn source_settings(path str) Fs -> Result[str, str] {
+    ro raw = text_file(path)?
+    if !raw.contains("leaf_") { return Ok(raw) }
+    mut parts = path.replace("\\", "/").split("/")
+    ro names = parts.collect()
+    mut prefix = ""
+    mut i = 0
+    while i + 1 < names.len() {
+        prefix = "${prefix}${names[i]}/"
+        i += 1
+    }
+    mut lines = []str.new()
+    mut expanded = false
+    for original in raw.split("\n") {
+        ro line = original.trim_ascii()
+        if !line.starts_with("leaf_") {
+            lines.push(original)
+            continue
+        }
+        ro at = line.find("=") ?? -1
+        if at <= 5 { return Err("invalid leaf binding") }
+        ro name = line[5..at].trim_ascii()
+        ro file = match Json.parse(line[at + 1..].trim_ascii()) { Ok(v) => v.str() ?? "", Err(_) => "" }
+        if !word(name) || !word(file.strip_suffix(".alula.md") ?? "") { return Err("expected sibling machine filename") }
+        ro source = "${prefix}${file}"
+        match symlink_metadata(Path.posix(source)) {
+            Ok(m) if m.is_file() => ()
+            _ => return Err("expected regular leaf source")
+        }
+        ro body = JsonValue.str(text_file(source)?).to_str()
+        lines.push("child_${name} = ${body}")
+        expanded = true
+    }
+    if !expanded { return Ok(raw) }
+    lines.push("# source-config-sha256 ${digest(raw)}")
+    Ok(lines.join("\n"))
+}

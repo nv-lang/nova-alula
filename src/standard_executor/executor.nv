@@ -10,9 +10,9 @@ import std.crypto.sha256.{Sha256}
 import std.time.duration
 import std.text
 import alula.machine.{load_host, NamedText, FieldDef, TypeSpec, VariantType, TextType, IntType, BoolType, ListType, RecordType}
-import alula.machine_table.{ServiceParty}
+import alula.machine_table.{ServiceParty, MachineParty, FreeInputParty}
 import alula.machine_text.{translate_checked_with, error_text}
-import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine}
+import alula.machine_run.{AlulaMachine, AlulaState, load_alula_machine, accept_table_signal}
 import alula.engine.{Pins, Journal, Store, Link, EventKind, Incoming, OpenRequest, start_engine_pinned, resume_engine_pinned}
 import alula.durable.{read_opt, take, release, write_whole, instance_dirs, file_journal, file_store, owner_index}
 import http.{Http}
@@ -55,7 +55,7 @@ fn word(s str) -> bool {
 }
 
 type Bundle { tree str, registry str, config str, input str, environment str }
-type Settings { providers []ProviderMount, services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
+type Settings { sources []NamedText, children []ChildBinding, providers []ProviderMount, services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
 
 fn settings(text str) -> Result[Settings, str] {
     // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
@@ -72,6 +72,7 @@ fn settings(text str) -> Result[Settings, str] {
     mut route = ""
     mut lookup = ""
     mut timer = false
+    mut sources = []NamedText.new()
     mut queue = 0
     mut grace = -1
     mut authority = ""
@@ -87,7 +88,12 @@ fn settings(text str) -> Result[Settings, str] {
         if seen.contains(key) { return Err("duplicate setting ${key}") }
         seen.push(key)
         ro value = line[at + 1..].trim_ascii()
-        if key.starts_with("provider_") {
+        if key.starts_with("child_") {
+            ro name = key[6..]
+            ro body = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
+            if !word(name) || body == "" { return Err("invalid child source") }
+            sources.push(NamedText { name: "${name}.alula.md", text: body.replace("\r\n", "\n") })
+        } else if key.starts_with("provider_") {
             ro service = key[9..]
             ro provider = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
             if !word(service) || builtin(service) != Unbound || (builtin(provider) == Unbound && provider != "approval") {
@@ -170,14 +176,14 @@ fn settings(text str) -> Result[Settings, str] {
     for mount in providers {
         if mount_index(services, mount.id) >= 0 { return Err("ambiguous service binding") }
     }
-    Ok(Settings { providers, services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
+    Ok(Settings { sources, children: []ChildBinding.new(), providers, services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
 }
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
 
-fn compile_source(source str, contents str, declarations str) -> Result[str, str] {
+fn compile_source(source str, contents str, declarations str, config str) -> Result[str, str] {
     ro host = match load_host(declarations, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
-    ro report = translate_checked_with(contents.replace("\r\n", "\n"), host, []NamedText.new())
+    ro report = translate_checked_with(contents.replace("\r\n", "\n"), host, settings(config)?.sources)
     if report.errors.len() > 0 { return Err(error_text(report.errors[0], source)) }
     Ok(report.json)
 }
@@ -185,8 +191,8 @@ fn compile_source(source str, contents str, declarations str) -> Result[str, str
 fn prepare(source str, registry str, config str, input str) Fs Os -> Result[Bundle, str] {
     ro contents = text_file(source)?
     ro declarations = text_file(registry)?
-    ro tree = compile_source(source, contents, declarations)?
-    ro bindings = text_file(config)?
+    ro bindings = source_settings(config)?
+    ro tree = compile_source(source, contents, declarations, bindings)?
     ro start = text_file(input)?
     Ok(Bundle { tree, registry: declarations, config: bindings, input: start, environment: environment_pin(bindings, start)? })
 }
@@ -227,7 +233,9 @@ fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
     if machine.def.alula_version != "0.38" && machine.def.alula_version != "0.37" && machine.def.alula_version != "0.36" {
         return Err("expected a 0.38, 0.37 or 0.36 tree")
     }
+    cfg.children = bind_children(machine, cfg.sources, host)?
     for p in machine.def.parties {
+        if p.kind == MachineParty || (p.kind == FreeInputParty && cfg.children.len() > 0) { continue }
         if p.kind != ServiceParty || p.parse.len() != 0 { return Err("unsupported binding ${p.id}") }
         if mount_index(cfg.services, p.id) >= 0 {
             register_service(cfg.services, p, machine.def.types, digest(b.registry))?
@@ -264,8 +272,8 @@ fn save_bundle(dir str, b Bundle, pins Pins) Fs -> Result[(), str] {
     save("${dir}/artifact", pins.artifact_id)
 }
 
-fn execute_bundle(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> Result[int, str] {
-    render_run(drive_instance(dir, id, b, fresh, true, false)?)
+fn execute_bundle(dir str, id str, b Bundle, fresh bool, options ResumeOptions) Fs Os Io Time -> Result[int, str] {
+    render_run(drive_selected(dir, id, b, fresh, true, false, options)?)
 }
 
 fn render_run(outcome RunOutcome) Io -> Result[int, str] {
@@ -284,6 +292,10 @@ type RunOutcome enum
     | SleepingRun(Wake)
 
 fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bool) Fs Os Io Time -> Result[RunOutcome, str] {
+    drive_selected(dir, id, b, fresh, announce, poll_only, ordinary_resume())
+}
+
+fn drive_selected(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bool, options ResumeOptions) Fs Os Io Time -> Result[RunOutcome, str] {
     ro checked = checked_bundle(b)?
     ro machine = checked.0
     ro cfg = checked.1
@@ -294,6 +306,10 @@ fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
         ro saved = text_file("${dir}/artifact")?
         if pins.artifact_id != saved { return Err("instance artifacts changed") }
     }
+    ro signal = options.signal != ""
+    if (signal || options.pause) && cfg.children.len() == 0 { return Err("expected nested machine") }
+    if signal && digest(text_file("${dir}/inst.snapshot")?) != options.snapshot { return Err("stale signal snapshot") }
+    ro payload = if signal { text_file(options.file)? } else { "" }
     mut run = Session { index: owner_index(), dir, id, artifact: pins.artifact_id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh,
         poll_only, wake_at: 0, wake_id: "", recovered: []OpenRequest.new() }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
@@ -312,14 +328,32 @@ fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
             e.feed(Incoming.incoming(EventKind.Input, "start", None, b.input))
             if !e.state().started && !e.is_finished() { return Err("input was not accepted") }
         }
+        if signal {
+            if e.is_finished() || e.open_requests().len() > 0 || !free_signal(machine, e.state(), options.signal) {
+                return Err("signal not expected")
+            }
+            ro result = accept_table_signal(e, Incoming.signal(options.signal, payload))?
+            match result.disposition {
+                Applied => ()
+                _ => return Err("signal ignored")
+            }
+        }
         e.dispatch()
         for request in e.open_requests() {
             if run.stop == "" && !run.done.contains(request.id) && !e.is_suspended() {
-                perform(run, request.id, request.party, request.input)
+                if !child_party(cfg.children, request.party) { perform(run, request.id, request.party, request.input) }
             }
         }
         mut steps = 0
         while run.stop == "" && !e.is_finished() && !e.is_suspended() && steps < 128 {
+            if cfg.children.len() > 0 {
+                for request in e.open_requests() {
+                    if run.stop == "" && !run.done.contains(request.id) {
+                        deliver_child(run, cfg.children, request, e.trace(), options.pause)
+                    }
+                }
+                if run.stop != "" { break }
+            }
             if e.pump() == 0 { break }
             steps += 1
         }
@@ -337,10 +371,10 @@ fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
     }
 }
 
-fn locked(dir str, id str, b Bundle, fresh bool) Fs Os Io Time -> int {
+fn locked(dir str, id str, b Bundle, fresh bool, options ResumeOptions) Fs Os Io Time -> int {
     match take(dir, "inst", id) {
         Ok(Taken(consume l)) => {
-            ro outcome = execute_bundle(dir, id, b, fresh)
+            ro outcome = execute_bundle(dir, id, b, fresh, options)
             if release(l).is_err() { return error("cannot release instance") }
             match outcome { Ok(code) => code, Err(reason) => error(reason) }
         }
@@ -352,13 +386,14 @@ export fn execute_instance() Fs Os Io Time -> int {
     ro a = args().collect()
     if a.len() >= 2 && a[1] == "callback" { return callback_command(a) }
     if a.len() == 3 && a[2] == "--help" {
-        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID\nalula watch ID\nalula poll-timer ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
+        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID [--signal NAME FILE --snapshot SHA256] [--yield-child]\nalula watch ID\nalula poll-timer ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
         return 0
     }
     ro root = ".alula"
     if a[1] == "prepare" { return prepare_instance(root, a) }
     if a[1] == "resume" || a[1] == "watch" || a[1] == "poll-timer" {
-        if a.len() != 3 || !word(a[2]) { return 2 }
+        if a.len() < 3 || !word(a[2]) { return 2 }
+        ro options = match resume_options(a) { Some(o) => o, None => return 2 }
         ro dir = "${root}/${a[2]}"
         match symlink_metadata(Path.posix(dir)) {
             Ok(m) => { if !m.is_dir() { return error("not an instance directory") } }
@@ -368,7 +403,7 @@ export fn execute_instance() Fs Os Io Time -> int {
         if a[1] == "poll-timer" { return poll_timer(dir, a[2]) }
         if a[1] == "watch" { return watch_instance(dir, a[2]) }
         ro b = match restore(dir) { Ok(x) => x, Err(e) => return error(e) }
-        return locked(dir, a[2], b, false)
+        return locked(dir, a[2], b, false, options)
     }
     if a.len() != 9 || a[3] != "--registry" || a[5] != "--config" || a[7] != "--input" {
         ro _ = error("expected start FILE --registry FILE --config FILE --input FILE")
@@ -378,7 +413,7 @@ export fn execute_instance() Fs Os Io Time -> int {
     ro id = "i-${Time.now().unix_millis()}-${Os.pid()}"
     ro dir = "${root}/${id}"
     if !instance_dirs(root, dir, id) { return error("cannot publish instance directory") }
-    locked(dir, id, b, true)
+    locked(dir, id, b, true, ordinary_resume())
 }
 
 fn text_field(name str) -> FieldDef => { name, spec: TextType }
