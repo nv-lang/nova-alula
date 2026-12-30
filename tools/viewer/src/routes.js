@@ -181,6 +181,14 @@ function mountPlayback() {
   return {stop, update}
 }
 
+function graphSelection(viewport,selection){
+  return selection && [...viewport.querySelectorAll('[data-kind]')].find(el=>el.dataset.id===selection.id&&el.dataset.kind===selection.kind)
+}
+function revealGraphTarget(target){
+  const anchor=target?.querySelector('polygon')||target
+  anchor?.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'})
+}
+
 function mountScenarioGraph(container, data, onSelect, vertical) {
   container.classList.toggle('map-vertical', vertical)
   return mountGraph(container, data, {

@@ -33,6 +33,17 @@ async function check(page, horizontal, mode) {
   page.setDefaultTimeout(4000)
   await page.route('**/*', route => route.abort())
   await page.setContent(html)
+  await page.evaluate(() => document.fonts.ready)
+  const bounds = page.viewportSize()
+  for (const width of [bounds.width, 860, bounds.width]) {
+    await page.setViewportSize({ ...bounds, width })
+    const size = await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const view = document.querySelector('.canvas > div')
+      return [view.scrollWidth, view.clientWidth]
+    })
+    assert.equal(size[0], size[1], 'vertical graph overflows at ' + width)
+  }
   const rotate = page.locator('.orientation')
   if (horizontal) await rotate.click()
   await page.locator(mode).click()

@@ -17,13 +17,14 @@ function frameGraph(mode){
   if(mode==='manual')return
   chart.fitWidth()
   if(mode!=='read')return
-  // Keep the initial action readable on wide graphs without changing explicit fit modes.
+  // Vertical reading must stay within the width left by the minimap.
   const initial=viewport.querySelector('[data-kind=node][data-active=true]')||
     viewport.querySelector('[data-kind=node]')
   const height=initial?.getBoundingClientRect().height
   if(!height)return
-  if(height<45||height>63)chart.zoomBy(Math.max(45,Math.min(63,height))/height)
-  initial.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'})
+  if(height>63)chart.zoomBy(63/height)
+  else if(!vertical&&height<45)chart.zoomBy(45/height)
+  revealGraphTarget(graphSelection(viewport,selection) || initial)
 }
 function manualZoom(){framing='manual'}
 function trackWheel(event){if(event.ctrlKey)manualZoom()}
@@ -246,6 +247,8 @@ function paint(delivery=false){
     if(!chart){
       $('canvas').replaceChildren()
       chart=mountScenarioGraph(viewport,{nodes,edges},onSelect,vertical)
+      resize.disconnect()
+      resize.observe(viewport.firstElementChild)
       frameGraph('read')
     }else chart.update({nodes,edges})
   }catch(error){
@@ -615,16 +618,12 @@ $('follow').onclick=()=>{
   paint()
 }
 const resize=new ResizeObserver(()=>frameGraph(framing))
-resize.observe($('canvas'))
 function rotate(){if(model){
   const keepJournal=journal
   chart?.destroy();chart=null;paint()
-  if(selection){
-    const target=[...$('canvas').querySelectorAll('[data-kind]')].find(el=>el.dataset.id===selection.id&&el.dataset.kind===selection.kind)
-    target?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
-    const anchor=target?.querySelector('polygon')||target
-    anchor?.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'})
-  }
+  const target=graphSelection(viewport,selection)
+  target?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+  revealGraphTarget(target)
   if(keepJournal)$('effects').click()
 }}
 $('orientation').onclick=()=>{
