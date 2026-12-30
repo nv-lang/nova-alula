@@ -1,9 +1,14 @@
-"""Check structured verdicts using mutations of two shipped machines."""
+"""Check structured verdicts using mutations of two shipped machines.
+
+Task 196: the missing handler, the handler under a condition and the non-goal recovery
+cycle, every one through the CLI with a negative control."""
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+verify_progress = Path(__file__).resolve().parents[1] / "verify" / "retry-progress.json"
 
 cli = Path(sys.argv[1]).resolve(strict=True)
 examples = Path(__file__).resolve().parents[2] / "examples"
@@ -50,3 +55,147 @@ with tempfile.TemporaryDirectory() as tmp:
           .replace("size > 10", "size > 9223372036854775807"),
           "Measure", "violation", "size = 9223372036854775807")
     trial(directory, gap.replace("size > 10", "size > 10 && size < 20"), "Measure", "unproven")
+
+
+# Task 196. One appeal to an agent whose result is the variant Outcome { Done, Retry, Fail }.
+def crt_machine(rows, common=()):
+    return {"kind": "machine", "alula_version": "0.38", "machine": "Crt", "revision": 1,
+            "title": "Crt",
+            "types": {"variants": [{"name": "Outcome", "cases": [{"name": "Done"}, {"name": "Retry"},
+                                                                   {"name": "Fail"}]}]},
+            "data": [], "parties": [{"name": "agent", "id": "agent", "kind": "agent", "result": "Outcome",
+                                     "counter": "agent_attempt"}],
+            "initial": "Ask", "common_events": list(common),
+            "states": [{"name": "Ask", "kind": "appeal", "reads": [], "party": "agent", "inputs": [],
+                        "accept": [], "rows": rows},
+                       {"name": "Fin", "kind": "end", "reads": []}],
+            "ends": {"result": "str", "rows": [{"state": "Fin", "n": 1, "when": {"op": "lit", "value": True},
+                                                "answer": {"kind": "answer", "value": {"op": "lit", "value": ""}}}]}}
+
+
+def crt_row(n, variant, to="Fin", cond=None):
+    row = {"n": n, "event": {"kind": "answer_variant", "variant": variant}, "actions": [], "to": to}
+    if cond is not None:
+        row["cond"] = cond
+    return row
+
+
+def rows_of(data, status):
+    return [row for row in data["checks"] if row["status"] == status]
+
+
+def crt_trial(directory, machine, status, code, verified, violation, unproven):
+    source = directory / "crt.alula.json"
+    source.write_text(json.dumps(machine), encoding="utf-8")
+    result = subprocess.run([cli, "coverage", source, "--json"], cwd=directory, capture_output=True, timeout=30)
+    assert result.returncode == code, result
+    data = json.loads(result.stdout)
+    assert data["status"] == status and data["scope"] == "forks-and-response-variants", data
+    assert all(row["kind"] == "response" and row["state"] == "Ask" for row in data["checks"]), data
+    for name, want in (("verified", verified), ("violation", violation), ("unproven", unproven)):
+        assert sorted(row["detail"] for row in rows_of(data, name)) == sorted(want), (name, data)
+    return data
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    for name in ("registry.md", "journal.md"):
+        if (examples / name).exists():
+            (directory / name).write_bytes((examples / name).read_bytes())
+    done, retry, fail = crt_row(1, "Done"), crt_row(2, "Retry", "@same"), crt_row(3, "Fail")
+
+    # The missing handler: the case without a row of its own and without a common row.
+    crt_trial(directory, crt_machine([done, retry]), "violation", 1,
+              ["case Done of Outcome: row Ask#1", "case Retry of Outcome: row Ask#2"],
+              ["missing case Fail of Outcome: no row of the state and no common event fits it"], [])
+    # Control: the third row closes the appeal.
+    crt_trial(directory, crt_machine([done, retry, fail]), "verified", 0,
+              ["case Done of Outcome: row Ask#1", "case Retry of Outcome: row Ask#2",
+               "case Fail of Outcome: row Ask#3"], [], [])
+    source = directory / "crt.alula.json"
+    guarded = crt_row(3, "Fail", cond={"op": "lit", "value": True})
+    source.write_text(json.dumps(crt_machine([done, retry, guarded])), encoding="utf-8")
+    result = subprocess.run([cli, "coverage", source, "--json"], cwd=directory, capture_output=True, timeout=30)
+    assert result.returncode == 2 and result.stdout == b"", result
+    assert b"rows[2].cond: a row of an appeal has no condition" in result.stderr, result
+
+    # The table of the kinds admits only signals as common events, so no common row can close
+    # a response variant through the CLI: both the plain and the guarded common answer are
+    # an input error (exit 2), the report is not printed.
+    whole = {"n": 1, "event": {"kind": "answer"}, "actions": [], "to": "Fin"}
+    for common in (whole, dict(whole, cond={"op": "lit", "value": True})):
+        source = directory / "crt.alula.json"
+        source.write_text(json.dumps(crt_machine([done, retry], [common])), encoding="utf-8")
+        result = subprocess.run([cli, "coverage", source, "--json"], cwd=directory, capture_output=True, timeout=30)
+        assert result.returncode == 2 and result.stdout == b"" and b"check:" in result.stderr, result
+
+    # Before start an expiration is ignored. The witness must not credit
+    # a handler that never ran.
+    retry_machine = (examples / "retry.alula.md").read_text(encoding="utf-8")
+    (directory / "retry.alula.md").write_text(retry_machine, encoding="utf-8")
+    silent = {"label": "silent", "event": {"kind": "expired", "name": "timeout", "request": "agent-1",
+                                           "step": 1, "at": 6000}}
+    def progress(events, expect):
+        scenario = directory / "progress.json"
+        scenario.write_text(json.dumps({"initial": "Ask", "accept": ["Accepted"], "events": events}), encoding="utf-8")
+        args = [cli, "verify", "retry.alula.md", "--scenario", "progress.json", "--progress", "--repeat", "2", "--json"]
+        result = subprocess.run(args, cwd=directory, capture_output=True, timeout=60)
+        assert result.returncode == expect[0], result
+        data = json.loads(result.stdout)
+        assert data["verdict"] == expect[1] and data["progress"] == "all_event_sequences", data
+        assert data["cutoff"] == [] and data["evidence"]["identical"] is True and data["evidence"]["repeat"] == 2, data
+        runs = data["evidence"]["runs"]
+        assert len(runs) == 2 and runs[0] == runs[1], data
+        text = subprocess.run(args[:-1], cwd=directory, capture_output=True, timeout=60)
+        assert text.returncode == expect[0], text
+        for line in expect[2]:
+            assert line in text.stdout.decode("utf-8"), (line, text.stdout)
+        return data
+
+    data = progress([silent], (1, "violated", ["counterexample (cycle)", "repeat from Ask:",
+                                               "silent: stay, rows [], orders [journal]"]))
+    example = data["counterexample"]
+    assert example["kind"] == "cycle" and example["state"] == "Ask" and example["path"] == [], example
+    assert [(e["label"], e["transition"]) for e in example["cycle"]] == [("silent", "stay")], example
+    assert data["summary"]["accept"] == 0, data
+    # Control: the shipped scenario reaches the goal, and an ignored event that stays in the appeal
+    # is a repeat of the same kind: reported with the goal reached.
+    args = [cli, "verify", "retry.alula.md", "--scenario", verify_progress, "--progress", "--repeat", "2", "--json"]
+    result = subprocess.run(args, cwd=directory, capture_output=True, timeout=60)
+    assert result.returncode == 1, result
+    data = json.loads(result.stdout)
+    example = data["counterexample"]
+    assert example["kind"] == "cycle" and example["state"] == "Ask" and example["path"] == [], data
+    assert [(e["label"], e["transition"], e["matched_rows"]) for e in example["cycle"]] == [("answer", "stay", [])], example
+    assert data["summary"]["accept"] == 1 and data["evidence"]["identical"] is True, data
+    # Enter Review through actual steps. Give the same snapshot both an
+    # explicit self-loop and a successful exit. Only one row changes.
+    controls = json.loads(verify_progress.read_text(encoding="utf-8"))["events"]
+    again = {"label": "again", "event": {"kind": "input", "name": "again", "step": 5, "at": 1300}}
+    snap = {"state": "Ask", "started": False, "input": None, "data": None}
+    for control in controls[:2]:
+        (directory / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+        (directory / "event.json").write_text(json.dumps(control["event"]), encoding="utf-8")
+        step = subprocess.run([cli, "inspect", "retry.alula.md", "snapshot.json", "event.json", "--json"],
+                              cwd=directory, capture_output=True, check=True, timeout=30)
+        snap = json.loads(step.stdout)["after"]
+    assert snap["state"] == "Review", snap
+    rule = next(line for line in retry_machine.splitlines() if line.startswith("| signal(again)"))
+    scenario = {"start": snap, "accept": ["Accepted"], "events": [again, controls[2]]}
+    (directory / "progress.json").write_text(json.dumps(scenario), encoding="utf-8")
+    for destination, code in (("same", 1), ("Accepted", 0)):
+        replacement = f'| signal(again) |  | journal("review_again") | {destination} |  |'
+        (directory / "retry.alula.md").write_text(retry_machine.replace(rule, replacement), encoding="utf-8")
+        result = subprocess.run([cli, "verify", "retry.alula.md", "--scenario", "progress.json",
+                                 "--progress", "--repeat", "2", "--json"], cwd=directory,
+                                capture_output=True, timeout=60)
+        assert result.returncode == code, result
+        data = json.loads(result.stdout)
+        assert data["summary"]["accept"] >= 1 and data["evidence"]["identical"], data
+        if code:
+            witness = data["counterexample"]
+            assert witness["kind"] == "cycle", witness
+            assert [(e["label"], e["matched_rows"]) for e in witness["cycle"]] == [("again", ["Review#2"])], witness
+        else:
+            assert data["verdict"] == "verified" and data["counterexample"] is None, data
+    print("PASS 196: missing handler, conditional handler, recovery cycle")
