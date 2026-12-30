@@ -40,12 +40,15 @@ def verify_inputs(root, cli, first, entries, sha, publish, finish, pool, launche
     conflict = make(5, b"src/a.nv\n")
     plan = dict(first, version=3, task_root=str(batch), items=[a, b])
     finish(publish(dict(plan, items=[a, conflict])), 1)
+    child = make(5, b"src/a.nv/child\n")
+    for group in ([a, child], [child, a]):
+        finish(publish(dict(plan, items=group)), 1)
     assert not (root / ".alula/demo.current").exists()
     d = store / b["key"]
     paths = d / "plan/1.paths"
     saved = paths.read_bytes()
     for invalid in [b"", b"\n", b"a", b"a\r\n", b"/a\n", b"-a\n", b"a/../b\n",
-                    b"a/.b\n", b"a//b\n", b"a\na\n", b"a\n\n", b"a\xff\n"]:
+                    b"a/.b\n", b"a//b\n", b"a\na\n", b"a\na.txt\na/b\n", b"a/b\na\n", b"a\n\n", b"a\xff\n"]:
         paths.write_bytes(invalid)
         key(d, False)
     paths.unlink()

@@ -184,7 +184,8 @@ batch. List one relative ASCII file name per LF-terminated line in 1.paths.
 Use letters, digits, underscore, dash, slash and dot. No leading slash, dot
 or dash, repeated dots or slashes, hidden components or trailing slash.
 List up to 256 paths per task and 4096 across the entire generation, including
-held items. Exact duplicates stop publication. This does not restrict process
+held items. Exact duplicates and ancestor/descendant pairs stop publication
+regardless of order. This does not restrict process
 writes. Keep the inputs immutable and serialize any updates with publication.
 The owner still binds each key to the prepared artifact and authorized command.
 The executor checks file identity, not the meaning of free-form instructions.
