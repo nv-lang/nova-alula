@@ -135,9 +135,10 @@ function edgeDetails(area,edge,tree){
   if(i>=0){
     const j=tree.states[i].rows.indexOf(edge.rule)
     add(source,'p',tree.meta.machine+' · ревизия '+tree.meta.revision+' · /states/'+i+'/rows/'+j)
+    if(!live && typeof verifiedDocument!=="undefined")openBoundSource(source,verifiedDocument,i,j)
     add(source,'pre',JSON.stringify(edge.rule,null,2))
   }
-  add(source,'p','Это проекция схемы. Привязка к строке Markdown отсутствует.')
+  if(typeof verifiedDocument==='undefined')add(source,'p','Это проекция схемы. Привязка к строке Markdown отсутствует.')
   area.prepend(summary)
   area.scrollTop=0
 }

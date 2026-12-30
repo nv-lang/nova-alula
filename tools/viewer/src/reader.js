@@ -1,5 +1,5 @@
 // A document is local to this dialog. Never feed source-derived nodes into live state.
-function mountReader(root,source,name){
+function mountReader(root,source,name,initialLine=null){
  const lines=source.split(/\r?\n/)
  const sections=[{title:name,line:1,items:[]}],states=new Map(),rules=new Map()
  let fence=false,table
@@ -105,6 +105,58 @@ function mountReader(root,source,name){
    if(anchor)anchor.scrollIntoView({block:'center'})
  }
  search.oninput=()=>show(mode)
- show(mode)
+ if(initialLine===null)show(mode)
+ else go(initialLine)
  return ()=>chart?.destroy()
+}
+
+// Present only in a local export. Never persist or send the selected file.
+function openBoundSource(root, binding, stateIndex, rowIndex) {
+  const place = binding.places.find(([i,j]) => i === stateIndex && j === rowIndex)
+  const text = add(root, 'p', place ? 'Место привязки в Markdown · строка ' + place[2] :
+    'Компилятор не указал однозначную строку. Можно открыть весь документ.')
+  const button = add(root, 'button', 'Выбрать и сверить Markdown', 'source-verify')
+  const picker = add(root, 'input', '')
+  picker.type = 'file'
+  picker.accept = '.md'
+  picker.hidden = true
+  const status = add(root, 'p', '', 'source-result')
+  status.setAttribute('role','status')
+  button.onclick = () => picker.click()
+  picker.onchange = async () => {
+    const file = picker.files[0]
+    picker.value = ''
+    if (!file || button.disabled) return
+    button.disabled = true
+    try {
+      if (file.size > 4194304) throw Error()
+      const bytes = await file.arrayBuffer()
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+      const hex = Array.from(digest, n => n.toString(16).padStart(2,'0')).join('')
+      if (hex !== binding.digest) {
+        status.textContent = 'Файл отличается от сверенного документа. Переход отменён.'
+        return
+      }
+      if (!button.isConnected) return
+      const source = new TextDecoder('utf-8',{fatal:true}).decode(bytes)
+      const box = add(document.body, 'dialog', '', 'local-reader')
+      const close = add(box, 'button', 'Вернуться к правилу')
+      add(box, 'p', text.textContent + '. Компиляция совпала с деревом. Для библиотеки это может быть строка подключения.')
+      const body = add(box, 'div', '')
+      let release
+      close.onclick = () => box.close()
+      box.onclose = () => {
+        release?.()
+        box.remove()
+        if (button.isConnected) button.focus()
+      }
+      status.textContent = 'Содержимое файла совпало.'
+      box.showModal()
+      release = mountReader(body, source, 'Сверенный документ', place?.[2] ?? null)
+    } catch {
+      status.textContent = 'Не удалось сверить файл. Требуется локальный файл до 4 МиБ и доступ к Web Crypto.'
+    } finally {
+      button.disabled = false
+    }
+  }
 }
