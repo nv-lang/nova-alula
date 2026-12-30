@@ -1,0 +1,190 @@
+// Owner-trusted, read-only event projection. The instance never supplies
+// the reviewer, the source directory, the report paths or the verdict.
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject, JsonValue}
+import std.fs.{Path, canonicalize, symlink_metadata}
+import alula.machine_run.{AlulaMachine, AlulaState}
+import alula.machine_table.{FreeInputParty, find_party, find_state}
+import alula.machine.{BoolType, TextType}
+import alula.engine.{Pins, EventRecord, Snapshot, decode_snapshot}
+
+type ReviewPolicy {
+    state str, signal str, owner str, reviewer str, source str, instance str,
+    after int, reports []str, required JsonObject, reported str, output JsonObject, candidate str, evidence str
+}
+
+type Delivery { name str, body str, record Option[EventRecord] }
+
+fn review_path(path str) -> bool {
+    path.starts_with("/") && !path.bytes().contains(0) && !path.contains("//") &&
+    !path.contains("/../") && !path.contains("/./") && !path.ends_with("/") &&
+    !path.ends_with("/..") && !path.ends_with("/.")
+}
+
+fn parse_review(raw str) -> Option[ReviewPolicy] {
+    ro o = Json.parse(raw).ok()?.object()?
+    if o.len() != 14 || o.get("version")?.int()? != 1 { return None }
+    ro state = string_field(o, "state")?
+    ro signal = string_field(o, "signal")?
+    ro owner = string_field(o, "owner")?
+    ro reviewer = string_field(o, "reviewer")?
+    ro source = string_field(o, "source")?
+    ro instance = string_field(o, "instance")?
+    ro after = o.get("after")?.int()?
+    ro required = o.get("required")?.object()?
+    ro reported = string_field(o, "reported")?
+    ro candidate = string_field(o, "candidate")?
+    ro evidence = string_field(o, "evidence")?
+    ro output = o.get("output")?.object()?
+    if !word(candidate) || !word(evidence) || (reported != "" && !word(reported)) { return None }
+    mut decisions = 0
+    for key in output.keys() {
+        if !word(key) { return None }
+        ro value = output.get(key)?
+        if value.to_str() == "false" { continue }
+        ro field = value.str()?
+        if field == "decision" { decisions += 1 }
+        else if field != "candidate" && field != "evidence" { return None }
+    }
+    if decisions != 1 { return None }
+    if !word(state) || !word(signal) || !word(owner) || !word(reviewer) ||
+       reviewer == owner || after < 0 || !review_path(source) || !review_path(instance) ||
+       source.contains("/.alula/") || source.ends_with("/.alula") { return None }
+    mut reports = []str.new()
+    for entry in o.get("reports")?.array()? {
+        ro path = entry.str()?
+        if !review_path(path) || reports.contains(path) { return None }
+        reports.push(path)
+    }
+    if reports.len() == 0 || reports.len() > 256 { return None }
+    Some(ReviewPolicy { state, signal, owner, reviewer, source, instance, after, reports, required, reported, output, candidate, evidence })
+}
+
+fn review_file(path str, limit int) Fs -> bool {
+    ro meta = match symlink_metadata(Path.posix(path)) { Ok(m) => m, Err(_) => return false }
+    if !meta.is_file() || meta.len() > limit { return false }
+    match canonicalize(Path.posix(path)) { Ok(p) => p.display() == path, Err(_) => false }
+}
+
+fn report_set(paths []str) Fs -> Option[str] {
+    mut hashes = []str.new()
+    for path in paths {
+        if !review_file(path, 268435456) { return None }
+        hashes.push(program_digest(path).ok()?)
+    }
+    Some(digest(hashes.join("")))
+}
+
+fn review_verdict(raw str, policy ReviewPolicy, seq int, subject str) -> Option[bool] {
+    ro item = Json.parse(raw).ok()?.object()?
+    if item.get("seq")?.int()? != seq || string_field(item, "threadId")? != policy.owner ||
+       string_field(item, "type")? != "client/turn/requested" { return None }
+    ro data = item.get("data")?.object()?
+    if string_field(data, "source")? != "tell" || string_field(data, "senderThreadId")? != policy.reviewer { return None }
+    ro inputs = data.get("input")?.array()?
+    if inputs.len() != 1 { return None }
+    ro message = inputs[0].object()?
+    if string_field(message, "type")? != "text" { return None }
+    ro text = string_field(message, "text")?.trim_ascii()
+    ro header = "[bb message from thread:${policy.reviewer}]\n\n"
+    ro body = text.strip_prefix(header) ?? text
+    if body == "ALULA_ACCEPT ${subject}" { return Some(true) }
+    if body == "ALULA_REJECT ${subject}" { return Some(false) }
+    None
+}
+
+fn review_state(machine AlulaMachine, pins Pins, raw str, producer str, sequence int) -> Option[AlulaState] {
+    ro o = Json.parse(raw).ok()?.object()?
+    ro snap = Snapshot { step: o.get("step")?.int()?, data: o.get("data")?.str()? }
+    ro saved = decode_snapshot[AlulaState, AlulaMachine](machine, snap)?
+    if saved.pins.contract_id != pins.contract_id || saved.pins.artifact_id != pins.artifact_id ||
+       saved.suspended || saved.final_kind != "" || saved.open_requests.len() > 0 { return None }
+    if sequence > 0 {
+        for prior in saved.seen_events {
+            if prior.producer == producer && (prior.event_id.to_int() ?? sequence) >= sequence { return None }
+        }
+    }
+    Some(saved.state)
+}
+
+fn review_delivery(p ReviewPolicy, opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs -> Option[Delivery] {
+    if opts.sequence <= p.after || canonicalize(Path.posix(dir)).ok()?.display() != p.instance { return None }
+    ro raw = text_file("${dir}/inst.snapshot").ok()?
+    if digest(raw) != opts.snapshot { return None }
+    ro producer = "review:${p.owner}:${p.reviewer}"
+    ro state = review_state(machine, pins, raw, producer, opts.sequence)?
+    if state.name != p.state || !free_signal(machine, state, p.signal) { return None }
+    for key in p.required.keys() {
+        if state.datum_json_probe(key) != p.required.get(key)?.to_str() { return None }
+    }
+    ro sha = decision_field(state, p.candidate)?
+    ro evidence = decision_field(state, p.evidence)?
+    if sha.byte_len() != 40 && sha.byte_len() != 64 { return None }
+    for ch in sha.chars() {
+        if !ch.is_ascii_digit() && !(ch >= 'a' && ch <= 'f') { return None }
+    }
+    if p.reported != "" && decision_field(state, p.reported)? != sha { return None }
+    if !hex_digest(evidence) || report_set(p.reports)? != evidence { return None }
+    ro root = symlink_metadata(Path.posix(p.source)).ok()?
+    if !root.is_dir() || (root.mode & 0o022) != 0 { return None }
+    ro path = "${p.source}/${opts.sequence}.json"
+    ro published = symlink_metadata(Path.posix(path)).ok()?
+    if (published.mode & 0o222) != 0 { return None }
+    if !review_file(path, 1048576) { return None }
+    ro event = text_file(path).ok()?
+    ro accepted = review_verdict(event, p, opts.sequence, "${sha} ${evidence} ${opts.snapshot}")?
+    mut fields = JsonObject.new()
+    for name in p.output.keys() {
+        ro source = p.output.get(name)?
+        ro value = match source.str() ?? "" {
+            "decision" => JsonValue.bool(accepted)
+            "candidate" => JsonValue.str(sha)
+            "evidence" => JsonValue.str(evidence)
+            _ => JsonValue.bool(false)
+        }
+        ro _ = fields.insert(name, value)
+    }
+    ro key = EventRecord { producer, event_id: "${opts.sequence}", fingerprint: digest(event) }
+    ro body = if fields.len() == 1 { JsonValue.bool(accepted).to_str() } else { JsonValue.object(fields).to_str() }
+    Some(Delivery { name: p.signal, body, record: Some(key) })
+}
+
+fn resume_delivery(review Option[ReviewPolicy], opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs -> Result[Delivery, str] {
+    if opts.sequence > 0 {
+        ro policy = review.ok_or("no review policy")?
+        return review_delivery(policy, opts, dir, machine, pins).ok_or("unconfirmed review")
+    }
+    if opts.signal != "" {
+        match review {
+            Some(p) => {
+                if opts.signal == p.signal { return Err("review requires independent evidence") }
+                ro state = review_state(machine, pins, text_file("${dir}/inst.snapshot")?, "", 0).ok_or("invalid signal snapshot")?
+                if state.name == p.state { return Err("protected review wait") }
+            }
+            None => ()
+        }
+    }
+    ro body = if opts.signal == "" { "" } else { text_file(opts.file)? }
+    Ok(Delivery { name: opts.signal, body, record: None })
+}
+
+fn valid_review_target(m AlulaMachine, p ReviewPolicy) -> bool {
+    ro i = find_state(m.def, p.state)
+    if i < 0 { return false }
+    ro party = find_party(m.def, m.def.states[i].party)
+    if party < 0 || m.def.parties[party].kind != FreeInputParty { return false }
+    for signal in m.def.parties[party].signals {
+        if signal.name != p.signal { continue }
+        if signal.fields.len() != p.output.len() { return false }
+        for f in signal.fields {
+            if !p.output.contains(f.name) { return false }
+            ro source = string_field(p.output, f.name) ?? ""
+            if source == "candidate" || source == "evidence" {
+                if f.spec != TextType { return false }
+            } else if f.spec != BoolType { return false }
+        }
+        return true
+    }
+    false
+}

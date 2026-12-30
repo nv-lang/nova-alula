@@ -13,6 +13,11 @@ export type SignalEvaluation[S] { transition Transition[S], outcome SignalOutcom
 /// Apply and save one local input. The caller owns correlation, deduplication
 /// and dispatch. A transport input belongs on the ordinary feed/pump path.
 export fn accept_signal[S, M Machine[S], R SignalRoute[M, S]](mut e Engine[M, S], route R, raw Incoming) Journal Store Time -> Result[SignalOutcome, str] {
+    accept_recorded_signal[S, M, R](e, route, raw, None)
+}
+
+/// Commit an optional external delivery identity in the same snapshot as the signal.
+export fn accept_recorded_signal[S, M Machine[S], R SignalRoute[M, S]](mut e Engine[M, S], route R, raw Incoming, record Option[EventRecord]) Journal Store Time -> Result[SignalOutcome, str] {
     if raw.kind != EventKind.Input || !raw.request.is_none() || raw.name == "start" || raw.name == "" || raw.id != "" { return Err("not_a_direct_signal") }
     if e.is_suspended() { return Err("instance_suspended") }
     if e.is_finished() { return Ok(SignalOutcome { disposition: Ignored(ClosedInstance), wait_change: Unchanged }) }
@@ -23,6 +28,19 @@ export fn accept_signal[S, M Machine[S], R SignalRoute[M, S]](mut e Engine[M, S]
         name: raw.name, request: None, input: raw.input, at: now }
     mut environment = StepEnvironment.carrying([]SignalOrder.new())
     ro evaluated = route.evaluate_signal(e.machine, e.engine_state.state, event, environment)?
+    match record {
+        Some(key) => {
+            if key.producer == "" || key.event_id == "" || key.fingerprint == "" { return Err("invalid_event_key") }
+            for prior in e.engine_state.seen_events {
+                if prior.producer == key.producer && prior.event_id == key.event_id { return Err("event_already_seen") }
+            }
+            match evaluated.outcome.disposition {
+                Applied => e.engine_state.seen_events.push(key)
+                _ => return Err("signal_not_applied")
+            }
+        }
+        None => ()
+    }
     e.engine_state.event_counter = counter
     mut entries = [input_entry(event)]
     e.fresh.push(event)
