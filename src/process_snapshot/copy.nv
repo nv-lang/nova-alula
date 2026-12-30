@@ -1,0 +1,330 @@
+// copy.nv - the publication of an isolated Git snapshot: a private copy of a verified checkout,
+// worktree and whole `.git` (the raw index, the object files, the configuration), made without git or
+// a shell and moved to its destination by one rename that never replaces what is there.
+//
+// `publish_copy(source, destination, program, expected)` proves the identity of the source before and
+// after the copy, proves the copy against the source by bytes and mode bits, and returns the identity
+// of the destination. The program is one absolute file outside the checkout (the host's git): the
+// copy binds the same program under its own root. The identity is computed before the rename from
+// the manifest of the staging tree bound to the destination path, so nothing is read after the
+// publication. A destination inside the source, around it or inside the staging is refused before
+// the staging exists; a staging name that exists belongs to another publisher and is left alone. What is not supported is refused by name, never guessed: the rules of
+// `snapshot_identity` (no symlink or alternates in `.git`, no special file, no file over the limit)
+// and, here, a destination that is not an absolute clean path beside a canonical parent that does
+// not exist yet. The copy is built in `.<name>.alula-publish` (mode 0700) next to the destination and
+// removed on every failure: a failure publishes nothing. Tests: copy_test.nv.
+
+module alula.process_snapshot
+
+import std.fs.{Path, File, symlink_metadata, canonicalize, read_dir, symlink, set_permissions, Permissions, remove_file, remove_dir}
+import std.crypto.sha256.{Sha256}
+
+#cfg(os.linux)
+extern "C" fn mkdir(path *u8, mode int) -> int
+
+#cfg(os.linux)
+extern "C" fn renameat2(olddir int, oldpath *u8, newdir int, newpath *u8, flags int) -> int
+
+// AT_FDCWD and RENAME_NOREPLACE of Linux: the rename fails with EEXIST instead of replacing.
+const AT_FDCWD = -100
+const RENAME_NOREPLACE = 1
+
+const STAGING_SUFFIX = ".alula-publish"
+
+// A NUL-terminated path for the C calls.
+fn c_str(path str) -> []u8 {
+    mut name = path.bytes().clone()
+    name.push(0 as u8)
+    name
+}
+
+// The bytes of one regular file, opened without following the final component.
+fn source_bytes(full str) Fs -> Result[[]u8, str] {
+    mut options = File.options()
+    options.read(true)
+    options.regular(true)
+    options.no_follow_final(true)
+    consume file = match options.open(Path.posix(full)) {
+        Ok(consume f) => f
+        Err(_) => return Err("unreadable ${full}")
+    }
+    mut failure = ""
+    ro meta = match file.metadata() {
+        Ok(m) => m
+        Err(_) => { failure = "fstat"; Metadata.new(0, 0, 0, 0, 0, 0) }
+    }
+    if failure == "" && !meta.kind.is_file() { failure = "not-regular" }
+    mut data = []u8.new()
+    mut buffer = []u8.new()
+    buffer.resize(65536, 0 as u8)
+    while failure == "" {
+        ro n = match file.read(buffer) {
+            Ok(k) => k
+            Err(_) => { failure = "read"; 0 }
+        }
+        if n == 0 { break }
+        data.append(buffer[..n])
+        if data.len() > FILE_LIMIT { failure = "file-too-large" }
+    }
+    ro closed = file.close()
+    if failure == "file-too-large" || failure == "not-regular" { return Err("${failure} ${full}") }
+    if failure != "" { return Err("${failure} ${full}") }
+    match closed {
+        Ok(_) => ()
+        Err(_) => return Err("close ${full}")
+    }
+    Ok(data)
+}
+
+// A new file, private at creation, then the mode bits of the source: the umask does not shape it.
+fn new_file(full str, data []u8, mode int) Fs -> Result[(), str] {
+    mut options = File.options()
+    options.write(true)
+    options.create_new(true)
+    options.mode(0o600)
+    consume file = match options.open(Path.posix(full)) {
+        Ok(consume f) => f
+        Err(_) => return Err("create ${full}")
+    }
+    mut failure = ""
+    mut at = 0
+    while at < data.len() {
+        ro n = match file.write(data[at..]) {
+            Ok(k) => k
+            Err(_) => { failure = "write"; 0 }
+        }
+        if n <= 0 { failure = "write"; break }
+        at += n
+    }
+    ro closed = file.close()
+    if failure != "" { return Err("${failure} ${full}") }
+    match closed {
+        Ok(_) => ()
+        Err(_) => return Err("close ${full}")
+    }
+    match set_permissions(Path.posix(full), Permissions.from_mode(mode)) {
+        Ok(_) => Ok(())
+        Err(_) => Err("chmod ${full}")
+    }
+}
+
+// A folder of the copy and the mode bits it takes once everything is in place.
+export type CopiedDir { rel str, mode int }
+
+// One inventory, sorted by path, so a folder is made before what it holds. The folders are made
+// private (0700) and remembered with the mode bits of the source.
+fn copy_lines(source str, staging str, lines []TreeLine, prefix str, mut made []CopiedDir) Fs -> Result[bool, str] {
+    for line in lines {
+        ro rel = "${prefix}${line.path}"
+        ro from = "${source}/${rel}"
+        ro to = "${staging}/${rel}"
+        if line.kind == "d" {
+            if unsafe { mkdir(c_str(to).ptr(), 0o700) } != 0 { return Err("mkdir ${to}") }
+            made.push(CopiedDir { rel, mode: line.mode })
+        } else if line.kind == "f" {
+            ro data = match source_bytes(from) {
+                Ok(d) => d
+                Err(e) => return Err(e)
+            }
+            match new_file(to, data, line.mode) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+            }
+        } else {
+            // A link of the inventory points inside the tree (`symlink-escapes-root` refused the rest).
+            match symlink(Path.posix(line.target), Path.posix(to)) {
+                Ok(_) => ()
+                Err(_) => return Err("symlink ${to}")
+            }
+        }
+    }
+    Ok(true)
+}
+
+// The private staging tree, removed without following a link inside it.
+fn remove_tree(full str) Fs -> () {
+    ro meta = match symlink_metadata(Path.posix(full)) {
+        Ok(m) => m
+        Err(_) => return
+    }
+    if meta.kind.is_symlink() {
+        ro _ = remove_file(Path.posix(full))
+        return
+    }
+    if meta.kind.is_dir() {
+        match read_dir(Path.posix(full)) {
+            Ok(entries) => for entry in entries {
+                ro name = match entry.name_str() {
+                    Some(n) => n
+                    None => return
+                }
+                if name == "." || name == ".." { continue }
+                remove_tree("${full}/${name}")
+            }
+            Err(_) => ()
+        }
+        ro _ = remove_dir(Path.posix(full))
+        return
+    }
+    ro _ = remove_file(Path.posix(full))
+}
+
+// The destination and the staging path beside it; refused when the destination is not an absolute
+// clean path, is nested in the source or around it, its parent is missing or reached through a link
+// or `..`, or something already holds the destination. Nothing is made here.
+fn place(source str, destination str) Fs -> Result[str, str] {
+    if !destination.starts_with("/") || destination.contains("\\") || destination.bytes().contains(0) { return Err("destination not absolute") }
+    if !plain_path(destination[1..]) { return Err("destination not a clean path") }
+    ro path = Path.posix(destination)
+    ro name = match path.file_name() {
+        Some(n) => n
+        None => return Err("destination without a name")
+    }
+    ro parent = match path.parent() {
+        Some(p) => p
+        None => return Err("destination without a parent")
+    }
+    ro folder = match parent.to_str() {
+        Some(p) => p
+        None => return Err("destination parent not UTF-8")
+    }
+    ro staging = "${folder}/.${name}${STAGING_SUFFIX}"
+    // The copy may not be a part of what it copies nor hold it.
+    if destination == source || destination.starts_with("${source}/") || source.starts_with("${destination}/") { return Err("destination nested in the source") }
+    // The staging of a destination is not a destination: it belongs to the publisher of that name.
+    if name.ends_with(STAGING_SUFFIX) { return Err("destination is a staging name") }
+    ro real = match canonicalize(parent) {
+        Ok(p) => p
+        Err(_) => return Err("destination parent missing")
+    }
+    if real.to_str() != Some(folder) { return Err("destination parent not canonical") }
+    match symlink_metadata(Path.posix(destination)) {
+        Ok(_) => return Err("destination exists")
+        Err(_) => ()
+    }
+    Ok(staging)
+}
+
+// The manifest `text` bound to another root: the one field that names the checkout.
+fn rebound(text str, from str, to str) Fs -> Result[str, str] {
+    ro field = "${quoted("root")}:${quoted(from)},"
+    if !text.contains(field) { return Err("manifest without a root") }
+    Ok(text.replacen(field, "${quoted("root")}:${quoted(to)},", 1))
+}
+
+// The identity of `snapshot_identity` for a manifest text and a `.git` inventory.
+fn bound_id(text str, meta []TreeLine) -> str => Sha256.hash_str("${text}\n${tree_section(meta)}")
+
+#cfg(os.linux)
+export fn publish_copy(source str, destination str, program str, expected str) Fs -> Result[str, str] {
+    ro staging = match place(source, destination) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+    }
+    // The source is proven before anything is read for the copy.
+    ro before = match snapshot_identity(source, program) {
+        Ok(id) => id
+        Err(e) => return Err(e)
+    }
+    if before != expected { return Err("snapshot mismatch") }
+    ro logical = match observe(source, program) {
+        Ok(s) => s
+        Err(_) => return Err("unsupported snapshot")
+    }
+    ro work = match tree_lines(source) {
+        Ok(ls) => ls
+        Err(_) => return Err("unsupported snapshot")
+    }
+    ro meta = match tree_lines("${source}/.git") {
+        Ok(ls) => ls
+        Err(_) => return Err("unsupported metadata")
+    }
+    ro root_mode = match symlink_metadata(Path.posix(source)) {
+        Ok(m) => m.mode & 0o7777
+        Err(_) => return Err("missing source")
+    }
+    // A staging name that exists is another publisher's: it is never used and never removed.
+    if unsafe { mkdir(c_str(staging).ptr(), 0o700) } != 0 { return Err("staging exists") }
+    ro id = build(source, staging, destination, program, expected, logical, work, meta, root_mode)
+    match id {
+        Ok(id) => Ok(id)
+        Err(e) => {
+            remove_tree(staging)
+            Err(e)
+        }
+    }
+}
+
+// Everything from the staging folder of this call to the rename. The value is the identity of the
+// destination; after the rename nothing is read.
+fn build(source str, staging str, destination str, program str, expected str, logical Sealed, work []TreeLine, meta []TreeLine, root_mode int) Fs -> Result[str, str] {
+    mut folders = []CopiedDir.new()
+    match copy_lines(source, staging, work, "", folders) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+    }
+    ro git_mode = match symlink_metadata(Path.posix("${source}/.git")) {
+        Ok(m) => m.mode & 0o7777
+        Err(_) => return Err("missing metadata")
+    }
+    if unsafe { mkdir(c_str("${staging}/.git").ptr(), 0o700) } != 0 { return Err("mkdir ${staging}/.git") }
+    folders.push(CopiedDir { rel: ".git", mode: git_mode })
+    match copy_lines(source, staging, meta, ".git/", folders) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+    }
+    // The folders take the mode bits of the source while the staging root still keeps them private.
+    for folder in folders {
+        match set_permissions(Path.posix("${staging}/${folder.rel}"), Permissions.from_mode(folder.mode)) {
+            Ok(_) => ()
+            Err(_) => return Err("chmod ${staging}/${folder.rel}")
+        }
+    }
+    // The copy against the source: every kind, mode bit, size and digest, and every link target.
+    ro now_work = match tree_lines(staging) {
+        Ok(ls) => tree_section(ls)
+        Err(_) => return Err("copy differs")
+    }
+    ro now_meta = match tree_lines("${staging}/.git") {
+        Ok(ls) => tree_section(ls)
+        Err(_) => return Err("copy differs")
+    }
+    if now_work != tree_section(work) || now_meta != tree_section(meta) { return Err("copy differs") }
+    // The staged manifest is the manifest of the source under the root of the staging tree: HEAD,
+    // the index and the program are read again by the rules of `observe`.
+    ro staged = match observe(staging, program) {
+        Ok(s) => s
+        Err(_) => return Err("copy differs")
+    }
+    ro staged_text = match rebound(logical.text, source, staging) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+    }
+    if staged.text != staged_text { return Err("copy differs") }
+    // The source is proven again: nothing moved under the copy while it was made.
+    match snapshot_identity(source, program) {
+        Ok(id) => if id != expected { return Err("snapshot changed") }
+        Err(_) => return Err("snapshot changed")
+    }
+    // The identity of the destination, from the bytes that are about to carry its name.
+    ro destination_text = match rebound(logical.text, source, destination) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+    }
+    ro id = bound_id(destination_text, meta)
+    match set_permissions(Path.posix(staging), Permissions.from_mode(root_mode)) {
+        Ok(_) => ()
+        Err(_) => return Err("chmod ${staging}")
+    }
+    ro moved = unsafe { renameat2(AT_FDCWD, c_str(staging).ptr(), AT_FDCWD, c_str(destination).ptr(), RENAME_NOREPLACE) }
+    if moved != 0 {
+        match symlink_metadata(Path.posix(destination)) {
+            Ok(_) => return Err("destination exists")
+            Err(_) => return Err("rename failed")
+        }
+    }
+    Ok(id)
+}
+
+#cfg(!os.linux)
+export fn publish_copy(source str, destination str, program str, expected str) Fs -> Result[str, str] => Err("unsupported os")

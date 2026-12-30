@@ -1,0 +1,216 @@
+// copy_test.nv - the publication of an isolated snapshot on a real git repository written by git
+// itself: the copy verifies under its own root with the identity returned before the rename, keeps
+// the raw index, the objects, the mode bits and the links; a failure publishes nothing and leaves
+// no staging behind; a destination or a staging that is not this publisher's is refused by name.
+module alula.process_snapshot
+
+import std.fs.{create_dir_all, write_text, read, read_dir, symlink, symlink_metadata, remove_file, remove_dir, set_permissions, Path, Permissions}
+import std.os.{Os, Command}
+
+
+fn copy_scratch(name str) Fs Os -> str {
+    ro dir = "/tmp/alula-process-copy-${Os.pid()}-${name}"
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+// git itself in the fixture; the environment is cleared so a user's git config does not shape it.
+fn copy_git(dir str, args []str) Proc -> Result[int, str] {
+    mut command = Command.new("git")
+    command.args(args)
+    command.dir(Path.posix(dir))
+    command.env_clear()
+    for pair in [["GIT_AUTHOR_NAME", "t"], ["GIT_AUTHOR_EMAIL", "t@t"], ["GIT_COMMITTER_NAME", "t"], ["GIT_COMMITTER_EMAIL", "t@t"], ["HOME", dir]] {
+        command.env(pair[0], pair[1])
+    }
+    match command.output() {
+        Ok(out) => Ok(out.status.code)
+        Err(e) => Err("${e}")
+    }
+}
+
+fn copy_git_ok(dir str, args []str) Proc -> () {
+    match copy_git(dir, args) {
+        Ok(0) => ()
+        Ok(code) => panic("git ${args.join(" ")} exited ${code}")
+        Err(e) => panic("git ${args.join(" ")}: ${e}")
+    }
+}
+
+// A committed repository beside a program outside it; the destination is `pub` in the same folder.
+type CopyFixture { home str, source str, destination str, staging str, program str }
+
+fn copy_fixture(name str) Fs Os Proc -> CopyFixture {
+    ro home = copy_scratch(name)
+    ro source = "${home}/repo"
+    ro _ = create_dir_all(Path.posix(source))
+    copy_git_ok(source, ["init", "-q", "-b", "main", "."])
+    ro _ = write_text(Path.posix("${source}/run.sh"), "#!/bin/sh\necho one\n")
+    set_permissions(Path.posix("${source}/run.sh"), Permissions.from_mode(0o755))
+    ro _ = write_text(Path.posix("${source}/data.txt"), "one\n")
+    set_permissions(Path.posix("${source}/data.txt"), Permissions.from_mode(0o664))
+    ro _ = create_dir_all(Path.posix("${source}/lib"))
+    ro _ = write_text(Path.posix("${source}/lib/a.nv"), "module a\n")
+    ro _ = symlink(Path.posix("data.txt"), Path.posix("${source}/link"))
+    copy_git_ok(source, ["add", "-A"])
+    copy_git_ok(source, ["commit", "-q", "-m", "one"])
+    ro _ = write_text(Path.posix("${home}/git"), "program\n")
+    ro destination = "${home}/pub"
+    ro staging = "${home}/.pub.alula-publish"
+    ro program = "${home}/git"
+    CopyFixture { home, source, destination, staging, program }
+}
+
+fn copy_id(f CopyFixture) Fs -> str {
+    match snapshot_identity(f.source, f.program) {
+        Ok(id) => id
+        Err(e) => panic("no identity: ${e}")
+    }
+}
+
+fn copy_refused(f CopyFixture, destination str, expected str, message str) Fs -> () {
+    match publish_copy(f.source, destination, f.program, expected) {
+        Ok(id) => panic("published ${destination} as ${id}, wanted ${message}")
+        Err(e) => if e != message { panic("refused with '${e}', wanted '${message}'") }
+    }
+    // Nothing is left behind under the destination's folder.
+    ro parent = match Path.posix(destination).parent() {
+        Some(p) => p.to_str().unwrap()
+        None => panic("no parent")
+    }
+    match read_dir(Path.posix(parent)) {
+        Ok(entries) => for entry in entries {
+            ro name = entry.name_str().unwrap()
+            if name.ends_with(".alula-publish") { panic("staging ${name} left behind") }
+        }
+        Err(_) => ()
+    }
+}
+
+fn copy_mode(path str) Fs -> int {
+    symlink_metadata(Path.posix(path)).unwrap().mode & 0o7777
+}
+
+test "a published copy is the same snapshot under its own root" {
+    ro f = copy_fixture("published")
+    ro expected = copy_id(f)
+    ro id = match publish_copy(f.source, f.destination, f.program, expected) {
+        Ok(id) => id
+        Err(e) => panic("not published: ${e}")
+    }
+    // The identity returned before the rename is the identity read from the destination afterwards.
+    if id == expected { panic("the copy kept the identity of the source: the root is bound") }
+    match snapshot_identity(f.destination, f.program) {
+        Ok(now) => if now != id { panic("destination identity ${now}, returned ${id}") }
+        Err(e) => panic("destination has no identity: ${e}")
+    }
+    match snapshot_verify(f.destination, f.program, id) {
+        Ok(_) => ()
+        Err(e) => panic("destination does not verify: ${e}")
+    }
+    // The raw index and the objects are copied as bytes; the mode bits and the link are kept.
+    ro index = read(Path.posix("${f.source}/.git/index")).unwrap()
+    if read(Path.posix("${f.destination}/.git/index")).unwrap() != index { panic("the raw index differs") }
+    ro objects = read_dir(Path.posix("${f.source}/.git/objects")).unwrap().len()
+    if read_dir(Path.posix("${f.destination}/.git/objects")).unwrap().len() != objects { panic("the object folders differ") }
+    if copy_mode("${f.destination}/run.sh") != 0o755 || copy_mode("${f.destination}/data.txt") != 0o664 { panic("the mode bits differ") }
+    if copy_mode("${f.destination}/lib") != copy_mode("${f.source}/lib") { panic("the folder mode differs") }
+    ro link = symlink_metadata(Path.posix("${f.destination}/link")).unwrap()
+    if !link.kind.is_symlink() { panic("the link became a file") }
+    if read_text_ok("${f.destination}/link") != "one\n" { panic("the link does not resolve inside the copy") }
+    // The source is what it was, and git itself reads the copy as the same commit.
+    match snapshot_verify(f.source, f.program, expected) {
+        Ok(_) => ()
+        Err(e) => panic("source moved: ${e}")
+    }
+    ro here = copy_git(f.source, ["rev-parse", "HEAD"]).unwrap()
+    ro there = copy_git(f.destination, ["rev-parse", "HEAD"]).unwrap()
+    if here != 0 || there != 0 { panic("git does not read the copy") }
+}
+
+fn read_text_ok(path str) Fs -> str => read(Path.posix(path)).unwrap().to_str_lossy()
+
+test "the destination is never replaced, a nested one is refused and a failure publishes nothing" {
+    ro f = copy_fixture("refused")
+    ro expected = copy_id(f)
+    // Something already holds the destination: it is left whole.
+    ro _ = create_dir_all(Path.posix(f.destination))
+    ro _ = write_text(Path.posix("${f.destination}/kept"), "kept\n")
+    copy_refused(f, f.destination, expected, "destination exists")
+    if read_text_ok("${f.destination}/kept") != "kept\n" { panic("the destination was replaced") }
+    ro _ = remove_file(Path.posix("${f.destination}/kept"))
+    ro _ = remove_dir(Path.posix(f.destination))
+    // An identity that is not the source's.
+    copy_refused(f, f.destination, "sha256:${"0".repeat(64)}", "snapshot mismatch")
+    // A destination inside the source, the source itself, a folder around it, and its own staging.
+    copy_refused(f, "${f.source}/pub", expected, "destination nested in the source")
+    copy_refused(f, f.source, expected, "destination nested in the source")
+    copy_refused(f, "${f.source}/lib/../pub", expected, "destination not a clean path")
+    copy_refused(f, f.staging, expected, "destination is a staging name")
+    // A parent that is missing, or named through a link.
+    copy_refused(f, "${f.home}/missing/pub", expected, "destination parent missing")
+    ro _ = symlink(Path.posix(f.home), Path.posix("${f.home}/self"))
+    copy_refused(f, "${f.home}/self/pub", expected, "destination parent not canonical")
+    if read_text_ok("${f.source}/data.txt") != "one\n" { panic("the source was touched") }
+}
+
+test "a staging that exists belongs to another publisher" {
+    ro f = copy_fixture("foreign")
+    ro expected = copy_id(f)
+    ro _ = create_dir_all(Path.posix(f.staging))
+    ro _ = write_text(Path.posix("${f.staging}/theirs"), "theirs\n")
+    match publish_copy(f.source, f.destination, f.program, expected) {
+        Ok(id) => panic("published ${id} over a foreign staging")
+        Err(e) => if e != "staging exists" { panic("refused with ${e}") }
+    }
+    if read_text_ok("${f.staging}/theirs") != "theirs\n" { panic("a foreign staging was removed") }
+    match symlink_metadata(Path.posix(f.destination)) {
+        Ok(_) => panic("published beside a foreign staging")
+        Err(_) => ()
+    }
+}
+
+test "unsupported inputs are refused and leave no staging" {
+    ro f = copy_fixture("unsupported")
+    ro expected = copy_id(f)
+    // External metadata: the copy would not hold the objects it reads.
+    ro _ = create_dir_all(Path.posix("${f.source}/.git/objects/info"))
+    ro _ = write_text(Path.posix("${f.source}/.git/objects/info/alternates"), "/elsewhere/objects\n")
+    copy_refused(f, f.destination, expected, "external metadata")
+    // A link inside the metadata.
+    ro _ = remove_file(Path.posix("${f.source}/.git/objects/info/alternates"))
+    ro _ = symlink(Path.posix("HEAD"), Path.posix("${f.source}/.git/head-link"))
+    copy_refused(f, f.destination, expected, "external metadata")
+    ro _ = remove_file(Path.posix("${f.source}/.git/head-link"))
+    // A program that is not a plain absolute path.
+    match publish_copy(f.source, f.destination, "run.sh", expected) {
+        Ok(id) => panic("published ${id} with a relative program")
+        Err(e) => if e != "invalid snapshot path" { panic("refused with ${e}") }
+    }
+    // A source that is not sealed at all.
+    match publish_copy("/etc", f.destination, f.program, expected) {
+        Ok(id) => panic("published /etc as ${id}")
+        Err(e) => if e != "missing metadata" { panic("refused with ${e}") }
+    }
+    // Whole again: the same identity publishes.
+    ro id = match publish_copy(f.source, f.destination, f.program, expected) {
+        Ok(id) => id
+        Err(e) => panic("not published: ${e}")
+    }
+    if id.byte_len() != 64 || id == expected { panic("identity ${id}") }
+}
+
+test "an identity of a moment that is gone is refused" {
+    ro f = copy_fixture("stale")
+    ro expected = copy_id(f)
+    // The tree moved after the grant: the first proof refuses it, by the identity and by name.
+    ro _ = write_text(Path.posix("${f.source}/data.txt"), "two\n")
+    copy_refused(f, f.destination, expected, "snapshot mismatch")
+    // The identity of now publishes.
+    ro id = match publish_copy(f.source, f.destination, f.program, copy_id(f)) {
+        Ok(id) => id
+        Err(e) => panic("not published: ${e}")
+    }
+    if id.byte_len() != 64 || id == expected { panic("identity ${id}") }
+    if read_text_ok("${f.destination}/data.txt") != "two\n" { panic("the copy is of another moment") }
+}
