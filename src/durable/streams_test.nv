@@ -1,60 +1,69 @@
 module alula.durable
 
-import std.fs.{Path, remove_dir_all, remove_file}
+import std.os.{Os, real_os}
+
+import std.fs.{real_fs, Path, remove_dir_all, remove_file}
 import alula.durable.{admit_as_owner, resolve_as_owner, write_whole}
 
 fn sample_bytes() -> Capture => { data: [0x00, 0xff, 0xc3, 0x28], total: 40 }
 
 test "exit1 preserves binary stdout, truncation and empty stderr across recovery" {
-    ro dir = admit_scratch("exit1")
-    match admit_as_owner(dir, "inst", "one", "run".bytes()).unwrap() {
-        OwnerPermitted(consume p) => {
-            ro errors = Capture { data: []u8.new(), total: 0 }
-            assert(p.settle(ExitV1(7, sample_bytes(), errors)).unwrap())
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = admit_scratch("exit1")
+        match admit_as_owner(dir, "inst", "one", "run".bytes()).unwrap() {
+            OwnerPermitted(consume p) => {
+                ro errors = Capture { data: []u8.new(), total: 0 }
+                assert(p.settle(ExitV1(7, sample_bytes(), errors)).unwrap())
+            }
+            _ => panic("not admitted")
         }
-        _ => panic("not admitted")
-    }
-    match admit_as_owner(dir, "inst", "one", "run".bytes()).unwrap() {
-        AlreadyDone(ExitV1(code, out, errors)) => {
-            assert(code == 7 && out.truncated() && out.total == 40)
-            assert(out.data.len() == 4 && out.data[0] == 0 && out.data[1] == 255)
-            assert(errors.data.len() == 0 && !errors.truncated())
+        match admit_as_owner(dir, "inst", "one", "run".bytes()).unwrap() {
+            AlreadyDone(ExitV1(code, out, errors)) => {
+                assert(code == 7 && out.truncated() && out.total == 40)
+                assert(out.data.len() == 4 && out.data[0] == 0 && out.data[1] == 255)
+                assert(errors.data.len() == 0 && !errors.truncated())
+            }
+            _ => panic("missing exit")
         }
-        _ => panic("missing exit")
+        assert(journal(dir).contains("exit1 7:4:40:964f2654baa736d82bff0a92bf9e0fb6aab491d2ffe26d33d162c1f975e07457:0:0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+        ro _ = write_whole("${dir}/inst.one.stdout.v1", "abcd".bytes(), "replace").unwrap()
+        assert(admit_as_owner(dir, "inst", "one", "run".bytes()).is_err())
+        ro _ = remove_dir_all(Path.posix(dir))
     }
-    assert(journal(dir).contains("exit1 7:4:40:964f2654baa736d82bff0a92bf9e0fb6aab491d2ffe26d33d162c1f975e07457:0:0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
-    ro _ = write_whole("${dir}/inst.one.stdout.v1", "abcd".bytes(), "replace").unwrap()
-    assert(admit_as_owner(dir, "inst", "one", "run".bytes()).is_err())
-    ro _ = remove_dir_all(Path.posix(dir))
 }
 
 test "http1 recovery uses the recorded status and never returns a missing body as empty" {
-    ro dir = admit_scratch("http1")
-    match admit_as_owner(dir, "inst", "two", "get".bytes()).unwrap() {
-        OwnerPermitted(consume p) => { ro _ = p.abandon() }
-        _ => panic("not admitted")
-    }
-    // Stop after recording the bytes but before committing the resolution.
-    ro _ = store_result(dir, "inst", "two", HttpV1(200, sample_bytes())).unwrap()
-    match admit_as_owner(dir, "inst", "two", "get".bytes()).unwrap() {
-        Unknown => ()
-        _ => panic("orphaned body must not authorize delivery")
-    }
-    assert(resolve_as_owner(dir, "inst", "two", HttpV1(401, sample_bytes()), "lookup").unwrap())
-    match admit_as_owner(dir, "inst", "two", "get".bytes()).unwrap() {
-        AlreadyDone(HttpV1(status, body)) => {
-            assert(status == 401 && body.total == 40 && body.truncated())
-            assert(body.data[1] == 255 && body.data.len() == 4)
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = admit_scratch("http1")
+        match admit_as_owner(dir, "inst", "two", "get".bytes()).unwrap() {
+            OwnerPermitted(consume p) => { ro _ = p.abandon() }
+            _ => panic("not admitted")
         }
-        _ => panic("missing HTTP result")
+        // Stop after recording the bytes but before committing the resolution.
+        ro _ = store_result(dir, "inst", "two", HttpV1(200, sample_bytes())).unwrap()
+        match admit_as_owner(dir, "inst", "two", "get".bytes()).unwrap() {
+            Unknown => ()
+            _ => panic("orphaned body must not authorize delivery")
+        }
+        assert(resolve_as_owner(dir, "inst", "two", HttpV1(401, sample_bytes()), "lookup").unwrap())
+        match admit_as_owner(dir, "inst", "two", "get".bytes()).unwrap() {
+            AlreadyDone(HttpV1(status, body)) => {
+                assert(status == 401 && body.total == 40 && body.truncated())
+                assert(body.data[1] == 255 && body.data.len() == 4)
+            }
+            _ => panic("missing HTTP result")
+        }
+        ro _ = remove_file(Path.posix("${dir}/inst.two.body-http.v1")).unwrap()
+        assert(admit_as_owner(dir, "inst", "two", "get".bytes()).is_err())
+        ro _ = remove_dir_all(Path.posix(dir))
     }
-    ro _ = remove_file(Path.posix("${dir}/inst.two.body-http.v1")).unwrap()
-    assert(admit_as_owner(dir, "inst", "two", "get".bytes()).is_err())
-    ro _ = remove_dir_all(Path.posix(dir))
 }
 
 test "a malformed or unsupported binary reference stops recovery before another send" {
-    for cell in ["http1 200:3:2:bad", "exit1 0:0:0", "http2 200", "http1 700:0:0:none"] {
-        assert(read_journal("intend a\nadmit a\ndone a ${cell}\n", "memory").is_err())
+    with Fs = real_fs(), Os = real_os() {
+        for cell in ["http1 200:3:2:bad", "exit1 0:0:0", "http2 200", "http1 700:0:0:none"] {
+            assert(read_journal("intend a\nadmit a\ndone a ${cell}\n", "memory").is_err())
+
     }
+}
 }
