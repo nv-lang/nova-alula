@@ -145,12 +145,17 @@ function reportOf(x,model,cursor){
   binding.why.push('Шаг: отчёт описывает шаг '+x.step+'; какой это шаг открытого запуска, по данным проекции не проверяется.')
   // Why the chosen row and not a neighbour with the same destination.
   const alternatives=[]
-  for(const c of chosen){
+  const checksByRow=new Map(items.map(item=>[item.row,item]))
+  const repeated=checksByRow.size!==items.length
+  const ambiguous=!!rows?.dup?.size
+  const unbound=chosen.some(c=>!c.known||!rows?.get(c.row)?.from)
+  const uncertain=repeated||ambiguous||unbound||integrity.length>0
+  for(const c of uncertain?[]:chosen){
     const own=rows?.get(c.row)
     if(!own||!own.to)continue
     for(const [id,r] of rows){
       if(id===c.row||r.from!==own.from||r.to!==own.to)continue
-      const hit=items.find(i=>i.row===id)
+      const hit=checksByRow.get(id)
       const verdict=hit?.outcome==='guard_false'?'false':hit?.outcome||'unknown'
       alternatives.push({row:id,target:r.to,checked:hit?hit.n:0,verdict,
         text:hit?hit.text+' (проверка №'+hit.n+')':'Сведений о проверке строки в отчёте нет.'})
@@ -159,6 +164,10 @@ function reportOf(x,model,cursor){
   const skipped=alternatives.some(a=>a.verdict==='skipped'),unknown=alternatives.some(a=>a.verdict==='unknown'),both=alternatives.some(a=>a.verdict==='chosen')
   let choice
   if(!chosen.length)choice='Отчёт не отмечает выбранной ни одной строки: причина перехода не известна.'
+  else if(repeated)choice='Строка проверялась повторно. Без привязки к отдельным решениям исходы нельзя объединить. См. порядок проверок ниже.'
+  else if(ambiguous)choice='В схеме есть неоднозначные идентификаторы строк. Сравнение соседних правил недоступно.'
+  else if(unbound)choice='Не удалось однозначно определить исходное состояние выбранной строки. Сравнение соседних правил недоступно.'
+  else if(integrity.length)choice='Сначала проверьте расхождения в отчёте. Объяснение выбора недоступно.'
   else if(!alternatives.length)choice='Соседних строк с тем же исходом и целью в схеме участка не найдено. Это не объясняет выбор строки.'
   else if(both)choice='Несколько строк '+before+' → '+after+' отмечены отчётом как выбранные: какая из них пройдена, не известно.'
   else if(alternatives.some(a=>!['false','skipped','unknown'].includes(a.verdict)))
@@ -172,7 +181,7 @@ function reportOf(x,model,cursor){
     {kind:'restored',label:'Проверки',text:items.length?'Отчёт перечисляет проверки строк в таком порядке: '+
       items.map(i=>'№'+i.n+' '+i.row+' — '+(outcomes[i.outcome]||'исход не распознан')).join('; ')+'.':'Отчёт не содержит проверок: какие строки рассматривались, не известно.'},
     {kind:'restored',label:'Выбор',text:chosen.length?(chosen.length===1?'Выбрана строка '+chosen[0].row+'.':'Отмечены выбранными строки '+chosen.map(i=>i.row).join(', ')+'.'):'Выбранной строки отчёт не называет.'},
-    {kind:chosen.length?'restored':'unknown',label:'Почему она',text:choice}]
+    {kind:chosen.length&&!uncertain?'restored':'unknown',label:'Почему она',text:choice}]
   const notes=['Отчёт относится к шагу '+x.step+(typeof x.side==='string'&&x.side?' · сторона '+x.side:'')+'.']
   return {kind:'restored',present:true,separate:true,step:x.step,side:text(x.side,40),before,after,position,
     binding,integrity,verification:{status:text(v.status,40),scope:text(v.scope,40),recognized:!!verdicts[v.status],kind:'fact',

@@ -603,3 +603,24 @@ test('full and partial labels ignore inherited names',()=>{
     assert.equal(P(row,0).record.label,code)
   }
 })
+
+test('repeated checks cannot be collapsed to the first rejection',()=>{
+  const checks=[check('Mid#2','guard_false'),check('Mid#1','chosen'),check('Mid#2','chosen')]
+  const r=D(model(report(checks),saved)).report
+  assert.match(r.choice,/повторно/)
+  assert.doesNotMatch(r.choice,/ложны/)
+  assert.deepEqual(r.checks.map(x=>x.outcome),['guard_false','chosen','chosen'])
+  assert.deepEqual(r.alternatives,[])
+})
+
+test('ambiguous neighbours and accept rows cannot explain a choice',()=>{
+  const m=model(report([check('Mid#1','chosen'),check('Mid#2','guard_false')]),saved)
+  const state=m.states.find(s=>s.node.name==='Mid')
+  state.rows.push({...state.rows[1],to:'Other'})
+  const r=D(m).report
+  assert.deepEqual(r.alternatives,[])
+  assert.match(r.choice,/неоднознач/)
+  const a=model(report([check('accept:Mid#1','chosen')]),saved)
+  a.states.find(s=>s.node.name==='Mid').accept=[{n:1,to:'Done'}]
+  assert.deepEqual(D(a).report.alternatives,[])
+})
