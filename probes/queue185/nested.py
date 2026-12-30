@@ -98,8 +98,36 @@ def proof(cli, root):
 
     # Model the loss of the settlement and of the child publication: an admitted request
     # without its done line and without a proven leaf. The queue answers unknown, rc 3.
-    (d / "inst.journal").write_bytes(b"".join(line + b"\n" for line in journal))
     saved = {name: (d / name).read_bytes() for name in (CHILD, "child-child-1.events")}
+    def altered(field):
+        outer = json.loads(saved[CHILD])
+        state = json.loads(outer["data"])
+        if field == "trace":
+            state["trace"] = "foreign/child-1"
+        else:
+            state["pins"][field] = "0" * 64
+        outer["data"] = json.dumps(state)
+        return json.dumps(outer).encode()
+
+    def check_unknown():
+        before = inventory()
+        for _ in range(2):
+            _, row = queue(3)
+            assert (row["status"], row["state"], row["reason"], row["request"]) == (
+                "stopped", "Call", "unknown", "child-1"), row
+            after = inventory()
+            assert {k: v for k, v in after.items() if k.startswith("nested/")} == {
+                k: v for k, v in before.items() if k.startswith("nested/")}
+            assert claims() == 1
+
+    # A recorded answer also needs the matching terminal snapshot.
+    (d / CHILD).write_bytes(saved[CHILD][:-1])
+    check_unknown()
+    (d / "inst.journal").write_bytes(b"".join(line + b"\n" for line in journal))
+    for content in (saved[CHILD][:-1], altered("trace"), altered("artifact_id"), altered("contract_id")):
+        (d / CHILD).write_bytes(content)
+        check_unknown()
+    print("PASS torn and foreign child snapshots leave the parent unchanged")
     (d / CHILD).unlink()
     first, row = queue(3)
     assert (row["status"], row["state"], row["reason"]) == ("stopped", "Call", "unknown"), row

@@ -46,8 +46,9 @@ the pool. The limit covers admissions, not OS descendants.
 An unconfirmed foreground refusal keeps the claim. Queue reports
 `termination_unconfirmed` until evidence permits release. There is no automatic
 expiry or administrative clearance command. An operator must investigate.
-For a single outstanding admitted foreground command or a child with missing
-settlement and missing snapshot, queue returns `unknown` with state and request
+For a single outstanding admitted foreground command lacking settlement or
+an admitted child without a verified terminal snapshot (missing, torn or
+bound to another call), queue returns `unknown` with state and request
 without restarting the engine. A restored child snapshot goes through ordinary
 reconciliation. Run `python3 -IB probes/queue185/nested.py /absolute/path/to/alula`
 to check that recovery path.

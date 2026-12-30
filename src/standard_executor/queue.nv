@@ -7,7 +7,7 @@ import std.encoding.json.{JsonValue, JsonObject}
 import alula.machine_table.{MachineDef, find_state, find_party, FreeInputParty}
 import alula.machine_run.{AlulaMachine, AlulaState}
 import alula.engine.{Time, Store, decode_snapshot, parse_journal_line}
-import alula.durable.{take, release, file_store, unsettled_send}
+import alula.durable.{take, release, file_store, job_admitted, unsettled_send}
 
 type QueueResult { request str, status str, state str, reason str }
 
@@ -56,16 +56,22 @@ fn queue_idle(dir str, id str, b Bundle) Fs -> Result[Option[RunOutcome], str] {
         ro state = e.state.name
         if e.final_kind == "answer" { return Ok(Some(CompletedRun { state, result: e.final_text })) }
         if e.final_kind == "refusal" { return Ok(Some(RefusedRun { state, reason: e.final_text })) }
-        // A missing child snapshot cannot settle an admitted request. An
+        // An unverified child snapshot cannot settle an admitted request. An
         // ordinary resume here would only write another engine_resumed.
         if e.open_requests.len() == 1 {
             ro req = e.open_requests[0]
-            ro child = child_party(checked.1.children, req.party)
-            ro process = provider_for(checked.1, req.party) == ProcessProvider && (operation(req.input) ?? ("", "")).0 == "RunIt"
-            if (child || process) && unsettled_send("${dir}/inst.journal", req.id)? {
-                if process || absent_child(dir, req.id)? {
-                    return Ok(Some(StoppedRun("unknown ${req.id} waiting ${state}")))
+            ro journal = "${dir}/inst.journal"
+            ro waiting = "unknown ${req.id} waiting ${state}"
+            for child in checked.1.children {
+                if child.party != req.party || !job_admitted(journal, req.id) { continue }
+                ro expected = leaf_pins(pins.artifact_id, child.contract, req.id, req.input)
+                if !regular_child(dir, req.id) || saved_leaf(dir, child.machine, req.id, e.trace, expected).is_none() {
+                    return Ok(Some(StoppedRun(waiting)))
                 }
+            }
+            if provider_for(checked.1, req.party) == ProcessProvider &&
+               (operation(req.input) ?? ("", "")).0 == "RunIt" && unsettled_send(journal, req.id)? {
+                return Ok(Some(StoppedRun(waiting)))
             }
         }
         if e.suspended { return Ok(Some(StoppedRun("suspended"))) }
@@ -83,12 +89,11 @@ fn queue_idle(dir str, id str, b Bundle) Fs -> Result[Option[RunOutcome], str] {
     }
 }
 
-fn absent_child(dir str, id str) Fs -> Result[bool, str] {
-    if !word(id) { return Err("invalid child request") }
+fn regular_child(dir str, id str) Fs -> bool {
+    if !word(id) { return false }
     match symlink_metadata(Path.posix("${dir}/child-${id}.snapshot")) {
-        Err(e) if e.kind == ErrorKind.NotFound => Ok(true)
-        Ok(meta) if meta.is_file() => Ok(false)
-        _ => Err("invalid child snapshot")
+        Ok(meta) => meta.is_file()
+        Err(_) => false
     }
 }
 
