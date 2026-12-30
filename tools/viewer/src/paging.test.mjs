@@ -52,3 +52,37 @@ for(const [reason,breakPage] of Object.entries({
   assert.equal(r.event(0),undefined)
   assert.equal(r.ticket().token,'')
 })
+
+const snapshot=(start=0,complete=false)=>({...page(start,complete),
+  snapshot:true,source_current:null,verified_bytes:12345})
+
+test('snapshot boundary survives publication but not a reset',()=>{
+  const r=reader({frozen:true})
+  const first=r.ticket()
+  assert.equal(r.receive(first,snapshot()).kind,'partial')
+  assert.equal(r.boundary(),12345)
+  assert.equal(r.receive(first,null).kind,'stale')
+  assert.equal(r.receive(r.ticket(),snapshot(1,true)).kind,'full')
+  assert.equal(r.boundary(),12345)
+  r.clear()
+  assert.equal(r.boundary(),0)
+  assert.equal(r.receive(r.ticket(),{...snapshot(0,true),verified_bytes:160*1024*1024}).kind,'full')
+})
+test('active and frozen packets never mix',()=>{
+  const active=reader(),copy=reader({frozen:true})
+  assert.equal(active.receive(active.ticket(),snapshot(0,true)).kind,'clear')
+  assert.equal(copy.receive(copy.ticket(),page(0,true)).kind,'clear')
+  assert.equal(copy.receive(copy.ticket(),null).kind,'clear')
+})
+for(const [name,invalid] of Object.entries({
+  marker:{snapshot:1},missing:{source_current:undefined},live:{source_current:true},
+  old:{source_current:false},zero:{verified_bytes:0},changed:{verified_bytes:12346},
+  fraction:{verified_bytes:0.25},string:{verified_bytes:'12345'},limit:{verified_bytes:160*1024*1024+1}
+}))test('reject snapshot '+name+' before publishing any rows',()=>{
+  const r=reader({frozen:true})
+  assert.equal(r.receive(r.ticket(),snapshot()).kind,'partial')
+  assert.equal(r.receive(r.ticket(),{...snapshot(1,true),...invalid}).kind,'clear')
+  assert.equal(r.boundary(),0)
+  assert.equal(r.count(),0)
+  assert.equal(r.event(0),undefined)
+})

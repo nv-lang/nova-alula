@@ -1,0 +1,96 @@
+module viewer
+
+import std.fs.{Fs, OpenOptions, Path, symlink_metadata}
+import std.encoding.json.{JsonValue, JsonObject}
+import std.crypto.sha256.{Sha256}
+import std.encoding.hex.{Hex}
+
+// A process-local copy, not a claim about a concurrently changing writer.
+// Consume one regular file descriptor. Discard only the incomplete tail.
+fn freeze_events(path str) Fs -> Result[EventSlice, str] {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) => {
+            if !m.is_file() { return Err("unavailable") }
+            if m.len() > IMAGE_LIMIT { return Err("snapshot limit") }
+        }
+        Err(_) => return Err("unavailable")
+    }
+    consume file = match OpenOptions.new().read(true).regular(true).no_follow_final(true).open(Path.posix(path)) {
+        Ok(consume f) => f
+        Err(_) => return Err("unavailable")
+    }
+    mut image = ImageBuilder { blocks: [], tail: [], enabled: true }
+    mut buf = []u8.new()
+    buf.resize(SLICE_CHUNK, 0 as u8)
+    mut total = 0
+    mut error = ""
+    while error == "" {
+        match file.read(buf) {
+            Ok(0) => { break }
+            Ok(n) => {
+                total += n
+                if total > IMAGE_LIMIT {
+                    error = "snapshot limit"
+                    break
+                }
+                image.feed(buf[..n])
+                if !image.enabled { error = "invalid block" }
+            }
+            Err(e) => {
+                if !e.is_interrupted() { error = "read failed" }
+            }
+        }
+    }
+    match file.close() {
+        Ok(_) => ()
+        Err(_) => return Err("close failed")
+    }
+    if error != "" { return Err(error) }
+    if image.blocks.len() == 0 { return Err("no complete record") }
+    mut digest = Sha256.new()
+    for block in image.blocks { digest.update(block.bytes()) }
+    frozen_window(image.blocks, Hex.encode(digest.finalize()[..32]), 0)
+}
+
+fn image_length(blocks []str) -> int {
+    mut size = 0
+    for block in blocks { size += block.byte_len() }
+    size
+}
+
+// Offsets come exclusively from the book. A page may start inside a block.
+fn frozen_window(blocks []str, digest str, offset int) -> Result[EventSlice, str] {
+    mut skip = offset
+    mut out = []u8.new(cap: if offset == 0 { 256 * 1024 } else { SLICE_LIMIT })
+    mut lines = 0
+    mut end = 0
+    for block in blocks {
+        if skip >= block.byte_len() {
+            skip -= block.byte_len()
+            continue
+        }
+        ro bytes = block.bytes()
+        for i in skip..bytes.len() {
+            out.push(bytes[i])
+            if bytes[i] == (10 as u8) {
+                lines += 1
+                end = out.len()
+            }
+            if out.len() == SLICE_LIMIT || (offset == 0 && lines == FIRST_EVENTS) { break }
+        }
+        skip = 0
+        if out.len() == SLICE_LIMIT || (offset == 0 && lines == FIRST_EVENTS) { break }
+    }
+    if end == 0 { return Err("invalid snapshot offset") }
+    ro text = event_text(out[..end], "invalid snapshot bytes")?
+    Ok(EventSlice { digest, image: blocks, text, more: offset + end < image_length(blocks) })
+}
+
+fn page_json(packet JsonValue, frozen bool, image []str) -> str {
+    if !frozen { return packet.to_str() }
+    mut fields = packet.object() ?? JsonObject.new()
+    ro _ = fields.insert("snapshot", JsonValue.bool(true))
+    ro _ = fields.insert("source_current", JsonValue.null())
+    ro _ = fields.insert("verified_bytes", JsonValue.int(image_length(image)))
+    JsonValue.object(fields).to_str()
+}

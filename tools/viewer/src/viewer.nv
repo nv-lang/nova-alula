@@ -795,14 +795,14 @@ fn admitted(req ServerRequest, port str) -> str {
     if req.headers().get_all("x-viewer-revision").len() > 1 { return "" }
     if req.header("host") != Some("127.0.0.1:${port}") { return "" }
     ro target = req.target()
-    if target == "/page" {
+    if target == "/page" || target == "/snapshot" {
         if req.headers().get_all("x-viewer-page").len() > 1 { return "" }
         if Some(token) = req.header("x-viewer-page") {
             if !digest_id(token) { return "" }
         }
         return target
     }
-    if target == "/paged" { return target }
+    if target == "/paged" || target == "/frozen" { return target }
     if target == "/" { return "/" }
     if target == "/events" {
         if req.headers().get_all("last-event-id").len() > 1 { return "" }
@@ -826,12 +826,13 @@ fn answer(url str, body str, timing str) -> ServerResponse {
     resp.body(body.bytes())
 }
 fn refused() -> ServerResponse => ServerResponse.new(StatusCode.FORBIDDEN)
-fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time Detach Log Io -> () {
+fn serve(path str, report str, port int, old str, trusted str, frozen bool) Fs Os Net Time Detach Log Io -> () {
     consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
         Ok(consume value) => value
         Err(_) => { println("bind failed"); exit_process(1); return }
     }
-    println("http://127.0.0.1:${port}/")
+    ro entry = if frozen { "frozen" } else { "" }
+    println("http://127.0.0.1:${port}/${entry}")
     mut live = LiveCache.new()
     mut pages = PageBook.new()
     mut projection = Semaphore.new(1)
@@ -841,10 +842,12 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
     ro read_view Handler[Fs Time] = fn(req ServerRequest) Fs Time -> ServerResponse {
         ro url = admitted(req, host)
         if url == "" { return refused() }
-        if url == "/page" || url == "/paged" {
+        ro snapshot_route = url == "/frozen" || url == "/snapshot"
+        if frozen != snapshot_route { return refused() }
+        if snapshot_route || url == "/page" || url == "/paged" {
             if old != "" || report != "" || !has_path("${path}/machine.alula.json") ||
                 has_path("${path}/viewer.history.json") { return refused() }
-            if url == "/paged" { return answer("/", page(JsonValue.null(), true), "") }
+            if url == "/paged" || url == "/frozen" { return answer("/", page(JsonValue.null(), true), "") }
         }
         if url == "/events" {
             if old != "" || report != "" || !has_path("${path}/machine.alula.json") {
@@ -863,10 +866,11 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
         match projection.acquire_for(15.to_seconds()) {
             Some(consume slot) => {
                 consume slot {
-                    if url == "/page" {
+                    if url == "/page" || url == "/snapshot" {
                         ro wait_ms = Monotonic.now().elapsed_since(queued).millis()
                         mut phases = ""
-                        body = pages.respond_page(path, req.header("x-viewer-page") ?? "", phases)
+                        body = pages.respond_page(path, req.header("x-viewer-page") ?? "", frozen, phases)
+                        if frozen && body == "413" { return ServerResponse.new(StatusCode.PAYLOAD_TOO_LARGE) }
                         if req.header("x-viewer-timing") == Some("1") && phases != "" {
                             timing = "queue;dur=${wait_ms}, ${phases}"
                         }
@@ -882,6 +886,8 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
     ro app = Router[Fs Time].new()
         .fallback(gate)
         .route("/", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+        .route("/snapshot", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+        .route("/frozen", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
         .route("/page", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
         .route("/paged", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
         .route("/model", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
@@ -903,7 +909,7 @@ fn main() Fs Os Net Io Time Detach Log -> () {
         if a.len() == 10 {
             ro port = a[9].to_int() ?? 0
             if a[8] != "--live" || port < 1 || port > 65535 { exit_process(2) }
-            serve(a[1], a[5], port, a[3], a[7])
+            serve(a[1], a[5], port, a[3], a[7], false)
             return
         }
         match boundary_view(a[1], a[3], a[5], a[7]) {
@@ -912,9 +918,9 @@ fn main() Fs Os Net Io Time Detach Log -> () {
         }
     }
     if (a.len() == 4 && a[3] == "") || (a.len() == 6 && (a[3] == "" || a[5] == "")) { exit_process(2) }
-    if a.len() == 4 && a[2] == "--live" {
+    if a.len() == 4 && (a[2] == "--live" || a[2] == "--snapshot") {
         ro port = a[3].to_int() ?? 0
-        if port > 0 && port <= 65535 { serve(a[1], "", port, "", ""); return }
+        if port > 0 && port <= 65535 { serve(a[1], "", port, "", "", a[2] == "--snapshot"); return }
     }
     if a.len() == 2 || (a.len() == 4 && a[2] == "--report") {
         match project(a[1], if a.len() == 4 { a[3] } else { "" }) {
@@ -926,11 +932,12 @@ fn main() Fs Os Net Io Time Detach Log -> () {
     if a.len() == 6 && (a[2] == "--report" && a[4] == "--live" || swapped) {
         ro port = (if swapped { a[3] } else { a[5] }).to_int() ?? 0
         if port > 0 && port <= 65535 {
-            serve(a[1], if swapped { a[5] } else { a[3] }, port, "", "")
+            serve(a[1], if swapped { a[5] } else { a[3] }, port, "", "", false)
             return
         }
     }
     println("viewer MACHINE.json|INSTANCE [--report PATH] [--live PORT]")
+    println("viewer INSTANCE --snapshot PORT")
     println("viewer NEW --previous OLD --evidence REPORT --trusted-report-sha256 HEX [--live PORT]")
     exit_process(2)
 }

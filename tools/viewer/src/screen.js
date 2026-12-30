@@ -9,7 +9,9 @@ function add(box,tag,value,cls=''){
 }
 const labels={machine_started:'Старт',instance_pinned:'Закрепление',event_accepted:'Событие принято',request_ordered:'Запрос',request_sent:'Отправка',snapshot_ordered:'Сохранение',engine_resumed:'Возобновление',machine_finished:'Финиш',request_closed:'Закрытие'}
 const portrait=matchMedia('(max-width:520px)')
-const state=createViewerState({live})
+const frozen=live&&location.pathname==='/frozen'
+const streaming=live&&!frozen
+const state=createViewerState({live:streaming})
 let model,chart,selection,cursor=-1,follow=true,journal=false,stamp
 // Step report panel. Only the contract fields are read; anything else is ignored.
 const outcomes={chosen:'выбрана',guard_true:'условие истинно',guard_false:'условие ложно',guard_error:'ошибка вычисления условия',
@@ -207,7 +209,7 @@ function paint(delivery=false){
   $('back').disabled=cursor<=0
   $('forward').disabled=cursor>=total-1
   $('follow').disabled=!h
-  put('follow',live&&follow?'Пауза':'К последнему')
+  put('follow',streaming&&follow?'Пауза':'К последнему')
   // Keep the focused event reachable even if a large delivery moves
   // the current window beyond it. The window still contains the cursor.
   const start=Math.max(0,Math.min(cursor-12,total-25))
@@ -338,7 +340,7 @@ function explain(){
 }
 function connected(){
   if($('mode').textContent==='Обрыв · повтор')announce('Связь восстановлена',true)
-  const mode=live?'В эфире':'Автономно'
+  const mode=frozen?'Снимок':live?'В эфире':'Автономно'
   if($('mode').textContent!==mode)put('mode',mode)
 }
 // Only accepted appends keep the events array. A full delivery replaces it.
@@ -466,7 +468,7 @@ $('fit').onclick=()=>chart?.fit()
 $('back').onclick=()=>seek(cursor-1)
 $('forward').onclick=()=>seek(cursor+1)
 $('follow').onclick=()=>{
-  state.follow(!(live&&follow))
+  state.follow(!(streaming&&follow))
   paint()
 }
 const resize=new ResizeObserver(()=>chart?.fit())
@@ -661,8 +663,24 @@ function disposeViewer(event){
 }
 window.addEventListener('pagehide',disposeViewer)
 function openPages(){
-  const pages=createPageReader(),panel=$('page-progress'),pause=$('page-pause')
+  const pages=createPageReader({frozen}),panel=$('page-progress'),pause=$('page-pause')
   let selected=-1,paused=false,complete=false,attempt=0,restarts=0
+  function snapshotNotice(){
+    if(!frozen)return
+    const bytes=pages.boundary()
+    $('snapshot-note').hidden=false
+    put('snapshot-note','Актуальность не проверяется. '+
+      (bytes?'Граница копии по последней полной строке — '+bytes+' байт. ':'')+
+      'Для нового снимка перезапустите просмотрщик.')
+  }
+  function stopSnapshot(message){
+    paused=true
+    selected=-1
+    pages.clear()
+    snapshotNotice()
+    pause.hidden=true
+    show(message)
+  }
   let painted=-1
   const partialJump=bindJump('page-',pages.count,i=>{
     selected=i
@@ -673,7 +691,7 @@ function openPages(){
     if($('page-phase').textContent!==message)put('page-phase',message)
     panel.hidden=false
     $('app').classList.add('reading-pages')
-    put('mode',paused?'Пауза':'Чтение')
+    put('mode',frozen?'Снимок':paused?'Пауза':'Чтение')
     const count=pages.count()
     put('page-count',count?'Загружено событий: '+count+' · история неполная':'Полная история пока недоступна')
     for(const name of ['page-prev','page-next','page-tail','page-event-jump','page-current','page-detail'])$(name).hidden=!count
@@ -723,12 +741,18 @@ function openPages(){
     try{
       const headers=ticket.token?{'X-Viewer-Page':ticket.token}:{}
       const signal=AbortSignal.any([request.signal,AbortSignal.timeout(25000)])
-      const response=await fetch('/page',{headers,cache:'no-store',signal})
+      const response=await fetch(frozen?'/snapshot':'/page',{headers,cache:'no-store',signal})
+      if(disposed||turn!==attempt)return
+      if(frozen&&response.status===413)return stopSnapshot('Снимок недоступен. Размер журнала превышает 160 МиБ.')
       if(response.status>=500)throw Error()
       const packet=response.status===200?await response.json().catch(()=>null):null
       if(disposed||turn!==attempt)return
       signal.throwIfAborted()
       const result=pages.receive(ticket,packet)
+      if(frozen){
+        if(result.kind==='clear')return stopSnapshot('Снимок недоступен. Привязка не подтверждена.')
+        snapshotNotice()
+      }
       if(result.kind==='partial'){
         partialJump.resetError()
         show('Чтение истории · итог ещё не проверен')
@@ -763,20 +787,25 @@ function openPages(){
       }
     }catch{
       if(disposed||turn!==attempt)return
-      if(complete)put('mode','Обрыв · повтор')
+      if(frozen){
+        paused=true
+        put('page-pause','Повторить')
+        show('Нет ответа. Повторите запрос для этой порции.')
+      }else if(complete)put('mode','Обрыв · повтор')
       else show('Нет ответа · повторяем запрос')
     }finally{
-      if(turn===attempt&&!disposed&&!paused){
+      if(turn===attempt&&!disposed){
         request=undefined
-        timer=setTimeout(read,delay)
+        if(!paused&&!(frozen&&complete))timer=setTimeout(read,delay)
       }
     }
   }
+  snapshotNotice()
   show('Чтение истории')
   read()
 }
 if(live){
-  if(location.pathname==='/paged')openPages()
+  if(frozen||location.pathname==='/paged')openPages()
   else subscribe()
 }
 

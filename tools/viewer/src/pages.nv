@@ -20,7 +20,7 @@ fn PageBook.new() -> PageBook => {
 
 fn PageBook @lookup(token str) -> Result[(str, int, int), str] {
     consume guard = @lock.lock()
-    if token == "" { return Ok(("", 0, 0)) }
+    if token == "" { return Ok((@generation, 0, 0)) }
     if token == @generation && @finished { return Ok((@generation, 0, -1)) }
     for line in @marks.split("\n") {
         ro parts = line.split(" ").collect()
@@ -70,26 +70,36 @@ fn page_binding(path str) Fs -> Result[str, str] {
     Ok(sha(identity))
 }
 
-fn PageBook mut @read_page(path str, token str, mut timing str) Fs Time -> Result[str, str] {
+fn PageBook mut @read_page(path str, token str, frozen bool, mut timing str) Fs Time -> Result[str, str] {
     ro started = Monotonic.now()
     ro mark = @lookup(token)?
     ro binding = page_binding(path)?
     ro prior = @prior()
-    ro chunk = match event_slice("${path}/inst.events", mark.1, prior.0, prior.1, prior.2, prior.3) {
-        Ok(page) => page
-        Err(reason) => {
-            ro changed = reason == "changed bytes" || reason == "changed length"
-            if token != "" || prior.0.len() == 0 || !changed { return Err(reason) }
-            // Validate a replacement before allocating a second journal-sized image.
-            event_slice("${path}/inst.events", 0, []str.new(), "", true, false)?
+    ro chunk = if frozen {
+        if mark.0 == "" {
+            freeze_events("${path}/inst.events")?
+        } else {
+            frozen_window(prior.0, prior.1, mark.1)?
+        }
+    } else {
+        match event_slice("${path}/inst.events", mark.1, prior.0, prior.1, prior.2, prior.3) {
+            Ok(page) => page
+            Err(reason) => {
+                ro changed = reason == "changed bytes" || reason == "changed length"
+                if token != "" || prior.0.len() == 0 || !changed { return Err(reason) }
+                // Validate a replacement before allocating a second journal-sized image.
+                event_slice("${path}/inst.events", 0, []str.new(), "", true, false)?
+            }
         }
     }
-    ro generation = sha("viewer-page-v1:${binding}:${chunk.digest}")
-    if token != "" && generation != mark.0 { return Err("changed generation") }
+    ro domain = if frozen { "viewer-snapshot-v1" } else { "viewer-page-v1" }
+    ro generation = sha("${domain}:${binding}:${chunk.digest}")
+    if (token != "" || frozen) && mark.0 != "" && generation != mark.0 { return Err("changed generation") }
     if mark.2 < 0 {
         if binding != page_binding(path)? { return Err("changed source") }
         @remember(chunk, generation, "", 0, 0)
-        return Ok(obj([("kind", JsonValue.str("unchanged")), ("generation", JsonValue.str(generation))]).to_str())
+        ro packet = obj([("kind", JsonValue.str("unchanged")), ("generation", JsonValue.str(generation))])
+        return Ok(page_json(packet, frozen, chunk.image))
     }
     ro loaded = Monotonic.now()
     ro tree = file("${path}/machine.alula.json")?
@@ -115,7 +125,8 @@ fn PageBook mut @read_page(path str, token str, mut timing str) Fs Time -> Resul
         ("complete", JsonValue.bool(complete)),
         ("next", JsonValue.str(next)),
         ("model", JsonValue.object(model))
-    ]).to_str()
+    ])
+    ro result = page_json(packet, frozen, chunk.image)
     ro encoded = Monotonic.now()
     if binding != page_binding(path)? || has_path("${path}/viewer.history.json") {
         return Err("changed source")
@@ -126,14 +137,17 @@ fn PageBook mut @read_page(path str, token str, mut timing str) Fs Time -> Resul
     ro encode_ms = encoded.elapsed_since(projected).millis()
     ro check_ms = Monotonic.now().elapsed_since(encoded).millis()
     timing = "read;dur=${load_ms}, project;dur=${project_ms}, encode;dur=${encode_ms}, verify;dur=${check_ms}"
-    Ok(packet)
+    Ok(result)
 }
 
-fn PageBook mut @respond_page(path str, token str, mut timing str) Fs Time -> str {
+fn PageBook mut @respond_page(path str, token str, frozen bool, mut timing str) Fs Time -> str {
     mut body = ""
     with Fail[TimeoutError] = |_| interrupt () {
         supervised(timeout: 20.to_seconds()) {
-            body = @read_page(path, token, timing) ?? "null"
+            body = match @read_page(path, token, frozen, timing) {
+                Ok(data) => data
+                Err(reason) => if frozen && reason == "snapshot limit" { "413" } else { "null" }
+            }
         }
     }
     if body == "" || body == "null" { @require_digest() }

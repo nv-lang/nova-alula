@@ -1,10 +1,12 @@
 // One sequential reader per tab. Only a terminal packet can enter createViewerState.
-function createPageReader(){
+function createPageReader({frozen=false}={}){
   const hex=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
   let epoch=0, generation='', next='', binding='', events=[], finished=false
+  let boundary=0
   const seen=new Set()
   function clear(){
     epoch++
+    boundary=0
     generation=next=binding=''
     events=[]
     seen.clear()
@@ -15,6 +17,13 @@ function createPageReader(){
   function receive(t,p){
     if(t.epoch!==epoch||t.token!==ticket().token)return {kind:'stale'}
     if(!p||!hex(p.generation)||(generation&&generation!==p.generation))return clear()
+    if(frozen){
+      const size=p.verified_bytes
+      if(finished||p.snapshot!==true||p.source_current!==null||
+         !Number.isSafeInteger(size)||size<=0||size>160*1024*1024||
+         (boundary&&boundary!==size))return clear()
+      boundary=size
+    }else if('snapshot' in p||'source_current' in p||'verified_bytes' in p)return clear()
     if(finished)return p.kind==='unchanged'?{kind:'unchanged'}:clear()
     const h=p.model?.history, rows=h?.events
     const id=JSON.stringify([h?.trace,h?.artifact,h?.contract])
@@ -38,5 +47,5 @@ function createPageReader(){
     seen.clear()
     return {kind:'full',revision:generation,model}
   }
-  return {ticket,receive,clear,event:i=>events[i],count:()=>events.length}
+  return {ticket,receive,clear,boundary:()=>boundary,event:i=>events[i],count:()=>events.length}
 }
