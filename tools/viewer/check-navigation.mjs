@@ -40,8 +40,9 @@ async function check(page, horizontal, mode) {
     const size = await page.evaluate(async () => {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       const view = document.querySelector('.canvas > div')
-      return [view.scrollWidth, view.clientWidth]
+      return [view.scrollWidth, view.clientWidth, view.offsetHeight - view.clientHeight]
     })
+    assert.equal(size[2], 0, 'unexpected scrollbar at ' + width)
     assert.equal(size[0], size[1], 'vertical graph overflows at ' + width)
   }
   const rotate = page.locator('.orientation')
@@ -71,7 +72,11 @@ async function check(page, horizontal, mode) {
   }
 }
 
-const browser = await chromium.launch({executablePath:process.env.CHROMIUM})
+const browser = await chromium.launch({
+  executablePath:process.env.CHROMIUM,
+  ignoreDefaultArgs:['--hide-scrollbars'],
+  args:['--disable-features=OverlayScrollbar']
+})
 try {
   for (const width of [360,1360]) for (const horizontal of [false,true]) {
     for (const mode of ['.edges-near','.edges-all']) {
