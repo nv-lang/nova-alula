@@ -83,7 +83,10 @@ function flush(){
   announce(text)
 }
 let replaced=false
-function seek(i){
+const routeTools = mountRouteTools()
+const playback = mountPlayback()
+function seek(i, playing=false){
+  if(!playing)playback.stop()
   if(!state.seek(i))return
   journal=false
   $('canvas').querySelector('svg')?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
@@ -113,7 +116,7 @@ function transitionName(row){
   if(row.event==='now'&&row.guard)return row.guard==='else'?'Иначе':'Условие'
   return transitionNames[row.event]||'Переход'
 }
-function edgeDetails(area,edge){
+function edgeDetails(area,edge,tree){
   const summary=add(area,'section','','edge-summary')
   add(summary,'small','Правило '+edge.id)
   add(summary,'h2',edge.from+' → '+edge.to)
@@ -125,6 +128,16 @@ function edgeDetails(area,edge){
   }
   if(restart)add(summary,'p','С перезапуском')
   if(edge.active)add(summary,'p','Отмечено последним снимком')
+  const source=add(summary,'details','','route-source')
+  add(source,'summary','Строка правила в схеме')
+  add(source,'code',edge.from+' · №'+edge.rule.n+' · '+event+' → '+edge.rule.to)
+  const i=tree.states.findIndex(s=>s.rows.includes(edge.rule))
+  if(i>=0){
+    const j=tree.states[i].rows.indexOf(edge.rule)
+    add(source,'p',tree.meta.machine+' · ревизия '+tree.meta.revision+' · /states/'+i+'/rows/'+j)
+    add(source,'pre',JSON.stringify(edge.rule,null,2))
+  }
+  add(source,'p','Это проекция схемы. Привязка к строке Markdown отсутствует.')
   area.prepend(summary)
   area.scrollTop=0
 }
@@ -173,6 +186,7 @@ function paint(delivery=false){
   const tree=model.versions?.length?v?.tree:model
   const {meta,states,common,ends}=tree||{meta:{machine:model.meta.machine},states:[],common:[],ends:[]}
   if(selectedStart!==v?.start){
+    routeTools.reset();playback.stop()
     chart?.destroy();chart=null;state.select(null)
     selectedStart=v?.start
   }
@@ -187,7 +201,7 @@ function paint(delivery=false){
     else if(focus>=0)buttons[focus]?.focus({preventScroll:true})
   }
   const ev=current()
-  const confirmed=ev && cursor===events().length-1 && ev.step===h.step && ev.state===h.state &&
+  const confirmed=tree && Number.isSafeInteger(ev?.step) && !!ev?.state && cursor===events().length-1 && ev.step===h.step && ev.state===h.state &&
     events()[cursor].code==="snapshot_ordered"
   const proof=new Set(confirmed?h.taken:[])
   const active=ev?.state||(v?'—':h?.state||meta.initial)
@@ -222,7 +236,7 @@ function paint(delivery=false){
     }
   }
   let routed=true
-  const onSelect=item=>{state.select(item);journal=false;$('info').click()}
+  const onSelect=item=>{playback.stop();state.select(item);journal=false;$('info').click()}
   if(!tree){
     routed=false
     $('canvas').replaceChildren()
@@ -259,8 +273,22 @@ function paint(delivery=false){
   }
   $('edges-near').onclick=()=>{nearbyOnly=true;highlight()}
   $('edges-all').onclick=()=>{nearbyOnly=false;highlight()}
+  playback.update()
   function details(){
     highlight()
+    const focus=selection?.kind==='node'?selection.id:selection?.kind==='edge'?
+      rows.find(e=>e.id===selection.id)?.from:active
+    if(!tree||!ids.has(focus))routeTools.reset()
+    else routeTools.show({states,edges,name:focus,taken:proof,index:cursor,history:h,
+      bounds:replayBounds(model,cursor,v),select(edge){
+        nearbyOnly=false
+        const link=[...viewport.querySelectorAll('[data-kind=edge]')].find(g=>g.dataset.id===edge.id)
+        if(link?.getAttribute('aria-pressed')==='true')onSelect({kind:'edge',id:edge.id})
+        else if(link)link.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+        else onSelect({kind:'edge',id:edge.id})
+        const head=$('detail').querySelector('h2')
+        if(head){head.tabIndex=-1;head.focus()}
+      }})
     const area=$('detail')
     area.replaceChildren()
     if(journal){
@@ -280,7 +308,7 @@ function paint(delivery=false){
         const head=area.querySelector('h2')
         if(head){head.tabIndex=-1;head.focus({preventScroll:true});area.scrollTop=0}
       })
-      if(edge)edgeDetails(area,edge)
+      if(edge)edgeDetails(area,edge,tree)
       return
     }
     add(area,'small',[s.node.kind,s.node.party].filter(Boolean).join(' · '))
@@ -295,7 +323,7 @@ function paint(delivery=false){
       const id='end:'+name+'#'+r.n
       add(area,'div',id+(proof.has(id)?' ✓':''),proof.has(id)?'item chosen':'item')
     }
-    if(edge)edgeDetails(area,edge)
+    if(edge)edgeDetails(area,edge,tree)
     if(!s.rows.length)add(area,'p','Нет исходящих переходов')
   }
   details()
@@ -498,6 +526,8 @@ function renderDelivery(next,key,reset){
   }
   familyPanel.hidden=!next?.children?.length
   updateFamily(familyPanel.hidden?null:latest)
+  if(!next||reset){playback.stop();routeTools.reset()}
+  if(!next)$('replay').disabled=true
   if(!next){
     paintTrail(trailRoot,null,-1,seek)
     paintVersions(versionPanel,null,-1,seek);$('canvas').replaceChildren()
@@ -580,6 +610,7 @@ $('fit-width').onclick=()=>frameGraph('width')
 $('back').onclick=()=>seek(cursor-1)
 $('forward').onclick=()=>seek(cursor+1)
 $('follow').onclick=()=>{
+  playback.stop()
   state.follow(!(streaming&&follow))
   paint()
 }
