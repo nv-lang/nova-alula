@@ -73,6 +73,44 @@ code. Applications should inspect `Completed.code` and the truncation flags.
 An uncertain delivery stays unknown until reconciled. The original single-grant
 profile retains its four-field request.
 
+## Explain one foreground attempt
+
+```sh
+alula process-status .alula/check-1 process-1 --json
+```
+
+Use the instance directory, including its original name, on a trusted local
+Linux filesystem. This command only reads. It neither takes the writer lock
+nor repairs a torn journal. Query a quiet directory or a frozen copy. Changes
+detected during observation can make a report unavailable.
+
+Both forms (with or without `--json`) emit `alula-process-status-v1`. The
+instance and request identify an attempt. `deadline_ms` is the recorded Unix
+deadline in milliseconds. It can be null. The command never returns arguments,
+environment variables, stdin or captured output.
+
+| Phase | Reason | Meaning |
+|---|---|---|
+| before_start | lock, grant, input, deadline | The indicated check blocked handoff to the OS. |
+| running | deadline | Launch succeeded and the wait expired. The phase names where the deadline was observed. |
+| completed | exit | `exit_code` is the actual program exit, including 124 and 255. |
+| unknown | unknown, start_error | Evidence is missing or contradictory, or the OS start call reported an error. |
+
+Exit 0 indicates an identified outcome, including a refusal. Exit 3 requires
+reconciliation. Check `gap` for a read or consistency error. A legacy
+`NoResult` or a missing completion after admission cannot establish that the
+deadline elapsed. Exit 2 indicates incorrect usage. Only a completed process
+has a numeric exit code. `termination` is `not_started` for a proven preflight
+refusal and `unconfirmed` otherwise. A process exit cannot certify that all
+descendants have stopped. Never assume that prior effects were rolled back.
+
+For new phase-specific refusals, the durable word binds the reason, instance
+artifact, request, exact request body and deadline together. This provides
+consistency checking within the owner's store, not authenticity against an
+untrusted writer. The machine retains the previous failure vocabulary.
+The [Linux acceptance](phase.py) uses a small compiled test double and strace
+to count launches independently of the journal.
+
 ## Publish a checkout and pin a plan
 
 Run these commands with a trusted source at rest and a private destination parent.

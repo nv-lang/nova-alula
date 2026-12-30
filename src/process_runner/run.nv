@@ -82,7 +82,7 @@ fn collect_child(consume handle Child, spec Launch, budget int, job str, grace i
             ro left = (until - Time.now().unix_millis()) as int
             if left <= 0 {
                 timed_out = true
-                ro _ = child.stop(grace.to_millis())
+                if child.stop(grace.to_millis()).is_err() { wait_failed = true }
                 break
             }
             ro slice = if job == "" || left < 40 { left } else { 40 }
@@ -121,8 +121,8 @@ fn collect_child(consume handle Child, spec Launch, budget int, job str, grace i
         if !drained { pipes.cancel("pipe-timeout") }
     }
     if pipes.is_cancelled() { return Lost("pipe-timeout") }
-    if timed_out { return Refused("Timeout") }
     if wait_failed { return Lost("wait") }
+    if timed_out { return Refused("Timeout") }
     ro out = Capture { data: out_rx.recv() ?? []u8.new(), total: size_rx.recv() ?? -1 }
     ro errors = Capture { data: err_rx.recv() ?? []u8.new(), total: count_rx.recv() ?? -1 }
     ro input_ok = input_rx.recv() ?? false
@@ -182,18 +182,26 @@ export fn run_managed(spec Launch, folder str, fingerprint str, token str, deadl
 // keep the checkout private and immutable throughout the child lifetime.
 export fn run_checked(spec Launch, folder str, fingerprint str, token str, deadline int, job str, grace int, leaf str, check_inputs fn() Fs -> bool) Fs Os Proc Time -> SendResult {
     mut command = command_of(spec)
+    ro foreground = job == ""
     match take(folder, "authority", token) {
         Ok(Taken(consume lock)) => {
             ro granted = match read(Path.posix("${folder}/grant.json")) {
                 Ok(data) => Sha256.hash_str(data) == fingerprint
                 Err(_) => false
             }
-            if !granted || !check_inputs() || (Time.now().unix_millis() as int) >= deadline {
+            ro blocked = if !granted { "proc-before-grant" }
+                else if !check_inputs() { "proc-before-input" }
+                else if (Time.now().unix_millis() as int) >= deadline { "proc-before-deadline" }
+                else { "" }
+            if blocked != "" {
                 ro _ = release(lock)
-                return Refused("NoResult")
+                return Refused(if foreground { blocked } else { "NoResult" })
             }
             match command.start() {
-                Err(_) => { ro _ = release(lock); return Refused("NoResult") }
+                Err(_) => {
+                    ro _ = release(lock)
+                    return Refused(if foreground { "proc-start-error" } else { "NoResult" })
+                }
                 Ok(consume handle) => {
                     consume child = handle
                     ro unlocked = release(lock)
@@ -209,11 +217,15 @@ export fn run_checked(spec Launch, folder str, fingerprint str, token str, deadl
                     }
                     if job != "" && !on_disk(write_whole("${job}.started", token.bytes(), "start")) { return Lost("receipt") }
                     ro remaining = deadline - (Time.now().unix_millis() as int)
-                    if remaining <= 0 { return Refused("Timeout") }
-                    return collect_child(child, spec, remaining, job, grace, leaf)
+                    // Even a deadline crossed during start must go through stop and drain.
+                    ro result = collect_child(child, spec, remaining, job, grace, leaf)
+                    match result {
+                        Refused("Timeout") if foreground => return Refused("proc-running-deadline")
+                        _ => return result
+                    }
                 }
             }
         }
-        _ => return Refused("NoResult")
+        _ => return Refused(if foreground { "proc-before-lock" } else { "NoResult" })
     }
 }

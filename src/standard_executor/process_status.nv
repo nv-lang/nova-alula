@@ -1,0 +1,167 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject, JsonValue}
+import std.fs.{Path, symlink_metadata}
+import alula.engine.{parse_journal_line, JournalEvent}
+import alula.durable.{process_observation, SendResult}
+
+// This word is a correlation check inside the owner's trusted directory.
+// It is not a signature. The machine continues to receive its existing FailCode.
+fn process_word(artifact str, id str, input str, at int, reason str) -> str {
+    ro key = digest("process-v1:${artifact}:${id}:${digest(input)}:${at}:${reason}")
+    "${reason}:${key}"
+}
+
+fn process_stage(reason str) -> (str, str) {
+    match reason {
+        "proc-before-deadline" => ("before_start", "deadline")
+        "proc-before-grant" => ("before_start", "grant")
+        "proc-before-input" => ("before_start", "input")
+        "proc-before-lock" => ("before_start", "lock")
+        "proc-start-error" => ("unknown", "start_error")
+        "proc-running-deadline" => ("running", "deadline")
+        _ => ("unknown", "unknown")
+    }
+}
+
+fn deliver_process_refusal(mut run Session, id str, input str, at int, bound str) -> () {
+    ro parts = bound.split(":").collect()
+    if parts.len() != 2 || process_stage(parts[0]).1 == "unknown" || bound != process_word(run.artifact, id, input, at, parts[0]) {
+        run.stop = "unknown ${id} inconsistent process evidence"
+        return
+    }
+    ro reason = if parts[0] == "proc-running-deadline" { "Timeout" } else { "NoResult" }
+    enqueue(run, id, SendResult.Refused(reason))
+}
+
+export fn valid_process_id(id str) -> bool {
+    if !id.starts_with("process-") || id.byte_len() <= 8 { return false }
+    ro n = id[8..].to_int() ?? 0
+    n > 0 && id == "process-${n}"
+}
+
+fn status_field(event JournalEvent, key str) -> str {
+    for pair in event.params {
+        if pair.name == key { return pair.value }
+    }
+    ""
+}
+
+fn status_object(raw str) -> Option[JsonObject] => Json.parse(raw).ok()?.object()
+
+fn status_events(events str, snapshot str, artifact str, contract str, instance str, id str, exit_code int) -> Option[str] {
+    ro outer = status_object(snapshot)?
+    ro step = outer.get("step")?.int()?
+    ro saved = status_object(string_field(outer, "data")?)?
+    ro pins = saved.get("pins")?.object()?
+    ro trace = string_field(saved, "trace")?
+    if step < 1 || saved.get("step")?.int()? != step || !trace.ends_with("-${instance}") { return None }
+    if string_field(pins, "artifact_id")? != artifact || string_field(pins, "contract_id")? != contract { return None }
+    if !events.ends_with("\n") { return None }
+    mut ordered = false
+    mut sent = false
+    mut closed = ""
+    mut line = 0
+    mut accepted = ""
+    mut last_step = 0
+    for raw in events[..events.byte_len()-1].split("\n") {
+        ro row = parse_journal_line(raw)?
+        line += 1
+        if row.trace != trace || row.step < 1 || row.step > step || row.step < last_step { return None }
+        last_step = row.step
+        ro event = row.event
+        if line == 1 && (event.code != "machine_started" || row.step != 1) { return None }
+        if line == 2 && (event.code != "instance_pinned" || row.step != 1 ||
+            status_field(event, "artifact") != artifact || status_field(event, "contract") != contract) { return None }
+        if row.request != id { continue }
+        if event.code == "request_ordered" {
+            if ordered || status_field(event, "party") != "process" { return None }
+            ordered = true
+        } else if event.code == "request_sent" {
+            if !ordered || sent { return None }
+            sent = true
+        } else if event.code == "event_accepted" {
+            if !sent || accepted != "" { return None }
+            accepted = status_field(event, "kind")
+            if accepted == "answered" {
+                ro payload = status_object(status_field(event, "input"))?
+                if string_field(payload, "case")? != "Completed" { return None }
+                if payload.get("fields")?.object()?.get("code")?.int()? != exit_code { return None }
+            }
+        } else if event.code == "request_closed" {
+            if !sent || closed != "" || accepted == "" { return None }
+            closed = status_field(event, "how")
+            if closed != accepted { return None }
+            if closed == "refused" { closed = status_field(event, "code") }
+        }
+    }
+    if line < 2 || !ordered || last_step != step { return None }
+    mut known = false
+    for value in saved.get("closed")?.array()? {
+        if value.str()? == id { known = true }
+    }
+    if known != (closed != "") { return None }
+    Some(closed)
+}
+
+type ProcessView { phase str, reason str, due int, code int }
+
+fn status_file(dir str, name str) Fs -> Result[str, str] {
+    ro path = "${dir}/${name}"
+    ro info = symlink_metadata(Path.posix(path)).ok().ok_or("read_error")?
+    if !info.is_file() { return Err("invalid_file") }
+    text_file(path).ok().ok_or("read_error")
+}
+
+fn status_read(dir str, instance str, id str) Fs -> Result[ProcessView, str] {
+    ro bundle = restore(dir).ok().ok_or("read_error")?
+    ro pins = bundle_pins(instance, bundle)
+    if status_file(dir, "artifact")? != pins.artifact_id { return Err("instance_mismatch") }
+    ro snapshot = status_file(dir, "inst.snapshot")?
+    ro events = status_file(dir, "inst.events")?
+    ro body = status_file(dir, "inst.${id}.body")?
+    if (operation(body) ?? ("", "")).0 != "RunIt" { return Err("not_foreground") }
+    ro journal = status_file(dir, "inst.journal")?
+    ro cell = process_observation(dir, id).ok().ok_or("journal_gap")?
+    ro closed = status_events(events, snapshot, pins.artifact_id, pins.contract_id, instance, id, cell.code).ok_or("event_gap")?
+    if snapshot != status_file(dir, "inst.snapshot")? || events != status_file(dir, "inst.events")? ||
+        journal != status_file(dir, "inst.journal")? || body != status_file(dir, "inst.${id}.body")? { return Err("changed") }
+    if cell.due <= 0 { return Err("missing_deadline") }
+    if cell.kind == "exit1" && cell.code >= 0 && cell.code <= 255 && closed == "answered" {
+        return Ok(ProcessView { phase: "completed", reason: "exit", due: cell.due, code: cell.code })
+    }
+    if cell.kind == "refused" && cell.word.starts_with("proc-") {
+        ro parts = cell.word.split(":").collect()
+        if parts.len() == 2 && process_word(pins.artifact_id, id, body, cell.due, parts[0]) == cell.word {
+            ro (phase, reason) = process_stage(parts[0])
+            ro expected = if phase == "running" { "timeout" } else { "no_result" }
+            if closed != expected { return Err("event_gap") }
+            return Ok(ProcessView { phase, reason, due: cell.due, code: -1 })
+        }
+        return Err("binding_mismatch")
+    }
+    Ok(ProcessView { phase: "unknown", reason: "unknown", due: cell.due, code: -1 })
+}
+
+export fn process_status(dir str, id str) Fs -> (int, str) {
+    ro names = dir.split("/").collect()
+    ro name = names[names.len()-1]
+    ro instance = if word(name) { name } else { "" }
+    mut gap = ""
+    mut view = ProcessView { phase: "unknown", reason: "unknown", due: 0, code: -1 }
+    if instance == "" || !valid_process_id(id) {
+        gap = "invalid_identity"
+    } else {
+        match status_read(dir, instance, id) {
+            Ok(v) => { view = v }
+            Err(e) => { gap = e }
+        }
+    }
+    ro started = if view.phase == "before_start" { "no" } else if view.phase == "unknown" { "unknown" } else { "yes" }
+    ro stopped = if started == "no" { "not_started" } else { "unconfirmed" }
+    ro at = if view.due > 0 { "${view.due}" } else { "null" }
+    ro exit = if view.code >= 0 { "${view.code}" } else { "null" }
+    ro request = JsonValue.str(id).to_str()
+    ro json = "{\"format\":\"alula-process-status-v1\",\"instance\":\"${instance}\",\"request\":${request},\"phase\":\"${view.phase}\",\"reason\":\"${view.reason}\",\"started\":\"${started}\",\"termination\":\"${stopped}\",\"deadline_ms\":${at},\"exit_code\":${exit},\"gap\":\"${gap}\"}"
+    (if view.phase == "unknown" { 3 } else { 0 }, json)
+}

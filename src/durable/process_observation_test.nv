@@ -1,0 +1,140 @@
+// process_observation_test.nv - the journal of one process is written by hand in every state a stop can leave, and the
+// observation is taken apart on the spot. The journal and the lock are not touched: the bytes are compared after.
+module alula.durable
+
+import std.fs.{real_fs, create_dir_all, Path, write_text, remove_file, remove_dir_all}
+import std.os.{real_os, Os}
+
+const EMPTY_SHA str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+const EXIT_OK str = "0:0:0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855:0:0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+fn po_dir(name str) Fs Os -> str {
+    ro dir = "/tmp/alula-process-observation-test-${own_pid()}-${name}"
+    ro _ = remove_dir_all(Path.posix(dir))
+    ro _ = create_dir_all(Path.posix(dir))
+    dir
+}
+
+fn po_setup(dir str, journal_text str) Fs -> () {
+    ro _ = write_text(Path.posix("${dir}/inst.journal"), journal_text)
+    ro _ = write_text(Path.posix("${dir}/inst.process-1.body"), "run it")
+    ro _ = write_text(Path.posix("${dir}/inst.process-1.stdout.v1"), "")
+    ro _ = write_text(Path.posix("${dir}/inst.process-1.stderr.v1"), "")
+}
+
+fn po_text(dir str) Fs -> str => read_opt("${dir}/inst.journal").unwrap().unwrap().to_str_lossy()
+
+fn po_gone(dir str) Fs -> () { ro _ = remove_dir_all(Path.posix(dir)) }
+
+fn po_show(o ProcessObservation) -> str => "kind=${o.kind} word=${o.word} due=${o.due} code=${o.code}"
+
+fn po_process(dir str, id str) Fs -> str {
+    match process_observation(dir, id) {
+        Ok(o) => po_show(o)
+        Err(e) => "ERR ${e}"
+    }
+}
+
+test "process observation: every refusal word is given back raw with its digest, the journal untouched" {
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = po_dir("refused")
+        for word in ["proc-before-deadline", "proc-before-lock", "proc-before-grant", "proc-before-input", "proc-start-error", "proc-running-deadline"] {
+            ro text = "intend process-1\nadmit process-1\ndue process-1 1700000000123 process-1\ndone process-1 refused ${word}:abc123\n"
+            po_setup(dir, text)
+            assert(po_process(dir, "process-1") == "kind=refused word=${word}:abc123 due=1700000000123 code=-1")
+            assert(po_text(dir) == text)
+        }
+        // no due line: the term is not invented
+        po_setup(dir, "intend process-1\nadmit process-1\ndone process-1 refused proc-before-deadline\n")
+        assert(po_process(dir, "process-1") == "kind=refused word=proc-before-deadline due=-1 code=-1")
+        // the word `file` is not dereferenced: there is no answer file, and the observation is the raw word
+        po_setup(dir, "intend process-1\nadmit process-1\ndone process-1 refused file\n")
+        assert(po_process(dir, "process-1") == "kind=refused word=file due=-1 code=-1")
+        po_gone(dir)
+    }
+}
+
+test "process observation: a legacy NoResult is a raw refusal, not a verdict" {
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = po_dir("legacy")
+        for kind in ["refused", "applied", "lost"] {
+            po_setup(dir, "intend process-1\nadmit process-1\ndone process-1 ${kind} NoResult\n")
+            assert(po_process(dir, "process-1") == "kind=${kind} word=NoResult due=-1 code=-1")
+        }
+        // a resolution after a lost answer is read like any recorded line
+        po_setup(dir, "intend process-1\nadmit process-1\ndone process-1 lost x\nresolved process-1 refused NoResult lookup\n")
+        assert(po_process(dir, "process-1") == "kind=refused word=NoResult due=-1 code=-1")
+        po_gone(dir)
+    }
+}
+
+test "process observation: exit1 validates its captures and answers the code only" {
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = po_dir("exit1")
+        po_setup(dir, "intend process-1\nadmit process-1\ndue process-1 1700000000123 process-1\ndone process-1 exit1 7:0:0:${EMPTY_SHA}:0:0:${EMPTY_SHA}\n")
+        assert(po_process(dir, "process-1") == "kind=exit1 word=7:0:0:${EMPTY_SHA}:0:0:${EMPTY_SHA} due=1700000000123 code=7")
+        po_setup(dir, "intend process-1\nadmit process-1\ndone process-1 exit1 ${EXIT_OK}\n")
+        assert(po_process(dir, "process-1") == "kind=exit1 word=${EXIT_OK} due=-1 code=0")
+        // a capture that changed or is gone is a gap, not an exit code
+        ro _ = write_text(Path.posix("${dir}/inst.process-1.stdout.v1"), "x")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        ro _ = remove_file(Path.posix("${dir}/inst.process-1.stderr.v1"))
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        po_gone(dir)
+    }
+}
+
+test "process observation: admitted without a result is running, with the term and no word" {
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = po_dir("pending")
+        po_setup(dir, "intend process-1\nadmit process-1\n")
+        assert(po_process(dir, "process-1") == "kind= word= due=-1 code=-1")
+        po_setup(dir, "intend process-1\nadmit process-1\ndue process-1 1700000000123 process-1\n")
+        assert(po_process(dir, "process-1") == "kind= word= due=1700000000123 code=-1")
+        po_setup(dir, "intend process-1\ntimer process-1 1700000000123 process-1\n")
+        assert(po_process(dir, "process-1") == "kind= word= due=1700000000123 code=-1")
+        po_gone(dir)
+    }
+}
+
+test "process observation: nothing is invented from a gap" {
+    with Fs = real_fs(), Os = real_os() {
+        ro dir = po_dir("gaps")
+        // the id
+        po_setup(dir, "intend process-1\nadmit process-1\ndone process-1 refused proc-before-lock\n")
+        for bad in ["process", "process-", "process-01x", "process-1 ", "process-1/..", "process-a", "PROCESS-1", "timer-1", ""] {
+            assert(po_process(dir, bad).starts_with("ERR "), "accepted \"${bad}\"")
+        }
+        // no journal, not intended, intended but not admitted
+        po_gone(dir)
+        ro _ = create_dir_all(Path.posix(dir))
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        po_setup(dir, "")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        po_setup(dir, "intend process-1\n")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        po_setup(dir, "intend process-1\nintend process-2\nadmit process-2\n")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        // a due line of another generation
+        po_setup(dir, "intend process-1\nadmit process-1\ndue process-1 1700000000123 process-2\n")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        po_setup(dir, "intend process-1\nadmit process-1\ndue process-1 1700000000123 g7\ndone process-1 refused proc-before-lock\n")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        // a torn tail is not repaired and not read
+        for torn in ["intend process-1\nadmit process-1\ndo", "intend process-1\nadmit process-1\ndone process-1 refused proc-before-l", "intend process-1\nadmit process-1\npar"] {
+            po_setup(dir, torn)
+            assert(po_process(dir, "process-1").starts_with("ERR "))
+            assert(po_text(dir) == torn)
+        }
+        // a line out of order
+        for bad in ["admit process-1\n", "intend process-1\nadmit process-1\nadmit process-1\n", "intend process-1\nadmit process-1\ndone process-1 refused a\ndone process-1 refused b\n", "intend process-1\nadmit process-1\ndone process-1 exit1 0:0:0\n"] {
+            po_setup(dir, bad)
+            assert(po_process(dir, "process-1").starts_with("ERR "))
+        }
+        // bytes that are not UTF-8
+        ro _ = remove_file(Path.posix("${dir}/inst.journal"))
+        ro _ = write_whole("${dir}/inst.journal", [0x61, 0xff, 0x0a], "fixture")
+        assert(po_process(dir, "process-1").starts_with("ERR "))
+        po_gone(dir)
+    }
+}

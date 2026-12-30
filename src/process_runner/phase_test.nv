@@ -1,0 +1,45 @@
+module alula.process_runner
+
+import std.fs.{Fs, real_fs, Path, create_dir, remove_dir_all, write_text, try_exists}
+import std.os.{real_proc, real_os, Proc, Os, host_os}
+import std.time.duration
+import std.crypto.sha256.{Sha256}
+import alula.durable.{SendResult, take, release}
+
+fn phase_reason(result SendResult) -> str {
+    match result { Refused(reason) => reason, _ => "" }
+}
+
+test "foreground refusal order precedes handoff, managed keeps its contract" {
+    with Fs = real_fs(), Os = real_os(), Proc = real_proc(), Time = process_test_clock() {
+        if host_os() != "linux" { return }
+        ro dir = "/tmp/alula-process-phase-${Os.pid()}"
+        assert(create_dir(Path.posix(dir)).is_ok())
+        ro mark = "${dir}/effect"
+        ro spec = Launch { program: "/usr/bin/touch", argv: [mark], cwd: dir,
+            environment: []LaunchVariable.new(), input: []u8.new(), stdout_limit: 128,
+            stderr_limit: 128, timeout_ms: 10000 }
+        ro stamp = Sha256.hash_str("{}".bytes())
+        match take(dir, "authority", "holder") {
+            Ok(Taken(consume held)) => {
+                ro blocked = run_checked(spec, dir, stamp, "check", 1, "", 100, "", fn() Fs -> bool { false })
+                ro _ = release(held)
+                assert(phase_reason(blocked) == "proc-before-lock")
+            }
+            _ => panic("cannot take test lock")
+        }
+        assert(phase_reason(run_checked(spec, dir, stamp, "check", 1, "", 100, "", fn() Fs -> bool { false })) == "proc-before-grant")
+        assert(write_text(Path.posix("${dir}/grant.json"), "{}").is_ok())
+        assert(phase_reason(run_checked(spec, dir, stamp, "check", 1, "", 100, "", fn() Fs -> bool { false })) == "proc-before-input")
+        assert(phase_reason(run_checked(spec, dir, stamp, "check", 1, "", 100, "", fn() Fs -> bool { true })) == "proc-before-deadline")
+        assert(phase_reason(run_managed(spec, dir, stamp, "check", 1, "job", 100, "")) == "NoResult")
+        assert(!(try_exists(Path.posix(mark)).ok() ?? true))
+        ro future = (Time.now().unix_millis() as int) + 10000
+        match run_checked(spec, dir, stamp, "check", future, "", 100, "", fn() Fs -> bool { true }) {
+            ExitV1(0, _, _) => ()
+            _ => panic("positive handoff control")
+        }
+        assert(try_exists(Path.posix(mark)).ok() ?? false)
+        ro _ = remove_dir_all(Path.posix(dir))
+    }
+}

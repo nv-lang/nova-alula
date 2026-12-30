@@ -1,0 +1,71 @@
+// process_observation.nv - the read-only observation of one foreground RunIt (`process-N`) from the journal of an
+// instance. Nothing is written, repaired or locked here: the journal is read as it is (`read_journal`, the same state
+// the owner decides on), and a journal that is not whole is a gap, not a result. The words are given back raw — the
+// caller validates the code and the binding digest of a refusal and names the phase; nothing is read from an answer file.
+module alula.durable
+
+import alula.durable.{read_opt}
+
+/// What the journal says of one process id:
+/// - `kind`: the kind of the recorded line (`exit1`, `refused`, …), or `""` when the id is admitted without a result;
+/// - `word`: the cell of that line as it stands in the journal, a refusal with its `:digest` suffix, never dereferenced
+///   from the answer file; `""` without a result;
+/// - `due`: the term of the `due` or `timer` line, `-1` when the id has none;
+/// - `code`: the exit code of `exit1`, `-1` for every other kind.
+/// The captures of `exit1` are validated by the reader of streams (a missing or changed capture is an error); their
+/// bytes are not returned.
+export type ProcessObservation { kind str, word str, due int, code int }
+
+fn gap(op str, path str, detail str) -> str => "${op} ${path}: ${detail}"
+
+fn process_id(id str) -> bool {
+    if !safe_word(id) || !id.starts_with("process-") { return false }
+    if id.byte_len() == 8 { return false }
+    mut i = 0
+    for b in id.bytes() {
+        if i >= 8 && (b < 48 || b > 57) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The observation of `id` in `<dir>/inst.journal`. `Err` (a gap for the caller): the id is not `process-<digits>`, the
+/// journal is missing, torn or not a line of the protocol, the id is not admitted, its due line is of another generation,
+/// or a capture of `exit1` does not match its reference.
+export fn process_observation(dir str, id str) Fs -> Result[ProcessObservation, str] {
+    ro journal = "${dir}/inst.journal"
+    if !process_id(id) { return Err(gap("process-status", journal, "the id is not a process id: \"${id}\"")) }
+    ro text = match read_opt(journal) {
+        Ok(None) => return Err(gap("process-status", journal, "there is no journal here"))
+        Ok(Some(data)) => match strict_text(data, "journal", journal) {
+            Ok(t) => t
+            Err(e) => return Err(gap(e.op, e.path, e.detail))
+        }
+        Err(e) => return Err(gap(e.op, e.path, e.detail))
+    }
+    // a torn last line is no line: it is not read as a whole one, and it is not repaired here
+    if text != "" && !text.ends_with("\n") { return Err(gap("process-status", journal, "the end of the journal is torn")) }
+    ro j = match read_journal(text, journal) {
+        Ok(j) => j
+        Err(e) => return Err(gap(e.op, e.path, e.detail))
+    }
+    if !j.by_id.contains(id) || !entry(j, id).admitted {
+        return Err(gap("process-status", journal, "the process ${id} is not admitted here"))
+    }
+    ro state = entry(j, id)
+    mut due = -1
+    if state.generation != "" {
+        if state.generation != id { return Err(gap("process-status", journal, "the due line of ${id} is of another generation: ${state.generation}")) }
+        due = state.at
+    }
+    if state.kind == "" { return Ok(ProcessObservation { kind: "", word: "", due, code: -1 }) }
+    mut code = -1
+    if state.kind == "exit1" {
+        match held_answer(dir, "inst", id, state.kind, state.word) {
+            Ok(ExitV1(c, _, _)) => { code = c }
+            Ok(_) => return Err(gap("process-status", journal, "the result of ${id} is not an exit"))
+            Err(e) => return Err(gap(e.op, e.path, e.detail))
+        }
+    }
+    Ok(ProcessObservation { kind: state.kind, word: state.word, due, code })
+}
