@@ -118,7 +118,8 @@ def check(root, cli):
         assert len(launched) == 1 + len(expected), (launched, result.stderr)
         assert launched[0][0] == str(cli) and launched[0][2] == 0
         for (program, argv, code), name in zip(launched[1:], expected):
-            assert program == GIT and argv == [GIT, *ARGV[name]] and code == 0, (program, argv)
+            command = [GIT, *ARGV[name]] if isinstance(name, str) else name
+            assert program == command[0] and argv == command and code == 0, (program, argv)
         return result
 
     write(owner)
@@ -223,6 +224,55 @@ def check(root, cli):
     result, started = pack(root / "single.json", single, root / "trace")
     assert result.returncode == 0 and started == [], (result.returncode, result.stderr)
     verify_pack(single, ["cached"])
+    # Version 2 changes the capture budget, not the machine's answer bound.
+    limits = dict(timeout_ms=1800000, stdout_limit=1048576, stderr_limit=0)
+    long_plan = dict(owner, version=2, limits=limits)
+    for bad in (dict(owner, limits=limits), dict(long_plan, limits={}),
+                *(dict(long_plan, limits=dict(limits, stdout_limit=n))
+                  for n in (1.5, True, "22", -1, 1048577))):
+        write(bad)
+        refused(*pack(profile, root / "bad-limit", root / "trace"), root / "bad-limit")
+    for length, cap in ((65536, 65536), (65537, 65536), (65537, 1048576), (1048577, 1048576)):
+        command = ["/usr/bin/head", "-c", str(length), "/dev/zero"]
+        grant = dict(program=command[0], argv=command[1:], stdin="")
+        cut = length > 65536
+        checks = ["stream", "stream"] if cut else ["stream"]
+        budget = dict(limits, stdout_limit=cap)
+        write(dict(long_plan, grants={"stream": grant}, checks=checks, limits=budget))
+        target = root / f"stream-{length}-{cap}"
+        result, started = pack(profile, target, root / "trace")
+        assert result.returncode == 0 and not started, result.stderr
+        config = tomllib.loads((target / "executor.toml").read_text())
+        assert all(config[k] == v for k, v in budget.items())
+        prepared = run(target, ["prepare", "check_plan.alula.md", "--id", "capture",
+                                "--registry", "registry.md", "--config", "executor.toml",
+                                "--input", "input.json"], [])
+        assert prepared.returncode == 0, prepared.stderr
+        answer = run(target, ["resume", "capture"], [command])
+        assert answer.returncode == 0, answer.stderr
+        lines = answer.stdout.splitlines()
+        assert lines[1] == (b"finished Failed" if cut else b"finished Passed")
+        rows = json.loads(lines[2])["fields"]["results"]
+        assert len(rows) == 1
+        fields = rows[0]["fields"]["outcome"]["fields"]
+        assert fields == dict(code=0, stdout_hex="00" * 65536, stdout_total=length,
+                              stdout_truncated=cut, stderr_hex="", stderr_total=0,
+                              stderr_truncated=False)
+        instance = target / ".alula" / "capture"
+        journal = (instance / "inst.journal").read_text()
+        assert "process-2" not in journal
+        done = [line for line in journal.splitlines() if line.startswith("done process-1 exit1 ")]
+        assert len(done) == 1, journal
+        cell = done[0].split()[-1].split(":")
+        assert len(cell) == 7 and cell[0] == "0"
+        for i, role, total, stored in ((1, "stdout", length, min(cap, length)), (4, "stderr", 0, 0)):
+            path = instance / f"inst.process-1.{role}.v1"
+            assert not path.is_symlink() and path.read_bytes() == bytes(stored)
+            assert cell[i:i+3] == [str(stored), str(total), sha(bytes(stored))]
+        replay = run(target, ["resume", "capture"], [])
+        assert replay.returncode == 0 and replay.stdout == answer.stdout
+        assert original == inventory(repo)
+    print("PASS v2 limits, bounded answers, stored bytes, counts, digests and replay")
     print("PASS pack-checks: five private members, packing launches nothing, head repeated, "
           "cached, single check, replay 0, index drift after packing, malformed tail, duplicate "
           "keys, overwrite/symlink refused, one of two publishers, missing source")

@@ -42,6 +42,14 @@ stdout_limit = 65536
 stderr_limit = 65536
 ```
 
+The two stream limits control bytes stored on disk (0 to 1048576 each).
+Each answer includes up to 65536 bytes per stream. Its truncation flags
+refer to the answer, even when the file is complete. For example, with
+a 131072-byte stdout limit and 70000 bytes written, the stored length and
+total are both 70000. The answer contains the first 65536 bytes and
+`stdout_truncated` is true. See [check plans](../check_plan/README.md)
+for the journal fields and the declarative owner profile.
+
 Use the following `input.json` with the machine in this directory.
 
 ```json

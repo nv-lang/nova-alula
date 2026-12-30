@@ -54,7 +54,7 @@ invariants and differs from the grant is refused at dispatch, after admission.
 
 The executor records admission and a deadline before launch. A completed
 process returns code, stdout_hex and stderr_hex, total bytes and truncation
-flags. Each retained stream is limited to 65536 bytes. The sample machine
+flags. Each stream in the response is limited to 65536 bytes. The sample machine
 returns only stdout_hex. An interrupted launch without a recorded outcome
 stays unknown on resume. There is no automatic retry or detached process
 lookup in this profile. Timeout stops the group with 100 ms grace. The

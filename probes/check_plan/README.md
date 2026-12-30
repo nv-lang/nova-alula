@@ -25,7 +25,28 @@ requests and pins the exact input and manifest. It publishes the machine,
 registry, input, manifest and config together at a new path and prints the
 manifest digest. The directory path is part of the config. Do not move it.
 The foreground timeout is 30 seconds per command. Each stream has a 65,536
-byte limit. This profile covers checks with those limits only.
+byte limit. These are the fixed settings of version 1.
+
+For version 2, change `version` to `2` and add this top-level member.
+
+```json
+"limits": {"timeout_ms": 1800000, "stdout_limit": 1048576, "stderr_limit": 262144}
+```
+
+All three integers are required. The external timeout (1–86400000 ms)
+includes time spent waiting inside a command, for example waiting for a
+compiler slot. Allow extra time beyond the test runner's own deadline.
+Each file limit (0–1048576 bytes) applies independently to each command.
+These settings are pinned through the instance configuration.
+
+The answer carries at most 65536 bytes of each stream, hex encoded.
+The files `inst.process-N.stdout.v1` and `inst.process-N.stderr.v1` in
+the instance directory retain up to the configured limits. For each
+stream the journal's `exit1` entry records the stored length, total length
+and SHA-256 of the stored bytes. Compare both lengths before treating
+a file as complete. A 65537-byte stream with a 1 MiB file limit has a
+complete file and a truncated answer. The plan stops at that command.
+Check the result and both truncation flags even when the CLI exits 0.
 
 Packing runs no program from the profile. Existing targets are refused.
 If the parent sync fails after publication, exit 3 means the directory

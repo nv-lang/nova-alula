@@ -45,6 +45,8 @@ test "check profile: exact keys and types, in profile and in grants" {
         // An unknown check is refused before the disk: the message names the check.
         ro absent = check_package(OWNER.replace("\"head\",\"head\"]", "\"head\",\"other\"]"), "/tmp/pack-checks")
         assert(profile_reason(absent) == "check other has no grant")
+        // v1 has no limits and keeps the defaults.
+        assert(profile_reason(check_package(OWNER, "/tmp/pack-checks")).starts_with("snapshot head: "))
     }
 }
 
@@ -59,6 +61,61 @@ test "check profile: a destination inside the repository is refused before the d
         assert(profile_reason(outcome).starts_with("snapshot head: "))
         assert(load_grants("{\"version\":1,\"grants\":{}}").is_err())
     }
+}
+
+// v2 is v1 plus exactly one limits object.
+const OWNER2 = `{"version":2,"plan_id":"verify","folder":"/repo","limits":{"timeout_ms":5000,"stdout_limit":0,"stderr_limit":1048576},"grants":{"head":{"program":"/usr/bin/git","argv":["diff","--check","HEAD"],"stdin":""}},"checks":["head"]}`
+const LIMITS = `"limits":{"timeout_ms":5000,"stdout_limit":0,"stderr_limit":1048576},`
+
+test "check profile: v2 limits are exactly three integers in range, refused before the disk" {
+    with Fs = real_fs() {
+        for (bad, reason) in [
+            (OWNER2.replace(LIMITS, ""), "invalid profile keys"),
+            (OWNER2.replace(LIMITS, `"limits":1,`), "invalid limits"),
+            (OWNER2.replace(LIMITS, `"limits":[],`), "invalid limits"),
+            (OWNER2.replace(LIMITS, `"limits":{"timeout_ms":1,"stdout_limit":1},`), "invalid limits keys"),
+            (OWNER2.replace(LIMITS, `"limits":{"timeout_ms":1,"stdout_limit":1,"stderr_limit":1,"extra":1},`), "invalid limits keys"),
+            (OWNER2.replace(LIMITS, `"limits":{"timeout_ms":1,"stdout_limit":1,"stderr":1},`), "invalid limits keys"),
+            (OWNER2.replace(`"timeout_ms":5000`, `"timeout_ms":0`), "invalid timeout_ms"),
+            (OWNER2.replace(`"timeout_ms":5000`, `"timeout_ms":-1`), "invalid timeout_ms"),
+            (OWNER2.replace(`"timeout_ms":5000`, `"timeout_ms":86400001`), "invalid timeout_ms"),
+            (OWNER2.replace(`"timeout_ms":5000`, `"timeout_ms":"5000"`), "invalid timeout_ms"),
+            (OWNER2.replace(`"timeout_ms":5000`, `"timeout_ms":null`), "invalid timeout_ms"),
+            (OWNER2.replace(`"stdout_limit":0`, `"stdout_limit":-1`), "invalid stream limit"),
+            (OWNER2.replace(`"stdout_limit":0`, `"stdout_limit":1048577`), "invalid stream limit"),
+            (OWNER2.replace(`"stdout_limit":0`, `"stdout_limit":true`), "invalid stream limit"),
+            (OWNER2.replace(`"stdout_limit":0`, `"stdout_limit":"0"`), "invalid stream limit"),
+            (OWNER2.replace(`"stderr_limit":1048576`, `"stderr_limit":1048577`), "invalid stream limit"),
+            (OWNER2.replace(`"stderr_limit":1048576`, `"stderr_limit":[]`), "invalid stream limit"),
+            (OWNER2.replace(`"version":2`, `"version":3`), "invalid profile version"),
+            (OWNER2.replace(`"version":2`, `"version":"2"`), "invalid profile version"),
+            // v1 never carries limits.
+            (OWNER.replace(`"folder":"/repo",`, `"folder":"/repo",${LIMITS}`), "invalid profile keys"),
+            // v2 keeps every v1 refusal.
+            (OWNER2.replace(`"plan_id":"verify"`, `"plan_id":"not a word"`), "invalid plan id"),
+            (OWNER2.replace(`"checks":["head"]`, `"checks":["other"]`), "check other has no grant")
+        ] {
+            ro outcome = check_package(bad, "/tmp/pack-checks")
+            assert(outcome.is_err(), bad)
+            assert(profile_reason(outcome) == reason, bad)
+        }
+        // The bounds themselves are accepted, and then the disk is reached.
+        for good in [
+            `"limits":{"timeout_ms":1,"stdout_limit":0,"stderr_limit":0},`,
+            `"limits":{"timeout_ms":86400000,"stdout_limit":1048576,"stderr_limit":1048576},`
+        ] {
+            ro outcome = check_package(OWNER2.replace(LIMITS, good), "/tmp/pack-checks")
+            assert(profile_reason(outcome).starts_with("snapshot head: "), good)
+        }
+        for inside in ["/repo", "/repo/runs"] {
+            assert(profile_reason(check_package(OWNER2, inside)) == "destination inside repository", inside)
+        }
+    }
+}
+
+test "check profile: executor.toml carries the profile limits" {
+    assert(config_text(Limits { timeout_ms: 30000, stdout_limit: 65536, stderr_limit: 65536 }, "/dest", "aa").ends_with("\ntimeout_ms = 30000\nstdout_limit = 65536\nstderr_limit = 65536\n"))
+    assert(config_text(Limits { timeout_ms: 1, stdout_limit: 0, stderr_limit: 1048576 }, "/dest", "aa").ends_with("\ntimeout_ms = 1\nstdout_limit = 0\nstderr_limit = 1048576\n"))
 }
 
 fn profile_reason(result Result[CheckPackage, str]) -> str {

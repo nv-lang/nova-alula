@@ -9,7 +9,10 @@ import alula.process_snapshot.{snapshot_identity}
 // (probes/check_plan) after every grant is proven against the disk. Nothing is
 // written: the CLI publishes the texts into a new private directory that is
 // not the repository and not inside it.
-export type CheckPackage { manifest str, input str, folder str }
+export type CheckPackage { manifest str, input str, folder str, limits Limits }
+
+// The limits v2 carries into `executor.toml`; v1 keeps the defaults.
+export type Limits { timeout_ms int, stdout_limit int, stderr_limit int }
 
 fn quoted(text str) -> str => JsonValue.str(text).to_str()
 
@@ -65,14 +68,32 @@ fn profile_checks(value JsonValue) -> Result[[]str, str] {
     Ok(names)
 }
 
+// The limits object of a v2 profile: exactly three named integers in range.
+fn profile_limits(value JsonValue) -> Result[Limits, str] {
+    ro l = match value.object() { Some(o) => o, None => return Err("invalid limits") }
+    if l.len() != 3 { return Err("invalid limits keys") }
+    for key in ["timeout_ms", "stdout_limit", "stderr_limit"] {
+        if !l.contains(key) { return Err("invalid limits keys") }
+    }
+    ro timeout = match l.get("timeout_ms") { Some(v) => v.int() ?? -1, None => -1 }
+    ro out = match l.get("stdout_limit") { Some(v) => v.int() ?? -1, None => -1 }
+    ro err = match l.get("stderr_limit") { Some(v) => v.int() ?? -1, None => -1 }
+    if timeout < 1 || timeout > 86400000 { return Err("invalid timeout_ms") }
+    if out < 0 || out > 1048576 || err < 0 || err > 1048576 { return Err("invalid stream limit") }
+    Ok(Limits { timeout_ms: timeout, stdout_limit: out, stderr_limit: err })
+}
+
 export fn check_package(profile str, destination str) Fs -> Result[CheckPackage, str] {
     ro parsed = Json.parse(profile).ok().ok_or("invalid profile")?
     ro owner = match parsed.object() { Some(o) => o, None => return Err("invalid profile") }
-    if owner.len() != 5 { return Err("invalid profile keys") }
+    ro version = match owner.get("version") { Some(v) => v.int() ?? -1, None => -1 }
+    if version != 1 && version != 2 { return Err("invalid profile version") }
+    if owner.len() != (if version == 2 { 6 } else { 5 }) { return Err("invalid profile keys") }
     for key in ["version", "plan_id", "folder", "grants", "checks"] {
         if !owner.contains(key) { return Err("invalid profile keys") }
     }
-    if match owner.get("version") { Some(v) => (v.int() ?? -1) != 1, None => true } { return Err("invalid profile version") }
+    mut limits = Limits { timeout_ms: 30000, stdout_limit: 65536, stderr_limit: 65536 }
+    if version == 2 { limits = profile_limits(owner.get("limits").ok_or("invalid limits")?)? }
     ro plan_id = string_field(owner, "plan_id").ok_or("invalid plan id")?
     if !word(plan_id) { return Err("invalid plan id") }
     ro folder = string_field(owner, "folder").ok_or("invalid profile folder")?
@@ -104,5 +125,5 @@ export fn check_package(profile str, destination str) Fs -> Result[CheckPackage,
     ro checks = rows.join(",")
     ro input = "{\"plan_id\":${quoted(plan_id)},\"fingerprint\":\"${digest(checks)}\",\"checks\":[${checks}]}"
     ro manifest = "{\"version\":1,\"grants\":{${entries}},\"plan\":{\"field\":\"checks\",\"input_sha256\":\"${digest(input)}\"}}"
-    Ok(CheckPackage { manifest, input, folder })
+    Ok(CheckPackage { manifest, input, folder, limits })
 }
