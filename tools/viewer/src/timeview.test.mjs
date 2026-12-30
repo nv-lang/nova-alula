@@ -123,28 +123,21 @@ test('progress never closes a request and two closes do not duplicate the interv
   assert.equal(parts.length,2)
   assert.match(parts[1].title,/20 мс/)
 })
-test('a repeated order of the same request starts a new attempt',()=>{
-  const events=[ev(0,0,'machine_started'),ev(1,10,'request_ordered','r'),ev(2,50,'request_sent','r'),ev(1,100,'request_ordered','r'),
-    ev(2,150,'request_sent','r'),ev(3,200,'request_closed','r')]
-  const {root}=mount(model(events))
-  const segs=find(root,'tv-row')[3].children[1].children
-  assert.equal(segs.length,3)
-  assert.match(segs[0].title,/заказан → отправлен · 40 мс/);assert.match(segs[2].title,/отправлен → закрыт · 50 мс/)
-})
-
-test('a duplicate order fails closed: nothing attaches to either order',()=>{
-  const events=[ev(0,0,'machine_started'),ev(1,10,'request_ordered','r'),ev(2,50,'request_sent','r'),ev(1,100,'request_ordered','r'),
-    ev(3,200,'request_closed','r'),ev(2,300,'request_sent','r'),ev(3,400,'request_closed','r')]
-  const {root}=mount(model(events))
-  const rows=find(root,'tv-row')
-  const segs=rows[3].children[1].children
-  assert.equal(segs.length,3,'first ordered→sent, second ordered→sent, second sent→closed')
-  assert.match(segs[0].title,/заказан → отправлен · 40 мс/);assert.match(segs[1].title,/заказан → отправлен · 200 мс/)
-  assert.match(segs[2].title,/отправлен → закрыт · 100 мс/)
-  assert.match(text(root),/Не согласовано пар: 2\./,'duplicate order and its orphan close')
-  const orphan=model([ev(1,10,'request_ordered','r'),ev(1,20,'request_ordered','r'),ev(3,30,'request_closed','r')])
-  const o=mount(orphan).root
-  assert.equal(find(o,'tv-name').length,3,'no request lane: a lone close after a duplicate order draws nothing')
+test('ambiguous orders cannot be paired until all conflicting orders close',()=>{
+  const lane=codes=>{
+    const events=codes.split('').map((code,i)=>ev(i+1,i*10,'request_'+({o:'ordered',s:'sent',c:'closed'})[code],'r'))
+    return find(mount(model(events)).root,'tv-row').slice(3)
+  }
+  for(const codes of ['ooc','ososc','ososcosc','osocsc','ossc','osso']) {
+    assert.equal(lane(codes).length,0,codes)
+  }
+  for(const codes of ['ososccosc','osscosc','oscososc']){
+    const parts=lane(codes)[0].children[1].children
+    assert.equal(parts.length,2,codes)
+    assert.match(parts[0].title,/заказан → отправлен · 10 мс/)
+    assert.match(parts[1].title,/отправлен → закрыт · 10 мс/)
+  }
+  assert.equal(lane('oscosc')[0].children[1].children.length,4)
 })
 
 test('request identity is exact: untrimmed and untruncated',()=>{

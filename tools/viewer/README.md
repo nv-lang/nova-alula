@@ -507,3 +507,5 @@ node tools/viewer/check-paged-live.mjs CLI VIEWER 41796 1000000 --snapshot
 [Как читать стрелки и проверять выбор перехода](../../docs/tasks/195/edges.ru.md)
 
 [Маршруты, воспроизведение и привязка к правилу](../../docs/tasks/195/routes.ru.md)
+
+[№195. Как читать решение и ожидания запросов](../../docs/tasks/195/decision-contract.ru.md)

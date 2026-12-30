@@ -509,6 +509,7 @@ function renderDelivery(next,key,reset){
   moreText.textContent=boundary<0?'':report.description.slice(boundary+2)
   moreInfo.hidden=!moreText.textContent
   const history=!!next?.history
+  updateWaits(history?next:null,reset)
   const reportOnly=!!next?.explanation
   for(const name of ['timeline','go-timeline','time-panel','effects'])$(name).hidden=!history
   $('diagnosis-panel').hidden=!history&&!reportOnly
@@ -654,6 +655,7 @@ compareReplay.mount(navigation)
 runDiff.mount(navigation, () => model)
 const versionPanel=$('version-panel'),familyPanel=$('family-panel')
 const updateFamily=mountRunFamily($('family-body'))
+const updateWaits=mountWaits($('wait-panel'),seek)
 const timePanel=$('time-panel'),timeBody=$('time-body')
 const diagnosisPanel=$('diagnosis-panel'),diagnosisBody=$('diagnosis-body')
 function displayDiagnosis(){

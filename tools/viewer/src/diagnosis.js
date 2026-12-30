@@ -22,7 +22,7 @@ const safeWord=/^[A-Za-z0-9_-]{1,64}$/
 const guardOf=o=>({chosen:['matched','true'],guard_true:['matched','true'],guard_false:['matched','false'],guard_error:['matched','error'],
   pattern_false:['mismatch','not_evaluated'],skipped:['not_evaluated','not_evaluated']})[o]||['unknown','unknown']
 const patternNames={matched:'событие подошло',mismatch:'событие не подошло',not_evaluated:'не вычислялось',unknown:'не известно'}
-const guardNames={true:'условие истинно',false:'условие ложно',error:'ошибка вычисления условия',not_evaluated:'условие не вычислялось',unknown:'условие не известно'}
+const guardNames={none:'нет отдельного условия',true:'условие истинно',false:'условие ложно',error:'ошибка вычисления условия',not_evaluated:'условие не вычислялось',unknown:'условие не известно'}
 const outcomes={chosen:'выбрана',guard_true:'не выбрана',guard_false:'не выбрана',guard_error:'не выбрана',pattern_false:'не выбрана',
   skipped:'не выбрана',no_row:'не выбрана'}
 const verdicts={match:['Совпадает','Запись состояния совпадает с повторным вычислением на сверённой части шагов.'],
@@ -48,16 +48,12 @@ function segmentOf(model,cursor){
     found.set(start,found.has(start)?null:v)
   }
   const starts=[...found.keys()].sort((a,b)=>a-b)
-  let owner=null
-  for(const s of starts)if(cursor>=s)owner=found.get(s)
-  // The gap runs from the end of the last claimed version before the cursor to the next claimed start.
-  const claimed=starts.filter(s=>found.get(s))
-  const from=claimed.filter(s=>cursor>=s).pop()??-1
-  if(from<0)return {tree:null,from:0,to:claimed.find(s=>s>cursor)??events.length,position:'gap',last:false}
-  const to=claimed.find(s=>s>from)??events.length
-  // `last`: the segment whose journal and receipts the history carries.
-  return cursor<to?{tree:obj(found.get(from).tree)||null,from,to,position:'version',last:!claimed.includes(to)}:
-    {tree:null,from:to,to:claimed.find(s=>s>to)??events.length,position:'gap',last:!claimed.some(s=>s>to)}
+  // Every start ends the preceding version, including a disputed start.
+  const from=starts.filter(s=>cursor>=s).pop()
+  const to=starts.find(s=>s>cursor)??events.length
+  const owner=found.get(from)
+  if(!owner)return {tree:null,from:from??0,to,position:'gap',last:false}
+  return {tree:owner.tree??null,from,to,position:'version',last:to===events.length}
 }
 // Rows of a tree by the identifiers explain uses: `State#n`, `common#n`, `end:State#n`, `accept:State#n`; a bare name is its end.
 // The tree carries only the shape of a guard: its operators and the words literal, other, else; never operands.
@@ -69,7 +65,7 @@ function index(tree){
     // A repeated identifier is remembered and never resolved to one of its rows.
     if(!id)return
     if(rows.has(id)){(rows.dup??=new Set()).add(id);return}
-    rows.set(id,{id,from,to:to==='@same'&&from?from:to,event:text(event,80),guard:r?guardShape(obj(r).guard):'',restart:!!r&&obj(r).restart===true})
+    rows.set(id,{id,from,unconditional:r?.guard==='',to:to==='@same'&&from?from:to,event:text(event,80),guard:r?guardShape(obj(r).guard):'',restart:!!r&&obj(r).restart===true})
   }
   for(const s of list(obj(tree).states)){
     const from=text(obj(s.node).name)
@@ -97,11 +93,49 @@ function meaningOf(rows,id){
 }
 
 // Taken rows are data of the snapshot, read as screen.js reads them: only for the last event, when it is the Save of the snapshot's own step.
+// run_work_row checks a fork/operation in array order. A selected row rules out
+// earlier guards only in that invocation. Event matching and accept use different rules.
+function inferSelection(tree, ids, index) {
+  if (!tree || !index || index.dup?.size || new Set(ids).size !== ids.length) return []
+  if (ids.some(id => !index.has(id))) return []
+  const byState = new Map()
+  for (const id of ids) {
+    const {from} = index.get(id)
+    if (!from || id.startsWith('end:')) continue
+    if (byState.has(from)) return []
+    byState.set(from, id)
+  }
+  const inferred = new Map()
+  for (const state of list(tree.states)) {
+    const node = obj(state.node)
+    if (!['fork','operation'].includes(node.kind)) continue
+    const id = byState.get(node.name)
+    if (!id) continue
+    const rows = list(state.rows)
+    const at = rows.findIndex(row => node.name + '#' + row.n === id)
+    if (at < 0) continue
+    const steps = []
+    for (let i = 0; i <= at; i++) {
+      const row = rows[i]
+      const key = node.name + '#' + row.n
+      const op = row.guard
+      if (!Number.isSafeInteger(row.n) || !['==','!=','<','<=','>','>=','and','or','not','&&','||','!','literal','other','else'].includes(op)) break
+      if (op === 'else' && i !== at) break
+      const reason = op === 'else' ? 'Выбрана ветвь «иначе». Отдельного условия нет.' :
+        'Условие «' + guardShape(op) + '» ' + (i === at ? 'истинно.' : 'ложно.')
+      steps.push({kind:'restored', label:key, text:reason})
+    }
+    if (steps.length === at + 1) inferred.set(id, steps)
+  }
+  return ids.flatMap(id => inferred.get(id) || [])
+}
+
 function takenOf(h,events,cursor,tree){
   if(!h)return {kind:'unknown',status:'no_history',rows:[],text:'История не загружена: отмеченные снимком строки не известны.'}
   const last=events.at(-1),ev=last?obj(last.record):{}
   if(cursor!==events.length-1)return {kind:'unknown',status:'unconfirmed',rows:[],text:'Открыто не последнее событие: строки снимка к нему не относятся, отмеченные строки не известны.'}
-  if(!last||last.code!=='snapshot_ordered'||ev.step!==h.step||ev.state!==h.state)return {kind:'unknown',status:'unconfirmed',rows:[],text:'Последнее событие не является сохранением снимка своего шага: отмеченные снимком строки не подтверждены.'}
+  if(!Number.isSafeInteger(h.step)||h.step<=0||typeof h.state!=='string'||!h.state.trim()||
+     !last||last.code!=='snapshot_ordered'||ev.step!==h.step||ev.state!==h.state)return {kind:'unknown',status:'unconfirmed',rows:[],text:'Последнее событие не является сохранением снимка своего шага: отмеченные снимком строки не подтверждены.'}
   const rows=list(h.taken).map(rowId).filter(Boolean)
   // What a taken row means in the tree of this version; without the tree only the identifier is a fact.
   const known=tree?index(tree):null
@@ -110,7 +144,8 @@ function takenOf(h,events,cursor,tree){
     return {row:id,kind:m.known?'restored':'unknown',reason:m.reason,guard:m.guard??'',shape:m.shape,
       text:m.known?m.text+' · '+m.shape+' (прочитано из схемы участка).':m.text}
   })
-  return {kind:'fact',status:'confirmed',rows,details,text:rows.length?'Снимок шага '+h.step+(rows.length===1?' отмечает пройденной 1 строку: ':' отмечает пройденными '+rows.length+' строк: ')+rows.join(', ')+'.':'Снимок шага '+h.step+' не отмечает пройденной ни одной строки.'}
+  const reasoning=rows.length===list(h.taken).length?inferSelection(tree,rows,known):[]
+  return {kind:'fact',status:'confirmed',rows,details,reasoning,text:rows.length?'Снимок шага '+h.step+(rows.length===1?' отмечает пройденной 1 строку: ':' отмечает пройденными '+rows.length+' строк: ')+rows.join(', ')+'.':'Снимок шага '+h.step+' не отмечает пройденной ни одной строки.'}
 }
 
 // The report: facts of the report, fields checked against each other where the contract allows, and the binding that is missing.
@@ -123,7 +158,12 @@ function reportOf(x,model,cursor){
   const checks=list(x.checks).filter(c=>c&&typeof c==='object')
   const items=checks.map((c,n)=>{
     const id=rowId(c.row)
-    const outcome=/^[a-z_]{1,40}$/.test(c.outcome)?c.outcome:'',[pattern,guard]=guardOf(outcome),m=meaningOf(rows,id),r=m.known?m.row:null
+    const outcome=/^[a-z_]{1,40}$/.test(c.outcome)?c.outcome:'',[pattern,reported]=guardOf(outcome),m=meaningOf(rows,id),r=m.known?m.row:null
+    let guard=reported
+    if(outcome==='chosen'){
+      if(!r?.guard)guard=r?.unconditional?'none':'unknown'
+      if(r?.guard==='иначе')guard='none'
+    }
     return {n:n+1,row:id||'—',outcome,known:!!r,target:r?r.to:'',pattern,guard,shape:m.shape,restart:!!r&&r.restart,reason:m.reason,
       kind:'restored',text:(outcomes[outcome]||'исход не распознан')+': '+patternNames[pattern]+', '+guardNames[guard]+(r&&r.to?' → '+r.to:'')+(r?' · '+m.shape:'')}
   })
@@ -340,6 +380,11 @@ function paintDiagnosis(root,d){
   if(!pos){p('История не загружена: открытое событие отсутствует, разбор относится только к отчёту и снимку.')}
   else p('Открытое событие №'+pos.n+' из '+pos.total+' · '+labelOf(pos.code)+' · шаг '+(pos.step??'—')+' · '+(pos.state||'—')+'.'+(!pos.request?' Идентификатор запроса не назван.':''))
   const say=(cls,label,lines)=>{const box=ul(root,cls,label);for(const x of lines||[])item(box,x.kind,x.label,x.text);return box}
+  if(d.taken.reasoning?.length){
+    const sequence=ul(root,'dg-inferred','По порядку правил')
+    for(const entry of d.taken.reasoning)item(sequence,entry.kind,entry.label,entry.text)
+    p('Вывод из строк конечного снимка и схемы. Первая подходящая строка завершает выбор. Значения и журнал вычислений не записаны.')
+  }
   say('dg-summary','Коротко',d.summary)
   const r=d.report
   const head=ul(root,'dg-report','Отчёт разбора · отдельно от события')

@@ -624,3 +624,45 @@ test('ambiguous neighbours and accept rows cannot explain a choice',()=>{
   a.states.find(s=>s.node.name==='Mid').accept=[{n:1,to:'Done'}]
   assert.deepEqual(D(a).report.alternatives,[])
 })
+
+test('infer ordered conditions from a terminal snapshot only in its own decision table',()=>{
+  const m=model(null,[saved[0],ev('snapshot_ordered',2,'Done')],{state:'Done',taken:['Mid#2']})
+  const table=m.states[1]
+  table.node.kind='fork'
+  table.rows=[{n:9,guard:'>=',to:'Ask'},{n:2,guard:'else',to:'Done'}]
+  const at=()=>D(m,1).taken.reasoning
+  assert.equal(at()[0].label,'Mid#9')
+  assert.match(at()[0].text,/>=/)
+  assert.match(at()[0].text,/ложно/)
+  assert.match(at()[1].text,/иначе/)
+  assert.match(text(paint(D(m,1))),/По порядку правил/)
+  assert.equal(D(m,0).taken.reasoning,undefined)
+  m.versions=[{start:0,tree:{states:m.states}},{start:1},{start:1,tree:tree()}]
+  assert.deepEqual(at(),[])
+  delete m.versions
+  table.node.kind='appeal'
+  assert.deepEqual(at(),[])
+  table.node.kind='operation'
+  table.rows[1].guard='and'
+  assert.match(at()[1].text,/И.*истинно/)
+  m.history.taken.push('Mid#2')
+  assert.deepEqual(at(),[])
+  m.history.taken.pop()
+  table.rows.push(table.rows[1])
+  assert.deepEqual(at(),[])
+})
+
+test('an accepted event with no guard does not imply a true guard',()=>{
+  const m=model(report([check('Mid#2','chosen')]),saved)
+  m.states[1].node.kind='appeal'
+  assert.equal(D(m).report.checks[0].guard,'none')
+  assert.doesNotMatch(text(paint(D(m))),/условие истинно/)
+})
+
+test('missing or malformed matching snapshot keys cannot confirm a step',()=>{
+  for(const [key,value] of [['step',undefined],['state',undefined],['step',0],['step',1.5],['state','  ']]){
+    const events=structuredClone(saved)
+    events[1].record[key]=value
+    assert.equal(D(model(null,events,{[key]:value}),1).taken.status,'unconfirmed')
+  }
+})

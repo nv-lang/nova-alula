@@ -40,16 +40,34 @@ function requests(events){
   const lane=id=>{if(!lanes.has(id))lanes.set(id,[]);return lanes.get(id)}
   events.forEach((e,i)=>{
     const r=obj(obj(e).record),id=r.request,at=stamp(r),code=obj(e).code,prev=open.get(id)
-    if(typeof id!=='string'||!id)return
-    if(code==='request_ordered'){open.set(id,{ordered:{i,at}});if(prev?.ordered&&!prev.closed)broken++;return}
-    if(code!=='request_sent'&&code!=='request_closed')return
-    if(prev?.closed||(code==='request_sent'&&prev?.sent)){broken++;return}
-    const from=code==='request_sent'?prev?.ordered:prev?.sent
-    if(!prev)return
+    if(typeof id!=='string'||!id.trim())return
+    if(code==='request_ordered'&&(!prev||prev.closed)){
+      open.set(id,{ordered:{i,at},depth:1})
+      return
+    }
+    if(!prev||!['request_ordered','request_sent','request_repeated','request_closed'].includes(code))return
+    if(prev.closed){broken++;return}
+    const closing=code==='request_closed'
+    if(code==='request_ordered'||code==='request_repeated'||(!closing&&prev.seenSend)){
+      // Remove only the provisional segment of this attempt. Earlier closed cycles stand.
+      if(!prev.conflict&&prev.sent){
+        const parts=lanes.get(id)
+        parts.pop()
+        if(!parts.length)lanes.delete(id)
+      }
+      prev.conflict=true
+      if(code==='request_ordered')prev.depth++
+      broken++
+      return
+    }
+    if(closing)prev.closed=--prev.depth===0
+    else prev.seenSend=true
+    if(prev.conflict)return
+    const from=closing?prev.sent:prev.ordered
     if(!from||at===null||from.at===null||at<from.at){broken++;return}
     const part={from,to:{i,at},kind:code}
     lane(id).push(part)
-    if(code==='request_sent')prev.sent={i,at};else prev.closed={i,at}
+    if(!closing)prev.sent={i,at}
   })
   return {lanes,broken}
 }
