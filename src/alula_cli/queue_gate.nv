@@ -1,0 +1,86 @@
+// The strict preflight of a machine before it is queued: the three structural coverage reports of the table are read together, and anything that is a violation or is not proven
+// refuses the machine. The gate is passed to the executor as a function; it writes nothing and runs nothing.
+// A row of a report is (state, status, detail). `verified` passes; `violation` and `unproven` are collected into one error that names the kind, the state and the detail.
+// The implicit fallback of a failure to `NoResult` is `verified` by `coverage_failures` (named so in its detail) and passes like an explicit response.
+module alula.alula_cli
+
+import std.text
+import alula.machine_table.{MachineDef, StateDef, TableRow, find_party}
+import alula.machine.{TypeSpec}
+
+fn qg_add(kind str, checks [](str,str,str), mut bad []str) -> () {
+    for c in checks {
+        if c.1 == "verified" { continue }
+        bad.push("${kind} ${c.0}: ${c.1}, ${c.2}")
+    }
+}
+
+// The name of the type of an answer that is not a closed list of cases, "" when the answer is a variant.
+fn qg_open_name(spec TypeSpec) -> str {
+    match spec {
+        VariantType(_) => ""
+        BoolType => "bool"
+        IntType => "int"
+        FloatType => "float"
+        TextType => "text"
+        TextSet(_) => "a set of text"
+        RecordType(_) => "a record"
+        ListType(_) => "a list"
+        OptionalType(_) => "an optional value"
+        TupleType(_) => "a tuple"
+        _ => "not a variant"
+    }
+}
+
+// A row of the pattern `response(x)` that takes the whole answer without a condition.
+fn qg_whole(row TableRow) -> bool {
+    match row.event {
+        AnswerEv { bind } => row.cond.len() == 0 && !row.is_else
+        _ => false
+    }
+}
+
+// An answer that is not a closed list of cases is proven when a row of the state, or a common row before it, takes the whole answer without a condition.
+fn qg_caught(machine MachineDef, st StateDef) -> bool {
+    for row in st.rows {
+        if qg_whole(row) { return true }
+    }
+    for row in machine.common {
+        if qg_whole(row) { return true }
+    }
+    false
+}
+
+// The appeals that `coverage_responses` passes over without a row: a party that is not in the tree, or an answer whose type is open (a scalar, a record, a list): no case
+// can be checked, so the gate asks for one unguarded row `response(x)` that takes the whole answer.
+fn qg_open(machine MachineDef, st StateDef, mut bad []str) -> () {
+    ro pi = find_party(machine, st.party)
+    if pi < 0 {
+        bad.push("response ${st.name}: unproven, the party ${st.party} of the appeal is not declared in the tree")
+        return
+    }
+    ro party = machine.parties[pi]
+    ro spec = match cr_answer_spec(party) {
+        Some(s) => s
+        None => return
+    }
+    ro open = qg_open_name(spec)
+    if open == "" { return }
+    if qg_caught(machine, st) { return }
+    bad.push("response ${st.name}: unproven, the answer of the party ${st.party} is ${open}: its cases are not known and no row takes the whole answer without a condition")
+}
+
+/// The gate of the queue: `Ok` when every fork, every case of every answer and every failure of every appeal is covered by a row without a condition (or by the implicit
+/// fallback to `NoResult`, or by `else`); an answer that is not a variant passes when one unguarded row `response(x)` takes the whole answer; `Err` with one line per violation and per unproven point: the kind (fork, response, failure), the state and the detail.
+/// The gate is structural: it proves the table, not that a state is reached.
+export fn queue_gate(machine MachineDef) -> Result[(), str] {
+    mut bad = []str.new()
+    qg_add("fork", coverage_forks(machine), bad)
+    qg_add("response", coverage_responses(machine), bad)
+    qg_add("failure", coverage_failures(machine), bad)
+    for st in machine.states {
+        if st.kind == AppealKind { qg_open(machine, st, bad) }
+    }
+    if bad.len() > 0 { return Err("queue gate refused the machine: ${bad.join("; ")}") }
+    Ok(())
+}

@@ -1,0 +1,121 @@
+// The gate of the queue over machines parsed from the tree: a machine that is fully handled passes; a missing case, a fork under conditions only, an open answer, a
+// failure that nothing takes and a party that is not declared refuse it with the kind, the state and the detail.
+module alula.alula_cli
+
+import std.text
+import alula.machine_table.{parse_machine}
+import alula.machine_text.{translate_checked_with}
+import alula.machine.{load_host, NamedText}
+
+const QGT_DONE str = `{"n":1,"event":{"kind":"answer_variant","variant":"Done"},"actions":[],"to":"Fin"}`
+const QGT_RETRY str = `{"n":2,"event":{"kind":"answer_variant","variant":"Retry"},"actions":[],"to":"@same"}`
+const QGT_FAIL str = `{"n":3,"event":{"kind":"answer_variant","variant":"Fail"},"actions":[],"to":"Fin"}`
+const QGT_FAIL_GUARDED str = `{"n":3,"event":{"kind":"answer_variant","variant":"Fail"},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"}`
+const QGT_NO str = `{"n":4,"event":{"kind":"failure","reasons":["NoResult"],"bind":"x"},"actions":[],"to":"Fin"}`
+const QGT_TERM str = `{"n":5,"event":{"kind":"failure","reasons":["Timeout"],"bind":"x"},"actions":[],"to":"Fin"}`
+const QGT_ELSE str = `{"n":2,"event":{"kind":"now"},"else":true,"to":"Fin"}`
+const QGT_YES str = `{"n":1,"event":{"kind":"now"},"cond":{"op":"lit","value":true},"to":"Fin"}`
+
+// One machine: the appeal Ask to an agent whose result is the variant Outcome { Done, Retry, Fail }, the fork Decide, the end Fin. The rows, the common events, the party and
+// the rows of the fork are the argument.
+fn qgt_machine(rows str, common str, party str, fork str) -> str => `{"kind":"machine","alula_version":"0.38","machine":"Qgt","revision":1,"title":"Qgt","types":{"variants":[{"name":"Outcome","cases":[{"name":"Done"},{"name":"Retry"},{"name":"Fail"}]}]},"data":[{"name":"n","type":"int>=0","initial":{"expr":{"op":"lit","value":0}}}],"parties":[PARTY],"initial":"Ask","common_events":[COMMON_ROWS],"states":[{"name":"Ask","kind":"appeal","reads":[],"party":"agent","inputs":[],"accept":[],"rows":[OWN_ROWS]},{"name":"Decide","kind":"fork","reads":["n"],"rows":[FORK_ROWS]},{"name":"Fin","kind":"end","reads":[]}],"ends":{"result":"str","rows":[{"state":"Fin","n":1,"when":{"op":"lit","value":true},"answer":{"kind":"answer","value":{"op":"lit","value":""}}}]}}`.replace("COMMON_ROWS", common).replace("OWN_ROWS", rows).replace("PARTY", party).replace("FORK_ROWS", fork)
+
+fn qgt_agent() -> str => `{"name":"agent","id":"agent","kind":"agent","result":"Outcome","counter":"agent_attempt"}`
+
+fn qgt_of(text str) -> Result[(), str] {
+    match parse_machine(text) {
+        Ok(def) => queue_gate(def)
+        Err(e) => Err("invalid gate fixture: ${e.message}")
+    }
+}
+
+fn qgt_refusal(text str) -> str {
+    match qgt_of(text) {
+        Err(e) => e
+        Ok(()) => ""
+    }
+}
+
+test "fn queue_gate passes a machine whose every fork, case and failure is handled" {
+    ro rows = "${QGT_DONE},${QGT_RETRY},${QGT_FAIL},${QGT_NO},${QGT_TERM}"
+    ro fork = "${QGT_YES},${QGT_ELSE}"
+    ro full = qgt_machine(rows, "", qgt_agent(), fork)
+    assert(match qgt_of(full) { Ok(()) => true, Err(_) => false })
+    // a common row without a condition takes every failure and every case: still handled
+    ro common = `{"n":1,"event":{"kind":"failure","reasons":[],"bind":"x"},"actions":[],"to":"Fin"}`
+    assert(match qgt_of(qgt_machine(rows, common, qgt_agent(), fork)) { Ok(()) => true, Err(_) => false })
+    // a fork that has only an explicit fallback is proven
+    assert(match qgt_of(qgt_machine(rows, "", qgt_agent(), QGT_ELSE)) { Ok(()) => true, Err(_) => false })
+}
+
+test "fn queue_gate refuses a missing case of the answer and names the state" {
+    ro fork = "${QGT_YES},${QGT_ELSE}"
+    ro e = qgt_refusal(qgt_machine("${QGT_DONE},${QGT_RETRY},${QGT_NO},${QGT_TERM}", "", qgt_agent(), fork))
+    assert(e.contains("queue gate refused"))
+    assert(e.contains("response Ask: violation") && e.contains("missing case Fail of Outcome"))
+    // one missing case is one line: the rest is handled
+    ro lines = e.split("; ").collect()
+    assert(lines.len() == 1)
+}
+
+test "fn queue_gate refuses a case that only rows under a condition take and a fork without a fallback" {
+    ro guarded = qgt_refusal(qgt_machine("${QGT_DONE},${QGT_RETRY},${QGT_FAIL_GUARDED},${QGT_NO},${QGT_TERM}", "", qgt_agent(), "${QGT_YES},${QGT_ELSE}"))
+    assert(guarded.contains("response Ask: unproven") && guarded.contains("every row that fits is under a condition"))
+    ro fork = qgt_refusal(qgt_machine("${QGT_DONE},${QGT_RETRY},${QGT_FAIL},${QGT_NO},${QGT_TERM}", "", qgt_agent(), "${QGT_YES},${QGT_YES}"))
+    assert(fork.contains("fork Decide: unproven") && fork.contains("cannot establish coverage"))
+}
+
+test "fn queue_gate refuses an open answer and a party that is not declared" {
+    ro rows = "${QGT_DONE},${QGT_RETRY},${QGT_FAIL},${QGT_NO},${QGT_TERM}"
+    ro fork = "${QGT_YES},${QGT_ELSE}"
+    ro scalar = qgt_refusal(qgt_machine(rows, "", qgt_agent().replace(`"result":"Outcome"`, `"result":"str"`), fork))
+    assert(scalar.contains("response Ask: unproven") && scalar.contains("no row takes the whole answer"))
+    // the unguarded row response(x) takes the whole answer: the open answer passes
+    ro caught = qgt_machine(`{"n":1,"event":{"kind":"answer","bind":"out"},"actions":[],"to":"Fin"},${QGT_NO}`, "", qgt_agent().replace(`"result":"Outcome"`, `"result":"str"`), "${QGT_YES},${QGT_ELSE}")
+    assert(match qgt_of(caught) { Ok(()) => true, Err(_) => false })
+    // a common row response(x) without a condition takes it too; under a condition it does not
+    ro common = `{"n":1,"event":{"kind":"answer","bind":"out"},"actions":[],"to":"Fin"}`
+    assert(match qgt_of(qgt_machine(QGT_NO, common, qgt_agent().replace(`"result":"Outcome"`, `"result":"str"`), "${QGT_YES},${QGT_ELSE}")) { Ok(()) => true, Err(_) => false })
+    ro common_guarded = `{"n":1,"event":{"kind":"answer","bind":"out"},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"}`
+    assert(qgt_refusal(qgt_machine("", common_guarded, qgt_agent().replace(`"result":"Outcome"`, `"result":"str"`), "${QGT_YES},${QGT_ELSE}")).contains("no row takes the whole answer"))
+    ro ghost = qgt_refusal(qgt_machine(rows, "", qgt_agent(), fork).replace(`"party":"agent"`, `"party":"ghost"`))
+    assert(ghost.contains("response Ask: unproven") && ghost.contains("the party ghost of the appeal is not declared"))
+}
+
+test "fn queue_gate refuses a failure that nothing takes and passes the implicit fallback to NoResult" {
+    // the rows of the answer take no failure: without the row NoResult every failure and the term are dropped
+    ro fork = "${QGT_YES},${QGT_ELSE}"
+    ro dropped = qgt_refusal(qgt_machine("${QGT_DONE},${QGT_RETRY},${QGT_FAIL}", "", qgt_agent(), fork))
+    assert(dropped.contains("failure Ask: violation") && dropped.contains("event_ignored"))
+    // one row of the failure NoResult takes every failure by the implicit fallback, and the failure Timeout takes the term
+    ro back = qgt_machine("${QGT_DONE},${QGT_RETRY},${QGT_FAIL},${QGT_NO}", "", qgt_agent(), fork)
+    assert(match qgt_of(back) { Ok(()) => true, Err(_) => false })
+}
+
+const QGT_PARENT str = embed_str("../../probes/nested185/parent.alula.md")
+const QGT_CHECK_PLAN str = embed_str("../../probes/check_plan/check_plan.alula.md")
+
+// The gate over a machine written in the language: the file is translated to the table, the table is parsed, the gate is run.
+fn qgt_file(text str, registry str, files []NamedText) -> Result[(), str] {
+    ro host = match load_host(registry, "") { Ok(h) => h, Err(_) => return Err("invalid registry") }
+    ro report = translate_checked_with(text.replace("\r\n", "\n"), host, files)
+    if report.errors.len() > 0 { return Err("the file does not translate: ${report.errors[0].message}") }
+    match parse_machine(report.json) {
+        Ok(def) => queue_gate(def)
+        Err(e) => Err("invalid table: ${e.message}")
+    }
+}
+
+test "fn queue_gate passes the parent of the nested pair: a scalar answer taken by response(x)" {
+    match qgt_file(QGT_PARENT, embed_str("../../probes/nested185/registry.md"), [NamedText { name: "child.alula.md", text: embed_str("../../probes/nested185/child.alula.md").replace("\r\n", "\n") }]) {
+        Ok(()) => ()
+        Err(e) => panic(e)
+    }
+}
+
+test "fn queue_gate passes the plan of checks: forks with an explicit else, the only case of the answer and any failure" {
+    match qgt_file(QGT_CHECK_PLAN, embed_str("../../probes/check_plan/registry.md"), []NamedText.new()) {
+        Ok(()) => ()
+        Err(e) => panic(e)
+    }
+}

@@ -1,0 +1,52 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonValue}
+
+// One line of the queue file: the prepared instance `id`, the exact artifact
+// digest it must run and whether the executor may run it or only hold it.
+export type QueueItem { id str, artifact str, action str }
+
+// The queue file is one strict JSON object: `{"version":1,"items":[...]}`.
+// Nothing here reads the disk; the caller passes the whole text.
+export fn queue_plan(raw str) -> Result[[]QueueItem, str] {
+    if raw.byte_len() > 131072 { return Err("queue plan exceeds 128 KiB") }
+    ro root = match Json.parse(raw) {
+        Ok(v) => match v.object() { Some(o) => o, None => return Err("queue plan is not an object") }
+        Err(_) => return Err("invalid queue plan")
+    }
+    if root.len() != 2 || !root.contains("version") || !root.contains("items") {
+        return Err("invalid queue plan keys")
+    }
+    ro version = root.get("version").ok_or("invalid queue plan version")?
+    if version.to_str() != "1" || (version.int() ?? -1) != 1 {
+        return Err("invalid queue plan version")
+    }
+    ro items = match root.get("items") {
+        Some(v) => match v.array() { Some(a) => a, None => return Err("invalid queue plan items") }
+        None => return Err("invalid queue plan items")
+    }
+    if items.len() > 256 { return Err("invalid queue plan size") }
+    mut plan = []QueueItem.new()
+    for entry in items {
+        ro item = qp_item(entry)?
+        for seen in plan {
+            if seen.id == item.id { return Err("duplicate queue id ${item.id}") }
+        }
+        plan.push(item)
+    }
+    Ok(plan)
+}
+
+fn qp_item(entry JsonValue) -> Result[QueueItem, str] {
+    ro record = match entry.object() { Some(o) => o, None => return Err("invalid queue item") }
+    if record.len() != 3 || !record.contains("id") || !record.contains("artifact") || !record.contains("action") {
+        return Err("invalid queue item keys")
+    }
+    ro id = string_field(record, "id").ok_or("invalid queue id")?
+    if !word(id) || id.byte_len() > 64 || id.starts_with("i-") { return Err("invalid queue id") }
+    ro artifact = string_field(record, "artifact").ok_or("invalid queue artifact")?
+    if !hex_digest(artifact) { return Err("invalid queue artifact") }
+    ro action = string_field(record, "action").ok_or("invalid queue action")?
+    if action != "run" && action != "hold" { return Err("invalid queue action") }
+    Ok(QueueItem { id, artifact, action })
+}

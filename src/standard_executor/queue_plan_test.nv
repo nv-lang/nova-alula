@@ -1,0 +1,145 @@
+module alula.standard_executor
+
+// A backslash and a few control characters, built without escape syntax in literals.
+fn qp_bs() -> str => "${"\\"}"
+fn qp_fixture(id str, action str) -> str => `{"id":"${id}","artifact":"${"ab".repeat(32)}","action":"${action}"}`
+fn qp_wrap(items str) -> str => `{"version":1,"items":[${items}]}`
+
+fn qp_many(count int) -> str {
+    mut out = ""
+    for n in 0..count {
+        if n > 0 { out = "${out}," }
+        ro entry = qp_fixture("q${n}", "run"); out = "${out}${entry}"
+    }
+    qp_wrap(out)
+}
+
+test "queue plan: a strict object with one or many items is accepted" {
+    ro plan = match queue_plan(qp_wrap(qp_fixture("alpha", "run"))) { Ok(p) => p, Err(_) => []QueueItem.new() }
+    assert(plan.len() == 1)
+    assert(plan[0].id == "alpha" && plan[0].artifact == "ab".repeat(32) && plan[0].action == "run")
+    ro two = `{"items":[${qp_fixture("beta_1", "hold")},${qp_fixture("i", "run")}],"version":1}`
+    ro held = match queue_plan(two) { Ok(p) => p, Err(_) => []QueueItem.new() }
+    assert(held.len() == 2 && held[0].action == "hold" && held[1].id == "i")
+    ro full = match queue_plan(qp_many(256)) { Ok(p) => p, Err(_) => []QueueItem.new() }
+    assert(full.len() == 256 && full[255].id == "q255")
+    ro spaced = "{ \"version\" : 1 , \"items\" : [ ${qp_fixture("x", "run")} ] }  ${(10 as char)}"
+    assert(queue_plan(spaced).is_ok())
+    ro long = qp_fixture("a".repeat(64), "hold")
+    assert(queue_plan(qp_wrap(long)).is_ok())
+    // Escapes in keys and values name the same fields.
+    ro esc = qp_bs()
+    ro escaped = `{"i${esc}u0064":"${esc}u0061lpha","artifact":"${"ab".repeat(32)}","action":"run"}`
+    ro decoded = match queue_plan(qp_wrap(escaped)) { Ok(p) => p, Err(_) => []QueueItem.new() }
+    assert(decoded.len() == 1 && decoded[0].id == "alpha")
+    ro mixed = `{"id":"one","artifact":"${"cd".repeat(32)}","action":"hold"}`
+    ro flat = queue_plan(qp_wrap(mixed))
+    assert(flat.is_ok())
+}
+
+test "queue plan: the shape, the version and the size are exact" {
+    ro good = qp_fixture("alpha", "run")
+    ro esc = qp_bs()
+    for bad in [
+        "",
+        "not json",
+        "[]",
+        "null",
+        `"text"`,
+        `{}`,
+        `{"version":1}`,
+        `{"items":[${good}]}`,
+        `{"version":2,"items":[${good}]}`,
+        `{"version":0,"items":[${good}]}`,
+        `{"version":"1","items":[${good}]}`,
+        `{"version":1.0,"items":[${good}]}`,
+        `{"version":1e0,"items":[${good}]}`,
+        `{"version":true,"items":[${good}]}`,
+        `{"version":null,"items":[${good}]}`,
+        `{"version":[1],"items":[${good}]}`,
+        `{"version":{},"items":[${good}]}`,
+        `{"version":1,"items":${good}}`,
+        `{"version":1,"items":{}}`,
+        `{"version":1,"items":"x"}`,
+        `{"version":1,"items":[${good}],"extra":1}`,
+        `{"version":1,"items":[${good}],"Extra":1}`,
+        `{"version":1,"items":[${good}],"${esc}u0065xtra":1}`,
+        `{"version":1,"version":1,"items":[${good}]}`,
+        `{"version":1,"${esc}u0076ersion":1,"items":[${good}]}`,
+        `{"version":1,"items":[${good}],"items":[${good}]}`,
+        `{"version":1,"items":[${good}]} trailing`,
+        `{"version":1,"items":[${good}],}`,
+        qp_many(257),
+        `{"version":1,"items":[1]}`,
+        `{"version":1,"items":["x"]}`,
+        `{"version":1,"items":[[]]}`,
+        `{"version":1,"items":[null]}`,
+        `{"version":1,"items":[{}]}`
+    ] {
+        assert(queue_plan(bad).is_err())
+    }
+}
+
+test "queue plan: every item field is exact and ids are unique" {
+    ro good = qp_fixture("alpha", "run")
+    ro esc = qp_bs()
+    for bad in [
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}"}`,
+        `{"id":"alpha","action":"run"}`,
+        `{"artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":"run","note":1}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":"run","${esc}u006eote":1}`,
+        `{"id":"alpha","id":"beta","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"alpha","${esc}u0069d":"beta","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":1,"artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":null,"artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":["alpha"],"artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"alpha","artifact":1,"action":"run"}`,
+        `{"id":"alpha","action":1,"artifact":"${"ab".repeat(32)}"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":true}`,
+        `{"id":"","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"i-","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"i-abc","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"i-${esc}u0061bc","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"${"a".repeat(65)}","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"has space","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"has/slash","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"has.dot","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"has${esc}u0020space","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"${esc}u0430lpha","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"id":"alpha","artifact":"${"AB".repeat(32)}","action":"run"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(31)}","action":"run"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(33)}","action":"run"}`,
+        `{"id":"alpha","artifact":"${"ag".repeat(32)}","action":"run"}`,
+        `{"id":"alpha","artifact":"","action":"run"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(31)}g","action":"run"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":"Run"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":""}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":"go"}`,
+        `{"id":"alpha","artifact":"${"ab".repeat(32)}","action":"${esc}u0072Un"}`
+    ] {
+        assert(queue_plan(qp_wrap(bad)).is_err())
+    }
+    ro duplicate = qp_wrap(`${good},${good}`)
+    assert(queue_plan(duplicate).is_err())
+    ro aliased = qp_wrap(`${good},${qp_fixture("${esc}u0061lpha", "hold")}`)
+    assert(queue_plan(aliased).is_err())
+    // A UTF-8 text over 128 KiB is refused before parsing.
+    ro huge = qp_wrap(`{"id":"${"a".repeat(140000)}"}`)
+    assert(queue_plan(huge).is_err())
+    // Malformed strings, numbers and brackets.
+    for broken in [
+        `{"version":1,"items":[{"id":"a","artifact":"${"ab".repeat(32)}","action":"run"}`,
+        `{"version":1,}`,
+        `{"version":01,"items":[${good}]}`,
+        `{"version":-1,"items":[${good}]}`,
+        `{"version":+1,"items":[${good}]}`,
+        `{"version":1,"items":[${good}],"x":"${esc}u00zz"}`,
+        `{"version":1,"items":[${good}],"x":"${esc}q"}`,
+        `{"version":1,"items":[${good}],"x":"${esc}ud800"}`,
+        `{"version":1,"items":[${good}],"x":"${"\n"}"}`,
+        `{"version":1 "items":[${good}]}`
+    ] {
+        assert(queue_plan(broken).is_err())
+    }
+}

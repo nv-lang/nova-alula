@@ -1,5 +1,8 @@
 # alula_cli: the program `alula`
 
+Use [queue](../../probes/queue185/README.md) for a single pass over prepared
+instances. The CLI supplies the structural coverage check to the executor.
+
 Task 116 (`doc/tasks/116-*/`). One program for the machines that are data: it compiles a machine written in Alula (a Markdown file of tables, in Russian or in English) to the JSON `machine/2`,
 turns the JSON back into Alula, converts a file from one language to the other, checks a file, and runs the tests of a machine. The user writes no Nova. It replaces the former command `machine-translate`
 (`src/machine_translate.nv`; there is no transitional name).

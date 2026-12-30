@@ -1,0 +1,187 @@
+module alula.standard_executor
+
+import std.os.{Os}
+import std.fs.{Path, symlink_metadata}
+import std.io.{ErrorKind}
+import std.encoding.json.{JsonValue, JsonObject}
+import alula.machine_table.{MachineDef, find_state, find_party, FreeInputParty}
+import alula.machine_run.{AlulaMachine, AlulaState}
+import alula.engine.{Time, Store, decode_snapshot}
+import alula.durable.{take, release, file_store}
+
+type QueueResult { status str, state str, reason str }
+
+fn qr(status str, state str, reason str) -> QueueResult => { status, state, reason }
+
+fn queue_present(dir str) Fs -> Result[bool, str] {
+    match symlink_metadata(Path.posix(dir)) {
+        Ok(meta) => if meta.is_dir() { Ok(true) } else { Err("not an instance directory") }
+        Err(e) => if e.kind == ErrorKind.NotFound { Ok(false) } else { Err("instance unavailable") }
+    }
+}
+
+fn queue_bundle(item QueueItem, gate fn(MachineDef) -> Result[(), str]) Fs -> Result[Bundle, str] {
+    ro dir = ".alula/${item.id}"
+    for name in ["prepared", "artifact", "inst.snapshot", "machine.alula.json", "registry.md", "executor.toml", "input.json"] {
+        match symlink_metadata(Path.posix("${dir}/${name}")) {
+            Ok(m) if m.is_file() => ()
+            _ => return Err("invalid instance file")
+        }
+    }
+    ro prepared = text_file("${dir}/prepared")?
+    ro fields = prepared.split(" ").collect()
+    if fields.len() != 2 || !hex_digest(fields[0]) || fields[1] != item.artifact ||
+        text_file("${dir}/artifact")? != item.artifact { return Err("unconfirmed prepared artifact") }
+    ro b = restore(dir)?
+    if bundle_pins(item.id, b).artifact_id != item.artifact { return Err("instance artifacts changed") }
+    ro checked = checked_bundle(b)?
+    gate(checked.0.def)?
+    for child in checked.1.children { gate(child.machine.def)? }
+    Ok(b)
+}
+
+// Do not write an engine_resumed line for an idle human or a terminal run.
+fn queue_idle(dir str, id str, b Bundle) Fs -> Result[Option[RunOutcome], str] {
+    ro checked = checked_bundle(b)?
+    ro pins = bundle_pins(id, b)
+    with Store = file_store(dir, "inst") {
+        ro saved = match Store.load(id) { Some(s) => s, None => return Err("missing snapshot") }
+        ro e = match decode_snapshot[AlulaState, AlulaMachine](checked.0, saved) {
+            Some(data) => data
+            None => return Err("invalid snapshot")
+        }
+        if e.pins.contract_id != pins.contract_id || e.pins.artifact_id != pins.artifact_id {
+            return Err("snapshot identity changed")
+        }
+        ro state = e.state.name
+        if e.final_kind == "answer" { return Ok(Some(CompletedRun { state, result: e.final_text })) }
+        if e.final_kind == "refusal" { return Ok(Some(RefusedRun { state, reason: e.final_text })) }
+        if e.suspended { return Ok(Some(StoppedRun("suspended"))) }
+        if e.state.started && e.open_requests.len() == 0 {
+            ro machine = checked.0.def
+            ro i = find_state(machine, state)
+            if i >= 0 {
+                ro j = find_party(machine, machine.states[i].party)
+                if j >= 0 && machine.parties[j].kind == FreeInputParty {
+                    return Ok(Some(StoppedRun("pending ${state}")))
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn queue_outcome(outcome RunOutcome) -> QueueResult {
+    match outcome {
+        CompletedRun { state, result: _ } => qr("completed", state, "answer")
+        RefusedRun { state, reason: _ } => qr("refused", state, "refusal")
+        SleepingRun(_) => qr("stopped", "", "timer")
+        StoppedRun(detail) => {
+            if detail.starts_with("pending ") {
+                ro parts = detail.split(" ").collect()
+                return qr("stopped", parts[1], "pending")
+            }
+            if detail.starts_with("unknown ") { return qr("stopped", "", "unknown") }
+            qr("stopped", "", "reconcile")
+        }
+    }
+}
+
+fn queue_locked(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> Result[QueueResult, str] {
+    ro dir = ".alula/${item.id}"
+    if !confirm_publication(".alula", item.id) { return Err("unconfirmed publication") }
+    ro b = queue_bundle(item, gate)?
+    ro idle = queue_idle(dir, item.id, b)?
+    ro outcome = match idle {
+        Some(value) => value
+        None => {
+            if digest(queue_source(path)?) != pin { return Err("queue changed") }
+            if !queue_slot(item, false, path, pin)? { return Ok(qr("stopped", "", "capacity")) }
+            // No signal, approval, decision or merge can be synthesized here.
+            // A timer yields; a process runs to its own configured deadline.
+            drive_instance(dir, item.id, b, false, false, true)?
+        }
+    }
+    ro row = queue_outcome(outcome)
+    if row.reason != "unknown" && row.reason != "reconcile" {
+        if !queue_slot(item, true, path, pin)? { return Err("slot release pending") }
+    }
+    Ok(row)
+}
+
+fn queue_one(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> Result[QueueResult, str] {
+    ro dir = ".alula/${item.id}"
+    if !queue_present(dir)? { return Err("missing instance") }
+    match take(dir, "inst", item.id) {
+        Ok(Taken(consume lock)) => {
+            ro value = queue_locked(item, path, pin, gate)
+            if release(lock).is_err() { return Err("cannot release instance") }
+            value
+        }
+        Ok(NotTaken(_, _)) => Ok(qr("stopped", "", "busy"))
+        Err(_) => Err("cannot lock instance")
+    }
+}
+
+fn queue_source(path str) Fs -> Result[str, str] {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) if m.is_file() && m.len() <= 131072 => text_file(path)
+        _ => Err("invalid queue file")
+    }
+}
+
+fn queue_row(item QueueItem, row QueueResult) -> JsonValue {
+    mut o = JsonObject.new()
+    o.insert("id", JsonValue.str(item.id))
+    o.insert("artifact", JsonValue.str(item.artifact))
+    o.insert("status", JsonValue.str(row.status))
+    o.insert("state", JsonValue.str(row.state))
+    o.insert("reason", JsonValue.str(row.reason))
+    JsonValue.object(o)
+}
+
+fn queue_pass(items []QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> Result[int, str] {
+    // Capture visibility once. A late publication enters on the next pass.
+    mut ready = []bool.new()
+    for item in items {
+        ro present = item.action == "run" && queue_present(".alula/${item.id}")?
+        if present {
+            ro b = queue_bundle(item, gate)?
+            ro _ = queue_idle(".alula/${item.id}", item.id, b)?
+        }
+        ready.push(present)
+    }
+    mut rows = []JsonValue.new()
+    mut rc = 0
+    for i in 0..items.len() {
+        ro item = items[i]
+        ro row = if item.action == "hold" { qr("held", "", "policy") }
+            else if !ready[i] { qr("missing", "", "unpublished") }
+            else { match queue_one(item, path, pin, gate) {
+                Ok(value) => value
+                Err(_) => qr("error", "", "unavailable")
+            } }
+        if row.status == "error" || row.status == "refused" { rc = 1 }
+        if rc == 0 && (row.status == "missing" || row.status == "stopped") { rc = 3 }
+        rows.push(queue_row(item, row))
+    }
+    mut o = JsonObject.new()
+    o.insert("version", JsonValue.int(1))
+    o.insert("sha256", JsonValue.str(pin))
+    o.insert("items", JsonValue.array(rows))
+    report(JsonValue.object(o).to_str())
+    Ok(rc)
+}
+
+export fn execute_queue(a []str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> int {
+    if a.len() == 3 && a[2] == "--help" { report("alula queue PLAN --sha256 HEX"); return 0 }
+    if a.len() != 5 || a[3] != "--sha256" || !hex_digest(a[4]) { return 2 }
+    ro raw = match queue_source(a[2]) { Ok(s) => s, Err(_) => return 2 }
+    if digest(raw) != a[4] { return 2 }
+    ro items = match queue_plan(raw) { Ok(v) => v, Err(_) => return 2 }
+    match queue_present(".alula") {
+        Err(_) => return error("invalid instance root")
+        Ok(_) => ()
+    }
+    match queue_pass(items, a[2], a[4], gate) { Ok(code) => code, Err(reason) => error(reason) }
+}

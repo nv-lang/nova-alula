@@ -1,0 +1,53 @@
+module alula.standard_executor
+
+import std.os.{Os}
+import alula.durable.{take, release, read_opt}
+
+// One admission ledger per owner root. Keep the instance lock across the
+// effect, but hold the allocator only for the durable compare-and-set.
+// A crashed runner leaves its claim for the SAME instance and artifact.
+fn slot_update(key str, finish bool, source str, pin str) Fs -> Result[bool, str] {
+    mut available = ""
+    mut owned = ""
+    for i in 1..4 {
+        ro path = ".alula/.queue-${i}"
+        ro cell = match read_opt(path) {
+            Ok(None) => "free"
+            Ok(Some(bytes)) => match bytes.to_str() {
+                Ok(value) => value
+                Err(_) => return Err("invalid queue slot")
+            }
+            Err(_) => return Err("cannot read queue slot")
+        }
+        if cell == key {
+            if owned != "" { return Err("duplicate queue claim") }
+            owned = path
+        } else if cell == "free" {
+            if available == "" { available = path }
+        } else if !hex_digest(cell) {
+            return Err("invalid queue slot")
+        }
+    }
+    if finish {
+        if owned != "" { save(owned, "free")? }
+        return Ok(true)
+    }
+    if digest(queue_source(source)?) != pin { return Err("queue changed") }
+    if owned != "" { return Ok(true) }
+    if available == "" { return Ok(false) }
+    save(available, key)?
+    Ok(true)
+}
+
+fn queue_slot(item QueueItem, finish bool, source str, pin str) Fs Os -> Result[bool, str] {
+    ro key = digest("queue-v1:${item.id}:${item.artifact}")
+    match take(".alula", ".queue", item.id) {
+        Ok(Taken(consume lock)) => {
+            ro result = slot_update(key, finish, source, pin)
+            if release(lock).is_err() { return Err("slot unlock failed") }
+            result
+        }
+        Ok(NotTaken(_, _)) => Ok(false)
+        Err(_) => Err("slot lock failed")
+    }
+}
