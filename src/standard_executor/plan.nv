@@ -1,0 +1,41 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject}
+
+// The manifest pins the complete input, including order and repetitions.
+// Check every request before the instance is published or any command runs.
+fn preflight_plan(raw str, input str, file GrantFile) -> Result[(), str] {
+    ro manifest = Json.parse(raw).ok().ok_or("invalid manifest")?.object().ok_or("invalid manifest")?
+    if !manifest.contains("plan") { return Ok(()) }
+    ro plan = manifest.get("plan").ok_or("missing plan")?.object().ok_or("invalid plan")?
+    if plan.len() != 2 || string_field(plan, "input_sha256") != Some(digest(input)) {
+        return Err("plan input changed")
+    }
+    ro field = string_field(plan, "field").ok_or("missing plan field")?
+    if !word(field) { return Err("invalid plan field") }
+    ro data = Json.parse(input).ok().ok_or("invalid plan input")?.object().ok_or("invalid plan input")?
+    ro items = data.get(field).ok_or("missing checks")?.array().ok_or("invalid checks")?
+    if items.len() == 0 { return Err("empty plan") }
+    mut position = 0
+    for item in items {
+        position += 1
+        ro record = item.object().ok_or("invalid check")?
+        if record.len() != 2 || !record.contains("$record") { return Err("expected typed check") }
+        ro check = record.get("fields").ok_or("missing check fields")?.object().ok_or("invalid check fields")?
+        if !granted_check(check, file) { return Err("plan check ${position} outside grant") }
+    }
+    Ok(())
+}
+
+fn granted_check(check JsonObject, file GrantFile) -> bool {
+    for entry in file.grants {
+        if string_field(check, "grant") != Some(entry.name) { continue }
+        for key in ["program", "folder", "argv", "stdin"] {
+            ro actual = match check.get(key) { Some(v) => v, None => return false }
+            ro expected = match entry.grant.get(key) { Some(v) => v, None => return false }
+            if actual.to_str() != expected.to_str() { return false }
+        }
+        return true
+    }
+    false
+}

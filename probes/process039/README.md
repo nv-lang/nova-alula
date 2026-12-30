@@ -65,11 +65,43 @@ code. Applications should inspect `Completed.code` and the truncation flags.
 An uncertain delivery stays unknown until reconciled. The original single-grant
 profile retains its four-field request.
 
+## Publish a checkout and pin a plan
+
+Run these commands with a trusted source at rest and a private destination parent.
+
+```sh
+pin=$(alula snapshot-id /srv/source /usr/bin/git) || exit 1
+alula snapshot-copy /srv/source /srv/check/checkout /usr/bin/git "$pin"
+```
+
+Use the printed destination ID in the grant. The root path participates in
+the identity. Linux publishes a private copy without replacing an existing
+destination. Exit 3 means the rename succeeded but the parent directory sync
+failed. Inspect the destination and reconcile its contents before use. A crash
+can leave a staging directory. Another publisher will leave it alone.
+The host remains responsible for exclusive ownership, filesystem access
+and process isolation. A writable checkout can still change after validation.
+
+For [CheckPlan](../check_plan/check_plan.alula.md), add this top-level member
+beside `version` and `grants` before hashing the manifest for the executor.
+
+```json
+{"plan":{"field":"checks","input_sha256":"<sha256 of the exact input file bytes>"}}
+```
+
+The plan pin covers order, repetitions, labels and whitespace. The machine's
+`fingerprint` is a caller label. The executor checks the input digest independently.
+Each list item uses the typed record encoding shown in [plan_control.py](plan_control.py).
+Preparation checks the full list against the named grants. Without the optional
+plan member the ordinary per-request grant checks still apply.
+
 ## Independent checks
 
 ```sh
 python3 -I probes/process039/proof.py /absolute/path/to/alula
 python3 -I probes/process039/index_control.py /absolute/path/to/alula
+python3 -I probes/process039/copy_control.py /absolute/path/to/alula
+python3 -I probes/process039/plan_control.py /absolute/path/to/alula
 ```
 
 The second probe requires Linux `strace` and Git. It counts OS launches, verifies
