@@ -167,3 +167,14 @@ test('hostile fields stay text and never reach markup',()=>{
   assert.equal(find(bad,'tv-mark').length,0);assert.equal(find(bad,'tv-name').length,0)
   assert.match(bad.textContent,/Без отметки времени \(2\)/)
 })
+
+test('coincident timestamps share one tick and leave every three-digit mark selectable',()=>{
+  const {root,sought}=mount(model(Array.from({length:105},(_,i)=>ev(i,42,'event_accepted'))))
+  const marks=find(root,'tv-mark')
+  assert.equal(find(root,'tv-tick').length,1)
+  assert.equal(new Set(marks.map(m=>m.style.top)).size,105)
+  assert.equal(marks[99].textContent,'100')
+  assert.match(marks[99].getAttribute('aria-label'),/^№100 · шаг 99/)
+  marks[99].onclick()
+  assert.deepEqual(sought,[99])
+})
