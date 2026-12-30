@@ -161,7 +161,7 @@ function paint(){
   const start=Math.max(0,Math.min(cursor-12,total-25))
   events().slice(start,start+25).forEach(({record,code},i)=>{
     const n=start+i
-    if(n&&model.versions?.some(v=>v.start===n))add(track,'span','Разрыв · перенос не подтверждён','track-gap')
+    if(n&&model.versions?.some(v=>v.start===n))add(track,'span',model.migration?.status==='attested'?'Перенос · квитанция хозяина':'Разрыв · перенос не подтверждён','track-gap')
     const b=add(track,'button',record.state||'—',cursor===n?'chosen':'')
     add(b,'div','№'+(n+1)+' · '+(labels[code]||code))
     b.onclick=()=>seek(n)
@@ -275,7 +275,7 @@ function receive(next){
     return
   }
   for(const k of ['effects','info'])$(k).disabled=false
-  const reset=!model||model.history?.trace!==next.history?.trace||JSON.stringify(model.versions)!==JSON.stringify(next.versions)||model.history?.artifact!==next.history?.artifact||
+  const reset=!model||model.migration?.report_sha256!==next.migration?.report_sha256||model.history?.trace!==next.history?.trace||JSON.stringify(model.versions)!==JSON.stringify(next.versions)||model.history?.artifact!==next.history?.artifact||
     events().some((e,i)=>JSON.stringify(e)!==JSON.stringify(next.history?.events[i]))
   if(reset){chart?.destroy();chart=null;selection=null;follow=true}
   model=next

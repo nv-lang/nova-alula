@@ -553,6 +553,64 @@ fn project(path str, report str) Fs -> Result[JsonValue,str] {
     if instance && has_path("${path}/viewer.history.json") { return archive(path,view) }
     Ok(view)
 }
+// The host pins the exact output from migration-evidence separately. A file
+// in the instance directory, even with its own digest, is never such a pin.
+fn checked_side(path str, id str, side JsonValue) Fs -> Result[JsonValue,str] {
+    ro parts = path.split("/").collect()
+    if parts[parts.len()-1] != id || has_path("${path}/viewer.history.json") { return Err("wrong instance or mixed sources") }
+    ro snapshot = file("${path}/inst.snapshot")?
+    ro log = file("${path}/inst.events")?
+    ro trace = field(parse(field(parse(snapshot)?,"data"))?,"trace")
+    ro view = project(path,"")?
+    ro h = get(view,"history")
+    ro fields = side.object() ?? JsonObject.new()
+    ro dash = trace.find("-") ?? 0
+    if dash < 2 || !trace.starts_with("t") || !digits(trace[1..dash]) || trace[dash+1..] != id { return Err("wrong trace id") }
+    if fields.len() != 7 || sha(trace) != field(h,"trace") ||
+        field(side,"trace_sha256") != sha(trace) || field(side,"snapshot_sha256") != sha(snapshot) ||
+        field(side,"events_sha256") != sha(log) || !log.ends_with("\n") ||
+        field(side,"artifact") != field(h,"artifact") || field(side,"contract") != field(h,"contract") ||
+        get(side,"step").int() != get(h,"step").int() || get(side,"position").int() != Some(list(h,"events").len()) ||
+        snapshot != file("${path}/inst.snapshot")? || log != file("${path}/inst.events")? || get(view,"children").is_array() {
+        return Err("migration boundary mismatch")
+    }
+    Ok(view)
+}
+
+fn boundary_view(path str, old str, report str, trusted str) Fs -> Result[JsonValue,str] {
+    ro raw = file(report)?
+    if sha(raw) != trusted { return Err("untrusted migration report") }
+    ro r = parse(raw)?
+    ro b = get(r,"boundary")
+    ro id = field(b,"instance")
+    ro status = field(r,"status")
+    ro fields = r.object() ?? JsonObject.new()
+    ro sides = b.object() ?? JsonObject.new()
+    if field(r,"format") != "alula-migration-evidence-v1" || sides.len() != 3 || id == "" ||
+        !((status == "attested" && fields.len() == 4 && digest_id(field(r,"receipt_sha256"))) ||
+          (status == "gap" && fields.len() == 3)) { return Err("invalid migration report") }
+    ro a = checked_side(old,id,get(b,"from"))?
+    ro z = checked_side(path,id,get(b,"to"))?
+    if field(get(a,"history"),"artifact") == field(get(z,"history"),"artifact") { return Err("same artifact") }
+    mut events = []JsonValue.new()
+    mut versions = []JsonValue.new()
+    for v in [a,z] {
+        ro h = get(v,"history")
+        ro tree = obj([("meta",get(v,"meta")),("states",get(v,"states")),("common",get(v,"common")),("ends",get(v,"ends"))])
+        ro _ = versions.push(obj([("start",JsonValue.int(events.len())),("artifact",get(h,"artifact")),("contract",get(h,"contract")),("tree",tree)]))
+        for e in list(h,"events") { ro _ = events.push(e) }
+    }
+    if raw != file(report)? || sha(file("${old}/inst.snapshot")?) != field(get(b,"from"),"snapshot_sha256") ||
+        sha(file("${old}/inst.events")?) != field(get(b,"from"),"events_sha256") { return Err("boundary changed") }
+    mut history = get(z,"history").object() ?? JsonObject.new()
+    ro _ = history.insert("events",JsonValue.array(events))
+    mut output = z.object() ?? JsonObject.new()
+    ro _ = output.insert("history",JsonValue.object(history))
+    ro _ = output.insert("versions",JsonValue.array(versions))
+    ro _ = output.insert("migration",obj([("status",JsonValue.str(status)),("report_sha256",JsonValue.str(trusted)),("receipt_sha256",get(r,"receipt_sha256"))]))
+    Ok(JsonValue.object(output))
+}
+
 fn label(cls str, value str) -> View => text(attrs().class(cls),value)
 fn control(cls str, value str) -> View => button(attrs().class(cls),value)
 fn App() -> View {
@@ -635,16 +693,17 @@ fn request(mut socket TcpStream, port str) Net -> str {
     }
     ""
 }
-fn exchange(mut socket TcpStream,path str,report str,port str) Net Fs -> () {
+fn exchange(mut socket TcpStream,path str,report str,port str,old str,trusted str) Net Fs -> () {
     ro url = request(socket,port)
     if url == "" { return }
-    ro model = match project(path,report) { Ok(v) => v, Err(_) => JsonValue.null() }
+    ro result = if old == "" { project(path,report) } else { boundary_view(path,old,report,trusted) }
+    ro model = match result { Ok(v) => v, Err(_) => JsonValue.null() }
     ro body = if url == "/" { page(model,true) } else { model.to_str() }
     ro mime = if url == "/" { "text/html" } else { "application/json" }
     ro head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.byte_len()}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
     if socket.write_all(head.bytes()).is_ok() { ro _ = socket.write_all(body.bytes()) }
 }
-fn serve(path str,report str,port int) Net Fs Time Io -> () {
+fn serve(path str,report str,port int,old str,trusted str) Net Fs Time Io -> () {
     consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
         Ok(consume value) => value
         Err(_) => { println("bind failed"); return }
@@ -656,17 +715,30 @@ fn serve(path str,report str,port int) Net Fs Time Io -> () {
             Err(_) => { listener.close(); return }
         }
         with Fail[TimeoutError] = |_| interrupt () {
-            supervised(timeout: 3.to_seconds()) { exchange(conn,path,report,port.to_str()) }
+            supervised(timeout: 3.to_seconds()) { exchange(conn,path,report,port.to_str(),old,trusted) }
         }
         conn.close()
     }
 }
 fn main() Fs Os Net Io Time -> () {
     ro a = args()
+    if (a.len() == 8 || a.len() == 10) && a[2] == "--previous" && a[4] == "--evidence" && a[6] == "--trusted-report-sha256" {
+        if a[1] == "" || a[3] == "" || a[5] == "" || !digest_id(a[7]) { exit_process(2) }
+        if a.len() == 10 {
+            ro port = a[9].to_int() ?? 0
+            if a[8] != "--live" || port < 1 || port > 65535 { exit_process(2) }
+            serve(a[1],a[5],port,a[3],a[7])
+            return
+        }
+        match boundary_view(a[1],a[3],a[5],a[7]) {
+            Ok(view) => { println(page(view,false)); return }
+            Err(msg) => { println(msg); exit_process(1) }
+        }
+    }
     if (a.len() == 4 && a[3] == "") || (a.len() == 6 && (a[3] == "" || a[5] == "")) { exit_process(2) }
     if a.len() == 4 && a[2] == "--live" {
         ro port = a[3].to_int() ?? 0
-        if port > 0 && port <= 65535 { serve(a[1],"",port); return }
+        if port > 0 && port <= 65535 { serve(a[1],"",port,"",""); return }
     }
     if a.len() == 2 || (a.len() == 4 && a[2] == "--report") {
         match project(a[1],if a.len() == 4 { a[3] } else { "" }) {
@@ -677,8 +749,9 @@ fn main() Fs Os Net Io Time -> () {
     ro swapped = a.len() == 6 && a[2] == "--live" && a[4] == "--report"
     if a.len() == 6 && (a[2] == "--report" && a[4] == "--live" || swapped) {
         ro port = (if swapped { a[3] } else { a[5] }).to_int() ?? 0
-        if port > 0 && port <= 65535 { serve(a[1],if swapped { a[5] } else { a[3] },port); return }
+        if port > 0 && port <= 65535 { serve(a[1],if swapped { a[5] } else { a[3] },port,"",""); return }
     }
     println("viewer MACHINE.json|INSTANCE [--report PATH] [--live PORT]")
+    println("viewer NEW --previous OLD --evidence REPORT --trusted-report-sha256 HEX [--live PORT]")
     exit_process(2)
 }

@@ -1,6 +1,4 @@
-// Version track of one instance: segments of the journal bound to a pinned version, with the visits
-// of each segment and a break mark at every segment start. The data is an external fixture: the track
-// claims no confirmed migration and no confirmed state carry-over across a break. The graph is not drawn; the
+// Only a separately pinned host report can attest a boundary. A fixture always shows gaps. The
 // host replaces the scheme from versionAt(). Only what the projection states is shown: a segment
 // without a tree keeps its events and says the lines are not bound. Source strings reach the page
 // through textContent only. paintVersions(root,model,cursor,seek) touches nothing but root.
@@ -95,7 +93,9 @@ function paint(root,model,cursor,seek){
   const inside=(a,b)=>here(cursor,events.length)&&cursor>=a&&cursor<=b
   const plan=out.map((seg,i)=>({kind:seg.kind,bound:i>0,from:seg.from,to:seg.to,
     facts:factsOf(seg),visits:visitsOf(events,seg.from,seg.to)}))
-  const key=JSON.stringify([events.length>0,plan])
+  const migration=obj(model).migration
+  const attested=migration?.status==='attested'
+  const key=JSON.stringify([events.length>0,plan,migration])
 
   if(painted.get(root)===key){
     const boxes=[...root.getElementsByClassName('vx-seg')],buttons=[...root.getElementsByClassName('vx-go')]
@@ -122,13 +122,16 @@ function paint(root,model,cursor,seek){
   const itemStyle={minWidth:'0',maxWidth:'100%'}
   const goStyle={minHeight:'44px',minWidth:'0',maxWidth:'100%',overflowWrap:'anywhere',textAlign:'left'}
   el(root,'p','Версии сценария','vx-title').style.fontWeight='700'
-  style(el(root,'p',events.length
+  if(migration){
+    style(el(root,'p','Закреплённый отчёт migration-evidence · SHA256 '+migration.report_sha256,'vx-note'),notes)
+    if(attested)style(el(root,'p','Квитанция хозяина · SHA256 '+migration.receipt_sha256,'vx-note'),notes)
+  }else style(el(root,'p',events.length
     ?'Внешняя фикстура. Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
     :'Внешняя фикстура. Событий в истории нет: участки версий не построены.','vx-note'),notes)
   const row=el(root,'div','','vx-row')
   style(row,{display:'flex',flexWrap:'wrap',gap:'8px',alignItems:'stretch'})
   plan.forEach(seg=>{
-    if(seg.bound)style(el(row,'p','│ Разрыв · перенос состояния не подтверждён · до события №'+seg.from+' и с события №'+(seg.from+1)+'.','vx-bound'),
+    if(seg.bound)style(el(row,'p',attested?'Перенос состояния засвидетельствован хозяином после события №'+seg.from+'.':'│ Разрыв · перенос состояния не подтверждён · до события №'+seg.from+' и с события №'+(seg.from+1)+'.','vx-bound'),
       {flexBasis:'100%',minWidth:'0',margin:'0',fontWeight:'700',borderTop:'2px solid currentColor',paddingTop:'6px',overflowWrap:'anywhere'})
     const box=el(row,'div','','vx-seg')
     style(box,{flex:'1 1 260px',minWidth:'0',padding:'8px',border:'1px solid currentColor',borderStyle:seg.kind==='version'?'solid':'dashed',overflowWrap:'anywhere'})
