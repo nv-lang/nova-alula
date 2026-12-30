@@ -8,7 +8,8 @@ is a refusal `Unsupported("os", …)`). Tests: `snapshot_test.nv`, a repository 
 | Function | What it does |
 |---|---|
 | `observe(root, program) Fs -> Result[Sealed, SnapshotRefusal]` | reads the tree as it is now and returns the manifest: `Sealed { id, text }`, `text` is the canonical JSON, `id` is `sha256:` + the digest of the text |
-| `verify(root, program, sealed) Fs -> Result[Option[Sealed], SnapshotFailure]` | proves the identity of `sealed.text` (`Corrupt` otherwise), reads the tree again and names the first part that differs: `Drift("head" | "index" | "program" | "tree" | "binding", path)`; `Ok(Some(now))` is the only pass |
+| `verify(root, program, sealed) Fs -> Result[Option[Sealed], SnapshotFailure]` | proves the identity of `sealed.text` (`Corrupt` otherwise), reads the tree again and names the first part that differs: `Drift("head" | "index" | "program" | "tree" | "binding", path)`; `Ok(Some(now))` is the only pass` |
+| `publish_copy(source, destination, program, expected) Fs -> Result[str, str]` (`copy.nv`) | publishes a private copy of a verified checkout and returns the identity of the destination |
 
 The diagnostic API returns a logical inventory. Failures are `SnapshotDenied`, `Corrupt` and `Drift`.
 
@@ -19,6 +20,43 @@ repository configuration and object files. An index refresh can invalidate this
 ID even when the staged entries match. Only use the output of
 `alula snapshot-id DIR PROGRAM` for a named grant.
 See the [Process example](../../probes/process039/README.md).
+
+## The published copy (`copy.nv`, Linux only)
+
+`publish_copy` turns the identity of one moment into a checkout the host owns. In order: the source
+identity (`snapshot_identity(source, program)`) must equal `expected`; the worktree and the whole `.git`
+(raw index, objects, configuration) are copied without git or a shell into `.<name>.alula-publish`
+(mode `0700`, kept as the mode of the published root) beside the destination - files are created
+`0600`, synced, and then take the mode bits of the source, links are made anew, folders take their
+bits last; every file and folder is synced before the rename and the parent folder after it; the copy is proven against the source by
+kind, mode bits, size, digest and link target, and its manifest must be the manifest of the source
+under the staging root; the source identity is proven again; the destination identity is computed
+from that manifest bound to the destination path; the staging tree takes the mode of the source root
+and is moved by `renameat2(RENAME_NOREPLACE)`. Nothing is read after the rename.
+
+| `Err` | When |
+|---|---|
+| `destination not absolute`, `destination not a clean path`, `destination without a name` | the destination is not an absolute clean path |
+| `destination nested in the source` | the destination is the source, inside it, or around it - refused before anything is made |
+| `destination is a staging name` | the destination ends in `.alula-publish` |
+| `destination parent missing`, `destination parent not canonical` | the parent is not a canonical folder that exists |
+| `destination exists` | something holds the destination (before the copy, or at the rename) |
+| `staging exists` | `.<name>.alula-publish` exists: it belongs to another publisher and is left alone |
+| the message of `snapshot_identity` | the source is not sealed (`external metadata`, `invalid snapshot path`, ...) |
+| `snapshot mismatch`, `snapshot changed` | the source is not `expected`, before or after the copy |
+| `special permission bits <path>` | a setuid, setgid or sticky bit: it is never copied; refused before anything is made |
+| `copy differs` | the copy is not the source by bytes or mode bits |
+| `sync <path>`, `rename failed` | the disk or the filesystem refused (no `renameat2` on it) |
+| `published; parent sync failed` | the copy IS published under its destination; only the sync of the parent folder failed |
+
+Before the copy the manifest and the two inventories must make `expected` together (a tree that
+moved between the reads and back is `snapshot changed`). A failure before the rename publishes
+nothing and removes only the staging this call made; `published; parent sync failed` is the one
+failure after it - the copy is at the destination - and nothing is removed under the staging path. The program is one absolute
+file outside the checkout (the host's git): the copy binds the same file under its own root, so the
+returned identity differs from `expected` only by the root it names. The published root is `0700`
+whatever the mode of the source root (the root mode is not bound). Hard links are not kept (each
+file is its own inode); a destination filesystem that lacks `renameat2` fails as `rename failed`.
 
 ## What is bound
 
@@ -72,3 +110,5 @@ isolated by rule: a symlink may not leave it. The host must prevent concurrent c
 ```
 nova test src/process_snapshot --strict-effects --timeout 600
 ```
+
+`copy_test.nv` runs in the same unit.
