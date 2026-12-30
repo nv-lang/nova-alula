@@ -86,28 +86,29 @@ function mountTimeview(root,model,cursor,seek){
       const scroll=el(root,'div','','tv-scroll');scroll.style.overflow='auto'
       const box=el(scroll,'div','','tv-grid');box.style.padding='0 18px'
       const ticks=lane(box,'Время',label)
-      for(const n of [timed[0],timed.at(-1)].filter((v,k,a)=>!k||hi!==lo)){
+      for(const n of [timed[0],timed.at(-1)].filter((v,k)=>!k||hi!==lo)){
         const t=el(ticks,'span',n.at===lo?'0 с':span(hi-lo),'tv-tick');t.style.position='absolute';t.style.top='0';t.style.fontSize='11px';t.style.whiteSpace='nowrap'
         t.style.transform=n.at===lo?'none':'translateX(-100%)';t.style.left=share(n.at,lo,hi)+'%'
         ticks.style.height='34px'
       }
       const marks=lane(box,'События',label)
-      const tiers=[]
+      // Times are sorted. A queue recycles the oldest available row even
+      // when thousands of events share one timestamp.
+      const occupied=[]
+      let head=0,rows=0
       for(const n of timed){
         const r=obj(obj(events[n.i]).record),code=obj(events[n.i]).code
         const d=el(marks,'button','·','tv-mark');dotStyle(d,n.i,n.i===current,'№'+(n.i+1)+' · шаг '+r.step+' · '+codeName(code))
         dot(d,n.at,lo,hi)
         const x=share(n.at,lo,hi)
-        let tier=tiers.findIndex(last=>x-last>=22)
-        if(tier<0)tier=tiers.length
-        tiers[tier]=x
-        d.style.top=(tier*25+4)+'px'
-        d.textContent=String(n.i+1);d.style.fontSize='10px';d.style.lineHeight='18px';d.style.width='30px';d.style.height='20px';d.style.marginLeft='-7px'
+        const tier=head<occupied.length&&x-occupied[head].x>=22?occupied[head++].tier:rows++
+        occupied.push({x,tier})
+        d.style.top=(tier*30+4)+'px'
+        d.textContent=String(n.i+1);d.style.fontSize='12px';d.style.lineHeight='18px';d.style.width='30px';d.style.height='24px';d.style.marginLeft='-7px'
         d.style.color=n.i===current?'white':'#102744'
         d.setAttribute('aria-label',d.title)
-        marks.style.height=Math.max(parseInt(marks.style.height)||0,26*(tier+1))+'px'
-
       }
+      marks.style.height=(30*rows+4)+'px'
       const gaps=lane(box,'Интервалы',label)
       const detail=el(root,'ul','','tv-gaps');detail.style.listStyle='none';detail.style.margin='6px 0 0';detail.style.padding='0'
       for(let k=1;k<timed.length;k++){

@@ -10,12 +10,12 @@
 const mountRunFamily=(()=>{
 const obj=v=>v&&typeof v==='object'&&!Array.isArray(v)?v:null
 const list=v=>Array.isArray(v)?v:[]
-const str=(v,max=80)=>typeof v==='string'&&v?Array.from(v).slice(0,max).join(''):''
+const str=v=>typeof v==='string'?v:''
 const int=v=>Number.isSafeInteger(v)?v:null
 let serial=0
 
-const plain=e=>({code:str(obj(e)?.code,40),step:int(obj(e)?.record?.step),state:str(obj(e)?.record?.state,80),
-  request:str(obj(e)?.record?.request,160),at:int(obj(e)?.record?.at)})
+const plain=e=>({code:str(obj(e)?.code),step:int(obj(e)?.record?.step),state:str(obj(e)?.record?.state),
+  request:str(obj(e)?.record?.request),at:int(obj(e)?.record?.at)})
 const same=(a,b)=>a.code===b.code&&a.step===b.step&&a.state===b.state&&a.request===b.request&&a.at===b.at
 const prefix=(before,after)=>after.length>=before.length&&before.every((e,i)=>same(e,after[i]))
 
@@ -32,22 +32,21 @@ function read(model,depth,path){
     if(e.code==='request_ordered'&&e.request)attempts.push({i,request:e.request,step:e.step})
   })
   const links=list(m.children).map((c,n)=>{
-    const ch=obj(c),request=ch?str(ch.request,160):'',step=ch?int(ch.step):null
+    const ch=obj(c),request=ch?str(ch.request):'',step=ch?int(ch.step):null
     const found=request?attempts.filter(a=>a.request===request):[]
     const at=step==null?found:found.filter(a=>a.step===step)
     const verdict=!request?'no-request':!found.length?'no-order':!at.length?'other-step':at.length>1?'ambiguous':'confirmed'
-    return {id:ch&&typeof ch.id==='string'?str(ch.id,80):'',request,step,attempt:verdict==='confirmed'?at[0]:null,verdict,used:0,
+    return {id:ch&&typeof ch.id==='string'?str(ch.id):'',request,step,attempt:verdict==='confirmed'?at[0]:null,verdict,used:0,
       child:depth>0?read(ch?.model,depth-1,path+'.'+n):null,cut:depth<=0&&!!obj(ch?.model)}
   })
   for(const l of links)if(l.attempt)l.used=links.filter(o=>o.attempt===l.attempt).length
   for(const l of links)if(l.child)l.child.id=l.id
-  const missing=attempts.filter(a=>!links.some(l=>l.attempt===a))
   const trace=typeof h.trace==='string'&&h.trace?h.trace:null
-  return {key:trace,path,name:str(meta.machine,120)||'Без имени',events,finished,links,missing}
+  return {key:trace,path,name:str(meta.machine)||'Без имени',events,finished,links}
 }
 // The same tree as plain data: an exact comparison decides whether anything must be redrawn.
 function shape(run){
-  const copy=r=>[r.key,r.id,r.name,r.finished,r.events,r.missing,
+  const copy=r=>[r.key,r.id,r.name,r.finished,r.events,
     r.links.map(l=>[l.id,l.request,l.step,l.verdict,l.used,l.attempt?l.attempt.i:-1,l.cut,l.child?copy(l.child):null])]
   return JSON.stringify(copy(run))
 }
@@ -74,7 +73,7 @@ function mountRunFamily(root,options){
   const section=el(root,'section','','rf')
   section.setAttribute('aria-label','Дерево запусков')
   css(section,{overflowWrap:'anywhere',minWidth:'0'})
-  const live=el(section,'span','','xp-live rf-live')
+  const live=el(section,'span','','rf-live')
   live.setAttribute('aria-live','polite')
   const summary=el(section,'p','','rf-summary')
   const tree=el(section,'ul','','rf-tree')
@@ -107,9 +106,11 @@ function mountRunFamily(root,options){
     state.sel.index=index
     state.events.set(state.sel.id,index)
     eventLine.textContent=eventText(run,index)
+    const focused=time.contains(document.activeElement)
     stopTime()
     time.replaceChildren()
     drawTime(time,run,index)
+    if(focused)find(time,n=>n.getAttribute?.('aria-current')==='step')?.focus?.()
     report(run)
   }
   function select(run){
@@ -125,7 +126,7 @@ function mountRunFamily(root,options){
     css(row,{display:'flex',flexWrap:'wrap',alignItems:'center',gap:'6px'})
     const pick=el(row,'button',run.name,'rf-select')
     press(pick)
-    pick.dataset.rfFocus='s:'+id
+    pick.dataset.rfFocus='s:'+run.path
     pick.setAttribute('aria-pressed',String(chosen))
     el(pick,'span',' · выбран','rf-mark').hidden=!chosen
     // Another run becomes the selection at its latest event; the same run keeps its event.
@@ -133,12 +134,12 @@ function mountRunFamily(root,options){
     el(row,'span',(run.finished?'финиш записан':'нет записи о финише')+' · событий: '+run.events.length,'rf-status').style.fontSize='13px'
     if(parent)note(li,'Родитель: '+(parent.attempt?via(parent):'связь не подтверждена')+(run.id?' · идентификатор '+run.id:''))
     if(seen.has(id)){note(li,'Повтор запуска внутри своей ветви: вложение не показано.');return}
-    const content=run.links.length+run.missing.length
+    const content=run.links.length
     if(!content)return
     const open=state.open.has(id),listId='rf-list-'+(++serial)
     const toggle=el(row,'button',(open?'▾':'▸')+' Потомки: '+content,'rf-toggle')
     press(toggle)
-    toggle.dataset.rfFocus='t:'+id
+    toggle.dataset.rfFocus='t:'+run.path
     toggle.setAttribute('aria-expanded',String(open))
     toggle.setAttribute('aria-controls',listId)
     toggle.onclick=()=>{open?state.open.delete(id):state.open.add(id);render()}
@@ -155,8 +156,6 @@ function mountRunFamily(root,options){
       css(inner,indent)
       renderRun(inner,l.child,l,new Set([...seen,id]))
     }
-    for(const a of run.missing)
-      note(el(kids,'li','','rf-missing'),'Шаг родителя '+(a.step??'—')+' → запрос '+a.request+': журнал потомка не доставлен. Исход не известен.')
   }
   // The path from the root to a run, one line of confirmed parent steps.
   function pathTo(run,id,done){
@@ -178,7 +177,7 @@ function mountRunFamily(root,options){
     if(!run)return
     const confirmed=run.links.filter(l=>l.attempt&&l.used===1&&l.child).length
     summary.textContent='Запуск «'+run.name+'» · потомков в модели: '+run.links.length+' · подтверждено историей: '+confirmed+
-      ' · не доставлено: '+(run.missing.length+run.links.length-run.links.filter(l=>l.child).length)+'. Отсутствующий журнал потомка не означает успех.'
+      ' · не доставлено: '+(run.links.length-run.links.filter(l=>l.child).length)+'. Отсутствующий журнал потомка не означает успех.'
     renderRun(tree,run,null,new Set())
     const chosen=locate(run,state.sel.id)||run,id=state.sel.id
     select(chosen)
@@ -198,8 +197,12 @@ function mountRunFamily(root,options){
     if(destroyed)return
     const run=read(model,64,'0'),prev=state.run
     const lost=!run||!prev
-    const other=!lost&&!!run.key&&!!prev.key&&run.key!==prev.key
-    const rewritten=!lost&&!other&&!prefix(prev.events,run.events)
+    const other=!lost&&run.key!==prev.key
+    const changed=r=>{
+      const before=locate(prev,idof(r))
+      return before&&!prefix(before.events,r.events)||r.links.some(l=>l.child&&changed(l.child))
+    }
+    const rewritten=!lost&&!other&&changed(run)
     const reset=lost||other||rewritten
     const news=other?'Смена запуска: выбор и раскрытие сброшены.':rewritten?'История запуска заменена: выбор и раскрытие сброшены.':''
     if(reset){state.open.clear();state.events.clear();state.sel=null}
@@ -261,7 +264,7 @@ export function executionForest(files){
 // The trace of a journal is its identifier here; no digest of it is computed.
 export function forestModels(roots){
   const model=r=>({meta:{machine:r.name},history:{trace:r.trace,events:r.events},
-    children:r.children.map(({request,step,child})=>({id:child.trace,request,step,model:model(child)}))})
+    children:r.children.map(({request,step,child})=>({id:'',request,step,model:model(child)}))})
   return roots.map(model)
 }
 

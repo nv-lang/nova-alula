@@ -12,10 +12,10 @@ const here=fileURLToPath(new URL('.',import.meta.url))
 const binary=process.argv[2]||process.env.CHROMIUM
 assert.ok(binary,'usage: node screen.test.mjs /absolute/chrome')
 const css=readFileSync(join(here,'src','screen.css'),'utf8')
-const app=['reader.js','brief.js','family.js','timeview.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
+const app=['reader.js','brief.js','family.js','timeview.js','versions.js','effects.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
 const host=readFileSync(join(here,'src','viewer.nv'),'utf8')
 
-// The HTML skeleton mirrors panel() in viewer.nv; the NovaUI graph client is replaced by a stub.
+// The HTML skeleton mirrors App() in viewer.nv; the NovaUI graph client is replaced by a stub.
 const panel=`<div class="app">
 <div class="head"><span class="brand">Alula UI</span><span class="mode">Просмотр</span><span class="status"></span></div>
 <span class="meta"></span><span class="title"></span>

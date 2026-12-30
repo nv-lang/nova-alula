@@ -34,13 +34,30 @@ function seek(i){
   selection=null
   paint()
 }
+function segment(m,v){
+  if(!m.versions?.length)return m
+  if(!v)return {...m,history:null}
+  const next=m.versions[m.versions.indexOf(v)+1]
+  return {...m,history:{...m.history,events:m.history.events.slice(v.start,next?.start)}}
+}
+let selectedStart
 function paint(){
-  const {meta,history:h,states,common}=model
+  const h=model.history
+  const v=versionAt(model,cursor)
+  const tree=model.versions?.length?v?.tree:model
+  const {meta,states,common,ends}=tree||{meta:{machine:model.meta.machine},states:[],common:[],ends:[]}
+  if(selectedStart!==v?.start){
+    chart?.destroy();chart=null;selection=null
+    selectedStart=v?.start
+  }
+  const focus=[...versionPanel.querySelectorAll('button')].indexOf(document.activeElement)
+  paintVersions(versionPanel,model,cursor,seek)
+  if(focus>=0)versionPanel.querySelectorAll('button')[focus]?.focus({preventScroll:true})
   const ev=current()
   const confirmed=ev && cursor===events().length-1 && ev.step===h.step && ev.state===h.state &&
     events()[cursor].code==="snapshot_ordered"
   const proof=new Set(confirmed?h.taken:[])
-  const active=ev?.state||h?.state||meta.initial
+  const active=ev?.state||(v?'—':h?.state||meta.initial)
   const ids=new Set(states.map(s=>s.node.name))
   const nodes=states.map(({node:{name}})=>({id:name,label:name,active:name===active}))
   const edges=[]
@@ -73,7 +90,11 @@ function paint(){
   }
   let routed=true
   const onSelect=item=>{selection=item;journal=false;$('info').click()}
-  try{
+  if(!tree){
+    routed=false
+    $('canvas').replaceChildren()
+    add($('canvas'),'p','Схема этой версии отсутствует. Доступны только события.')
+  }else try{
     if(!chart){
       $('canvas').replaceChildren()
       chart=mountGraph($('canvas'),{nodes,edges},{onSelect,direction:portrait.matches?'vertical':'horizontal'})
@@ -93,7 +114,7 @@ function paint(){
     }
   }
   for(const key of ['fit','closer','farther'])$(key).disabled=!routed
-  put('meta','АЛУЛА '+meta.alula_version+'   /   РЕВИЗИЯ '+meta.revision)
+  put('meta',!tree?'СХЕМА ОТСУТСТВУЕТ':'АЛУЛА '+meta.alula_version+'   /   РЕВИЗИЯ '+meta.revision)
   put('title',meta.machine)
   put('status',(h?'Шаг '+(ev?.step??h.step):'Старт')+' · '+active)
   put('note',!h?'Схема · история не загружена':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
@@ -101,11 +122,8 @@ function paint(){
     const area=$('detail')
     area.replaceChildren()
     if(journal){
-      add(area,'small','ВЕСЬ ЖУРНАЛ · ДОПУСК НЕ ДОКАЗЫВАЕТ ЭФФЕКТ')
-      if(!h?.journal.length)add(area,'p','Нет записей')
-      for(const entry of h?.journal||[]){
-        add(area,'div',[entry.id,entry.kind,entry.outcome].join(' · ').replace(/ · $/,''),'item')
-      }
+      if(model.versions?.length&&v!==model.versions.at(-1))add(area,'p','Журнал эффектов для этого участка отсутствует.')
+      else paintEffects(area,segment(model,v).history)
       return
     }
     const edge=selection?.kind==='edge'?rows.find(e=>e.id===selection.id):null
@@ -120,7 +138,7 @@ function paint(){
       add(line,'div',r.label+' → '+(r.to||'без цели'))
     }
     for(const r of [...common,...s.accept])add(area,'div',(common.includes(r)?'Общее':'При приёме')+' · '+r.event+' → '+(r.to||'—'),'item')
-    for(const r of model.ends.filter(r=>r.state===name)){
+    for(const r of ends.filter(r=>r.state===name)){
       const id='end:'+name+'#'+r.n
       add(area,'div',id+(proof.has(id)?' ✓':''),proof.has(id)?'item chosen':'item')
     }
@@ -132,6 +150,7 @@ function paint(){
   $('info').onclick=()=>{journal=false;details()}
   $('effects').onclick=()=>{journal=true;details()}
   const track=$('track')
+  const keepFocus=track.contains(document.activeElement)
   track.replaceChildren()
   const total=events().length
   put('number',total?(cursor+1)+' / '+total:'')
@@ -142,12 +161,14 @@ function paint(){
   const start=Math.max(0,Math.min(cursor-12,total-25))
   events().slice(start,start+25).forEach(({record,code},i)=>{
     const n=start+i
+    if(n&&model.versions?.some(v=>v.start===n))add(track,'span','Разрыв · перенос не подтверждён','track-gap')
     const b=add(track,'button',record.state||'—',cursor===n?'chosen':'')
     add(b,'div','№'+(n+1)+' · '+(labels[code]||code))
     b.onclick=()=>seek(n)
     if(n===cursor)b.setAttribute('aria-current','step')
   })
   const chosen=track.querySelector('.chosen')
+  if(keepFocus)chosen?.focus({preventScroll:true})
   if(chosen)track.scrollLeft=chosen.offsetLeft-(track.clientWidth-chosen.offsetWidth)/2
   put('caption',ev?['Шаг '+ev.step,events()[cursor].code,ev.request].filter(Boolean).join(' · '):'Для истории откройте каталог экземпляра')
 }
@@ -233,14 +254,18 @@ function receive(next){
   const key=JSON.stringify(next)
   put('mode',live?'В эфире':'Автономно')
   if(stamp===key)return
-  const report=next?describeRun(next):{title:'Источник недоступен',description:'Дождитесь подтверждения связи с экземпляром.'}
+  const latest=next&&segment(next,next.versions?.at(-1))
+  const report=next?describeRun(latest):{title:'Источник недоступен',description:'Дождитесь подтверждения связи с экземпляром.'}
   overviewTitle.textContent=report.title
   const first=report.description.indexOf('. ')
   const boundary=next?.history?.events?.length?report.description.indexOf('. ',first+2):first
   overviewText.textContent=boundary<0?report.description:report.description.slice(0,boundary+1)
   moreText.textContent=boundary<0?'':report.description.slice(boundary+2)
   moreInfo.hidden=!moreText.textContent
+  familyPanel.hidden=!next?.children?.length
+  updateFamily(familyPanel.hidden?null:latest)
   if(!next){
+    paintVersions(versionPanel,null,-1,seek);$('canvas').replaceChildren()
     chart?.destroy();chart=null;model=null;stamp=null;selection=null
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
     put('status','Нет подтверждённой привязки')
@@ -250,7 +275,7 @@ function receive(next){
     return
   }
   for(const k of ['effects','info'])$(k).disabled=false
-  const reset=!model||model.history?.artifact!==next.history?.artifact||
+  const reset=!model||model.history?.trace!==next.history?.trace||JSON.stringify(model.versions)!==JSON.stringify(next.versions)||model.history?.artifact!==next.history?.artifact||
     events().some((e,i)=>JSON.stringify(e)!==JSON.stringify(next.history?.events[i]))
   if(reset){chart?.destroy();chart=null;selection=null;follow=true}
   model=next
@@ -312,12 +337,21 @@ for(const [key,label] of [['workspace','Исполнение'],['timeline','Ис
 }
 navigation.append(openDoc,pickDoc)
 installFamily(navigation)
+const versionPanel=add(overviewPanel,'section','','version-panel')
+const familyPanel=add(overviewPanel,'section','','family-panel')
+add(familyPanel,'p','Внешняя фикстура · связанные запуски текущей версии')
+const updateFamily=mountRunFamily(add(familyPanel,'div',''))
 const timePanel=add(overviewPanel,'details','','time-panel')
 add(timePanel,'summary','Временная шкала')
 const timeBody=add(timePanel,'section','')
 function displayTime(){
+  const focused=timeBody.contains(document.activeElement)
   timeBody.replaceChildren()
-  if(timePanel.open&&model)mountTimeview(timeBody,model,cursor,seek)
+  if(!timePanel.open||!model)return
+  const v=versionAt(model,cursor),offset=v?.start||0
+  if(v)add(timeBody,'p','Время только выбранного участка. Нумерация внутри участка с №1.')
+  mountTimeview(timeBody,segment(model,v),cursor-offset,i=>seek(i+offset))
+  if(focused)timeBody.querySelector('[aria-current]')?.focus({preventScroll:true})
 }
 timePanel.ontoggle=displayTime
 const dialog=document.createElement('dialog'),closeDoc=document.createElement('button'),localDoc=document.createElement('div')
@@ -338,7 +372,7 @@ pickDoc.onchange=async()=>{
  if(file.size>4194304){target.textContent='Файл больше 4 МиБ';return}
  const source=await file.text()
  if(target.isConnected)disposeDoc=mountReader(target,source,file.name)
- }catch{target.textContent='?? ??????? ????????? ????????'}
+ }catch{target.textContent='Не удалось прочитать файл'}
 }
 receive(initial)
 async function poll(){
