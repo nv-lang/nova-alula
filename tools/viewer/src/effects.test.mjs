@@ -286,3 +286,9 @@ test('output is pure and redelivery does not double it',()=>{
   assert.equal(has(first,'fx-item').length,1)
   assert.equal(text(first),text(again))
 })
+
+test('a refused timer never turns into a positive resolution',()=>{
+  const {entries}=effectEvidence({journal:[line('intend','t'),line('timer','t'),line('resolved','t','refused')]})
+  assert.equal(entries[0].state,'r-refused')
+  assert.equal(entries[0].group,'refused')
+})

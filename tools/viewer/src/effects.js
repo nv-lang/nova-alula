@@ -86,7 +86,7 @@ function reduce(entry){
     parts.push('Запись №'+broken.step.l.n+' («'+stepName(broken.step.l)+'») '+broken.why+'. По протоколу журнала исполнитель не читает его до проверки человеком; шаги этого идентификатора не доказаны.')
   }else{
     const k=s.kind,timer=entry.steps.some(x=>x.l.kind==='timer')
-    entry.state=!s.admitted?'intended':!k?(s.armed?'waiting':'admitted'):k==='lost'?'lost':entry.resolved?(timer?'r-due':'r-'+short(k)):short(k)
+    entry.state=!s.admitted?'intended':!k?(s.armed?'waiting':'admitted'):k==='lost'?'lost':entry.resolved?(timer&&k==='applied'?'r-due':'r-'+short(k)):short(k)
     parts.push(states[entry.state][3])
     if(k==='http1'||k==='exit1'){
       const word=k==='http1'?'состояния':'выхода'
@@ -107,8 +107,7 @@ function reduce(entry){
 function bind(entry,events){
   if(!entry.id)return
   if(!events){entry.bound='События двигателя не переданы.';return}
-  const found=[]
-  events.forEach(e=>{const r=obj(e.record);if(r.request===entry.id)found.push({code:e.code,step:r.step})})
+  const found=events.get(entry.id)||[]
   if(!found.length){entry.bound='События двигателя по этому идентификатору не найдены.';return}
   entry.bound='События двигателя по этому идентификатору: '+found.map(f=>eventName(f.code)+' (шаг '+(Number.isInteger(f.step)?f.step:'—')+')').join(' → ')+'.'+
     (found.some(f=>f.code==='request_sent'||f.code==='request_repeated')?' Отметка отправки двигателем не доказывает результат.':'')
@@ -126,13 +125,19 @@ function outer(entry,items){
   if(!own.length){entry.outer='';return}
   entry.outer='Отдельная квитанция (внешняя фикстура): '+own.map(r=>{
     const attempt=Number.isInteger(r.attempt)?'попытка '+r.attempt:'попытка не указана'
-    return attempt+' — '+(receipts[r.status]||'статус не распознан')
+    return attempt+' — '+(Object.hasOwn(receipts,r.status)?receipts[r.status]:'статус не распознан')
   }).join('; ')+'.'
 }
 
 function effectEvidence(history){
   const h=obj(history),loaded=Array.isArray(h.journal)
-  const events=Array.isArray(h.events)?h.events.map(obj):null
+  const events=Array.isArray(h.events)?new Map():null
+  for(const raw of list(h.events)){
+    const e=obj(raw),{request,step}=obj(e.record)
+    if(!request)continue
+    if(!events.has(request))events.set(request,[])
+    events.get(request).push({code:e.code,step})
+  }
   const checks=Array.isArray(h.receipts)?h.receipts.map(obj).filter(r=>typeof r.id==='string'&&safeWord.test(r.id)):null
   // One entry per id in order of first appearance; lines without a recognized id share one entry.
   const entries=[],byId=new Map()
@@ -161,8 +166,9 @@ function effectEvidence(history){
     const parts=order.filter(g=>counts[g]).map(g=>groups[g]+' — '+counts[g])
     const unnamed=byId.has('')?byId.get('').steps.length:0
     summary='Записей в журнале: '+lines.length+'. Идентификаторов: '+known.length+(parts.length?' ('+parts.join(', ')+')':'')+'.'+
-      (unnamed?' Без распознанного идентификатора — '+unnamed+'.':'')+looseNote
+      (unnamed?' Без распознанного идентификатора — '+unnamed+'.':'')
   }
+  summary+=looseNote
   return {loaded,entries,summary,notes:['Допуск, потеря ответа, разрешение журнала и финиш машины не доказывают исполнение. Отсутствие записи — не отсутствие эффекта.']}
 }
 
