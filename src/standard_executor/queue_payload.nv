@@ -1,0 +1,76 @@
+// An opt-in foreground handoff within a trusted delegated Linux scope.
+// Only a fresh payload below our own observer is passed to the runner.
+// The observer records clearance before settlement, never on a PID check.
+module alula.standard_executor
+
+import std.fs.{Path, canonicalize, create_dir, remove_dir, write_text}
+import std.time.duration
+import alula.engine.{Time}
+
+fn payload_key(dir str, artifact str, id str, at int, input str) Fs -> str {
+    ro location = match canonicalize(Path.posix(dir)) { Ok(p) => p.display(), Err(_) => return "" }
+    ro events = match status_file(dir, "inst.events") { Ok(v) => v, Err(_) => return "" }
+    ro first = match events.find("\n") { Some(n) => n, None => return "" }
+    ro start = digest(events[..first])
+    digest("payload-v1:${start}:${digest(location)}:${artifact}:${id}:${at}:${digest(input)}")
+}
+
+fn empty_proven(dir str, id str, at int) Fs -> bool {
+    if !word(id) { return false }
+    ro b = match restore(dir) { Ok(v) => v, Err(_) => return false }
+    match settings(b.config) {
+        Ok(cfg) if cfg.isolate => ()
+        _ => return false
+    }
+    ro artifact = status_file(dir, "artifact").ok() ?? ""
+    ro input = status_file(dir, "inst.${id}.body").ok() ?? ""
+    if artifact == "" || input == "" { return false }
+    ro key = payload_key(dir, artifact, id, at, input)
+    key != "" && (status_file(dir, "inst.${id}.empty-v1").ok() ?? "") == key
+}
+
+fn own_group() Fs -> str {
+    ro group = (text_file("/proc/self/cgroup").ok() ?? "").trim_ascii()
+    if !group.starts_with("0::/") || !group.ends_with(".scope") || group.contains("..") { return "" }
+    "/sys/fs/cgroup${group[3..]}"
+}
+
+fn enter_payload(dir str, artifact str, id str, at int, input str) Fs -> str {
+    ro home = own_group()
+    ro key = payload_key(dir, artifact, id, at, input)
+    if home == "" || key == "" { return "" }
+    ro base = "${home}/alula-${key}"
+    ro observer = "${base}/observer"
+    ro leaf = "${base}/payload"
+    if create_dir(Path.posix(base)).is_err() { return "" }
+    if create_dir(Path.posix(observer)).is_err() || create_dir(Path.posix(leaf)).is_err() ||
+       write_text(Path.posix("${leaf}/cgroup.procs"), "0").is_err() ||
+       (text_file("/proc/self/cgroup").ok() ?? "").trim_ascii() != "0::${leaf[14..]}" {
+        ro _ = write_text(Path.posix("${home}/cgroup.procs"), "0")
+        ro _ = remove_dir(Path.posix(leaf))
+        ro _ = remove_dir(Path.posix(observer))
+        ro _ = remove_dir(Path.posix(base))
+        return ""
+    }
+    leaf
+}
+
+fn close_payload(dir str, artifact str, id str, at int, input str, leaf str) Fs Time -> bool {
+    ro key = payload_key(dir, artifact, id, at, input)
+    ro suffix = "/alula-${key}/payload"
+    if key == "" || !leaf.ends_with(suffix) { return false }
+    ro home = leaf[..leaf.byte_len()-suffix.byte_len()]
+    ro base = "${home}/alula-${key}"
+    if write_text(Path.posix("${home}/cgroup.procs"), "0").is_err() || own_group() != home { return false }
+    for tick in 0..50 {
+        ro events = text_file("${leaf}/cgroup.events").ok() ?? ""
+        if events.split("\n").collect().contains("populated 0") {
+            if remove_dir(Path.posix(leaf)).is_err() { return false }
+            if remove_dir(Path.posix("${base}/observer")).is_err() { return false }
+            if remove_dir(Path.posix(base)).is_err() { return false }
+            return save("${dir}/inst.${id}.empty-v1", key).is_ok()
+        }
+        Time.sleep(5.to_millis())
+    }
+    false
+}

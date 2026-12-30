@@ -1,4 +1,4 @@
-# One pass over prepared instances
+# Queue of prepared instances
 
 Run from the owner directory on Linux. Use the exact contents of
 `.alula/alpha/artifact` from the trusted preparation in place of the sample digest.
@@ -10,6 +10,7 @@ Pin the exact plan bytes independently before submission.
 
 ```sh
 alula queue plan.json --sha256 "$PLAN_SHA256"
+alula queue plan.json --sha256 "$PLAN_SHA256" --watch-ms 30000
 ```
 
 The plan allows 0 to 256 distinct prepared IDs and at most 128 KiB.
@@ -30,6 +31,15 @@ claim for reconciliation by the same ID and artifact. Keep the claim files intac
 By default direct resume and other roots do not share this limit.
 The queue never supplies a signal, review or merge confirmation.
 
+The optional watch window accepts 1 through 86400000 milliseconds. Missing
+publications, busy instances, capacity and timers trigger another pass after
+25 to 400 ms of backoff. The CLI writes one final report. Interactive waits
+and unknown effects alone do not keep the watcher alive. Replacing the plan
+with different bytes stops observation with exit 1. Adding a new ID requires
+a newly pinned plan. The wall-clock window limits starting another item,
+including on the first pass. An admitted item can finish later. Independent
+watchers are still needed to run blocking commands concurrently.
+
 For prepared foreground process checks without children, set the following
 in each executor.toml before prepare. Use the same existing canonical directory
 owned by the operator across all participating roots. The config is pinned.
@@ -45,7 +55,8 @@ the pool. The limit covers admissions, not OS descendants.
 
 An unconfirmed foreground refusal keeps the claim. Queue reports
 `termination_unconfirmed` until evidence permits release. There is no automatic
-expiry or administrative clearance command. An operator must investigate.
+expiry or administrative clearance command. An operator must investigate
+when the executor lacks reliable evidence.
 For a single outstanding admitted foreground command lacking settlement or
 an admitted child without a verified terminal snapshot (missing, torn or
 bound to another call), queue returns `unknown` with state and request
@@ -64,3 +75,32 @@ plan bytes or digest return 2.
 Run `python3 -IB probes/queue185/proof.py /absolute/path/to/alula` with Git,
 strace and a C compiler. The test driver and local effect double are fixtures.
 No project worker participates in dispatch.
+
+## Linux process group evidence
+
+For a prepared foreground check with a shared pool, add
+`slot_isolation = "cgroup-v2"` before preparation and run the CLI in a
+dedicated writable delegated systemd scope. This profile needs a unified
+hierarchy with cgroup.kill. It assumes trusted commands that cannot move
+themselves out of the delegated subtree or modify owner evidence. It does
+not isolate a hostile program. If setup fails after admission, the outcome
+remains unknown. There is no fallback launch.
+
+The payload inherits a fresh group. The observer moves out before the runner
+stops remaining descendants. The executor checks
+[cgroup.events](https://docs.kernel.org/admin-guide/cgroup-v2.html) for
+`populated 0`, removes the groups and persists a receipt before settlement.
+It binds the canonical directory, start record, artifact, request, due time
+and input. A timeout with this evidence can release capacity while the
+machine still reports refusal. Losing the receipt or substituting another
+instance's receipt leaves termination unconfirmed. This does not resolve
+unknown business effects or clear an older unisolated launch.
+
+```sh
+systemd-run --user --scope -q -p Delegate=yes python3 -IB probes/queue185/proof.py /absolute/path/to/alula --delegated
+python3 -IB probes/queue185/supply.py /absolute/path/to/alula
+```
+
+The second probe runs a declarative decision table on 28 fixed input records,
+checks the ordered answers and repeats the pass without service admissions.
+It tests policy decisions independently of OS process observation.

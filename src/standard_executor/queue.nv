@@ -1,6 +1,7 @@
 module alula.standard_executor
 
 import std.os.{Os}
+import std.time.duration
 import std.fs.{Path, symlink_metadata}
 import std.io.{ErrorKind}
 import std.encoding.json.{JsonValue, JsonObject}
@@ -114,6 +115,7 @@ fn quarantine(dir str, id str, b Bundle) Fs -> Result[str, str] {
         if operation(body).ok_or("invalid process body")?.0 != "RunIt" { continue }
         match status_read(dir, id, rid) {
             Ok(view) if view.phase == "before_start" => ()
+            Ok(view) if cfg.isolate && view.phase == "running" && empty_proven(dir, rid, view.due) => ()
             _ => return Ok(rid)
         }
     }
@@ -140,15 +142,20 @@ fn queue_outcome(outcome RunOutcome) -> QueueResult {
     }
 }
 
-fn queue_locked(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> Result[QueueResult, str] {
+fn queue_locked(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str], until int) Fs Os Io Time -> Result[QueueResult, str] {
     ro dir = ".alula/${item.id}"
     if !confirm_publication(".alula", item.id) { return Err("unconfirmed publication") }
     ro b = queue_bundle(item, gate)?
-    ro pool = settings(b.config)?.slot_root
-    ro idle = queue_idle(dir, item.id, b)?
+    ro cfg = settings(b.config)?
+    ro pool = cfg.slot_root
+    ro idle = match queue_idle(dir, item.id, b)? {
+        None if cfg.timer => saved_wait(dir, item.id, b, None)?
+        other => other
+    }
     ro outcome = match idle {
         Some(value) => value
         None => {
+            if until > 0 && (Time.now().unix_millis() as int) >= until { return Ok(qr("stopped", "", "watch_elapsed")) }
             if digest(queue_source(path)?) != pin { return Err("queue changed") }
             if !queue_slot(item, false, path, pin, pool)? { return Ok(qr("stopped", "", "capacity")) }
             // No signal, approval, decision or merge can be synthesized here.
@@ -179,12 +186,12 @@ fn queue_locked(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result
     Ok(row)
 }
 
-fn queue_one(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> Result[QueueResult, str] {
+fn queue_one(item QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str], until int) Fs Os Io Time -> Result[QueueResult, str] {
     ro dir = ".alula/${item.id}"
     if !queue_present(dir)? { return Err("missing instance") }
     match take(dir, "inst", item.id) {
         Ok(Taken(consume lock)) => {
-            ro value = queue_locked(item, path, pin, gate)
+            ro value = queue_locked(item, path, pin, gate, until)
             if release(lock).is_err() { return Err("cannot release instance") }
             value
         }
@@ -211,7 +218,9 @@ fn queue_row(item QueueItem, row QueueResult) -> JsonValue {
     JsonValue.object(o)
 }
 
-fn queue_pass(items []QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> Result[int, str] {
+type QueuePass { code int, body str, waiting bool }
+
+fn queue_pass(items []QueueItem, path str, pin str, gate fn(MachineDef) -> Result[(), str], until int) Fs Os Io Time -> Result[QueuePass, str] {
     // Capture visibility once. A late publication enters on the next pass.
     mut ready = []bool.new()
     for item in items {
@@ -224,29 +233,39 @@ fn queue_pass(items []QueueItem, path str, pin str, gate fn(MachineDef) -> Resul
     }
     mut rows = []JsonValue.new()
     mut rc = 0
+    mut waiting = false
     for i in 0..items.len() {
         ro item = items[i]
         ro row = if item.action == "hold" { qr("held", "", "policy") }
             else if !ready[i] { qr("missing", "", "unpublished") }
-            else { match queue_one(item, path, pin, gate) {
+            else { match queue_one(item, path, pin, gate, until) {
                 Ok(value) => value
                 Err(_) => qr("error", "", "unavailable")
             } }
         if row.status == "error" || row.status == "refused" { rc = 1 }
-        if rc == 0 && (row.status == "missing" || row.status == "stopped") { rc = 3 }
+        if row.status == "missing" || row.status == "stopped" {
+            if rc == 0 { rc = 3 }
+            if row.status == "missing" || ["busy", "capacity", "timer"].contains(row.reason) { waiting = true }
+        }
         rows.push(queue_row(item, row))
     }
     mut o = JsonObject.new()
     o.insert("version", JsonValue.int(1))
     o.insert("sha256", JsonValue.str(pin))
     o.insert("items", JsonValue.array(rows))
-    report(JsonValue.object(o).to_str())
-    Ok(rc)
+    Ok(QueuePass { code: rc, body: JsonValue.object(o).to_str(), waiting })
 }
 
 export fn execute_queue(a []str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> int {
-    if a.len() == 3 && a[2] == "--help" { report("alula queue PLAN --sha256 HEX"); return 0 }
-    if a.len() != 5 || a[3] != "--sha256" || !hex_digest(a[4]) { return 2 }
+    if a.len() == 3 && a[2] == "--help" { report("alula queue PLAN --sha256 HEX [--watch-ms N]"); return 0 }
+    if a.len() != 5 && a.len() != 7 { return 2 }
+    mut until = 0
+    if a.len() == 7 {
+        ro ms = a[6].to_int().ok() ?? 0
+        if a[5] != "--watch-ms" || ms < 1 || ms > 86400000 || "${ms}" != a[6] { return 2 }
+        until = (Time.now().unix_millis() as int) + ms
+    }
+    if a[3] != "--sha256" || !hex_digest(a[4]) { return 2 }
     ro raw = match queue_source(a[2]) { Ok(s) => s, Err(_) => return 2 }
     if digest(raw) != a[4] { return 2 }
     ro items = match queue_plan(raw) { Ok(v) => v, Err(_) => return 2 }
@@ -254,5 +273,25 @@ export fn execute_queue(a []str, gate fn(MachineDef) -> Result[(), str]) Fs Os I
         Err(_) => return error("invalid instance root")
         Ok(_) => ()
     }
-    match queue_pass(items, a[2], a[4], gate) { Ok(code) => code, Err(reason) => error(reason) }
+    mut delay = 25
+    loop {
+        if until > 0 && (queue_source(a[2]).ok() ?? "") != raw { return error("queue changed") }
+        ro pass = match queue_pass(items, a[2], a[4], gate, until) {
+            Ok(value) => value
+            Err(reason) => return error(reason)
+        }
+        if until > 0 && (queue_source(a[2]).ok() ?? "") != raw { return error("queue changed") }
+        ro remaining = until - (Time.now().unix_millis() as int)
+        if !pass.waiting || remaining <= 0 {
+            report(pass.body)
+            return pass.code
+        }
+        Time.sleep((if remaining < delay { remaining } else { delay }).to_millis())
+        if delay < 400 { delay = delay * 2 }
+        if (Time.now().unix_millis() as int) >= until {
+            if (queue_source(a[2]).ok() ?? "") != raw { return error("queue changed") }
+            report(pass.body)
+            return pass.code
+        }
+    }
 }
