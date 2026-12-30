@@ -1,0 +1,138 @@
+// merge_receipt.nv - the receipt of a merge, as the owner reads it back: a strict JSON object with exactly the
+// fields version, instance, artifact, snapshot, candidate, evidence, base, head, clean, outcome and nothing else.
+// Pure: no file, no command, no Git. The caller reads the bytes and supplies them with the expected values.
+
+module alula.standard_executor
+
+import std.os.{Os, Proc}
+import std.time.duration
+import std.fs.{Path, canonicalize}
+import alula.machine_table.{FreeInputParty, find_party, find_state}
+import alula.machine.{BoolType, TextType}
+import alula.machine_run.{AlulaMachine, AlulaState}
+import alula.engine.{Snapshot, Pins, EventRecord, decode_snapshot}
+import alula.durable.{read_opt}
+import alula.process_runner.{observed_merge}
+import std.encoding.json.{Json, JsonObject, JsonValue}
+
+
+// The digest of the exact bytes of the receipt, only when every field is the expected one: `head` is the candidate,
+// the tree is clean and the outcome is `merged`. None for any other text, including a valid receipt of another merge.
+fn merge_receipt(raw str, instance str, artifact str, snapshot str, candidate str, evidence str, base str) -> Option[str] {
+    ro root = match Json.parse(raw) { Ok(v) => v, Err(_) => return None }
+    ro o = match root.object() { Some(fields) => fields, None => return None }
+    ro names = ["version", "instance", "artifact", "snapshot", "candidate", "evidence", "base", "head", "clean", "outcome"]
+    for name in names {
+        if !o.contains(name) { return None }
+    }
+    if o.len() != names.len() { return None }
+    if o.get("version")?.int()? != 1 { return None }
+    if !o.get("clean")?.bool()? { return None }
+    if !field_is(o, "instance", instance) { return None }
+    if !field_is(o, "artifact", artifact) { return None }
+    if !field_is(o, "snapshot", snapshot) { return None }
+    if !field_is(o, "candidate", candidate) { return None }
+    if !field_is(o, "evidence", evidence) { return None }
+    if !field_is(o, "base", base) { return None }
+    if !field_is(o, "head", candidate) { return None }
+    if !field_is(o, "outcome", "merged") { return None }
+    Some(digest(raw))
+}
+
+// The field `name` is the text `expected`, exactly; a nontext field is never a match.
+fn field_is(o JsonObject, name str, expected str) -> bool => (string_field(o, name) ?? "") == expected && expected != ""
+
+type MergePolicy { state str, signal str, base str, root str, branch str, git_hash str }
+
+fn merge_policy(o JsonObject, review_state_name str, review_signal str) -> Option[MergePolicy] {
+    if o.len() != 6 { return None }
+    ro state = string_field(o, "state")?
+    ro signal = string_field(o, "signal")?
+    ro base = string_field(o, "base")?
+    ro root = string_field(o, "root")?
+    ro branch = string_field(o, "branch")?
+    ro git_hash = string_field(o, "git_sha256")?
+    if !word(state) || !word(signal) || !word(base) || !review_path(root) || !hex_digest(git_hash) ||
+       state == review_state_name || signal == review_signal || branch == "" || branch.contains("\n") { return None }
+    Some(MergePolicy { state, signal, base, root, branch, git_hash })
+}
+
+fn accepted_review(raw str, machine AlulaMachine, p ReviewPolicy, sha str, evidence str) Fs Os Proc Time -> Option[str] {
+    ro o = Json.parse(raw).ok()?.object()?
+    ro snap = Snapshot { step: o.get("step")?.int()?, data: o.get("data")?.str()? }
+    ro saved = decode_snapshot[AlulaState, AlulaMachine](machine, snap)?
+    mut seq = p.after
+    mut expected = ""
+    for entry in saved.seen_events {
+        if entry.producer == "review:${p.owner}:${p.reviewer}" {
+            ro at = entry.event_id.to_int().ok()?
+            if at <= seq { return None }
+            seq = at
+            expected = entry.fingerprint
+        }
+    }
+    if expected == "" { return None }
+    ro event = read_review_event(p, seq)?
+    if digest(event) != expected { return None }
+    ro message = review_message(event, p, seq)?
+    ro pin = message.strip_prefix("ALULA_ACCEPT ${sha} ${evidence} ")?
+    if !hex_digest(pin) { return None }
+    Some(expected)
+}
+
+fn confirm_merge(p ReviewPolicy, opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs Os Proc Time -> Option[Delivery] {
+    ro m = p.merge?
+    if canonicalize(Path.posix(dir)).ok()?.display() != p.instance { return None }
+    ro raw = text_file("${dir}/inst.snapshot").ok()?
+    if digest(raw) != opts.snapshot { return None }
+    ro state = review_state(machine, pins, raw, "", 0)?
+    if state.name != m.state || !free_signal(machine, state, m.signal) { return None }
+    ro sha = decision_field(state, p.candidate)?
+    ro evidence = decision_field(state, p.evidence)?
+    ro base = decision_field(state, m.base)?
+    ro prior = accepted_review(raw, machine, p, sha, evidence)?
+    if report_set(p.reports)? != evidence { return None }
+    ro head = observed_merge(m.root, m.branch, sha, base, m.git_hash)?
+    if report_set(p.reports)? != evidence { return None }
+    mut receipt = JsonObject.new()
+    ro _ = receipt.insert("version", JsonValue.int(1))
+    ro _ = receipt.insert("instance", JsonValue.str(p.instance))
+    ro _ = receipt.insert("artifact", JsonValue.str(pins.artifact_id))
+    ro _ = receipt.insert("snapshot", JsonValue.str(opts.snapshot))
+    ro _ = receipt.insert("candidate", JsonValue.str(sha))
+    ro _ = receipt.insert("head", JsonValue.str(head))
+    ro _ = receipt.insert("base", JsonValue.str(base))
+    ro _ = receipt.insert("evidence", JsonValue.str(evidence))
+    ro _ = receipt.insert("clean", JsonValue.bool(true))
+    ro _ = receipt.insert("outcome", JsonValue.str("merged"))
+    ro path = "${dir}/merge-${opts.snapshot}.json"
+    match read_opt(path).ok()? {
+        None => { ro _ = save(path, JsonValue.object(receipt).to_str()).ok()? }
+        Some(_) => ()
+    }
+    if !review_file("${p.instance}/merge-${opts.snapshot}.json", 8192) { return None }
+    ro fingerprint = merge_receipt(text_file(path).ok()?, p.instance, pins.artifact_id, opts.snapshot, sha, evidence, base)?
+    ro key = EventRecord { producer: "merge", event_id: prior, fingerprint }
+    mut fields = JsonObject.new()
+    ro _ = fields.insert("sha", JsonValue.str(head))
+    ro _ = fields.insert("clean", JsonValue.bool(true))
+    Some(Delivery { name: m.signal, body: JsonValue.object(fields).to_str(), record: Some(key) })
+}
+
+fn valid_merge_target(machine AlulaMachine, policy MergePolicy) -> bool {
+    ro i = find_state(machine.def, policy.state)
+    if i < 0 { return false }
+    ro party = find_party(machine.def, machine.def.states[i].party)
+    if party < 0 || machine.def.parties[party].kind != FreeInputParty { return false }
+    for signal in machine.def.parties[party].signals {
+        if signal.name != policy.signal || signal.fields.len() != 2 { continue }
+        mut sha = false
+        mut clean = false
+        for f in signal.fields {
+            if f.name == "sha" && f.spec == TextType { sha = true }
+            if f.name == "clean" && f.spec == BoolType { clean = true }
+        }
+        return sha && clean
+    }
+    false
+}

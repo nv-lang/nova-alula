@@ -240,6 +240,10 @@ fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
     match cfg.review {
         Some(policy) => {
             if cfg.children.len() == 0 || !valid_review_target(machine, policy) { return Err("invalid review target") }
+            match policy.merge {
+                Some(m) if !valid_merge_target(machine, m) => return Err("invalid merge target")
+                _ => ()
+            }
         }
         None => ()
     }
@@ -315,10 +319,11 @@ fn drive_selected(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
         ro saved = text_file("${dir}/artifact")?
         if pins.artifact_id != saved { return Err("instance artifacts changed") }
     }
-    ro signal = options.signal != "" || options.sequence > 0
+    ro signal = options.signal != "" || options.sequence > 0 || options.merge
     if (signal || options.pause) && cfg.children.len() == 0 { return Err("expected nested machine") }
     if signal && digest(text_file("${dir}/inst.snapshot")?) != options.snapshot { return Err("stale signal snapshot") }
-    ro delivery = resume_delivery(cfg.review, options, dir, machine, pins)?
+    ro delivery = with Proc = real_proc() { resume_delivery(cfg.review, options, dir, machine, pins) }
+    ro accepted_input = delivery?
     mut run = Session { index: owner_index(), dir, id, artifact: pins.artifact_id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh,
         poll_only, wake_at: 0, wake_id: "", recovered: []OpenRequest.new() }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
@@ -338,10 +343,10 @@ fn drive_selected(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
             if !e.state().started && !e.is_finished() { return Err("input was not accepted") }
         }
         if signal {
-            if e.is_finished() || e.open_requests().len() > 0 || !free_signal(machine, e.state(), delivery.name) {
+            if e.is_finished() || e.open_requests().len() > 0 || !free_signal(machine, e.state(), accepted_input.name) {
                 return Err("signal not expected")
             }
-            ro result = accept_recorded_table_signal(e, Incoming.signal(delivery.name, delivery.body), delivery.record)?
+            ro result = accept_recorded_table_signal(e, Incoming.signal(accepted_input.name, accepted_input.body), accepted_input.record)?
             match result.disposition {
                 Applied => ()
                 _ => return Err("signal ignored")
@@ -395,7 +400,7 @@ export fn execute_instance() Fs Os Io Time -> int {
     ro a = args().collect()
     if a.len() >= 2 && a[1] == "callback" { return callback_command(a) }
     if a.len() == 3 && a[2] == "--help" {
-        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID [--signal NAME FILE --snapshot SHA256 | --decision SEQ --snapshot SHA256] [--yield-child]\nalula watch ID\nalula poll-timer ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
+        report("alula start FILE --registry FILE --config FILE --input FILE\nalula resume ID [--signal NAME FILE --snapshot SHA256 | --decision SEQ --snapshot SHA256 | --confirm-merge --snapshot SHA256] [--yield-child]\nalula watch ID\nalula poll-timer ID\nalula prepare FILE --id ID --registry FILE --config FILE --input FILE")
         return 0
     }
     ro root = ".alula"

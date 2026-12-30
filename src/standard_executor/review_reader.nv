@@ -1,0 +1,44 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject}
+import std.fs.{Path, symlink_metadata}
+import std.os.{Os, Proc}
+import std.time.duration
+import alula.process_runner.{bb_observation}
+
+type ReviewReader { project str, host str, server str, sha256 str }
+
+fn reader_policy(o JsonObject) -> Option[ReviewReader] {
+    if o.len() != 4 { return None }
+    ro project = string_field(o, "project")?
+    ro host = string_field(o, "host")?
+    ro server = string_field(o, "server")?
+    ro sha256 = string_field(o, "sha256")?
+    if project == "" || host == "" || server == "" || !hex_digest(sha256) { return None }
+    Some(ReviewReader { project, host, server, sha256 })
+}
+
+fn read_review_event(p ReviewPolicy, seq int) Fs Os Proc Time -> Option[str] {
+    match p.reader {
+        Some(binding) => {
+            ro status = Json.parse(bb_observation(binding.sha256, 0)?).ok()?.object()?
+            ro thread = status.get("thread")?.object()?
+            ro context = thread.get("environment")?.object()?
+            if string_field(status, "serverId")? != binding.server ||
+               string_field(status.get("project")?.object()?, "id")? != binding.project ||
+               string_field(thread, "id")? != p.owner ||
+               string_field(thread, "parentThreadId")? != p.reviewer ||
+               string_field(context, "hostId")? != binding.host { return None }
+            ro result = Json.parse(bb_observation(binding.sha256, seq)?).ok()?.array()?
+            if result.len() != 1 { return None }
+            return Some(result[0].to_str())
+        }
+        None => ()
+    }
+    ro root = symlink_metadata(Path.posix(p.source)).ok()?
+    if !root.is_dir() || (root.mode & 0o022) != 0 { return None }
+    ro path = "${p.source}/${seq}.json"
+    ro published = symlink_metadata(Path.posix(path)).ok()?
+    if (published.mode & 0o222) != 0 || !review_file(path, 1048576) { return None }
+    text_file(path).ok()
+}

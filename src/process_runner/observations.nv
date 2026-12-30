@@ -1,0 +1,77 @@
+// Read-only host observations. No executable or argument is taken from
+// the reviewed machine. Only the installed BB reader inherits its context.
+module alula.process_runner
+
+import std.os.{Command, Stdio, Tree, Proc, Os, env}
+import std.fs.{Path, read, canonicalize}
+import std.crypto.sha256.{Sha256}
+import std.time.duration
+import alula.durable.{SendResult}
+
+fn observation_output(result SendResult) -> Option[str] {
+    match result {
+        ExitV1(code, out, err) => {
+            if code != 0 || out.total != out.data.len() || err.total != err.data.len() { return None }
+            out.data.to_str().ok()
+        }
+        _ => None
+    }
+}
+
+fn reader_pin(program str, expected str) Fs -> bool {
+    if !program.starts_with("/") || program.bytes().contains(0) { return false }
+    match read(Path.posix(program)) {
+        Ok(data) => Sha256.hash_str(data) == expected
+        Err(_) => false
+    }
+}
+
+// Sequence zero selects status. Positive numbers read exactly one event.
+export fn bb_observation(expected str, sequence int) Fs Os Proc Time -> Option[str] {
+    ro program = env("BB_CLI")?
+    if sequence < 0 || !reader_pin(program, expected) { return None }
+    ro argv = if sequence == 0 { ["status", "--json"] } else {
+        ["thread", "log", "--self", "--after-seq", "${sequence - 1}", "--limit", "1", "--json"]
+    }
+    ro spec = Launch { program, argv, cwd: "/", environment: []LaunchVariable.new(), input: []u8.new(),
+        stdout_limit: 1048576, stderr_limit: 16384, timeout_ms: 15000 }
+    mut command = Command.new(program)
+    command.args(argv)
+    command.dir(Path.posix("/"))
+    command.tree(Tree.Group)
+    command.stdin(Stdio.Piped)
+    command.stdout(Stdio.Piped)
+    command.stderr(Stdio.Piped)
+    match command.start() {
+        Ok(consume child) => observation_output(collect_child(child, spec, spec.timeout_ms, "", 100, ""))
+        Err(_) => None
+    }
+}
+
+fn git_line(root str, args []str) Fs Proc Time -> Option[str] {
+    mut argv = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", root]
+    argv.append(args)
+    ro spec = Launch { program: "/usr/bin/git", argv, cwd: "/",
+        environment: [LaunchVariable { name: "GIT_CONFIG_NOSYSTEM", value: "1" },
+                      LaunchVariable { name: "GIT_CONFIG_GLOBAL", value: "/dev/null" },
+                      LaunchVariable { name: "GIT_NO_LAZY_FETCH", value: "1" }],
+        input: []u8.new(), stdout_limit: 65536, stderr_limit: 16384, timeout_ms: 15000 }
+    observation_output(run_argv(spec))
+}
+
+// Only an existing clean branch at the exact fast-forward target qualifies.
+export fn observed_merge(root str, branch str, sha str, base str, git_hash str) Fs Proc Time -> Option[str] {
+    if canonicalize(Path.posix(root)).ok()?.display() != root || !reader_pin("/usr/bin/git", git_hash) { return None }
+    if base.byte_len() < 7 || base.byte_len() > sha.byte_len() { return None }
+    for c in base.chars() {
+        if !c.is_ascii_digit() && !(c >= 'a' && c <= 'f') { return None }
+    }
+    if git_line(root, ["rev-parse", "--show-toplevel"])? != "${root}\n" { return None }
+    if git_line(root, ["symbolic-ref", "HEAD"])? != "refs/heads/${branch}\n" { return None }
+    if git_line(root, ["rev-parse", "HEAD"])? != "${sha}\n" { return None }
+    if git_line(root, ["merge-base", "--is-ancestor", base, "HEAD"])? != "" { return None }
+    if git_line(root, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"])? != "" { return None }
+    if git_line(root, ["symbolic-ref", "HEAD"])? != "refs/heads/${branch}\n" { return None }
+    if git_line(root, ["rev-parse", "HEAD"])? != "${sha}\n" { return None }
+    Some(sha)
+}

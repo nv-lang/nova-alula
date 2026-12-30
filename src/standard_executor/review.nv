@@ -2,6 +2,8 @@
 // the reviewer, the source directory, the report paths or the verdict.
 module alula.standard_executor
 
+import std.os.{Os, Proc}
+import std.time.duration
 import std.encoding.json.{Json, JsonObject, JsonValue}
 import std.fs.{Path, canonicalize, symlink_metadata}
 import alula.machine_run.{AlulaMachine, AlulaState}
@@ -10,7 +12,7 @@ import alula.machine.{BoolType, TextType}
 import alula.engine.{Pins, EventRecord, Snapshot, decode_snapshot}
 
 type ReviewPolicy {
-    state str, signal str, owner str, reviewer str, source str, instance str,
+    reader Option[ReviewReader], merge Option[MergePolicy], state str, signal str, owner str, reviewer str, source str, instance str,
     after int, reports []str, required JsonObject, reported str, output JsonObject, candidate str, evidence str
 }
 
@@ -24,12 +26,16 @@ fn review_path(path str) -> bool {
 
 fn parse_review(raw str) -> Option[ReviewPolicy] {
     ro o = Json.parse(raw).ok()?.object()?
-    if o.len() != 14 || o.get("version")?.int()? != 1 { return None }
+    if o.len() != (if o.contains("merge") { 15 } else { 14 }) || o.get("version")?.int()? != 1 { return None }
     ro state = string_field(o, "state")?
     ro signal = string_field(o, "signal")?
     ro owner = string_field(o, "owner")?
     ro reviewer = string_field(o, "reviewer")?
-    ro source = string_field(o, "source")?
+    ro source = string_field(o, "source") ?? ""
+    mut reader Option[ReviewReader] = None
+    if source == "" { reader = Some(reader_policy(o.get("source")?.object()?)?) }
+    mut merge Option[MergePolicy] = None
+    if o.contains("merge") { merge = Some(merge_policy(o.get("merge")?.object()?, state, signal)?) }
     ro instance = string_field(o, "instance")?
     ro after = o.get("after")?.int()?
     ro required = o.get("required")?.object()?
@@ -49,7 +55,7 @@ fn parse_review(raw str) -> Option[ReviewPolicy] {
     }
     if decisions != 1 { return None }
     if !word(state) || !word(signal) || !word(owner) || !word(reviewer) ||
-       reviewer == owner || after < 0 || !review_path(source) || !review_path(instance) ||
+       reviewer == owner || after < 0 || (reader.is_none() && !review_path(source)) || !review_path(instance) ||
        source.contains("/.alula/") || source.ends_with("/.alula") { return None }
     mut reports = []str.new()
     for entry in o.get("reports")?.array()? {
@@ -58,7 +64,7 @@ fn parse_review(raw str) -> Option[ReviewPolicy] {
         reports.push(path)
     }
     if reports.len() == 0 || reports.len() > 256 { return None }
-    Some(ReviewPolicy { state, signal, owner, reviewer, source, instance, after, reports, required, reported, output, candidate, evidence })
+    Some(ReviewPolicy { reader, merge, state, signal, owner, reviewer, source, instance, after, reports, required, reported, output, candidate, evidence })
 }
 
 fn review_file(path str, limit int) Fs -> bool {
@@ -76,7 +82,7 @@ fn report_set(paths []str) Fs -> Option[str] {
     Some(digest(hashes.join("")))
 }
 
-fn review_verdict(raw str, policy ReviewPolicy, seq int, subject str) -> Option[bool] {
+fn review_message(raw str, policy ReviewPolicy, seq int) -> Option[str] {
     ro item = Json.parse(raw).ok()?.object()?
     if item.get("seq")?.int()? != seq || string_field(item, "threadId")? != policy.owner ||
        string_field(item, "type")? != "client/turn/requested" { return None }
@@ -88,7 +94,11 @@ fn review_verdict(raw str, policy ReviewPolicy, seq int, subject str) -> Option[
     if string_field(message, "type")? != "text" { return None }
     ro text = string_field(message, "text")?.trim_ascii()
     ro header = "[bb message from thread:${policy.reviewer}]\n\n"
-    ro body = text.strip_prefix(header) ?? text
+    Some(text.strip_prefix(header) ?? text)
+}
+
+fn review_verdict(raw str, policy ReviewPolicy, seq int, subject str) -> Option[bool] {
+    ro body = review_message(raw, policy, seq)?
     if body == "ALULA_ACCEPT ${subject}" { return Some(true) }
     if body == "ALULA_REJECT ${subject}" { return Some(false) }
     None
@@ -108,7 +118,7 @@ fn review_state(machine AlulaMachine, pins Pins, raw str, producer str, sequence
     Some(saved.state)
 }
 
-fn review_delivery(p ReviewPolicy, opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs -> Option[Delivery] {
+fn review_delivery(p ReviewPolicy, opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs Os Proc Time -> Option[Delivery] {
     if opts.sequence <= p.after || canonicalize(Path.posix(dir)).ok()?.display() != p.instance { return None }
     ro raw = text_file("${dir}/inst.snapshot").ok()?
     if digest(raw) != opts.snapshot { return None }
@@ -126,13 +136,7 @@ fn review_delivery(p ReviewPolicy, opts ResumeOptions, dir str, machine AlulaMac
     }
     if p.reported != "" && decision_field(state, p.reported)? != sha { return None }
     if !hex_digest(evidence) || report_set(p.reports)? != evidence { return None }
-    ro root = symlink_metadata(Path.posix(p.source)).ok()?
-    if !root.is_dir() || (root.mode & 0o022) != 0 { return None }
-    ro path = "${p.source}/${opts.sequence}.json"
-    ro published = symlink_metadata(Path.posix(path)).ok()?
-    if (published.mode & 0o222) != 0 { return None }
-    if !review_file(path, 1048576) { return None }
-    ro event = text_file(path).ok()?
+    ro event = read_review_event(p, opts.sequence)?
     ro accepted = review_verdict(event, p, opts.sequence, "${sha} ${evidence} ${opts.snapshot}")?
     mut fields = JsonObject.new()
     for name in p.output.keys() {
@@ -150,7 +154,11 @@ fn review_delivery(p ReviewPolicy, opts ResumeOptions, dir str, machine AlulaMac
     Some(Delivery { name: p.signal, body, record: Some(key) })
 }
 
-fn resume_delivery(review Option[ReviewPolicy], opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs -> Result[Delivery, str] {
+fn resume_delivery(review Option[ReviewPolicy], opts ResumeOptions, dir str, machine AlulaMachine, pins Pins) Fs Os Proc Time -> Result[Delivery, str] {
+    if opts.merge {
+        ro policy = review.ok_or("no review policy")?
+        return confirm_merge(policy, opts, dir, machine, pins).ok_or("unconfirmed merge")
+    }
     if opts.sequence > 0 {
         ro policy = review.ok_or("no review policy")?
         return review_delivery(policy, opts, dir, machine, pins).ok_or("unconfirmed review")
@@ -160,6 +168,10 @@ fn resume_delivery(review Option[ReviewPolicy], opts ResumeOptions, dir str, mac
             Some(p) => {
                 if opts.signal == p.signal { return Err("review requires independent evidence") }
                 ro state = review_state(machine, pins, text_file("${dir}/inst.snapshot")?, "", 0).ok_or("invalid signal snapshot")?
+                match p.merge {
+                    Some(m) if m.signal == opts.signal || state.name == m.state => return Err("merge requires confirmation")
+                    _ => ()
+                }
                 if state.name == p.state { return Err("protected review wait") }
             }
             None => ()
