@@ -113,6 +113,29 @@ with tempfile.TemporaryDirectory() as tmp:
               ["case Done of Outcome: row Ask#1", "case Retry of Outcome: row Ask#2",
                "case Fail of Outcome: row Ask#3"], [], [])
     source = directory / "crt.alula.json"
+    # Structural failure coverage is opt-in. The same complete answer table
+    # can still drop every failure, or recover through a NoResult row.
+    for reasons, expected in [(None, 1), (["NoResult"], 0), ([], 0)]:
+        rows = [done, retry, fail]
+        if reasons is not None:
+            rows.append({"n": 4, "event": {"kind": "failure", "reasons": reasons, "bind": "why"},
+                         "actions": [], "to": "Fin"})
+        source.write_text(json.dumps(crt_machine(rows)), encoding="utf-8")
+        checked = subprocess.run([cli, "coverage", source, "--failures", "--json"],
+                                 cwd=directory, capture_output=True, timeout=30)
+        assert checked.returncode == expected, checked.stderr
+        report = json.loads(checked.stdout)
+        assert report["scope"] == "forks-response-variants-and-failures"
+        failures = [r for r in report["checks"] if r["kind"] == "failure"]
+        assert len(failures) == 11 and all(r["state"] == "Ask" for r in failures)
+        assert all(r["status"] == ("violation" if expected else "verified") for r in failures)
+        assert any("failure Cancelled:" in r["detail"] for r in failures)
+        assert "event timeout" in failures[-1]["detail"]
+        assert sum("implicit fallback" in r["detail"] for r in failures) == (10 if reasons else 0)
+        if reasons is not None:
+            assert all("Ask#4" in r["detail"] for r in failures)
+    bad = subprocess.run([cli, "check", source, "--failures"], capture_output=True, timeout=30)
+    assert bad.returncode == 2, bad
     guarded = crt_row(3, "Fail", cond={"op": "lit", "value": True})
     source.write_text(json.dumps(crt_machine([done, retry, guarded])), encoding="utf-8")
     result = subprocess.run([cli, "coverage", source, "--json"], cwd=directory, capture_output=True, timeout=30)

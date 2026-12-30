@@ -1,0 +1,181 @@
+// Task 199. The routing of the failure of an appeal: for every appeal and every case of `FailCode` (spec rule 16), then the event `timeout`, which row of the table takes it, in the
+// order the engine tries the rows, and where the routing is not proven from the table. The engine (machine_run/chain.nv, `run_event`; step.nv, `choose`, `hit_of`): the common events
+// come first; for an answer, a failure or a timeout the rows "On accept" run their actions and do not take the event; then the first row of the state that fits (the pattern and the condition).
+// The term that passed is the failure "no answer in time" when the appeal does not name the term (chain.nv: `names_timeout`). A failure that no row of the state names is read again as
+// `NoResult` (the implicit fallback); a failure that no row takes is dropped (`event_ignored`, the state stays). The report is made from the table alone: it does not say that a failure comes.
+module alula.alula_cli
+
+import alula.machine_table.{MachineDef, StateDef, EventPat, TableRow, find_party, fail_code_names, party_kind_spec}
+
+type CfCand { id str, guarded bool }
+
+// Does a row of a failure fit the failure `code`? A row with reasons names its cases; a row without reasons takes any failure.
+fn cf_fit(ev EventPat, code str) -> bool {
+    match ev {
+        FailureEv { reasons, bind } => reasons.len() == 0 || reasons.contains(code)
+        _ => false
+    }
+}
+
+fn cf_guarded(r TableRow) -> bool => r.cond.len() > 0 || r.is_else
+
+// Does a row of the pattern `timeout` or of the failure `Timeout` fit an event of the term. The term is named by a row of the pattern of the state or of its "On accept" (chain.nv:
+// `names_timeout`); else the event is already the failure `Timeout` when the rows of the state are tried.
+fn cf_timeout_fit(ev EventPat, named bool) -> bool {
+    match ev {
+        TimeoutEv => true
+        FailureEv { reasons, bind } => !named && (reasons.len() == 0 || reasons.contains("Timeout"))
+        _ => false
+    }
+}
+
+// The rows of the common events that fit, in the order of the list.
+fn cf_common_rows(rows []TableRow, kind str, code str) -> []CfCand {
+    mut out = []CfCand.new()
+    for r in rows {
+        ro hit = if kind == "timeout" { cf_timeout_fit(r.event, true) } else { cf_fit(r.event, code) }
+        if hit { out.push(CfCand { id: "common#${r.n}", guarded: cf_guarded(r) }) }
+    }
+    out
+}
+
+// The rows of the state that fit a failure, with the implicit change of the event: a row of the pattern `timeout` when the state names the term, else a row of the failure `Timeout`.
+fn cf_own_rows(st StateDef, kind str, code str) -> []CfCand {
+    mut out = []CfCand.new()
+    for r in st.rows {
+        ro fits = if kind == "timeout" { cf_timeout_fit(r.event, cf_names_timeout(st)) } else { cf_fit(r.event, code) }
+        if fits { out.push(CfCand { id: "${st.name}#${r.n}", guarded: cf_guarded(r) }) }
+    }
+    out
+}
+
+fn cf_names_timeout(st StateDef) -> bool {
+    for r in st.rows {
+        match r.event { TimeoutEv => return true, _ => () }
+    }
+    for a in st.accept {
+        match a.event { TimeoutEv => return true, _ => () }
+    }
+    false
+}
+
+// The first row without a condition, "" when there is none.
+fn cf_plain(rows []CfCand) -> str {
+    for r in rows {
+        if !r.guarded { return r.id }
+    }
+    ""
+}
+
+fn cf_ids(rows []CfCand) -> str {
+    mut out = ""
+    for r in rows {
+        out = if out == "" { r.id } else { "${out}, ${r.id}" }
+    }
+    out
+}
+
+fn cf_has(rows []CfCand) -> bool => rows.len() > 0
+
+// The common rows: the first that fits without a condition takes the failure, and the first under a condition (tried before the rows of the state); "" when there is none.
+fn cf_common(machine MachineDef, kind str, code str) -> (str,str) {
+    mut plain = ""
+    mut guarded = ""
+    for r in cf_common_rows(machine.common, kind, code) {
+        if !r.guarded && plain == "" { plain = r.id }
+        if r.guarded && guarded == "" { guarded = r.id }
+    }
+    (plain, guarded)
+}
+
+// A row "On accept" that fits the failure runs its actions before the row of the state; it does not take the event. None when the list has no condition.
+fn cf_accept(st StateDef, kind str, code str) -> str {
+    mut i = 0
+    for a in st.accept {
+        ro fits = if kind == "timeout" { cf_timeout_fit(a.event, cf_names_timeout(st)) } else { cf_fit(a.event, code) }
+        if fits { return "accept:${st.name}#${i}" }
+        i += 1
+    }
+    ""
+}
+
+fn cf_push(mut out [](str,str,str), state str, status str, detail str) -> () {
+    out.push((state, status, detail))
+}
+
+fn cf_state(machine MachineDef, st StateDef, mut out [](str,str,str)) -> () {
+    ro pi = find_party(machine, st.party)
+    if pi < 0 { return }
+    ro party = machine.parties[pi]
+    ro spec = party_kind_spec(party.kind)
+    // The engine makes a failure and a timeout only for a request that it sends: a party that receives no request (the kinds of a human) has no failure to route, and no row is made.
+    if !spec.sends { return }
+    // `Cancelled` ("cancelled by the parent", spec 7-12) is a case of the same list and is routed like every other code.
+    for code in fail_code_names() {
+        cf_route(machine, st, "failure", code, out)
+    }
+    // A call of a nested machine has no idle term (rule 35, item 5): the engine never makes the event of the term, and no row is made.
+    if spec.idle_term_zero { return }
+    cf_route(machine, st, "timeout", "", out)
+}
+
+// One failure of one appeal: `kind` is `failure` with the case `code`, or the event `timeout` (`code` is empty).
+fn cf_route(machine MachineDef, st StateDef, kind str, code str, mut out [](str,str,str)) -> () {
+    ro what = if kind == "timeout" { "the term (the event timeout)" } else { "failure ${code}" }
+    ro common = cf_common(machine, kind, code)
+    ro common_plain = common.0
+    ro common_guarded = common.1
+    if common_plain != "" {
+        cf_push(out, st.name, "verified", "${what}: row ${common_plain} fits without a condition and comes first")
+        return
+    }
+    ro own = cf_own_rows(st, kind, code)
+    ro accept = cf_accept(st, kind, code)
+    ro note = if accept == "" { "" } else { "; ${accept} (On accept) runs its actions before the row of the state and does not take the event" }
+    ro guard_note = if common_guarded == "" { "" } else { "; ${common_guarded} has a condition and is tried before the rows of the state" }
+    ro plain = cf_plain(own)
+    if plain != "" {
+        cf_push(out, st.name, "verified", "${what}: row ${plain}${note}${guard_note}")
+        return
+    }
+    // The implicit fallback (chain.nv: `as_no_result`): a failure that no row of the state takes is read again as NoResult; only the rows of the state are tried again.
+    if (kind == "failure" && code != "NoResult") || (kind == "timeout" && !cf_names_timeout(st)) {
+        ro back = cf_own_rows(st, "failure", "NoResult")
+        ro back_plain = cf_plain(back)
+        if back_plain != "" && !cf_has(own) {
+            cf_push(out, st.name, "verified", "${what}: no row of the state takes it; by the implicit fallback to failure NoResult (no explicit response) row ${back_plain} takes it${note}${guard_note}")
+            return
+        }
+        if back_plain != "" && cf_has(own) {
+            // Only guarded rows name the failure: a true condition takes it, a false one falls back to NoResult.
+            cf_push(out, st.name, "unproven", "${what}: every row of the state that fits is under a condition (${cf_ids(own)}); a false condition falls back to failure NoResult by the implicit fallback (row ${back_plain})${guard_note}")
+            return
+        }
+        if cf_has(back) {
+            cf_push(out, st.name, "unproven", "${what}: implicit fallback to NoResult depends on a condition (${cf_ids(back)})")
+            return
+        }
+    }
+    if cf_has(own) {
+        // Only guarded rows fit: a condition decides whether the failure is taken.
+        cf_push(out, st.name, "unproven", "${what}: every row that fits is under a condition (${cf_ids(own)}); a false condition drops the failure${guard_note}")
+        return
+    }
+    if common_guarded != "" {
+        cf_push(out, st.name, "unproven", "${what}: no row of the state fits; ${common_guarded} has a condition and decides whether the failure is taken")
+        return
+    }
+    cf_push(out, st.name, "violation", "${what}: no row of the state and no common event takes it; the step writes event_ignored and the state stays${note}")
+}
+
+/// The routing of the failure of every appeal: one row per case of `FailCode` (in the order of the closed list), then the event `timeout`, in the order of the states.
+/// The cases of a party that receives no request, and the term of a nested machine (no idle term), are left out: the engine does not make them.
+/// `verified` - a row fits the failure without a condition (an explicit response, or the implicit fallback to `NoResult`, named so in the detail); `violation` - nothing takes it (`event_ignored`);
+/// `unproven` - only rows under a condition fit. The report is structural: it does not say that a failure comes.
+export fn coverage_failures(machine MachineDef) -> [](str,str,str) {
+    mut out [](str,str,str) = []
+    for st in machine.states {
+        if st.kind == AppealKind { cf_state(machine, st, out) }
+    }
+    out
+}

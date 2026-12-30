@@ -1,0 +1,116 @@
+// Task 199. The routing of the failure of an appeal: the cases of FailCode, the term, the common events, the conditions, the implicit fallback and the parties without a failure.
+// Every report is read from the table alone; no test says that a failure comes or that a row is reached.
+module alula.alula_cli
+
+import alula.machine_table.{parse_machine, fail_code_names}
+
+const CFT_NO str = `{"n":1,"event":{"kind":"failure","reasons":["NoResult"],"bind":"x"},"actions":[],"to":"Fin"}`
+const CFT_ANY str = `{"n":3,"event":{"kind":"failure","reasons":[],"bind":"x"},"actions":[],"to":"Fin"}`
+const CFT_TERM str = `{"n":1,"event":{"kind":"timeout"},"actions":[],"to":"Fin"}`
+const CFT_TERM_TIMEOUT str = `{"n":1,"event":{"kind":"failure","reasons":["Timeout"],"bind":"x"},"actions":[],"to":"Fin"}`
+const CFT_ANSWER str = `{"n":1,"event":{"kind":"answer"},"actions":[],"to":"Fin"}`
+const CFT_GUARD str = `{"n":2,"event":{"kind":"failure","reasons":["Cancelled"],"bind":"x"},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"}`
+
+// One appeal to a party whose result is the variant Outcome { Done, Retry, Fail }; the rows, the common events, the party and "On accept" are the argument.
+fn cft_machine(rows str, common str, party str, accept str) -> str => `{"kind":"machine","alula_version":"0.38","machine":"Cft","revision":1,"title":"Cft","types":{"variants":[{"name":"Outcome","cases":[{"name":"Done"},{"name":"Retry"},{"name":"Fail"}]}]},"data":[],"parties":[PARTY],"initial":"Ask","common_events":[COMMON_ROWS],"states":[{"name":"Ask","kind":"appeal","reads":[],"party":"agent","inputs":[],"accept":[ACCEPT_ROWS],"rows":[OWN_ROWS]},{"name":"Fin","kind":"end","reads":[]}],"ends":{"result":"str","rows":[{"state":"Fin","n":1,"when":{"op":"lit","value":true},"answer":{"kind":"answer","value":{"op":"lit","value":""}}}]}}`.replace("COMMON_ROWS", common).replace("OWN_ROWS", rows).replace("ACCEPT_ROWS", accept).replace("PARTY", party)
+
+fn cft_agent() -> str => `{"name":"agent","id":"agent","kind":"agent","result":"Outcome","counter":"agent_attempt"}`
+
+fn cft_of(text str) -> [](str,str,str) {
+    match parse_machine(text) {
+        Ok(def) => coverage_failures(def)
+        Err(_) => panic("invalid coverage fixture")
+    }
+}
+
+fn cft_at(report [](str,str,str), i int) -> (str,str,str) {
+    if i >= report.len() { return ("-", "-", "-") }
+    report[i]
+}
+
+// The position of a case of FailCode in the report of the first appeal: ten cases, then the term.
+fn cft_ix(code str) -> int {
+    mut i = 0
+    for c in fail_code_names() {
+        if c == code { return i }
+        i += 1
+    }
+    panic("not a failure code")
+}
+
+test "fn coverage_failures gives one row per case of FailCode then the term, in the order of the list" {
+    ro report = cft_of(cft_machine(CFT_ANSWER, "", cft_agent(), ""))
+    assert(report.len() == fail_code_names().len() + 1)
+    assert(report[0].2.contains("failure ${fail_code_names()[0]}:"))
+    ro term = cft_at(report, fail_code_names().len())
+    assert(term.0 == "Ask" && term.1 == "violation" && term.2.contains("the term") && term.2.contains("event_ignored"))
+    for i in 0..report.len() {
+        ro r = cft_at(report, i)
+        assert(r.0 == "Ask" && r.1 == "violation")
+        assert(!r.2.contains("common#") && !r.2.contains("Ask#1"))
+    }
+}
+
+test "fn coverage_failures names the row that takes a case and the row that takes any failure" {
+    ro report = cft_of(cft_machine("${CFT_NO},${CFT_GUARD},${CFT_ANY}", "", cft_agent(), ""))
+    ro no = cft_at(report, cft_ix("NoResult"))
+    assert(no.1 == "verified" && no.2.contains("failure NoResult: row Ask#1") && !no.2.contains("implicit fallback"))
+    ro cancel = cft_at(report, cft_ix("Cancelled"))
+    assert(cancel.1 == "verified" && cancel.2.contains("Ask#3"))
+    ro guarded = cft_at(cft_of(cft_machine("${CFT_NO},${CFT_GUARD}", "", cft_agent(), "")), cft_ix("Cancelled"))
+    assert(guarded.1 == "unproven" && guarded.2.contains("Ask#2") && guarded.2.contains("condition") && guarded.2.contains("implicit fallback"))
+    ro lost = cft_at(report, cft_ix("ConnectionLost"))
+    assert(lost.1 == "verified" && lost.2.contains("Ask#3") && !lost.2.contains("implicit fallback"))
+    ro term = cft_at(report, cft_ix("Timeout"))
+    assert(term.1 == "verified" && term.2.contains("Ask#3"))
+}
+
+test "fn coverage_failures tells the implicit fallback to NoResult from an explicit response" {
+    ro report = cft_of(cft_machine(CFT_NO, "", cft_agent(), ""))
+    ro refuse = cft_at(report, cft_ix("ModelRefused"))
+    assert(refuse.1 == "verified" && refuse.2.contains("implicit fallback to failure NoResult (no explicit response)") && refuse.2.contains("Ask#1"))
+    ro term_code = cft_at(report, cft_ix("Timeout"))
+    assert(term_code.1 == "verified" && term_code.2.contains("implicit fallback"))
+    ro none = cft_of(cft_machine(CFT_ANSWER, "", cft_agent(), ""))
+    ro plain = cft_at(none, cft_ix("MaxTokens"))
+    assert(plain.1 == "violation" && !plain.2.contains("implicit fallback"))
+}
+
+test "fn coverage_failures counts a common row before the rows of the state and a common row under a condition as unproven" {
+    ro whole = `{"n":1,"event":{"kind":"failure","reasons":["Timeout"]},"actions":[],"to":"Fin"}`
+    ro report = cft_of(cft_machine(CFT_NO, whole, cft_agent(), ""))
+    ro term_code = cft_at(report, cft_ix("Timeout"))
+    assert(term_code.1 == "verified" && term_code.2.contains("common#1 fits without a condition and comes first") && !term_code.2.contains("Ask#1"))
+    ro no = cft_at(report, cft_ix("NoResult"))
+    assert(no.1 == "verified" && no.2.contains("Ask#1") && !no.2.contains("common#1"))
+    ro guarded = `{"n":1,"event":{"kind":"failure","reasons":[]},"cond":{"op":"lit","value":true},"actions":[],"to":"Fin"}`
+    ro g = cft_of(cft_machine("", guarded, cft_agent(), ""))
+    ro lost = cft_at(g, cft_ix("ConnectionLost"))
+    assert(lost.1 == "unproven" && lost.2.contains("common#1 has a condition"))
+    ro no_g = cft_at(g, cft_ix("NoResult"))
+    assert(no_g.1 == "unproven" && no_g.2.contains("common#1 has a condition"))
+}
+
+test "fn coverage_failures reads the term as the failure Timeout unless the appeal names the term" {
+    // the state does not name the term: the failure Timeout takes it, as an explicit response
+    ro as_code = cft_of(cft_machine(CFT_TERM_TIMEOUT, "", cft_agent(), ""))
+    ro term = cft_at(as_code, fail_code_names().len())
+    assert(term.1 == "verified" && term.2.contains("row Ask#1") && !term.2.contains("implicit fallback"))
+    ro code = cft_at(as_code, cft_ix("Timeout"))
+    assert(code.1 == "verified" && code.2.contains("row Ask#1"))
+    // the state names the term: the row of the pattern takes it; "On accept" runs before and does not take the event
+    ro named = cft_of(cft_machine("${CFT_TERM},${CFT_NO}".replace(`"n":1,"event":{"kind":"failure"`, `"n":2,"event":{"kind":"failure"`), "", cft_agent(), `{"event":{"kind":"timeout"},"actions":[]}`))
+    ro raw = cft_at(named, fail_code_names().len())
+    assert(raw.1 == "verified" && raw.2.contains("row Ask#1") && raw.2.contains("accept:Ask#0") && raw.2.contains("does not take the event"))
+    // and the failure Timeout has no row of its own: it goes by the implicit fallback, not to the row of the pattern
+    ro code_named = cft_at(named, cft_ix("Timeout"))
+    assert(code_named.1 == "verified" && code_named.2.contains("implicit fallback") && code_named.2.contains("Ask#2") && !code_named.2.contains("Ask#1"))
+}
+
+test "fn coverage_failures leaves out the term of a nested machine and every failure of a party without a request" {
+    ro nested = cft_machine(CFT_TERM, "", cft_agent().replace(`"kind":"agent"`, `"kind":"machine"`), "")
+    ro n = cft_of(nested)
+    assert(n.len() == fail_code_names().len())
+    ro human = cft_machine(CFT_TERM, "", cft_agent().replace(`"kind":"agent"`, `"kind":"human"`), "")
+    assert(cft_of(human).len() == 0)
+}
