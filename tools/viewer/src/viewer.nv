@@ -5,7 +5,7 @@ import std.encoding.json.{Json, JsonValue, JsonObject}
 import std.crypto.sha256.{Sha256}
 import std.os.{Os, args, exit_process}
 import std.net.{Net, SocketAddr, TcpListener}
-import std.runtime.sync.{Mutex}
+import std.runtime.sync.{Mutex, Semaphore, Permit}
 import std.time.duration
 import polaris.{Log, Handler, MethodRouter, Router, ServerRequest, ServerResponse, StatusCode}
 import polaris.net.{ServerPolicy}
@@ -30,6 +30,14 @@ fn pick(v JsonValue, keys []str) -> JsonValue {
     }
     JsonValue.object(o)
 }
+// Reuse the projection keys for a whole batch.
+fn event_row(e JsonValue, event JsonValue, keys []str) -> JsonValue {
+    mut row = JsonObject.new()
+    ro _ = row.insert("record", pick(e, keys))
+    ro _ = row.insert("code", JsonValue.str(field(event, "code")))
+    JsonValue.object(row)
+}
+
 fn rows(v JsonValue, key str) -> JsonValue {
     mut out = []JsonValue.new()
     for r in list(v, key) {
@@ -175,6 +183,7 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     mut taken = []JsonValue.new()
     for item in list(state, "taken") { if item.is_str() { ro _ = taken.push(item) } }
     mut events = []JsonValue.new()
+    ro keys = ["state", "step", "at", "request"]
     ro trace = field(saved, "trace")
     if trace == "" { return Err("missing snapshot trace") }
     ro raw = file("${dir}/inst.events")?
@@ -182,14 +191,19 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     ro reuse = cache.source == source && raw.starts_with(cache.prefix)
     if !reuse { copy_prefix(cache, blank_prefix()) }
     ro start = cache.prefix.byte_len()
-    ro tail = if start == 0 { raw } else {
+    ro tail = if start == 0 { raw } else if start == raw.byte_len() { "" } else {
         event_text(raw.bytes()[start..], "invalid event tail")?
     }
-    ro lines = tail.split("\n").collect()
+    mut consumed = 0
+    mut parsed = 0
     mut pinned = reuse
     mut last = cache.last
-    for i in 0..(lines.len() - 1) {
-        ro e = parse(lines[i])?
+    // A live writer may still be appending the final line.
+    for line in tail.split("\n") {
+        if consumed + line.byte_len() >= tail.byte_len() { break }
+        consumed += line.byte_len() + 1
+        parsed += 1
+        ro e = parse(line)?
         if trace != field(e, "trace") { return Err("trace mismatch") }
         ro event = get(e, "event")
         last = e
@@ -200,10 +214,7 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
             }
             pinned = true
         }
-        ro _ = events.push(obj([
-            ("record", pick(e, ["state", "step", "at", "request"])),
-            ("code", JsonValue.str(field(event, "code")))
-        ]))
+        ro _ = events.push(event_row(e, event, keys))
     }
     if !pinned { return Err("unbound") }
     // A snapshot can change even when no new line is complete.
@@ -216,12 +227,12 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
         field(get(final_event,"params"),"step") == "${step}"
     cache.source = source
     cache.last = last
-    if lines.len() > 1 {
-        ro end = raw.byte_len() - lines[lines.len() - 1].byte_len()
+    if parsed > 0 {
+        ro end = start + consumed
         cache.prefix = if end == raw.byte_len() { raw } else {
             event_text(raw.bytes()[..end], "invalid event prefix")?
         }
-        cache.count += lines.len() - 1
+        cache.count += parsed
         cache.fingerprint = ""
     }
     mut journal = []JsonValue.new()
@@ -486,6 +497,7 @@ fn archive_events(raw str, trace str, machine str, contract str, artifact str) -
     }
     ro lines = raw.split("\n").collect()
     mut events = []JsonValue.new()
+    ro keys = ["state", "step", "at", "request"]
     mut pinned = false
     mut previous = 0
     for i in 0..(lines.len() - 1) {
@@ -507,10 +519,7 @@ fn archive_events(raw str, trace str, machine str, contract str, artifact str) -
             pinned = true
         }
         previous = step
-        ro _ = events.push(obj([
-            ("record", pick(e, ["state", "step", "at", "request"])),
-            ("code", JsonValue.str(code))
-        ]))
+        ro _ = events.push(event_row(e, event, keys))
     }
     if events.len() == 0 || (artifact != "" && !pinned) { return Err("unbound archive") }
     Ok(JsonValue.array(events))
@@ -867,18 +876,19 @@ fn exchange(path str, report str, url str, old str, trusted str, mut cache LiveP
 #share
 type LiveCache value priv {
     ro lock Mutex
+    full_route str, full_body str
     revision str, source str, prefix str, last str
     count int, fingerprint str, blocks str, offset int
 }
 
 fn LiveCache.new() -> LiveCache => {
-    lock: Mutex.new(), revision: "", source: "", prefix: "", last: "null",
+    lock: Mutex.new(), full_route: "", full_body: "", revision: "", source: "", prefix: "", last: "null",
     count: 0, fingerprint: "", blocks: "", offset: 0
 }
 
 fn LiveCache @snapshot(url str) -> (str, LivePrefix, str) {
     consume guard = @lock.lock()
-    if @revision != url { return (@revision, blank_prefix(), "null") }
+    if @revision != url && @full_route != url { return (@revision, blank_prefix(), "null") }
     mut work = blank_prefix()
     work.revision = @revision
     work.source = @source
@@ -890,9 +900,22 @@ fn LiveCache @snapshot(url str) -> (str, LivePrefix, str) {
     (@revision, work, @last)
 }
 
-fn LiveCache mut @publish(base str, work LivePrefix, last str) {
+fn LiveCache @cached(url str, base str) -> str {
+    consume guard = @lock.lock()
+    if @revision == base && @full_route == url { return @full_body }
+    ""
+}
+
+fn LiveCache mut @publish(base str, work LivePrefix, last str, url str, body str) {
     consume guard = @lock.lock()
     if @revision != base { return }
+    if work.revision != "" && url != base && body.byte_len() <= 16777216 {
+        @full_route = url
+        @full_body = body
+    } else if work.revision != base {
+        @full_route = ""
+        @full_body = ""
+    }
     @revision = work.revision
     @source = work.source
     @prefix = work.prefix
@@ -907,13 +930,28 @@ fn LiveCache mut @respond(path str, report str, url str, old str, trusted str) F
     mut pair = @snapshot(url)
     mut cache = pair.1
     cache.last = parse(pair.2) ?? JsonValue.null()
+    ro hit = if cache.revision != "" && cache.revision != url {
+        @cached(url, pair.0)
+    } else { "" }
     mut body = ""
     with Fail[TimeoutError] = |_| interrupt () {
         supervised(timeout: 20.to_seconds()) {
-            body = exchange(path, report, url, old, trusted, cache)
+            // A stored response is eligible only after validating the exact
+            // prefix, pins, snapshot and journal against the current files.
+            if hit != "" {
+                ro probe = exchange(path, report, pair.0, old, trusted, cache)
+                if cache.revision == pair.0 && probe != "null" {
+                    body = hit
+                } else {
+                    copy_prefix(cache, blank_prefix())
+                }
+            }
+            if body == "" {
+                body = exchange(path, report, url, old, trusted, cache)
+            }
         }
     }
-    if body != "" { @publish(pair.0, cache, cache.last.to_str()) }
+    if body != "" { @publish(pair.0, cache, cache.last.to_str(), url, body) }
     body
 }
 
@@ -950,12 +988,21 @@ fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time De
     }
     println("http://127.0.0.1:${port}/")
     mut live = LiveCache.new()
+    mut projection = Semaphore.new(1)
     ro host = port.to_str()
     ro gate Handler[Fs Time] = fn(_req ServerRequest) Fs Time -> ServerResponse => refused()
     ro read_view Handler[Fs Time] = fn(req ServerRequest) Fs Time -> ServerResponse {
         ro url = admitted(req, host)
         if url == "" { return refused() }
-        ro body = live.respond(path, report, url, old, trusted)
+        mut body = ""
+        match projection.acquire_for(15.to_seconds()) {
+            Some(consume slot) => {
+                consume slot {
+                    body = live.respond(path, report, url, old, trusted)
+                }
+            }
+            None => return ServerResponse.new(StatusCode.SERVICE_UNAVAILABLE)
+        }
         answer(url, body)
     }
     ro app = Router[Fs Time].new()
