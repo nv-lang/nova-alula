@@ -103,6 +103,66 @@ function segment(m,v){
   }
   return part.model
 }
+// The labels describe the definition. Only snapshot evidence may set data-active.
+let nearbyOnly=false
+const transitionNames={
+  signal:'Сигнал',answer:'Ответ',answer_variant:'Вид ответа',failure:'Сбой',
+  timeout:'Тайм-аут',progress:'Ход работы',now:'Сразу'
+}
+function transitionName(row){
+  if(row.event==='now'&&row.guard)return row.guard==='else'?'Иначе':'Условие'
+  return transitionNames[row.event]||'Переход'
+}
+function edgeDetails(area,edge){
+  const summary=add(area,'section','','edge-summary')
+  add(summary,'small','Правило '+edge.id)
+  add(summary,'h2',edge.from+' → '+edge.to)
+  const {event,guard,restart}=edge.rule
+  add(summary,'p',transitionName(edge.rule)+' · '+event)
+  if(guard){
+    const meaning={and:'И',or:'ИЛИ',not:'НЕ',else:'Иначе',other:'Оператор скрыт',literal:'Значение скрыто'}
+    add(summary,'p','Условие · '+(meaning[guard]||'оператор '+guard))
+  }
+  if(restart)add(summary,'p','С перезапуском')
+  if(edge.active)add(summary,'p','Отмечено последним снимком')
+  area.prepend(summary)
+  area.scrollTop=0
+}
+function showEdges(edges,focus){
+  const map=new Map(edges.map(edge=>[edge.id,edge]))
+  const nodes=new Map()
+  for(const g of viewport.querySelectorAll('[data-kind=node]')){
+    const box=g.getBoundingClientRect()
+    nodes.set(g.dataset.id,vertical?box.y:box.x)
+  }
+  const adjacent=new Set([focus])
+  let count=0
+  for(const g of viewport.querySelectorAll('[data-kind=edge]')){
+    const e=map.get(g.dataset.id)
+    if(!e)continue
+    const near=e.from===focus||e.to===focus
+    const hidden=nearbyOnly&&!near
+    g.classList.toggle('edge-away',hidden)
+    g.classList.toggle('edge-near',near)
+    g.setAttribute('tabindex',hidden?'-1':'0')
+    g.setAttribute('aria-hidden',String(hidden))
+    if(near){
+      adjacent.add(e.from)
+      adjacent.add(e.to)
+    }
+    const back=nodes.get(e.to)<nodes.get(e.from)
+    g.dataset.route=['failure','timeout'].includes(e.rule.event)?'failure':back?'back':'forward'
+    if(!hidden)count++
+  }
+  for(const g of viewport.querySelectorAll('[data-kind=node]')){
+    g.classList.toggle('node-away',nearbyOnly&&!adjacent.has(g.dataset.id))
+    g.classList.toggle('node-near',g.dataset.id===focus)
+  }
+  put('edges-count',nearbyOnly?focus+' · показано '+count+' из '+edges.length:'Переходов · '+count)
+  $('edges-near').setAttribute('aria-pressed',String(nearbyOnly))
+  $('edges-all').setAttribute('aria-pressed',String(!nearbyOnly))
+}
+
 let selectedStart
 function paint(delivery=false){
   // Whatever a repaint removes takes focus with it; the end of paint() decides where that focus goes.
@@ -139,9 +199,9 @@ function paint(delivery=false){
     const from=s.node.name
     for(const row of s.rows){
       const id=from+'#'+row.n,to=row.to==='@same'?from:row.to
-      const edge={id,from,to,label:row.event+' · '+row.n,active:proof.has(id)}
+      const edge={id,from,to,rule:row,label:row.event+' · '+row.n,active:proof.has(id)}
       rows.push(edge)
-      if(ids.has(to))edges.push({...edge,label:'№'+row.n})
+      if(ids.has(to))edges.push({...edge,label:transitionName(row)+' · '+row.n})
     }
   }
   // Lay out a short main path over a shared fallback, independent of names.
@@ -192,7 +252,15 @@ function paint(delivery=false){
   put('title',meta.machine)
   put('status',(h?'Шаг '+(ev?.step??h.step):'Старт')+' · '+active)
   put('note',!h?'Выберите узел для разбора правил. Колесо — прокрутка, Ctrl + колесо — масштаб.':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
+  $('edge-tools').hidden=!routed
+  function highlight(){
+    const focus=selection?.kind==='edge'?rows.find(e=>e.id===selection.id)?.from:selection?.id
+    if(routed)showEdges(edges,focus||active)
+  }
+  $('edges-near').onclick=()=>{nearbyOnly=true;highlight()}
+  $('edges-all').onclick=()=>{nearbyOnly=false;highlight()}
   function details(){
+    highlight()
     const area=$('detail')
     area.replaceChildren()
     if(journal){
@@ -212,6 +280,7 @@ function paint(delivery=false){
         const head=area.querySelector('h2')
         if(head){head.tabIndex=-1;head.focus({preventScroll:true});area.scrollTop=0}
       })
+      if(edge)edgeDetails(area,edge)
       return
     }
     add(area,'small',[s.node.kind,s.node.party].filter(Boolean).join(' · '))
@@ -226,6 +295,7 @@ function paint(delivery=false){
       const id='end:'+name+'#'+r.n
       add(area,'div',id+(proof.has(id)?' ✓':''),proof.has(id)?'item chosen':'item')
     }
+    if(edge)edgeDetails(area,edge)
     if(!s.rows.length)add(area,'p','Нет исходящих переходов')
   }
   details()
@@ -436,6 +506,8 @@ function renderDelivery(next,key,reset){
     for(const k of ['detail','track','title','meta','caption','number','note'])$(k).replaceChildren()
     $('event-jump').hidden=true
     clearJump()
+    $('edge-tools').hidden=true
+    put('edges-count','')
     put('status','Нет подтверждённой привязки')
     explain()
     displayTime()

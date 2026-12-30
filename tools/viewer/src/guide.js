@@ -12,6 +12,7 @@ const obj=v=>v!==null&&typeof v==='object'?v:{}
 const text=v=>typeof v==='string'?v.trim():''
 const q=s=>'«'+s+'»'
 const guards={
+  and:'условие · И',or:'условие · ИЛИ',not:'условие · НЕ',
   'else':'иначе · строка без условия',
   'literal':'условие · литерал, значение скрыто',
   'other':'условие · оператор вне проекции'}

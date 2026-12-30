@@ -14,12 +14,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-// NovaUI b2d7fdc318dd195d4b10a7fd8b8a4ec5f122bf17 и клиент 2ca4e6bdf5982d3705e5cfe34db0201f53a913c5
+// NovaUI b2d7fdc318dd195d4b10a7fd8b8a4ec5f122bf17 и клиент 5aa23a5e9350b1bbe16cbcef615661eed3c209f1
 // из tools/viewer/README.md. Ревизий в каталоге нет, привязка только по содержимому.
 export const SDK_FILES = Object.freeze({
   'tools/ui/nova.toml': 'da47b2de52e541155edfa86459559e4922041d3a4e37ef13014568e30c9c7e5f',
   'tools/ui/src/ui.nv': 'b57ffbd04e5ecb48b42b05ee62acc4c761e797daf46f3f428619b39a62dfe4e8',
-  'tools/viewer/src/graph.js': '231553d177a6f7f1354aa12533017b935ab64fd16b6b4077d3763c4886a0c4ed',
+  'tools/viewer/src/graph.js': '5b76989a94d08bc3544e20aac72f44b3ae98abd64072d1090d268bd5077ee1ea',
 });
 const MAX_FILE_BYTES = 1024 * 1024;
 

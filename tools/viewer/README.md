@@ -17,11 +17,11 @@
 NOVA_GC_LIB_DIR и NOVA_GC_INCLUDE_DIR из setup-env.sh версии 0.1.19.
 Смешение версий воспроизводит E_BOUND_UNKNOWN для Iter в std/collections/vec.
 
-Для повторяемой установки распакуйте nova195-scroll-sdk.tar в отдельный
+Для повторяемой установки распакуйте nova195-edges-sdk.tar в отдельный
 каталог SDK. SHA-256 исходного архива
-f49a29a5b2b97b1c5bafcdb88751e9629c66f4542415c66a269e1b74aedf84ea.
+e3a65b7a12d2617cede099cdf8ab3de5607a691470e4f6b609cdb893a831163c.
 Можно собрать каталог из двух указанных ниже ревизий. Из прежнего комплекта
-nova195-touch-sdk.tar подходят только два файла tools/ui. В отдельном каталоге
+nova195-scroll-sdk.tar подходят только два файла tools/ui. В отдельном каталоге
 SDK установите новый client/graph.js по пути tools/viewer/src/graph.js.
 Подготовка на Node 24 проверяет SHA-256 каждого файла и отказывается
 перезаписывать отличающийся файл. Из корня временной копии Алулы выполните
@@ -36,8 +36,8 @@ git add tools/ui/nova.toml tools/ui/src/ui.nv
 
 * Из NovaUI b2d7fdc318dd195d4b10a7fd8b8a4ec5f122bf17 положите nova.toml
   и src/ui.nv в tools/ui с сохранением путей. Эти два файла нужны в индексе временной копии для проверки локального пакета компилятором.
-* В tools/viewer/src/graph.js установите клиент NovaUI 2ca4e6bdf5982d3705e5cfe34db0201f53a913c5
-  с SHA256 231553d177a6f7f1354aa12533017b935ab64fd16b6b4077d3763c4886a0c4ed.
+* В tools/viewer/src/graph.js установите клиент NovaUI 5aa23a5e9350b1bbe16cbcef615661eed3c209f1
+  с SHA256 5b76989a94d08bc3544e20aac72f44b3ae98abd64072d1090d268bd5077ee1ea.
   Файл не включён в Alula. Клиент
   встраивается при компиляции. Не подменяйте его модулем diagram для DAG.
 * Из tools/viewer выполните `nova build --strict-effects --toolchain clang src/viewer.nv -o viewer`.
@@ -499,3 +499,5 @@ node tools/viewer/check-frozen.mjs CLI VIEWER 41988 3000
 node tools/viewer/check-frozen-ui.mjs
 node tools/viewer/check-paged-live.mjs CLI VIEWER 41796 1000000 --snapshot
 ```
+
+[Как читать стрелки и проверять выбор перехода](../../docs/tasks/195/edges.ru.md)

@@ -62,8 +62,8 @@ function segmentOf(model,cursor){
 // Rows of a tree by the identifiers explain uses: `State#n`, `common#n`, `end:State#n`, `accept:State#n`; a bare name is its end.
 // The tree carries only the shape of a guard: its operators and the words literal, other, else; never operands.
 // Anything else in the string is dropped; a word counts only as a whole word (not inside another one).
-const shapeNames={literal:'литерал',other:'иное',else:'иначе'}
-const guardShape=g=>typeof g==='string'?[...new Set(g.match(/==|!=|<=|>=|<|>|&&|\|\||!|\b(?:literal|other|else)\b/g)||[])].map(t=>shapeNames[t]||t).join(' '):''
+const shapeNames={and:'И',or:'ИЛИ',not:'НЕ',literal:'литерал',other:'иное',else:'иначе'}
+const guardShape=g=>typeof g==='string'?[...new Set(g.match(/==|!=|<=|>=|<|>|&&|\|\||!|\b(?:literal|other|else|and|or|not)\b/g)||[])].map(t=>shapeNames[t]||t).join(' '):''
 function index(tree){
   const rows=new Map(),add=(id,from,to,event,r)=>{
     // A repeated identifier is remembered and never resolved to one of its rows.
