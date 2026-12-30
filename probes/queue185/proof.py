@@ -62,6 +62,8 @@ def check(root, cli):
         if pool:
             with (target / "executor.toml").open("a") as out:
                 out.write('\nslot_root = ' + json.dumps(str(pool)) + '\n')
+                if sys.argv[2:] == ["--pool"]:
+                    out.write('queue_session = "demo"\n')
                 if isolate:
                     out.write('slot_isolation = "cgroup-v2"\n')
         p = run(cwd or root, ["prepare", f"{target}/check_plan.alula.md", "--id", name, "--registry",
@@ -128,6 +130,11 @@ def check(root, cli):
     def effects(name):
         marker = root / ("effect-" + name)
         return marker.read_bytes() if marker.exists() else b""
+
+    if sys.argv[2:] == ["--pool"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from pool import exercise
+        return exercise(root, cli, repo, pack, item, effects, launches, sha)
 
     if sys.argv[2:] == ["--delegated"]:
         pool = root / "pool"

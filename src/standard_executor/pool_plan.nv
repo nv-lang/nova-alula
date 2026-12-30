@@ -1,0 +1,85 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json}
+import std.fs.{Fs, Path, canonicalize, symlink_metadata}
+import std.io.{ErrorKind}
+import alula.process_snapshot.{head_oid}
+
+type PoolPlan {
+    session str, owner str, batch str, root str, pool str, repo str, head str, executor str,
+    generation int, previous str, items []QueueItem, keys []str
+}
+
+fn pool_current(session str) -> str => ".alula/${session}.current"
+
+fn pool_plan(raw str) -> Result[PoolPlan, str] {
+    ro o = Json.parse(raw).ok().ok_or("invalid pool JSON")?.object().ok_or("expected pool object")?
+    if o.len() != 12 || o.get("version").ok_or("missing version")?.to_str() != "2" { return Err("invalid pool profile") }
+    ro session = string_field(o, "session").ok_or("session")?
+    ro owner = string_field(o, "owner").ok_or("owner")?
+    ro batch = string_field(o, "batch").ok_or("batch")?
+    if !word(session) || session.byte_len() > 48 || !word(owner) || !word(batch) { return Err("invalid identity") }
+    ro root = string_field(o, "root").ok_or("root")?
+    ro pool = string_field(o, "slot_root").ok_or("slot_root")?
+    ro repo = string_field(o, "repo").ok_or("repo")?
+    ro head = string_field(o, "head").ok_or("head")?
+    ro executor = string_field(o, "executor").ok_or("executor")?
+    ro previous = string_field(o, "previous").ok_or("previous")?
+    ro n = o.get("generation").ok_or("generation")?
+    ro generation = n.int().ok_or("integer generation")?
+    if !hex_digest(executor) || generation < 1 || generation > 2147483647 || n.to_str() != "${generation}" ||
+       (generation == 1 && previous != "") || (generation > 1 && !hex_digest(previous)) { return Err("invalid generation") }
+    ro records = o.get("items").ok_or("items")?.array().ok_or("expected items")?
+    if records.len() > 256 { return Err("pool too large") }
+    mut items = []QueueItem.new()
+    mut keys = []str.new()
+    for record in records {
+        ro item = queue_entry(record, 4)?
+        ro key = string_field(record.object().ok_or("item")?, "key").ok_or("key")?
+        if !hex_digest(key) || keys.contains(key) { return Err("invalid or duplicate task key") }
+        for seen in items { if seen.id == item.id { return Err("duplicate id") } }
+        keys.push(key)
+        items.push(item)
+    }
+    Ok(PoolPlan { session, owner, batch, root, pool, repo, head, executor, generation, previous, items, keys })
+}
+
+fn pool_successor(old PoolPlan, next PoolPlan) -> bool {
+    if old.generation != next.generation - 1 || old.session != next.session || old.owner != next.owner ||
+       old.batch != next.batch || old.root != next.root || old.pool != next.pool || old.repo != next.repo ||
+       old.head != next.head || old.executor != next.executor || old.items.len() > next.items.len() { return false }
+    for i in 0..old.items.len() {
+        if old.items[i].id != next.items[i].id || old.items[i].artifact != next.items[i].artifact ||
+           old.keys[i] != next.keys[i] { return false }
+    }
+    true
+}
+
+fn missing_control(path str) Fs -> bool {
+    match symlink_metadata(Path.posix(path)) {
+        Err(e) if e.kind == ErrorKind.NotFound => true
+        _ => false
+    }
+}
+
+fn pool_open(p PoolPlan) Fs -> bool {
+    for name in ["watch.stop", "stop", "accepted"] {
+        if !missing_control(".alula/${name}") { return false }
+    }
+    for path in [p.pool, p.repo] {
+        if !absolute_location(path) { return false }
+        match canonicalize(Path.posix(path)) {
+            Ok(actual) if actual.display() == path => ()
+            _ => return false
+        }
+    }
+    ro here = match canonicalize(Path.posix(".")) { Ok(d) => d.display(), Err(_) => return false }
+    if here != p.root || !real_pool_root() { return false }
+    if (queue_source(".alula/current").ok() ?? "") != p.batch { return false }
+    ro bound = "${p.owner} ${p.session} ${p.batch} ${digest(p.root)} ${digest(p.pool)}"
+    if (queue_source(".alula/pool.binding").ok() ?? "") != bound ||
+       (queue_source("${p.pool}/${p.session}.parent").ok() ?? "") != bound { return false }
+    match head_oid("${p.repo}/.git") { Ok(value) => value == p.head, Err(_) => false }
+}
+
+fn real_pool_root() Fs -> bool => queue_present(".alula").ok() ?? false

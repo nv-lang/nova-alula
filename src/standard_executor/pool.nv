@@ -1,0 +1,186 @@
+module alula.standard_executor
+
+import std.os.{Os, Proc, real_proc, Child, Command, Stdio}
+import std.fs.{Fs}
+import std.time.duration
+import alula.machine_table.{MachineDef}
+import alula.engine.{Time}
+import alula.durable.{executable_reference, take, release, indexed_admit, OwnerAdmission, DiskError}
+
+fn pool_history(p PoolPlan) -> str => ".alula/${p.session}-${p.generation}.plan"
+
+fn pool_read(session str, raw str) Fs -> Result[PoolPlan, str] {
+    ro p = pool_plan(raw)?
+    if p.session != session || queue_source(pool_history(p))? != raw { return Err("unpublished plan") }
+    Ok(p)
+}
+
+// A pending successor prevents reactivation of a withdrawn generation.
+// Retry publishing the same bytes after an interrupted pointer update.
+fn pool_latest(p PoolPlan) Fs -> bool {
+    missing_control(".alula/${p.session}-${p.generation + 1}.plan")
+}
+
+fn pool_allowed(run Session) Fs -> bool {
+    ro session = run.cfg.session
+    ro raw = queue_source(pool_current(session)).ok() ?? ""
+    if digest(raw) != run.generation { return false }
+    ro p = match pool_read(session, raw) { Ok(v) => v, Err(_) => return false }
+    if !pool_latest(p) { return false }
+    if p.pool != run.cfg.slot_root { return false }
+    for item in p.items {
+        if item.id == run.id && item.artifact == run.artifact && item.action == "run" { return pool_open(p) }
+    }
+    false
+}
+
+// Only the durable admission is serialized with publication. Never hold this lock during a command.
+fn pool_admit(mut run Session, id str, input str) Fs Os Time -> Result[OwnerAdmission, DiskError] {
+    if run.cfg.session == "" { return indexed_admit(run.index, run.dir, "inst", id, input.bytes()) }
+    for _ in 0..400 {
+        match take(".alula", "publish-${run.cfg.session}", run.id) {
+            Ok(Taken(consume lock)) => {
+                if !pool_allowed(run) {
+                    ro _ = release(lock)
+                    break
+                }
+                consume admitted = indexed_admit(run.index, run.dir, "inst", id, input.bytes())
+                ro _ = release(lock)
+                return admitted
+            }
+            Ok(NotTaken(_, _)) => { Time.sleep(5.to_millis()) }
+            Err(e) => return Err(e)
+        }
+    }
+    Err(DiskError { op: "pool", path: run.dir, detail: "queue unavailable", tail_unknown: false })
+}
+
+fn pool_commit(p PoolPlan, raw str) Fs -> Result[(), str] {
+    ro path = pool_current(p.session)
+    if !pool_open(p) { return Err("pool closed") }
+    if missing_control(path) {
+        if p.generation != 1 { return Err("missing predecessor") }
+    } else {
+        ro old = queue_source(path)?
+        ro prior = pool_read(p.session, old)?
+        if old == raw && pool_latest(p) { return Ok(()) }
+        if digest(old) != p.previous || !pool_successor(prior, p) { return Err("publication conflict") }
+    }
+    ro history = pool_history(p)
+    if missing_control(history) { save(history, raw)? }
+    if queue_source(history)? != raw || !pool_open(p) || !pool_latest(p) { return Err("generation conflict") }
+    save(path, raw)
+}
+
+fn pool_publish(p PoolPlan, raw str, gate fn(MachineDef) -> Result[(), str]) Fs Os Time -> Result[(), str] {
+    if program_digest(executable_reference())? != p.executor || !pool_open(p) { return Err("pool identity mismatch") }
+    for item in p.items {
+        if !queue_present(".alula/${item.id}")? { return Err("unpublished instance") }
+        ro b = queue_bundle(item, gate)?
+        ro cfg = settings(b.config)?
+        if cfg.session != p.session || cfg.slot_root != p.pool { return Err("wrong session") }
+        ro grants = text_file("${cfg.authority}/grant.json")?
+        if digest(grants) != cfg.grant { return Err("changed grant") }
+        ro file = load_grants(grants)?
+        if !file.manifest { return Err("pool requires manifest grants") }
+        for entry in file.grants {
+            if (string_field(entry.grant, "folder") ?? "") != p.repo { return Err("wrong repository") }
+        }
+        ro _ = queue_idle(".alula/${item.id}", item.id, b)?
+    }
+    for _ in 0..400 {
+        match take(".alula", "publish-${p.session}", p.session) {
+            Ok(Taken(consume lock)) => {
+                ro result = pool_commit(p, raw)
+                if release(lock).is_err() { return Err("publication unlock") }
+                return result
+            }
+            Ok(NotTaken(_, _)) => { Time.sleep(5.to_millis()) }
+            Err(_) => break
+        }
+    }
+    Err("publication lock unavailable")
+}
+
+fn pool_lane(session str, until int, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> int {
+    ro path = pool_current(session)
+    ro exe = program_digest(executable_reference()).ok() ?? ""
+    mut delay = 50
+    mut last = ""
+    while (Time.now().unix_millis() as int) < until {
+        ro raw = queue_source(path).ok() ?? ""
+        ro p = match pool_read(session, raw) { Ok(v) => v, Err(_) => return 1 }
+        if exe != p.executor { return 1 }
+        if !pool_open(p) {
+            if (queue_source(path).ok() ?? "") != raw { continue }
+            return 3
+        }
+        if !pool_latest(p) {
+            if (queue_source(path).ok() ?? "") != raw { continue }
+            Time.sleep(50.to_millis())
+            continue
+        }
+        ro pin = digest(raw)
+        if last != pin { delay = 50; last = pin }
+        match queue_pass(p.items, path, pin, gate, until) {
+            Err(_) => { if (queue_source(path).ok() ?? "") == raw { return 1 } }
+            Ok(_) => ()
+        }
+        ro left = until - (Time.now().unix_millis() as int)
+        if left <= 0 { break }
+        Time.sleep((if left < delay { left } else { delay }).to_millis())
+        if delay < 400 { delay = delay * 2 }
+    }
+    0
+}
+
+fn start_lane(exe str, session str, until int) Proc -> Result[Child, str] {
+    mut cmd = Command.new(exe)
+    cmd.args(["queue-lane", session, "${until}"])
+    cmd.stdin(Stdio.Null)
+    cmd.stdout(Stdio.Null)
+    match cmd.start() { Ok(consume child) => Ok(child), Err(_) => Err("lane start") }
+}
+
+fn wait_lane(consume handle Child) Proc -> int {
+    consume child = handle
+    match child.wait() { Ok(s) if s.sig == 0 => s.code, _ => 1 }
+}
+
+fn pool_workers(exe str, session str, until int) Proc -> int {
+    consume a = match start_lane(exe, session, until) { Ok(consume h) => h, Err(_) => return 1 }
+    consume b = match start_lane(exe, session, until) { Ok(consume h) => h, Err(_) => { ro _ = wait_lane(a); return 1 } }
+    consume c = match start_lane(exe, session, until) {
+        Ok(consume h) => h
+        Err(_) => { ro _ = wait_lane(a); ro _ = wait_lane(b); return 1 }
+    }
+    ro codes = [wait_lane(a), wait_lane(b), wait_lane(c)]
+    for code in codes { if code != 0 && code != 3 { return 1 } }
+    if codes.contains(3) { return 3 }
+    0
+}
+
+export fn execute_pool(a []str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io Time -> int {
+    if a[1] == "queue-publish" {
+        if a.len() != 5 || a[3] != "--sha256" { return 2 }
+        ro raw = queue_source(a[2]).ok() ?? ""
+        if digest(raw) != a[4] { return 2 }
+        ro p = match pool_plan(raw) { Ok(v) => v, Err(_) => return 2 }
+        match pool_publish(p, raw, gate) { Ok(_) => return 0, Err(reason) => return error(reason) }
+    }
+    if a.len() < 4 || !word(a[2]) || a[2].byte_len() > 48 { return 2 }
+    if a[1] == "queue-lane" {
+        if a.len() != 4 { return 2 }
+        return pool_lane(a[2], a[3].to_int().ok() ?? 0, gate)
+    }
+    if a.len() != 5 || a[3] != "--watch-ms" { return 2 }
+    ro ms = a[4].to_int().ok() ?? 0
+    if ms < 1 || ms > 86400000 || "${ms}" != a[4] { return 2 }
+    ro until = (Time.now().unix_millis() as int) + ms
+    ro exe = self_path()
+    ro rc = with Proc = real_proc() { pool_workers(exe, a[2], until) }
+    if rc == 1 { return error("pool worker failure") }
+    ro status = if rc == 3 { "stopped" } else { "window_elapsed" }
+    report("{\"version\":1,\"observer\":\"${status}\"}")
+    3
+}

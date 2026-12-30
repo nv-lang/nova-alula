@@ -107,3 +107,52 @@ The evaluator denies tool calls. Failed input checks return 2 even when the
 same ID already exists. The probe checks nine rejections without publication,
 then verifies the other 19 ordered answers and repeats without service admissions.
 It tests policy decisions independently of OS process observation.
+
+## Three concurrent observers on Linux
+
+Run `python3 -IB probes/queue185/proof.py /absolute/path/to/alula --pool`
+for the complete fixture, including the owner setup. Use private directories
+under one trusted owner. Configure each manifest-based foreground check with
+the same absolute `slot_root` and `queue_session = "demo"` before prepare.
+The shared directory bounds admissions across cooperating instances to three.
+Direct resume of a session member is refused. Prepare every item before publishing.
+
+The exact version 2 fields are shown in [pool.py](pool.py). Use canonical absolute
+paths for `root` (current working directory), `slot_root` and `repo` (the folder
+in every grant). Use the full Git HEAD, SHA-256 of the executor bytes in
+`executor`, and stable word identifiers for owner, session and batch.
+The owner writes the batch to `.alula/current` and identical bytes to
+`.alula/pool.binding` and `SLOT_ROOT/demo.parent` in this order, without LF:
+
+```text
+OWNER SESSION BATCH SHA256(ROOT_PATH) SHA256(SLOT_ROOT_PATH)
+```
+
+All digests use lowercase hexadecimal. Start at generation 1 with empty
+`previous`. Each item carries the prepared id, artifact, action (run or hold)
+and a unique SHA-256 key supplied by the owner. The owner is responsible for
+deriving the key from the task inputs. Keep the existing ordered prefix of
+ids, keys and artifacts. Actions can change. Append new items up to 256 total.
+Advance by one generation and set `previous` to SHA-256 of the exact old plan.
+
+```sh
+alula queue-publish plan.json --sha256 "$EXPECTED"
+alula queue-pool demo --watch-ms 60000
+```
+
+Publication saves the generation before replacing the current plan. A retry
+with identical bytes can finish an interrupted update. A different successor
+conflicts. Preserve the history and pointer. The publication lock also covers
+the last plan and HEAD check and the durable process admission. Cooperating
+writers must serialize changes to the control files and checkout under that
+same lock (`.alula/publish-demo.lock`). External Git changes are detected
+at checks only. The files are trusted local state, not authenticated storage.
+
+The three observers poll with a 50 to 400 ms backoff. Idle observers stay
+available for later publications. Presence of any of `.alula/watch.stop`,
+`.alula/stop` or `.alula/accepted`, or a changed binding or HEAD, blocks
+new admissions. Work already admitted may finish after the observation
+window. The parent waits for its workers. Exit 3 with observer `stopped`
+or `window_elapsed` describes observation only. Exit 1 indicates an error,
+2 invalid arguments. Check instance journals for outcomes. No observer
+approves a change, sends a new batch or clears uncertain work by age.

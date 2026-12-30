@@ -55,11 +55,12 @@ fn word(s str) -> bool {
 }
 
 type Bundle { tree str, registry str, config str, input str, environment str }
-type Settings { isolate bool, slot_root str, review Option[ReviewPolicy], sources []NamedText, children []ChildBinding, providers []ProviderMount, services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
+type Settings { session str, isolate bool, slot_root str, review Option[ReviewPolicy], sources []NamedText, children []ChildBinding, providers []ProviderMount, services []ServiceMount, port int, route str, lookup str, timer bool, authority str, grant str, timeout int, out_limit int, err_limit int, queue int, grace int, profile str, files_authority str, files_hash str, agent_port int, agent_authority str, agent_hash str }
 
 fn settings(text str) -> Result[Settings, str] {
     // Oracle 0.1.19 collides on ParseTomlError.UnexpectedChar and the JSON
     // constructor. Accept only the documented scalar assignments.
+    mut session = ""
     mut isolate = false
     mut slot_root = ""
     mut agent_port = 0
@@ -91,7 +92,10 @@ fn settings(text str) -> Result[Settings, str] {
         if seen.contains(key) { return Err("duplicate setting ${key}") }
         seen.push(key)
         ro value = line[at + 1..].trim_ascii()
-        if key == "slot_isolation" {
+        if key == "queue_session" {
+            session = match Json.parse(value) { Ok(v) => v.str() ?? "", Err(_) => "" }
+            if !word(session) || session.byte_len() > 48 { return Err("invalid queue session") }
+        } else if key == "slot_isolation" {
             if value != `"cgroup-v2"` { return Err("unsupported slot isolation") }
             isolate = true
         } else if key == "slot_root" {
@@ -175,7 +179,7 @@ fn settings(text str) -> Result[Settings, str] {
             if key == "get" { route = route_name } else { lookup = route_name }
         } else { return Err("unknown setting ${key}") }
     }
-    if isolate && slot_root == "" { return Err("slot isolation requires slot_root") }
+    if (session != "" || isolate) && slot_root == "" { return Err("slot isolation requires slot_root") }
     if slot_root != "" && (authority == "" || queue > 0 || sources.len() > 0) {
         return Err("slot_root requires foreground process checks without children")
     }
@@ -191,7 +195,7 @@ fn settings(text str) -> Result[Settings, str] {
     for mount in providers {
         if mount_index(services, mount.id) >= 0 { return Err("ambiguous service binding") }
     }
-    Ok(Settings { isolate, slot_root, review, sources, children: []ChildBinding.new(), providers, services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
+    Ok(Settings { session, isolate, slot_root, review, sources, children: []ChildBinding.new(), providers, services, agent_port, agent_authority, agent_hash, files_authority, files_hash, port, route, lookup, timer, authority, grant, timeout, out_limit, err_limit, queue, grace, profile: digest(text) })
 }
 
 fn digest(text str) -> str => Sha256.hash_str(text.bytes())
@@ -260,6 +264,9 @@ fn checked_bundle(b Bundle) Fs -> Result[(AlulaMachine, Settings), str] {
         None => ()
     }
     for p in machine.def.parties {
+        if cfg.session != "" && (p.kind != ServiceParty || mount_index(cfg.services, p.id) >= 0 || provider_for(cfg, p.id) != ProcessProvider) {
+            return Err("pool sessions require process parties")
+        }
         if p.kind == MachineParty || (p.kind == FreeInputParty && cfg.children.len() > 0) { continue }
         if p.kind != ServiceParty || p.parse.len() != 0 { return Err("unsupported binding ${p.id}") }
         if mount_index(cfg.services, p.id) >= 0 {
@@ -321,13 +328,15 @@ fn drive_instance(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
 }
 
 fn drive_selected(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bool, options ResumeOptions) Fs Os Io Time -> Result[RunOutcome, str] {
-    ro pool = settings(b.config)?.slot_root
-    if pool == "" { return drive_core(dir, id, b, fresh, announce, poll_only, options) }
+    ro profile = settings(b.config)?
+    if profile.session != "" { return Err("use queue-pool for a published session") }
+    ro pool = profile.slot_root
+    if pool == "" { return drive_core(dir, id, b, fresh, announce, poll_only, options, "") }
     ro artifact = bundle_pins(id, b).artifact_id
     if text_file("${dir}/artifact")? != artifact { return Err("instance artifacts changed") }
     ro item = QueueItem { id, artifact, action: "run" }
     if !queue_slot(item, false, "", "", pool)? { return Ok(StoppedRun("capacity")) }
-    ro result = drive_core(dir, id, b, fresh, announce, poll_only, options)?
+    ro result = drive_core(dir, id, b, fresh, announce, poll_only, options, "")?
     ro row = queue_outcome(result)
     if row.reason != "unknown" && row.reason != "reconcile" && quarantine(dir, id, b)? == "" {
         if !queue_slot(item, true, "", "", pool)? { return Err("slot release pending") }
@@ -335,7 +344,7 @@ fn drive_selected(dir str, id str, b Bundle, fresh bool, announce bool, poll_onl
     Ok(result)
 }
 
-fn drive_core(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bool, options ResumeOptions) Fs Os Io Time -> Result[RunOutcome, str] {
+fn drive_core(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bool, options ResumeOptions, generation str) Fs Os Io Time -> Result[RunOutcome, str] {
     ro checked = checked_bundle(b)?
     ro machine = checked.0
     ro cfg = checked.1
@@ -351,7 +360,7 @@ fn drive_core(dir str, id str, b Bundle, fresh bool, announce bool, poll_only bo
     if signal && digest(text_file("${dir}/inst.snapshot")?) != options.snapshot { return Err("stale signal snapshot") }
     ro delivery = with Proc = real_proc() { resume_delivery(cfg.review, options, dir, machine, pins) }
     ro accepted_input = delivery?
-    mut run = Session { index: owner_index(), dir, id, artifact: pins.artifact_id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh,
+    mut run = Session { generation, index: owner_index(), dir, id, artifact: pins.artifact_id, cfg, environment: b.environment, answers: []Incoming.new(), done: []str.new(), stop: "", fresh,
         poll_only, wake_at: 0, wake_id: "", recovered: []OpenRequest.new() }
     with Proc = real_proc(), Http = real_http(), Journal = file_journal(dir, "inst"), Store = file_store(dir, "inst"), Link = service_link(run) {
         mut e = if fresh {
