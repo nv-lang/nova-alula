@@ -31,12 +31,49 @@ try{
     appendFileSync(log,Array.from({length:Math.min(1000,100000-i)},(_,k)=>line(i+k)).join(''))
   }
   console.log('journal bytes',statSync(log).size)
+  // Linux only: the viewer's own /proc counters in kB, never this Node process.
+  // VmHWM is the peak resident size since the viewer started. Sampled between
+  // requests, so a short peak inside one response is visible only in VmHWM.
+  function memory(pid,label){
+    if(process.platform!=='linux')return
+    try{
+      const status=readFileSync(`/proc/${pid}/status`,'utf8')
+      const kb=name=>Number(status.match(new RegExp('^'+name+':[ \\t]*(\\d+)','m'))[1])
+      console.log('memory',label,'VmRSS kB',kb('VmRSS'),'VmHWM kB',kb('VmHWM'))
+    }catch{console.log('memory',label,'unavailable')}
+  }
+  const checkpoint=label=>{if(server?.pid)memory(server.pid,label)}
   const start=performance.now()
-  const page=execFileSync(viewer,[dir],{cwd:root,maxBuffer:64000000,timeout:90000})
+  // The last sample is a lower bound if the process exits between samples.
+  const offline=spawn(viewer,[dir],{cwd:root,stdio:['ignore','pipe','inherit'],timeout:90000,killSignal:'SIGKILL'})
+  const chunks=[]
+  let bytes=0
+  offline.stdout.on('data',chunk=>{
+    bytes+=chunk.length
+    if(bytes>64*1024*1024){offline.kill('SIGKILL');return}
+    chunks.push(chunk)
+  })
+  const timer=setInterval(()=>memory(offline.pid,'offline'),100)
+  try{
+    await new Promise((done,fail)=>{
+      offline.once('error',fail)
+      offline.once('close',code=>code===0?done():fail(Error('offline viewer exit '+code)))
+    })
+  }finally{clearInterval(timer)}
+  const page=Buffer.concat(chunks)
   const events=JSON.parse(page.toString().match(/const initial=(.*),live=false/)[1]).history.events
   assert.equal(events.length,100000)
   console.log('offline bytes',page.length,'ms including parse',Math.round(performance.now()-start))
-  server=spawn(viewer,[dir,'--live',port],{cwd:root,stdio:['ignore','pipe','inherit']})
+  server=spawn(viewer,[dir,'--live',port],{cwd:root,stdio:['ignore','pipe','pipe']})
+  // Viewer warnings (GC included) are counted and passed through unchanged.
+  let warnings=0,partial=''
+  server.stderr.setEncoding('utf8')
+  server.stderr.on('data',chunk=>{
+    process.stderr.write(chunk)
+    const lines=(partial+chunk).split('\n')
+    partial=lines.pop()
+    warnings+=lines.filter(line=>/^GC Warning:/i.test(line)).length
+  })
   async function get(path,count){
     const t=performance.now()
     const response=await fetch(url+path,{signal:AbortSignal.timeout(20000)})
@@ -63,32 +100,41 @@ try{
     if(kind==='reset')assert.equal(packet.base,'')
     return packet
   }
+  checkpoint('live start')
   const first=await get('/model',100000)
+  checkpoint('first full /model')
   function comparePrefix(model){
     for(let i=0;i<events.length;i++)assert.deepEqual(model.history.events[i],events[i],'event '+(i+1))
   }
   comparePrefix(first)
   const repeat=await get('/model',100000)
+  checkpoint('second full /model')
   comparePrefix(repeat)
   const metadata=m=>({...m,history:{...m.history,events:undefined}})
   assert.deepEqual(metadata(repeat),metadata(first))
   const full=await changes('0'.repeat(64),'reset',16000000)
+  checkpoint('reset 1')
   comparePrefix(full.model)
   const rev=full.revision
   assert.match(rev,/^[a-f0-9]{64}$/)
   await changes(rev,'unchanged',256)
+  checkpoint('unchanged 1')
   appendFileSync(log,line(100000).slice(0,-1))
   await changes(rev,'unchanged',256)
+  checkpoint('unchanged partial line')
   appendFileSync(log,'\n')
   const delta=await changes(rev,'append',65536)
+  checkpoint('append 1')
   assert.equal(delta.count,100001)
   assert.equal(delta.model.history.events.length,1)
   assert.equal(delta.model.history.events[0].record.at,at+100000)
   await changes(delta.revision,'unchanged',256)
   const late=await changes(rev,'reset',16000000)
+  checkpoint('reset 2 stale tab')
   assert.equal(late.revision,delta.revision)
   assert.equal(late.model.history.events.length,100001)
   const next=await get('/model',100001)
+  checkpoint('full /model after append')
   comparePrefix(next)
   assert.equal(next.history.events.at(-1).record.at,at+100000)
   // A fresh snapshot invalidates the old projection even without an event.
@@ -101,19 +147,24 @@ try{
   assert.equal(await changes(delta.revision,undefined,16),null)
   writeFileSync(snapshot,rawSnapshot)
   const recovered=await changes(delta.revision,'reset',16000000)
+  checkpoint('reset 3 snapshot restored')
   assert.equal(recovered.revision,delta.revision)
   const original=readFileSync(log,'utf8')
   const middle=line(50000)
   assert.ok(original.includes(middle))
   writeFileSync(log,original.replace(middle,middle.replace('progress','rewritte')))
   const changed=await changes(delta.revision,'reset',16000000)
+  checkpoint('reset 4 middle rewritten')
   assert.equal(changed.model.history.events[50000].code,'rewritte')
   writeFileSync(log,original.slice(0,-line(100000).length))
   const shorter=await changes(changed.revision,'reset',16000000)
+  checkpoint('reset 5 truncated')
   comparePrefix(shorter.model)
   assert.equal(shorter.count,100000)
   writeFileSync(log,original.replace(middle,middle.replace(trace,'other-run')))
   assert.equal(await changes(shorter.revision,undefined,16),null)
+  checkpoint('end')
+  console.log('live GC warnings through final reset',warnings)
   if(process.env.CHROMIUM){
     writeFileSync(log,original)
     const {close,call,visit,evaluate}=await openBrowser(process.env.CHROMIUM)
