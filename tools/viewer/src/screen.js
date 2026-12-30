@@ -67,6 +67,7 @@ function paint(delivery=false){
   // Whatever a repaint removes takes focus with it; the end of paint() decides where that focus goes.
   const held=document.activeElement
   const h=model.history
+  const schemaOnly=!h && !model.explanation
   const v=versionAt(model,cursor)
   const tree=model.versions?.length?v?.tree:model
   const {meta,states,common,ends}=tree||{meta:{machine:model.meta.machine},states:[],common:[],ends:[]}
@@ -148,7 +149,7 @@ function paint(delivery=false){
   put('meta',!tree?'СХЕМА ОТСУТСТВУЕТ':'АЛУЛА '+meta.alula_version+'   /   РЕВИЗИЯ '+meta.revision)
   put('title',meta.machine)
   put('status',(h?'Шаг '+(ev?.step??h.step):'Старт')+' · '+active)
-  put('note',!h?'Схема · история не загружена':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
+  put('note',!h?'Выберите состояние, чтобы посмотреть его правила.':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
   function details(){
     const area=$('detail')
     area.replaceChildren()
@@ -161,6 +162,16 @@ function paint(delivery=false){
     const name=edge?.from||selection?.id||active
     const s=states.find(s=>s.node.name===name)
     if(!s)return
+    if(schemaOnly){
+      paintGuide(area,tree,name,target=>{
+        const node=[...$('canvas').querySelectorAll('[data-kind=node]')].find(el=>el.dataset.id===target)
+        if(node)node.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+        else onSelect({kind:'node',id:target})
+        const head=area.querySelector('h2')
+        if(head){head.tabIndex=-1;head.focus({preventScroll:true});area.scrollTop=0}
+      })
+      return
+    }
     add(area,'small',[s.node.kind,s.node.party].filter(Boolean).join(' · '))
     add(area,'h2',name)
     for(const r of rows.filter(r=>r.from===name)){
@@ -177,6 +188,7 @@ function paint(delivery=false){
   }
   details()
   explain()
+  paintTrail(trailRoot,model,cursor,seek)
   displayTime(delivery)
   displayDiagnosis()
   $('info').onclick=()=>{journal=false;details()}
@@ -353,9 +365,30 @@ function renderDelivery(next,key,reset){
   overviewText.textContent=boundary<0?report.description:report.description.slice(0,boundary+1)
   moreText.textContent=boundary<0?'':report.description.slice(boundary+2)
   moreInfo.hidden=!moreText.textContent
+  const history=!!next?.history
+  const reportOnly=!!next?.explanation
+  for(const name of ['timeline','go-timeline','time-panel','effects'])$(name).hidden=!history
+  $('diagnosis-panel').hidden=!history&&!reportOnly
+  $('go-xp').hidden=!history&&!reportOnly
+  $('xp').hidden=!reportOnly
+  $('go-xp').onclick=()=>{
+    const section=reportOnly?$('xp'):$('diagnosis-panel')
+    if(!reportOnly)section.open=true
+    section.tabIndex=-1
+    section.focus({preventScroll:true})
+    section.scrollIntoView({block:'start'})
+  }
+  put('go-workspace',history?'Исполнение':'Схема')
+  if(next&&!history&&!reportOnly){
+    overviewTitle.textContent='Как устроена машина'
+    overviewText.textContent='Старт · '+next.meta.initial+'   /   Состояний · '+next.states.length+'   /   Правил · '+
+      (next.states.reduce((n,s)=>n+s.rows.length+s.accept.length,0)+next.common.length+next.ends.length)
+    moreInfo.hidden=true
+  }
   familyPanel.hidden=!next?.children?.length
   updateFamily(familyPanel.hidden?null:latest)
   if(!next){
+    paintTrail(trailRoot,null,-1,seek)
     paintVersions(versionPanel,null,-1,seek);$('canvas').replaceChildren()
     chart?.destroy();chart=null;model=null;stamp=key;selection=null;journal=false
     xpKey=undefined;xpPrev=null;xp.change.textContent=''
@@ -439,6 +472,8 @@ function rotate(){if(model){
 }}
 portrait.addEventListener('change',rotate)
 mountExplanation()
+const trailRoot=add($('timeline'),'div','','event-trail')
+$('track').before(trailRoot)
 const overviewTitle=$('overview-title'),overviewText=$('overview-text')
 const openDoc=$('open-doc'),pickDoc=document.createElement('input')
 pickDoc.type='file';pickDoc.accept='.md';pickDoc.hidden=true
@@ -615,3 +650,39 @@ function disposeViewer(event){
 }
 window.addEventListener('pagehide',disposeViewer)
 if(live)subscribe()
+
+// The offline generator supplies only public names and verified expected answers.
+function mountSimulation(){
+  const data=document.getElementById('simulation-cases')
+  if(!data||live||model?.history||!model)return
+  const examples=JSON.parse(data.textContent)
+  const box=add($('overview-panel'),'section','','simulation')
+  navigation.before(box)
+  overviewTitle.textContent='Что если…'
+  overviewText.textContent='Выберите входные данные. Шаги вычислены Алулой заранее, внешние действия не выполнялись.'
+  const group=add(box,'div','','sim-buttons')
+  const result=add(box,'div','','sim-answer')
+  result.setAttribute('role','status')
+  const labels={send:'отправить запрос',cancel:'отменить',save:'сохранить',journal:'записать в журнал',finish:'завершить',signal:'подать сигнал',refusal:'отказ'}
+  const buttons=examples.map((example,index)=>{
+    const choice=add(group,'button',example.title)
+    choice.onclick=()=>{
+      buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)))
+      result.replaceChildren()
+      const last=example.steps.at(-1)
+      add(result,'strong',example.expected!==undefined?'Результат · '+example.expected:'Состояние · '+last.to)
+      for(const step of example.steps){
+        const line=add(result,'div','','sim-step')
+        add(line,'span',step.from===step.to?'Состояние · '+step.to:step.from+' → '+step.to)
+        if(step.rows.length)add(line,'code',step.rows.join(' · '))
+        if(step.orders.length)add(line,'span','План · '+step.orders.map(k=>labels[k]||k).join(' → '))
+      }
+      const node=[...$('canvas').querySelectorAll('[data-kind=node]')].find(el=>el.dataset.id===last.to)
+      node?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+      if(document.activeElement!==document.body)choice.focus({preventScroll:true})
+    }
+    return choice
+  })
+  buttons[0].click()
+}
+mountSimulation()
