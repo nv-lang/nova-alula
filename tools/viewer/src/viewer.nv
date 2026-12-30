@@ -4,9 +4,12 @@ import std.text
 import std.encoding.json.{Json, JsonValue, JsonObject}
 import std.crypto.sha256.{Sha256}
 import std.os.{Os, args, exit_process}
-import std.net.{Net, SocketAddr, TcpListener, TcpStream}
+import std.net.{Net, SocketAddr, TcpListener}
+import std.runtime.sync.{Mutex}
 import std.time.duration
-import ui.{View, attrs, Tag, text, button, render}
+import polaris.{Log, Handler, MethodRouter, Router, ServerRequest, ServerResponse, StatusCode}
+import polaris.net.{ServerPolicy}
+import polaris.serve.{serve_router}
 
 fn obj(fields [](str, JsonValue)) -> JsonValue {
     mut o = JsonObject.new()
@@ -57,10 +60,7 @@ fn parse(s str) -> Result[JsonValue, str] => match Json.parse(s) {
     Err(_) => Err("invalid JSON")
 }
 fn sha(s str) -> str => Sha256.hash_str(s.bytes())
-fn has_path(path str) Fs -> bool => match try_exists(Path.posix(path)) {
-    Ok(value) => value
-    Err(_) => false
-}
+fn has_path(path str) Fs -> bool => try_exists(Path.posix(path)) ?? false
 
 // Reject malformed complete records before dropping private cells. Only the
 // projection crosses the browser boundary. An incomplete final line is pending.
@@ -130,24 +130,32 @@ fn blank_prefix() -> LivePrefix => {
 fn refresh_revision(mut cache LivePrefix) -> () {
     if cache.fingerprint != "" { return }
     ro bytes = cache.prefix.bytes()
-    mut offset = cache.offset
-    mut blocks = cache.blocks
+    mut { offset, blocks, .. } = cache
     while offset + 65536 <= bytes.len() {
         ro end = offset + 65536
-        blocks = sha(blocks.concat(Sha256.hash_str(bytes[offset..end])))
+        ro block = Sha256.hash_str(bytes[offset..end])
+        blocks = sha("${blocks}${block}")
         offset = end
     }
     cache.blocks = blocks
     cache.offset = offset
-    cache.fingerprint = sha(blocks.concat(Sha256.hash_str(bytes[offset..])))
+    ro remainder = Sha256.hash_str(bytes[offset..])
+    cache.fingerprint = sha("${blocks}${remainder}")
 }
+
+fn event_text(bytes []u8, error str) -> Result[str, str] => match bytes.to_str() {
+    Ok(value) => Ok(value)
+    Err(_) => Err(error)
+}
+
 fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str] {
     ro contract = sha(sha(tree).concat(sha(file("${dir}/registry.md")?)))
     ro config = sha(file("${dir}/executor.toml")?)
     ro input_hash = sha(file("${dir}/input.json")?)
     mut suffix = ""
     if has_path("${dir}/environment") {
-        suffix = ":env-v1:".concat(sha(file("${dir}/environment")?))
+        ro env_hash = sha(file("${dir}/environment")?)
+        suffix = ":env-v1:${env_hash}"
     }
     ro parts = dir.split("/").collect()
     ro id = parts[parts.len() - 1]
@@ -172,9 +180,11 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     ro raw = file("${dir}/inst.events")?
     ro source = artifact.concat(sha(trace))
     ro reuse = cache.source == source && raw.starts_with(cache.prefix)
-    if !reuse { copy_prefix(cache,blank_prefix()) }
+    if !reuse { copy_prefix(cache, blank_prefix()) }
     ro start = cache.prefix.byte_len()
-    ro tail = if start == 0 { raw } else { match raw.bytes()[start..].to_str() { Ok(v) => v, Err(_) => return Err("invalid event tail") } }
+    ro tail = if start == 0 { raw } else {
+        event_text(raw.bytes()[start..], "invalid event tail")?
+    }
     ro lines = tail.split("\n").collect()
     mut pinned = reuse
     mut last = cache.last
@@ -207,9 +217,11 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
     cache.source = source
     cache.last = last
     if lines.len() > 1 {
-        ro end = raw.byte_len() - lines[lines.len()-1].byte_len()
-        cache.prefix = if end == raw.byte_len() { raw } else { match raw.bytes()[..end].to_str() { Ok(v) => v, Err(_) => return Err("invalid event prefix") } }
-        cache.count += lines.len()-1
+        ro end = raw.byte_len() - lines[lines.len() - 1].byte_len()
+        cache.prefix = if end == raw.byte_len() { raw } else {
+            event_text(raw.bytes()[..end], "invalid event prefix")?
+        }
+        cache.count += lines.len() - 1
         cache.fingerprint = ""
     }
     mut journal = []JsonValue.new()
@@ -247,7 +259,7 @@ fn evidence(dir str, tree str, mut cache LivePrefix) Fs -> Result[JsonValue, str
 
 // ---- the report of `alula explain --history --json` (alula-explain-lookup v1): names only, bound to this tree ----
 fn digits(s str) -> bool {
-    if s.byte_len() == 0 { return false }
+    if s == "" { return false }
     for c in s.bytes() { if c < 48 || c > 57 { return false } }
     true
 }
@@ -793,88 +805,9 @@ fn boundary_view(path str, old str, report str, trusted str) Fs -> Result[JsonVa
     Ok(JsonValue.object(output))
 }
 
-fn label(cls str, value str) -> View => text(attrs().class(cls), value)
-fn control(cls str, value str) -> View => button(attrs().class(cls), value)
-fn Overview() -> View {
-    Tag("section", attrs().class("card overview-panel")) {
-        Tag("strong", attrs().class("overview-title")) {}
-        Tag("p", attrs().class("overview-text")) {}
-        Tag("details", attrs().class("overview-more")) {
-            Tag("summary", attrs()) { label("more-title", "Что подтверждено и чего мы не знаем") }
-            Tag("p", attrs().class("more-text")) {}
-        }
-        Tag("nav", attrs().class("overview-nav").attr("aria-label", "Разделы просмотра")) {
-            control("go-workspace", "Исполнение")
-            control("go-timeline", "История")
-            control("go-xp", "Диагностика")
-            control("open-doc", "Открыть файл машины")
-        }
-        Tag("section", attrs().class("version-panel")) {}
-        Tag("section", attrs().class("family-panel")) {
-            Tag("p", attrs()) { label("family-label", "Внешняя фикстура · связанные запуски текущей версии") }
-            Tag("div", attrs().class("family-body")) {}
-        }
-        Tag("details", attrs().class("time-panel")) {
-            Tag("summary", attrs()) { label("time-title", "Временная шкала") }
-            Tag("section", attrs().class("time-body")) {}
-        }
-        Tag("details", attrs().class("diagnosis-panel")) {
-            Tag("summary", attrs()) { label("diagnosis-title", "Почему выбран переход") }
-            Tag("section", attrs().class("diagnosis-body")) {}
-        }
-    }
-}
-fn App() -> View {
-    Tag("main", attrs().component("alula").class("app")) {
-        Tag("header", attrs().class("head")) {
-            label("brand", "Alula UI")
-            label("mode", "Просмотр")
-            label("status", "")
-        }
-        label("meta", "")
-        label("title", "")
-        Overview()
-        Tag("section", attrs().class("workspace")) {
-            Tag("section", attrs().class("card diagram")) {
-                Tag("div", attrs().class("bar")) {
-                    label("heading", "Граф состояний")
-                    control("farther", "−")
-                    control("closer", "+")
-                    control("fit", "Вписать")
-                }
-                Tag("div", attrs().class("canvas")) {}
-                label("note", "")
-            }
-            Tag("aside", attrs().class("card aside")) {
-                Tag("div", attrs().class("bar")) {
-                    control("info", "Состояние")
-                    control("effects", "Эффекты")
-                }
-                Tag("div", attrs().class("detail")) {}
-            }
-        }
-        Tag("section", attrs().class("card timeline")) {
-            Tag("div", attrs().class("bar")) {
-                label("heading", "История событий")
-                label("number", "")
-                control("back", "←")
-                control("forward", "→")
-                control("follow", "К последнему")
-            }
-            Tag("div", attrs().class("event-jump")) {
-                Tag("label", attrs().attr("for", "event-no")) { label("jump-title", "Событие №") }
-                Tag("input", attrs().id("event-no").class("event-no").attr("inputmode", "numeric")) {}
-                control("jump", "Перейти")
-                Tag("span", attrs().class("jump-error").attr("role", "status")) {}
-            }
-            Tag("div", attrs().class("track")) {}
-            label("caption", "")
-        }
-    }
-}
-fn page(model JsonValue, live bool) -> str => revision_page(model,live,"")
+fn page(model JsonValue, live bool) -> str => revision_page(model, live, "")
 fn revision_page(model JsonValue, live bool, revision str) -> str {
-    ro html = render(App())
+    ro html = embed_str("shell.html")
     ro css = embed_str("screen.css")
     ro graph = embed_str("graph.js")
     ro reader = embed_str("reader.js")
@@ -890,101 +823,156 @@ fn revision_page(model JsonValue, live bool, revision str) -> str {
     ro mode = if live { "true" } else { "false" }
     "<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${html}<script type='module'>\n${graph}\nconst initial=${data},live=${mode};const liveRevision='${revision}';\n${reader}\n${brief}\n${family}\n${timeview}\n${versions}\n${effects}\n${controller}\n${diagnosis}\n${app}\n</script></body></html>"
 }
-fn request(mut socket TcpStream, port str) Net -> str {
-    mut buf = []u8.new()
-    while buf.len() < 16384 {
-        match socket.read_bytes(4096) {
-            Err(_) => return ""
-            Ok(chunk) => {
-                if chunk.len() == 0 { return "" }
-                buf.append(chunk)
-            }
-        }
-        match buf.to_str() {
-            Err(_) => return ""
-            Ok(s) => {
-                if s.contains("\r\n\r\n") {
-                    if !s.to_ascii_lower().contains("\r\nhost: 127.0.0.1:${port}\r\n") { return "" }
-                    if s.starts_with("GET / HTTP/1.1\r\n") { return "/" }
-                    if s.starts_with("GET /model HTTP/1.1\r\n") {
-                        for header in s.to_ascii_lower().split("\r\n").collect() {
-                            if header.starts_with("x-viewer-revision: ") {
-                                ro words = header.split(" ").collect()
-                                if words.len() == 2 && digest_id(words[1]) { return words[1] }
-                            }
-                        }
-                        return "/model"
-                    }
-                    return ""
-                }
-            }
-        }
-    }
-    ""
-}
-fn exchange(mut socket TcpStream, path str, report str, url str, old str, trusted str, mut cache LivePrefix) Net Fs -> () {
+// The body of one admitted request; `serve` puts it on the wire.
+fn exchange(path str, report str, url str, old str, trusted str, mut cache LivePrefix) Fs -> str {
     ro local = old == "" && report == "" && has_path("${path}/machine.alula.json") &&
         !has_path("${path}/viewer.history.json")
     mut work = blank_prefix()
-    if local && url == cache.revision { copy_prefix(work,cache) }
-    ro result = if local { project_live(path,report,work) } else if old == "" {
-        project(path,report)
-    } else { boundary_view(path,old,report,trusted) }
-    ro model = match result { Ok(v) => v, Err(_) => JsonValue.null() }
+    if local && url == cache.revision { copy_prefix(work, cache) }
+    ro result = if local { project_live(path, report, work) } else if old == "" {
+        project(path, report)
+    } else { boundary_view(path, old, report, trusted) }
+    ro model = result ?? JsonValue.null()
     mut body = ""
-    if local && work.source != "" && get(model,"history").object().is_some() &&
+    if local && work.source != "" && get(model, "history").object().is_some() &&
         !has_path("${path}/viewer.history.json") {
         refresh_revision(work)
-        ro h = get(model,"history")
-        ro meta = obj([("step",get(h,"step")),("state",get(h,"state")),
-            ("taken",get(h,"taken")),("journal",get(h,"journal"))])
+        ro h = get(model, "history")
+        ro meta = obj([("step", get(h, "step")), ("state", get(h, "state")),
+            ("taken", get(h, "taken")), ("journal", get(h, "journal"))])
         ro revision = sha(work.source.concat(work.fingerprint).concat(meta.to_str()))
         ro base = work.revision
         work.revision = revision
-        copy_prefix(cache,work)
+        copy_prefix(cache, work)
         if url == "/" {
-            body = revision_page(model,true,revision)
+            body = revision_page(model, true, revision)
         } else if url == "/model" {
             body = model.to_str()
         } else if base == revision {
-            body = obj([("kind",JsonValue.str("unchanged")),("revision",JsonValue.str(revision))]).to_str()
+            body = obj([("kind", JsonValue.str("unchanged")), ("revision", JsonValue.str(revision))]).to_str()
         } else {
-            body = obj([("kind",JsonValue.str(if base == "" { "reset" } else { "append" })),
-                ("revision",JsonValue.str(revision)),("base",JsonValue.str(base)),
-                ("count",JsonValue.int(work.count)),("model",model)]).to_str()
+            body = obj([("kind", JsonValue.str(if base == "" { "reset" } else { "append" })),
+                ("revision", JsonValue.str(revision)), ("base", JsonValue.str(base)),
+                ("count", JsonValue.int(work.count)), ("model", model)]).to_str()
         }
     } else {
-        copy_prefix(cache,blank_prefix())
+        copy_prefix(cache, blank_prefix())
         ro visible = if local { JsonValue.null() } else { model }
-        body = if url == "/" { page(visible,true) } else { visible.to_str() }
+        body = if url == "/" { page(visible, true) } else { visible.to_str() }
     }
-    ro mime = if url == "/" { "text/html" } else { "application/json" }
-    ro head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.byte_len()}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
-    if socket.write_all(head.bytes()).is_ok() { ro _ = socket.write_all(body.bytes()) }
+    body
 }
-fn serve(path str, report str, port int, old str, trusted str) Net Fs Time Io -> () {
+// A projection may overlap another browser tab. Borrow only a matching
+// immutable prefix. Never hold the mutex during I/O or publish a stale result.
+#share
+type LiveCache value priv {
+    ro lock Mutex
+    revision str, source str, prefix str, last str
+    count int, fingerprint str, blocks str, offset int
+}
+
+fn LiveCache.new() -> LiveCache => {
+    lock: Mutex.new(), revision: "", source: "", prefix: "", last: "null",
+    count: 0, fingerprint: "", blocks: "", offset: 0
+}
+
+fn LiveCache @snapshot(url str) -> (str, LivePrefix, str) {
+    consume guard = @lock.lock()
+    if @revision != url { return (@revision, blank_prefix(), "null") }
+    mut work = blank_prefix()
+    work.revision = @revision
+    work.source = @source
+    work.prefix = @prefix
+    work.count = @count
+    work.fingerprint = @fingerprint
+    work.blocks = @blocks
+    work.offset = @offset
+    (@revision, work, @last)
+}
+
+fn LiveCache mut @publish(base str, work LivePrefix, last str) {
+    consume guard = @lock.lock()
+    if @revision != base { return }
+    @revision = work.revision
+    @source = work.source
+    @prefix = work.prefix
+    @last = last
+    @count = work.count
+    @fingerprint = work.fingerprint
+    @blocks = work.blocks
+    @offset = work.offset
+}
+
+fn LiveCache mut @respond(path str, report str, url str, old str, trusted str) Fs Time -> str {
+    mut pair = @snapshot(url)
+    mut cache = pair.1
+    cache.last = parse(pair.2) ?? JsonValue.null()
+    mut body = ""
+    with Fail[TimeoutError] = |_| interrupt () {
+        supervised(timeout: 20.to_seconds()) {
+            body = exchange(path, report, url, old, trusted, cache)
+        }
+    }
+    if body != "" { @publish(pair.0, cache, cache.last.to_str()) }
+    body
+}
+
+// Only an exact loopback `Host`, an exact `GET /` or `GET /model` and no
+// query reach the projection. Anything else is refused without a page.
+fn admitted(req ServerRequest, port str) -> str {
+    if req.method().str() != "GET" { return "" }
+    if req.headers().get_all("host").len() != 1 { return "" }
+    if req.headers().get_all("x-viewer-revision").len() > 1 { return "" }
+    if req.header("host") != Some("127.0.0.1:${port}") { return "" }
+    ro target = req.target()
+    if target == "/" { return "/" }
+    if target != "/model" { return "" }
+    match req.header("x-viewer-revision") {
+        Some(id) => if digest_id(id) { id } else { "/model" }
+        None => "/model"
+    }
+}
+fn answer(url str, body str) -> ServerResponse {
+    if body == "" { return ServerResponse.new(StatusCode.SERVICE_UNAVAILABLE) }
+    mut resp = ServerResponse.new(StatusCode.OK)
+    ro mime = if url == "/" { "text/html" } else { "application/json" }
+    resp.header("Content-Type", "${mime}; charset=utf-8")
+    resp.header("Cache-Control", "no-store")
+    resp.header("X-Content-Type-Options", "nosniff")
+    resp.header("Content-Security-Policy", "default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+    resp.body(body.bytes())
+}
+fn refused() -> ServerResponse => ServerResponse.new(StatusCode.FORBIDDEN)
+fn serve(path str, report str, port int, old str, trusted str) Fs Os Net Time Detach Log Io -> () {
     consume listener = match TcpListener.bind(SocketAddr.loopback(port)) {
         Ok(consume value) => value
-        Err(_) => { println("bind failed"); return }
+        Err(_) => { println("bind failed"); exit_process(1); return }
     }
     println("http://127.0.0.1:${port}/")
-    mut cache = blank_prefix()
-    while true {
-        consume conn = match listener.accept() {
-            Ok(consume value) => value
-            Err(_) => { listener.close(); return }
-        }
-        with Fail[TimeoutError] = |_| interrupt () {
-            mut url = ""
-            supervised(timeout: 3.to_seconds()) { url = request(conn, port.to_str()) }
-            if url != "" {
-                supervised(timeout: 20.to_seconds()) { exchange(conn, path, report, url, old, trusted, cache) }
-            }
-        }
-        conn.close()
+    mut live = LiveCache.new()
+    ro host = port.to_str()
+    ro gate Handler[Fs Time] = fn(_req ServerRequest) Fs Time -> ServerResponse => refused()
+    ro read_view Handler[Fs Time] = fn(req ServerRequest) Fs Time -> ServerResponse {
+        ro url = admitted(req, host)
+        if url == "" { return refused() }
+        ro body = live.respond(path, report, url, old, trusted)
+        answer(url, body)
     }
+    ro app = Router[Fs Time].new()
+        .fallback(gate)
+        .route("/", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+        .route("/model", MethodRouter[Fs Time].new().fallback(gate).get(read_view))!!
+    mut policy = ServerPolicy.new()
+    policy.max_inflight(4)
+    policy.max_body_bytes(0)
+    policy.max_requests_per_conn(1)
+    policy.max_header_bytes(16384)
+    policy.idle_deadline(3.to_seconds())
+    policy.header_deadline(3.to_seconds())
+    policy.read_deadline(3.to_seconds())
+    serve_router(listener, app, policy)
 }
-fn main() Fs Os Net Io Time -> () {
+fn main() Fs Os Net Io Time Detach Log -> () {
     ro a = args()
     if (a.len() == 8 || a.len() == 10) && a[2] == "--previous" && a[4] == "--evidence" && a[6] == "--trusted-report-sha256" {
         if a[1] == "" || a[3] == "" || a[5] == "" || !digest_id(a[7]) { exit_process(2) }

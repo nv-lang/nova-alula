@@ -13,25 +13,8 @@ const binary=process.argv[2]||process.env.CHROMIUM
 assert.ok(binary,'usage: node screen.test.mjs /absolute/chrome')
 const css=readFileSync(join(here,'src','screen.css'),'utf8')
 const app=['reader.js','brief.js','family.js','timeview.js','versions.js','effects.js','state.js','diagnosis.js','screen.js'].map(f=>readFileSync(join(here,'src',f),'utf8')).join('\n')
-const host=readFileSync(join(here,'src','viewer.nv'),'utf8')
-
-// The HTML skeleton mirrors App() in viewer.nv; the NovaUI graph client is replaced by a stub.
-const panel=`<div class="app">
-<div class="head"><span class="brand">Alula UI</span><span class="mode">Просмотр</span><span class="status"></span></div>
-<span class="meta"></span><span class="title"></span>
-<section class="card overview-panel">
-<strong class="overview-title"></strong><p class="overview-text"></p>
-<details class="overview-more"><summary>Что подтверждено и чего мы не знаем</summary><p class="more-text"></p></details>
-<nav class="overview-nav" aria-label="Разделы просмотра"><button class="go-workspace">Исполнение</button><button class="go-timeline">История</button><button class="go-xp">Диагностика</button><button class="open-doc">Открыть файл машины</button></nav>
-<section class="version-panel"></section><section class="family-panel"><div class="family-body"></div></section>
-<details class="time-panel"><summary>Временная шкала</summary><section class="time-body"></section></details>
-<details class="diagnosis-panel"><summary>Почему выбран переход</summary><section class="diagnosis-body"></section></details></section>
-<div class="workspace"><div class="card diagram"><div class="bar"><span class="heading">Граф состояний</span><button class="farther">−</button><button class="closer">+</button><button class="fit">Вписать</button></div>
-<div class="canvas"></div><span class="note"></span></div>
-<div class="card aside"><div class="bar"><button class="info">Состояние</button><button class="effects">Эффекты</button></div><div class="detail"></div></div></div>
-<div class="card timeline"><div class="bar"><span class="heading">История событий</span><span class="number"></span><button class="back">←</button><button class="forward">→</button><button class="follow">К последнему</button></div>
-<div class="event-jump"><label for="event-no">Событие №</label><input id="event-no" class="event-no" inputmode="numeric"><button class="jump">Перейти</button><span class="jump-error" role="status"></span></div>
-<div class="track"></div><span class="caption"></span></div></div>`
+// Use the same rendered NovaUI App as offline and live. Only the graph API is stubbed here.
+const panel=readFileSync(join(here,'src','shell.html'),'utf8')
 const stub=`const mountGraph=(box,data,{onSelect})=>{box.innerHTML='<svg></svg>';return{update(){},destroy(){box.replaceChildren()},fit(){},zoomBy(){}}}`
 const page=(model,live)=>`<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Alula UI</title><style>${css}</style><body>${panel}<script type='module'>\n${stub}\nconst initial=${JSON.stringify(model).replace(/</g,'\\u003c')},live=${live};\n${app}\n</script></body></html>`
 
