@@ -222,7 +222,8 @@ test('painting into the same root replaces the previous content and keeps one cu
   paintVersions(root,m,2,()=>{})
   assert.equal(find(root,'vx-go').filter(b=>b.getAttribute('aria-current')==='step').length,1)
   assert.equal(find(root,'vx-seg').length,2)
-  assert.equal(root.children.length,3)
+  assert.equal(find(root,'vx-cmp').length,1)
+  assert.equal(root.children.length,4)
 })
 
 test('review: starts [0,3] on 14 events own the tail without gaps',()=>{
@@ -370,4 +371,18 @@ test('visits are list items of buttons and titles count events from one',()=>{
   const titles=find(root,'vx-go').map(b=>b.title)
   assert.deepEqual(titles,['№1 · A · вход 1','№2 · B · вход 1','№3 · A · вход 2','№4 · C · вход 1'])
   assert.equal(find(root,'vx-go')[2].textContent,'◇ A · вход 2 · №3','the visible number matches the title')
+})
+
+function boundary(before, after) {
+  const tree = rows => ({meta:{initial:'Wait'}, states:[{node:{name:'Wait'}, rows}], common:[], ends:[]})
+  const m = model([ev('A'),ev('B')],[version(0,{tree:tree(before)}),version(1,{tree:tree(after)})])
+  return text(find(paint(m,0).root,'vx-cmp')[0])
+}
+test('real projected node and rule number identify changed targets and restart',()=>{
+  const row = {n:1,event:'answer',to:'Done',guard:'>=',restart:false}
+  const out = boundary([row],[{...row,to:'Failed',guard:'<',restart:true}])
+  assert.match(out,/Wait#1.*Done.*>=.*Wait#1.*Failed.*перезапуск/)
+  assert.match(out,/разные входные данные/)
+  assert.match(boundary([row,row],[row]),/Нельзя однозначно/)
+  assert.doesNotMatch(boundary([row],[{...row,guard:'SECRET'}]),/SECRET/)
 })

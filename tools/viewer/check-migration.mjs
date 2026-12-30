@@ -84,6 +84,7 @@ try{
     await until(()=>fetch(url+'model').then(r=>r.ok,()=>false))
     assert.deepEqual(await (await fetch(url+'model')).json(),model)
     await visit(url)
+    assert.match(await evaluate("document.querySelector('.vx-cmp').textContent"),/Wait#1[^]*Done[^]*Wait#1[^]*Failed/)
     assert.match(await evaluate("document.querySelector('.vx-bound').innerText"),/засвидетельствован/)
     for(const i of [1,0,1]){
       await evaluate("document.querySelectorAll('.vx-go')["+i+"].click()")

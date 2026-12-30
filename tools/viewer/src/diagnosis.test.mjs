@@ -21,7 +21,7 @@ function element(tag){
   const e={tagName:tag.toUpperCase(),children:kids,dataset:{},
     get textContent(){return (e._text||'')+kids.map(k=>k.textContent).join('')},
     set textContent(v){e._text=String(v);kids.length=0},
-    append(...n){for(const x of n)kids.push(x)},
+    append(...n){for(const x of n){x.parent=e;kids.push(x)}},
     replaceChildren(...n){kids.length=0;e._text='';e.append(...n)},
     setAttribute(k,v){attrs[k]=String(v)},getAttribute:k=>attrs[k]??null,
     set className(v){attrs.class=String(v)},get className(){return attrs.class??''}}
@@ -37,10 +37,10 @@ const paint=d=>{
   return root
 }
 
-const row=(n,to,event)=>({n,to,event:{kind:'event',secret:'RAW'},state:'Mid',guard:{raw:'RAW'}})
+const row=(n,to,event,guard)=>({n,to,event:{kind:'event',secret:'RAW'},state:'Mid',guard,restart:n===1})
 const tree=()=>({meta:{machine:'Probe',initial:'Ask',revision:'r1'},states:[
-  {node:{name:'Ask',kind:'plain'},rows:[row(1,'Mid','e'),row(0,'x','e')],accept:[]},
-  {node:{name:'Mid',kind:'plain'},rows:[row(1,'Done','e'),row(2,'Done','e'),row(3,'Ask','e')],accept:[{n:0,to:'Done',event:{kind:'a'}}]},
+  {node:{name:'Ask',kind:'plain'},rows:[row(1,'Mid','e','Ask#1 == 9 || !(x < 2)'),row(0,'x','e')],accept:[]},
+  {node:{name:'Mid',kind:'plain'},rows:[row(1,'Done','e','n >= 1 && str != zzz'),row(2,'Done','e',''),row(3,'Ask','e','bad guard')],accept:[{n:0,to:'Done',event:{kind:'a'}}]},
   {node:{name:'Done',kind:'final'},rows:[],accept:[]}],common:[{n:1,to:'Done',event:{kind:'c'}}],ends:[{n:1,state:'Done'}]})
 const ev=(code,step,state='Mid',request)=>({code,record:{step,state,request,params:{secret:'RAW'}}})
 const history=(events,extra={})=>({trace:'t',artifact:'a',step:2,state:'Mid',events,taken:[],journal:[],...extra})
@@ -53,6 +53,33 @@ const saved=[ev('machine_started',0,'Ask'),ev('snapshot_ordered',2,'Mid')]
 
 test('model without report: taken bound exactly as screen.js binds it, nothing else claimed',()=>{
   const d=D(model(null,saved))
+  // Plain summary first, then the gaps; the taken row is explained by the tree without inventing anything.
+  assert.deepEqual(d.summary.map(x=>[x.kind,x.label]),[['fact','Пройденная строка'],['unknown','Решение'],['unknown','Эффект']])
+  assert.match(d.summary[1].text,/причина выбора строки не известны/)
+  assert.match(d.gaps.at(-1),/связь этих трёх записей/)
+  const full=D(model(report([check('Mid#1','chosen'),check('Mid#2','guard_false')]),saved,{taken:['Mid#1']}))
+  assert.deepEqual(full.summary.map(x=>x.kind),['fact','restored','restored','unknown'])
+  assert.match(full.summary[0].text,/1 строку: Mid#1\.$/)
+  assert.match(full.summary[1].text,/^Mid → Done · строка с перезапуском · форма условия: >= && != \(без значений\)\. \(прочитано из схемы участка\)\.$/)
+  assert.match(full.summary[2].text,/По отчёту: шаг 2, Mid → Done\. .*ложны по отчёту/)
+  assert.deepEqual(full.report.path.map(x=>x.kind),['restored','restored','restored','restored'])
+  assert.match(full.report.path[1].text,/проверки строк в таком порядке: №1 Mid#1 — выбрана; №2 Mid#2 — не выбрана\.$/)
+  assert.deepEqual(full.report.path[2],{kind:'restored',label:'Выбор',text:'Выбрана строка Mid#1.'})
+  assert.deepEqual(full.report.checks.map(c=>[c.pattern,c.guard,c.shape,c.restart]),[['matched','true','форма условия: >= && != (без значений).',true],['matched','false','операторы условия не названы.',false]])
+  assert.equal(full.gaps.some(g=>/Шаг: отчёт описывает шаг 2/.test(g)),true)
+  assert.equal(full.gaps.some(g=>/Независимой квитанции нет/.test(g)),true)
+  const page2=paint(full)
+  assert.match(text(page2),/Коротко/)
+  assert.match(text(page2),/Путь решения по отчёту/)
+  assert.match(text(page2),/событие подошло; условие истинно · строка с перезапуском · форма условия: >= && != \(без значений\)\./)
+  assert.match(text(page2),/Чего не хватает до доказательства/)
+  assert.doesNotMatch(text(page2),/secret|RAW/)
+  const noTree=D({...model(report([check('Mid#1','chosen')]),saved,{taken:['Mid#1']}),versions:[{start:2,tree:tree()}]})
+  assert.equal(noTree.summary[1].kind,'unknown')
+  assert.equal(noTree.report.checks[0].shape,'форма условия не известна: схемы участка нет.')
+  assert.match(noTree.gaps.join(),/Mid#1: Схема участка не загружена/)
+  const shape=D(model(report([check('Mid#1','chosen'),{row:'Mid#2',outcome:'skipped'}]),saved,{taken:['Mid#3']})).report.checks
+  assert.deepEqual(shape.map(c=>[c.pattern,c.guard]),[['matched','true'],['not_evaluated','not_evaluated']])
   assert.equal(d.taken.kind,'fact')
   assert.equal(d.taken.status,'confirmed')
   assert.equal(d.report.present,false)
@@ -73,7 +100,7 @@ test('model without report: taken bound exactly as screen.js binds it, nothing e
   assert.match(earlier.text,/не последнее событие/)
   assert.equal(D({meta:{}}).taken.status,'no_history')
   const page=paint(d)
-  assert.equal(kinds(page)[0],'unknown')
+  assert.equal(kinds(page)[0],'fact')
   assert.match(text(page),/отсутствует: порядок проверок и причины не известны/)
   assert.doesNotMatch(text(page),/RAW/)
 })
@@ -283,4 +310,55 @@ test('seeking a request reuses the journal index until a new delivery replaces t
   history.journal=[other]
   assert.equal(D({history},0).request.journal.length,0)
   assert.ok(reads>first)
+})
+
+test('guard shape keeps operators and the words literal, other, else; operands and raw values never reach the page',()=>{
+  const shaped=()=>({...tree(),states:[{node:{name:'Mid'},rows:[row(1,'Done','e','x == secret42 && literal'),row(2,'Done','e','!(n < 2) || other'),row(3,'Done','e','else'),row(4,'Done','e','RAW secret')]}]})
+  const m=model(report([check('Mid#1','chosen')],{matched_rows:['Mid#1']}),saved)
+  const alt=D({...m,...shaped()}).report.checks
+  assert.deepEqual(alt.map(c=>c.shape),['форма условия: == && литерал (без значений).'])
+  const all=D({...m,...shaped(),explanation:report([1,2,3,4].map(n=>check('Mid#'+n,'chosen')))}).report.checks
+  assert.deepEqual(all.map(c=>c.shape),['форма условия: == && литерал (без значений).','форма условия: ! < || иное (без значений).','форма условия: иначе (без значений).','операторы условия не названы.'])
+  assert.equal(all[0].restart,true)
+  assert.equal(all[1].restart,false)
+  const page=paint(D({...m,...shaped()}))
+  assert.doesNotMatch(text(page),/secret42|RAW/)
+})
+
+test('why a row is not read is named exactly: no scheme, absent row, duplicate identifier, unnamed identifier',()=>{
+  const base=model(report([check('Mid#1','chosen'),check('Mid#9','chosen'),check('end:Ask#7','chosen')],{matched_rows:['Mid#1']}),saved,{taken:['Mid#1','Mid#9']})
+  const twice={...base,ends:[...base.ends,{state:'Ask',n:7},{state:'Ask',n:7}],states:[...base.states,{node:{name:'Other'},rows:[row(1,'Done','e','x > 1')]}]}
+  const r=D(twice).report
+  assert.deepEqual(r.checks.map(c=>[c.known,c.reason,c.shape]),[[true,'read','форма условия: >= && != (без значений).'],
+    [false,'absent','форма условия не известна: строки нет в схеме участка.'],[false,'duplicate','форма условия не известна: строка в схеме не однозначна.']])
+  // The duplicated row keeps the first meaning but is never read as one certain row.
+  assert.doesNotMatch(r.checks[2].text,/> 1/)
+  assert.match(r.integrity.join(),/Выбранная строка Mid#9 отсутствует в схеме машины/)
+  assert.match(r.integrity.join(),/Выбранная строка end:Ask#7 не однозначна в схеме/)
+  const t=D(twice).taken
+  assert.equal(t.status,'confirmed')
+  assert.deepEqual(t.details.map(x=>[x.row,x.kind,x.reason]),[['Mid#1','restored','read'],['Mid#9','unknown','absent']])
+  assert.match(t.details[0].text,/строка с перезапуском · форма условия: >= && != \(без значений\)\./)
+  assert.match(t.details[1].text,/^Строка отсутствует в схеме участка/)
+  assert.doesNotMatch(t.details[1].text,/не загружена|схемы нет/)
+  const page=paint(D(twice))
+  assert.equal(kinds(page).filter(k=>k==='unknown').length>4,true)
+  const unnamed=D(model(report([{row:'a/b',outcome:'chosen'}],{matched_rows:[]}),saved)).report
+  assert.equal(unnamed.checks[0].reason,'no_id')
+  assert.equal(unnamed.checks[0].shape,'форма условия не известна: идентификатор строки не назван.')
+  assert.match(unnamed.integrity.join(),/Выбранная строка — не названа отчётом/)
+  const whole=D({...model(report([check('Mid#1','chosen')],{matched_rows:['Mid#1']}),saved),
+    states:[{node:{name:'Mid'},rows:[row(1,'Done','e','elsewhere x != otherness literalness')]}]}).report.checks[0]
+  assert.equal(whole.shape,'форма условия: != (без значений).')
+  assert.doesNotMatch(JSON.stringify(D(twice)),/RAW|secret/)
+})
+
+test('the paint shows the guard shape for a confirmed taken row in every place the row is listed',()=>{
+  const d=D(model(report([check('Mid#1','chosen')],{matched_rows:['Mid#1']}),saved,{taken:['Mid#1']}))
+  const page=paint(d)
+  const wanted=['Коротко','Строки снимка','Условия строк · восстановлено из исхода проверки']
+  const lines=walk(page).filter(x=>x.className.split(' ').includes('dg-item')&&walk(x).some(k=>k.textContent.includes('Mid#1'))&&wanted.includes(x.parent.getAttribute('aria-label'))&&!walk(x).some(k=>['Пройденная строка','Снимок'].includes(k.textContent)))
+  const owners=lines.map(l=>l.parent.getAttribute('aria-label'))
+  assert.deepEqual([...new Set(owners)].sort(),[...wanted].sort())
+  for(const l of lines)assert.match(l.textContent,/форма условия: >= && != \(без значений\)/)
 })

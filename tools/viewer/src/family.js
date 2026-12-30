@@ -62,7 +62,48 @@ function linkNotes(l){
   return out
 }
 const via=l=>l.attempt?'шаг '+(l.attempt.step??'—')+' · запрос '+l.request:'связь с родителем не подтверждена'
-
+// Why a link is not confirmed, in one short phrase for the overview.
+const why=l=>({'no-request':'потомок без запроса','no-order':'заказ не найден в истории родителя','other-step':'шаг модели не совпадает с заказами',
+  'ambiguous':'заказ неоднозначен'})[l.verdict]||''
+// One line of the overview for a link: what is known about it, and nothing about outcome.
+const linkState=l=>!l.child||l.cut
+  ?'связь с родителем '+(l.attempt&&l.used===1?'подтверждена · '+via(l):'не подтверждена'+(why(l)?' · '+why(l):''))+' · '+(l.cut?'вложение глубже не показано':'журнал потомка не получен')
+  :l.attempt&&l.used===1?'связь подтверждена · '+via(l):'связь не подтверждена · '+why(l)
+// Orders of a run and what its own history and model hold for each. One pass over the
+// events of this version: for an order, only records with the same request at a later position are
+// counted. A request ordered more than once is ambiguous and skipped, as for links; an order without
+// a step is skipped. Nothing here says that an order is open, closed, progressing or done: a record
+// with the same request is a record, and its absence is an absence. At most WAIT_ROWS rows are returned.
+const WAIT_ROWS=200
+function waitRows(run){
+  const orders = new Map()
+  const linked = new Map()
+  for (const link of run.links) {
+    if (!link.attempt || link.used !== 1) continue
+    linked.set(link.attempt.i, !!link.child)
+  }
+  for (const [i, event] of run.events.entries()) {
+    if (!event.request) continue
+    if (event.code === 'request_ordered') {
+      const ambiguous = orders.has(event.request) || int(event.step) == null
+      orders.set(event.request, ambiguous ? null : {i, step:event.step, record:null})
+    } else {
+      const order = orders.get(event.request)
+      if (order && !order.record) order.record = event
+    }
+  }
+  const rows = []
+  let total = 0
+  for (const [request, order] of orders) {
+    if (!order) continue
+    total++
+    if (rows.length >= WAIT_ROWS) continue
+    const child = !linked.has(order.i) ? 'потомка в модели нет'
+      : linked.get(order.i) ? 'журнал потомка доставлен' : 'журнал потомка не доставлен'
+    rows.push({request, step:order.step, record:order.record, child})
+  }
+  return {rows, total}
+}
 function mountRunFamily(root,options){
   const onSelect=typeof options?.onSelect==='function'?options.onSelect:null
   const el=(p,t,v='',cls='')=>{const e=document.createElement(t);e.textContent=v;if(cls)e.className=cls;p.append(e);return e}
@@ -76,14 +117,23 @@ function mountRunFamily(root,options){
   const live=el(section,'span','','rf-live')
   live.setAttribute('aria-live','polite')
   const summary=el(section,'p','','rf-summary')
+  // The overview: every run and every undelivered link of the family, one row each, whatever
+  // is expanded in the tree. Keyboard moves over its rows.
+  const overview=el(section,'ul','','rf-overview')
+  overview.setAttribute('aria-label','Все запуски семьи')
+  css(overview,{paddingLeft:'0',margin:'6px 0 0',listStyle:'none'})
   const tree=el(section,'ul','','rf-tree')
   css(tree,{paddingLeft:'clamp(8px,3vw,18px)',margin:'6px 0 0'})
   const detail=el(section,'section','','rf-detail')
   css(detail,{overflow:'auto',marginTop:'10px'})
   // events: the chosen event of every run met so far, by run key; a run keeps it while the family lives.
-  const state={run:null,open:new Set(),events:new Map(),sel:null,shape:null,tv:null}
+  const state={run:null,open:new Set(),events:new Map(),sel:null,shape:null,tv:null,order:[]}
   let destroyed=false,time=null,eventLine=null
   const idof=run=>run.key||'p:'+run.path
+  // The runs from the root to the one with this id, or nothing.
+  const chain=(run,id,done=[])=>{if(idof(run)===id)return[...done,run]
+    for(const l of run.links){if(!l.child)continue;const hit=chain(l.child,id,[...done,run]);if(hit)return hit}return null}
+  const choose=run=>{const id=idof(run);if(state.sel.id!==id){state.sel={id};render();report(locate(state.run,id)||run)}}
   const stopTime=()=>{state.tv?.destroy();state.tv=null}
   const find=(n,test)=>{if(test(n))return n;for(const c of n.children){const hit=find(c,test);if(hit)return hit}return null}
   const locate=(run,id)=>!run?null:idof(run)===id?run:run.links.reduce((hit,l)=>hit||locate(l.child,id),null)
@@ -130,7 +180,7 @@ function mountRunFamily(root,options){
     pick.setAttribute('aria-pressed',String(chosen))
     el(pick,'span',' · выбран','rf-mark').hidden=!chosen
     // Another run becomes the selection at its latest event; the same run keeps its event.
-    pick.onclick=()=>{if(state.sel.id!==id){state.sel={id};render();report(run)}}
+    pick.onclick=()=>choose(run)
     el(row,'span',(run.finished?'финиш записан':'нет записи о финише')+' · событий: '+run.events.length,'rf-status').style.fontSize='13px'
     if(parent)note(li,'Родитель: '+(parent.attempt?via(parent):'связь не подтверждена')+(run.id?' · идентификатор '+run.id:''))
     if(seen.has(id)){note(li,'Повтор запуска внутри своей ветви: вложение не показано.');return}
@@ -157,34 +207,107 @@ function mountRunFamily(root,options){
       renderRun(inner,l.child,l,new Set([...seen,id]))
     }
   }
-  // The path from the root to a run, one line of confirmed parent steps.
-  function pathTo(run,id,done){
-    if(idof(run)===id)return done
-    for(const l of run.links){
-      if(!l.child)continue
-      const hit=pathTo(l.child,id,done+(done?' → ':'')+(l.attempt?via(l):'шаг не подтверждён · запрос '+(l.request||'—')))
-      if(hit)return hit
-    }
-    return ''
+  // The path from the root to a run, one hop per span; the last hop is the run itself.
+  function pathLine(box,run,chosen){
+    const line=el(box,'p','','rf-path '+(chosen===run?'rf-path-root':'rf-path-child'))
+    line.setAttribute('aria-label','Путь к выбранному запуску')
+    if(chosen===run){line.textContent='Корень показанного дерева';return}
+    el(line,'span','Родители: ','rf-path-lead')
+    const line0=chain(run,idof(chosen))||[]
+    line0.slice(0,-1).forEach((r,n)=>{
+      const l=r.links.find(x=>x.child&&idof(x.child)===idof(line0[n+1]))
+      el(line,'span',(n?' → ':'')+(l?.attempt&&l.used===1?via(l):'шаг не подтверждён · запрос '+(l?.request||'—')),'rf-hop'+(n===line0.length-2?' rf-hop-last':''))
+    })
+    return line
   }
+  // Rows of the overview, in drawing order: a run, then for each of its links a gap or a subtree.
+  function orderOf(run){
+    const out=[]
+    const walk=(r,parent)=>{out.push({run:r,parent});for(const l of r.links)!l.child||l.cut?out.push({gap:l}):walk(l.child,l)}
+    walk(run,null)
+    return out
+  }
+  function renderOverview(run,chosen,path){
+    for(const row of state.order){
+      const id=row.run?idof(row.run):null,selected=id!==null&&state.sel.id===id,on=id!==null&&path.has(id)
+      const li=el(overview,'li','','rf-overview-row'+(selected?' rf-selected':'')+(on?' rf-on-path':''))
+      if(row.gap){
+        el(li,'p',linkState(row.gap),'rf-overview-gap')
+        continue
+      }
+      const r=row.run,pick=el(li,'button',r.name,'rf-select rf-overview-select')
+      press(pick)
+      pick.dataset.rfFocus='o:'+r.path
+      pick.tabIndex=selected?0:-1
+      pick.setAttribute('aria-pressed',String(selected))
+      if(selected)pick.setAttribute('aria-current','true')
+      pick.onclick=()=>choose(r)
+      if(on)el(pick,'span',' · на пути к выбранному','rf-mark')
+      el(li,'span',(row.parent?linkState(row.parent):'корень')+' · '+(r.finished?'финиш записан':'нет записи о финише')+' · событий: '+r.events.length,'rf-overview-status').style.fontSize='13px'
+    }
+  }
+  // Arrow keys on a row of the overview: up and down along the rows, left to the parent,
+  // right to the first child with a journal. The selection follows the focus.
+  function onKey(e){
+    if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
+    const key=e.target?.dataset?.rfFocus
+    if(typeof key!=='string'||!key.startsWith('o:'))return
+    const at=state.order.findIndex(r=>r.run&&'o:'+r.run.path===key)
+    if(at<0||!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End'].includes(e.key))return
+    e.preventDefault?.()
+    const pathOf=state.order[at].run.path
+    let next=null
+    if(e.key==='ArrowDown')next=state.order.slice(at+1).find(r=>r.run)
+    else if(e.key==='ArrowUp')next=state.order.slice(0,at).reverse().find(r=>r.run)
+    else if(e.key==='Home')next=state.order[0]
+    else if(e.key==='End')next=state.order.slice().reverse().find(r=>r.run)
+    // The path of the parent: everything before the last position; '' is the root.
+    else if(e.key==='ArrowLeft')next=state.order.find(r=>r.run&&r.run.path===(pathOf.lastIndexOf('.')<0?'':pathOf.slice(0,pathOf.lastIndexOf('.'))))
+    else next=state.order.find(r=>r.run&&r.run.path.startsWith(pathOf+'.')&&r.run.path.slice(pathOf.length+1).indexOf('.')<0)
+    if(!next||!next.run)return
+    state.sel={id:idof(next.run)}
+    render()
+    report(next.run)
+    find(section,n=>n.dataset?.rfFocus==='o:'+next.run.path)?.focus?.()
+  }
+  section.onkeydown=onKey
   function render(){
     const active=document.activeElement
     const focus=active&&root.contains(active)?active.dataset?.rfFocus:null
     stopTime()
-    tree.replaceChildren();detail.replaceChildren()
+    overview.replaceChildren();tree.replaceChildren();detail.replaceChildren()
     summary.textContent=''
     const run=state.run
     if(!run)return
     const confirmed=run.links.filter(l=>l.attempt&&l.used===1&&l.child).length
+    const claimed=new Set(run.links.map(l=>l.attempt?.i)),unclaimed=run.events.filter((e,i)=>e.code==='request_ordered'&&e.request&&!claimed.has(i)).length
     summary.textContent='Запуск «'+run.name+'» · потомков в модели: '+run.links.length+' · подтверждено историей: '+confirmed+
-      ' · не доставлено: '+(run.links.length-run.links.filter(l=>l.child).length)+'. Отсутствующий журнал потомка не означает успех.'
-    renderRun(tree,run,null,new Set())
-    const chosen=locate(run,state.sel.id)||run,id=state.sel.id
+      ' · не доставлено: '+(run.links.length-run.links.filter(l=>l.child).length)+' · заказов без потомка в модели: '+unclaimed+'. Отсутствующий журнал потомка не означает успех.'
+    const chosen=locate(run,state.sel.id)||run,id=idof(chosen)
     select(chosen)
+    state.order=orderOf(run)
+    const path=new Set((chain(run,id)||[]).map(idof))
+    renderOverview(run,chosen,path)
+    renderRun(tree,run,null,new Set())
     el(detail,'h3',chosen.name,'rf-heading')
     note(detail,chosen.key?'Ключ запуска получен, в страницу не выводится.':'Ключ запуска отсутствует: смена и повтор запуска не различаются.')
     if(chosen.id)note(detail,'Идентификатор: '+chosen.id)
-    note(detail,chosen===run?'Корень показанного дерева':'Родители: '+pathTo(run,id,''))
+    pathLine(detail,run,chosen)
+    // Orders of the chosen run: a record with the same request, or the absence of one.
+    const {rows:waits,total}=waitRows(chosen)
+    if(total){
+      const list=el(detail,'ul','','rf-waits')
+      list.setAttribute('aria-label','Заказы запуска и записи о них')
+      css(list,{paddingLeft:'clamp(8px,3vw,18px)',margin:'6px 0 0'})
+      for(const w of waits){
+        const li=el(list,'li','','rf-wait '+(w.record?'rf-wait-recorded':'rf-wait-unrecorded'))
+        el(li,'span','Заказ «'+w.request+'» · шаг '+w.step+' · ','rf-wait-order')
+        el(li,'span',w.record?'дальше в истории есть запись '+w.record.code+' с этим запросом · шаг '+(w.record.step??'—')
+          :'дальше в истории записей с этим запросом нет','rf-wait-state')
+        el(li,'span',' · '+w.child,'rf-wait-child')
+      }
+      if(total>waits.length)note(detail,'Показано заказов: '+waits.length+' из '+total+'.')
+    }
     note(detail,chosen.finished?'Запись о финише есть. Она подтверждает завершение журнала, а не успех результата.'
       :'Записи о финише нет: запуск мог продолжаться или оборваться.')
     if(!chosen.events.length)note(detail,'История не загружена: события и время не известны.')

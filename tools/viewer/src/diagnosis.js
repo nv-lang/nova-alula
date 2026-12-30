@@ -14,9 +14,13 @@ const has=(o,k)=>Object.hasOwn(obj(o),k)
 // Row identifiers only: a string with a separator is never echoed to the page.
 const rowId=r=>typeof r==='string'&&r&&!/[\/\\\s]/.test(r)?r:''
 const safeWord=/^[A-Za-z0-9_-]{1,64}$/
-const outcomes={chosen:'выбрана',guard_true:'условие истинно',guard_false:'ложь: условие ложно',
-  guard_error:'ошибка вычисления условия',pattern_false:'событие не подошло, условие не вычислялось',
-  skipped:'пропущена без вычисления',no_row:'совпадений нет в просмотренном списке'}
+// Guard results are not in the report: they are reconstructed from the check outcome, one meaning per outcome, never a value.
+const guardOf=o=>({chosen:['matched','true'],guard_true:['matched','true'],guard_false:['matched','false'],guard_error:['matched','error'],
+  pattern_false:['mismatch','not_evaluated'],skipped:['not_evaluated','not_evaluated']})[o]||['unknown','unknown']
+const patternNames={matched:'событие подошло',mismatch:'событие не подошло',not_evaluated:'не вычислялось',unknown:'не известно'}
+const guardNames={true:'условие истинно',false:'условие ложно',error:'ошибка вычисления условия',not_evaluated:'условие не вычислялось',unknown:'условие не известно'}
+const outcomes={chosen:'выбрана',guard_true:'не выбрана',guard_false:'не выбрана',guard_error:'не выбрана',pattern_false:'не выбрана',
+  skipped:'не выбрана',no_row:'не выбрана'}
 const verdicts={match:['Совпадает','Запись состояния совпадает с повторным вычислением на сверённой части шагов.'],
   mismatch:['Расхождение','Хотя бы одно состояние до шага отчёта расходится с записью. Восстановленные строки записью не опровергнуты и не подтверждены.'],
   not_recorded:['Не сверено','Записи состояния для сверки нет: это не успех и не ошибка.'],
@@ -52,44 +56,72 @@ function segmentOf(model,cursor){
     {tree:null,from:to,to:claimed.find(s=>s>to)??events.length,position:'gap',last:!claimed.some(s=>s>to)}
 }
 // Rows of a tree by the identifiers explain uses: `State#n`, `common#n`, `end:State#n`, `accept:State#n`; a bare name is its end.
+// The tree carries only the shape of a guard: its operators and the words literal, other, else; never operands.
+// Anything else in the string is dropped; a word counts only as a whole word (not inside another one).
+const shapeNames={literal:'литерал',other:'иное',else:'иначе'}
+const guardShape=g=>typeof g==='string'?[...new Set(g.match(/==|!=|<=|>=|<|>|&&|\|\||!|\b(?:literal|other|else)\b/g)||[])].map(t=>shapeNames[t]||t).join(' '):''
 function index(tree){
-  const rows=new Map(),add=(id,from,to,event)=>{
-    if(!id||rows.has(id))return
-    rows.set(id,{id,from,to:to==='@same'&&from?from:to,event:text(event,80)})
+  const rows=new Map(),add=(id,from,to,event,r)=>{
+    // A repeated identifier is remembered and never resolved to one of its rows.
+    if(!id)return
+    if(rows.has(id)){(rows.dup??=new Set()).add(id);return}
+    rows.set(id,{id,from,to:to==='@same'&&from?from:to,event:text(event,80),guard:r?guardShape(obj(r).guard):'',restart:!!r&&obj(r).restart===true})
   }
   for(const s of list(obj(tree).states)){
     const from=text(obj(s.node).name)
-    for(const r of list(s.rows))add(from+'#'+obj(r).n,from,text(obj(r).to),obj(r).event)
+    for(const r of list(s.rows))add(from+'#'+obj(r).n,from,text(obj(r).to),obj(r).event,r)
     // A row on acceptance is taken on entering the state: where from is not named by the tree.
-    for(const r of list(s.accept))add('accept:'+from+'#'+obj(r).n,'',text(obj(r).to),obj(r).event)
+    for(const r of list(s.accept))add('accept:'+from+'#'+obj(r).n,'',text(obj(r).to),obj(r).event,r)
     add(from,from,'','')
   }
-  for(const [i,r] of list(obj(tree).common).entries())add('common#'+obj(r).n,'',text(obj(r).to),obj(r).event)
-  for(const r of list(obj(tree).ends))add('end:'+text(obj(r).state)+'#'+obj(r).n,text(obj(r).state),'',obj(r).event)
+  for(const [i,r] of list(obj(tree).common).entries())add('common#'+obj(r).n,'',text(obj(r).to),obj(r).event,r)
+  for(const r of list(obj(tree).ends))add('end:'+text(obj(r).state)+'#'+obj(r).n,text(obj(r).state),'',obj(r).event,r)
   return rows
+}
+// What a row identifier means in the indexed tree: the reason it cannot be read is named exactly, never "no scheme" for
+// a row that is merely absent, unnamed or twice present. `guard` is the shape of the condition, `known` says the row was read.
+function meaningOf(rows,id){
+  const fail=(reason,shape,text)=>({known:false,reason,shape,text})
+  if(!rows)return fail('no_tree','форма условия не известна: схемы участка нет.','Схема участка не загружена: исход, цель, условие и событие строки не известны.')
+  if(!id)return fail('no_id','форма условия не известна: идентификатор строки не назван.','Идентификатор строки не назван: строку в схеме найти нельзя.')
+  if(rows.dup?.has(id))return fail('duplicate','форма условия не известна: строка в схеме не однозначна.','В схеме участка несколько строк с этим идентификатором: какая имеется в виду, не известно.')
+  const r=rows.get(id)
+  if(!r)return fail('absent','форма условия не известна: строки нет в схеме участка.','Строка отсутствует в схеме участка: исход, цель, условие и событие строки не известны.')
+  return {known:true,reason:'read',row:r,guard:r.guard,
+    shape:r.guard?'форма условия: '+r.guard+' (без значений).':'операторы условия не названы.',
+    text:(r.from?r.from+' → ':'')+(r.to||'цель не названа')+(r.event?' по событию «'+r.event+'»':'')+(r.restart?' · строка с перезапуском':'')}
 }
 
 // Taken rows are data of the snapshot, read as screen.js reads them: only for the last event, when it is the Save of the snapshot's own step.
-function takenOf(h,events,cursor){
+function takenOf(h,events,cursor,tree){
   if(!h)return {kind:'unknown',status:'no_history',rows:[],text:'История не загружена: отмеченные снимком строки не известны.'}
   const last=events.at(-1),ev=last?obj(last.record):{}
   if(cursor!==events.length-1)return {kind:'unknown',status:'unconfirmed',rows:[],text:'Открыто не последнее событие: строки снимка к нему не относятся, отмеченные строки не известны.'}
   if(!last||last.code!=='snapshot_ordered'||ev.step!==h.step||ev.state!==h.state)return {kind:'unknown',status:'unconfirmed',rows:[],text:'Последнее событие не является сохранением снимка своего шага: отмеченные снимком строки не подтверждены.'}
   const rows=list(h.taken).map(rowId).filter(Boolean)
-  return {kind:'fact',status:'confirmed',rows,text:rows.length?'Данные снимка шага '+h.step+' отмечают пройденными '+rows.length+' строк.':'Снимок шага '+h.step+' не отмечает пройденной ни одной строки.'}
+  // What a taken row means in the tree of this version; without the tree only the identifier is a fact.
+  const known=tree?index(tree):null
+  const details=rows.map(id=>{
+    const m=meaningOf(known,id)
+    return {row:id,kind:m.known?'restored':'unknown',reason:m.reason,guard:m.guard??'',shape:m.shape,
+      text:m.known?m.text+' · '+m.shape+' (прочитано из схемы участка).':m.text}
+  })
+  return {kind:'fact',status:'confirmed',rows,details,text:rows.length?'Снимок шага '+h.step+(rows.length===1?' отмечает пройденной 1 строку: ':' отмечает пройденными '+rows.length+' строк: ')+rows.join(', ')+'.':'Снимок шага '+h.step+' не отмечает пройденной ни одной строки.'}
 }
 
 // The report: facts of the report, fields checked against each other where the contract allows, and the binding that is missing.
 function reportOf(x,model,cursor){
   if(!x||typeof x!=='object'||!Number.isInteger(x.step))return {kind:'unknown',present:false,text:'Отчёт разбора отсутствует: порядок проверок и причина выбора строки не известны.'}
   const {tree,position}=segmentOf(model,cursor)
-  const rows=tree?index(tree):new Map()
+  // No tree of the segment: the rows index stays null so a row is never called "absent" merely for lack of the scheme.
+  const rows=tree?index(tree):null
   const before=text(x.before),after=text(x.after)
   const checks=list(x.checks).filter(c=>c&&typeof c==='object')
   const items=checks.map((c,n)=>{
-    const id=rowId(c.row),r=rows.get(id)
-    return {n:n+1,row:id||'—',outcome:/^[a-z_]{1,40}$/.test(c.outcome)?c.outcome:'',known:!!r,target:r?r.to:'',
-      kind:'restored',text:(outcomes[c.outcome]||'исход не распознан')+(r&&r.to?' → '+r.to:'')}
+    const id=rowId(c.row)
+    const outcome=/^[a-z_]{1,40}$/.test(c.outcome)?c.outcome:'',[pattern,guard]=guardOf(outcome),m=meaningOf(rows,id),r=m.known?m.row:null
+    return {n:n+1,row:id||'—',outcome,known:!!r,target:r?r.to:'',pattern,guard,shape:m.shape,restart:!!r&&r.restart,reason:m.reason,
+      kind:'restored',text:(outcomes[outcome]||'исход не распознан')+': '+patternNames[pattern]+', '+guardNames[guard]+(r&&r.to?' → '+r.to:'')+(r?' · '+m.shape:'')}
   })
   const chosen=items.filter(i=>i.outcome==='chosen')
   const matched=list(x.matched_rows).map(rowId).filter(Boolean)
@@ -99,7 +131,8 @@ function reportOf(x,model,cursor){
     integrity.push('matched_rows расходится с проверками: отчёт называет выбранными '+matched.length+' строк, в порядке проверки отмечено '+chosen.length+'.')
   if(v.proves_row!==false)integrity.push('verification.proves_row не равен false: отчёт противоречит формату. Сверка состояния не доказывает выбор строки.')
   if(!verdicts[v.status])integrity.push('Статус сверки не распознан экраном, итог сверки не известен.')
-  for(const i of chosen)if(!i.known)integrity.push('Выбранная строка '+i.row+' отсутствует в схеме '+(position==='gap'?'этого участка.':'машины.'))
+  for(const i of chosen)if(!i.known)integrity.push('Выбранная строка '+i.row+' '+(i.reason==='duplicate'?'не однозначна в схеме':i.reason==='no_id'?'не названа отчётом, в схеме её не найти':
+    i.reason==='no_tree'?'не проверена: схемы '+(position==='gap'?'участка нет':'машины нет'):'отсутствует в схеме '+(position==='gap'?'этого участка.':'машины.')))
   // Each binding field on its own: only the tree has a pin in the contract, and only as a flag the viewer verified.
   const binding={run:'unknown',event:'unknown',step:'unverified',tree:x.tree_pinned===true?'pinned':'unknown',attached:false,why:[]}
   binding.why.push(binding.tree==='pinned'?'Дерево: байты совпали с отпечатком отчёта.':'Дерево: отпечаток в отчёте отсутствует, совпадение не проверено.')
@@ -109,7 +142,7 @@ function reportOf(x,model,cursor){
   // Why the chosen row and not a neighbour with the same destination.
   const alternatives=[]
   for(const c of chosen){
-    const own=rows.get(c.row)
+    const own=rows?.get(c.row)
     if(!own||!own.to)continue
     for(const [id,r] of rows){
       if(id===c.row||r.from!==own.from||r.to!==own.to)continue
@@ -130,11 +163,17 @@ function reportOf(x,model,cursor){
     (skipped?'другая строка пропущена без вычисления, её ложь не доказана; ':'')+(unknown?'про другие строки отчёт проверок не содержит; ':'')+
     'выбор объяснён только порядком проверок отчёта (восстановлено).'
   else choice='Соседние строки с той же целью ложны по отчёту. Порядок и исходы восстановлены повторным вычислением, не прочитаны из журнала.'
+  // The decision path in plain words: the step and its move, then every check in the order of the report, then the choice.
+  const path=[{kind:'restored',label:'Шаг',text:'Шаг '+x.step+(typeof x.side==='string'&&x.side?' · сторона '+x.side:'')+': '+before+' → '+after+'.'},
+    {kind:'restored',label:'Проверки',text:items.length?'Отчёт перечисляет проверки строк в таком порядке: '+
+      items.map(i=>'№'+i.n+' '+i.row+' — '+(outcomes[i.outcome]||'исход не распознан')).join('; ')+'.':'Отчёт не содержит проверок: какие строки рассматривались, не известно.'},
+    {kind:'restored',label:'Выбор',text:chosen.length?(chosen.length===1?'Выбрана строка '+chosen[0].row+'.':'Отмечены выбранными строки '+chosen.map(i=>i.row).join(', ')+'.'):'Выбранной строки отчёт не называет.'},
+    {kind:chosen.length?'restored':'unknown',label:'Почему она',text:choice}]
   const notes=['Отчёт относится к шагу '+x.step+(typeof x.side==='string'&&x.side?' · сторона '+x.side:'')+'.']
   return {kind:'restored',present:true,separate:true,step:x.step,side:text(x.side,40),before,after,position,
     binding,integrity,verification:{status:text(v.status,40),scope:text(v.scope,40),recognized:!!verdicts[v.status],kind:'fact',
       text:verdicts[v.status]?verdicts[v.status][0]+'. '+verdicts[v.status][1]:'Статус сверки не распознан экраном, итог сверки не известен.'},
-    checks:items,matched,alternatives,choice,notes}
+    checks:items,matched,alternatives,choice,path,notes}
 }
 
 // Request ids by position, kept per events array: repeated seeks and an appended tail never walk the whole journal again.
@@ -226,9 +265,37 @@ function diagnose(model,cursor=-1){
   const events=list(h?.events)
   const at=Number.isSafeInteger(cursor)&&cursor>=0&&cursor<events.length?cursor:events.length-1
   const record=events[at]?obj(events[at].record):{}
-  return {kind:'diagnosis',position:events.length?{n:at+1,total:events.length,code:text(events[at].code,40),step:Number.isSafeInteger(record.step)?record.step:null,
+  const d={kind:'diagnosis',position:events.length?{n:at+1,total:events.length,code:text(events[at].code,40),step:Number.isSafeInteger(record.step)?record.step:null,
       state:text(record.state,80),request:typeof record.request==='string'&&safeWord.test(record.request)?record.request:''}:null,
-    report:reportOf(m.explanation,model,at),taken:takenOf(h,events,at),request:requestOf(h,events,segmentOf(model,at),at)}
+    report:reportOf(m.explanation,model,at),taken:takenOf(h,events,at,segmentOf(model,at).tree),request:requestOf(h,events,segmentOf(model,at),at)}
+  return {...d,...explainOf(d)}
+}
+// Plain words first: what is known about the taken row, about the choice, about the effect; then every gap that keeps it from being proof.
+function explainOf(d){
+  const summary=[{kind:d.taken.kind,label:'Пройденная строка',text:d.taken.text},...list(d.taken.details).map(x=>({kind:x.kind,label:x.row,text:x.text}))]
+  const r=d.report
+  summary.push(r.present?{kind:'restored',label:'Решение',text:'По отчёту: шаг '+r.step+', '+r.before+' → '+r.after+'. '+r.choice}:
+    {kind:'unknown',label:'Решение',text:r.text})
+  summary.push({kind:d.request.kind,label:'Эффект',text:d.request.text})
+  const gaps=[]
+  if(d.taken.kind!=='fact')gaps.push(d.taken.text)
+  for(const x of list(d.taken.details))if(x.kind==='unknown')gaps.push(x.row+': '+x.text)
+  if(!r.present)gaps.push(r.text)
+  else{
+    if(r.binding.tree!=='pinned')gaps.push(r.binding.why[0])
+    gaps.push(r.binding.why[3])
+    gaps.push(...r.integrity)
+    for(const a of r.alternatives)if(a.verdict==='skipped'||a.verdict==='unknown')gaps.push('Строка '+a.row+' → '+a.target+' в ту же цель: '+a.text)
+    if(r.verification.status!=='match')gaps.push('Сверка с записью: '+r.verification.text)
+    if(!r.checks.length)gaps.push('Отчёт не содержит проверок: порядок, в котором строки отвергались, не известен.')
+  }
+  if(d.request.present){
+    if(d.request.kind!=='fact')gaps.push(d.request.text.split(' Независимой квитанции')[0])
+    gaps.push(d.request.receipt)
+    gaps.push(...d.request.notes)
+  }else gaps.push(d.request.text,'Независимой квитанции нет: разрыв между заказом и эффектом сохранён.')
+  gaps.push('Снимок отмечает пройденность строки, отчёт — порядок проверок, журнал — записи эффектов: связь этих трёх записей друг с другом данными проекции не доказана.')
+  return {summary,gaps}
 }
 
 function paintDiagnosis(root,d){
@@ -259,6 +326,8 @@ function paintDiagnosis(root,d){
   const pos=d.position
   if(!pos){p('История не загружена: открытое событие отсутствует, разбор относится только к отчёту и снимку.')}
   else p('Открытое событие №'+pos.n+' из '+pos.total+' · '+(eventLabels[pos.code]||pos.code)+' · шаг '+(pos.step??'—')+' · '+(pos.state||'—')+'.'+(!pos.request?' Идентификатор запроса не назван.':''))
+  const say=(cls,label,lines)=>{const box=ul(root,cls,label);for(const x of lines||[])item(box,x.kind,x.label,x.text);return box}
+  say('dg-summary','Коротко',d.summary)
   const r=d.report
   const head=ul(root,'dg-report','Отчёт разбора · отдельно от события')
   if(!r.present)item(head,'unknown','Отчёт','отсутствует: порядок проверок и причины не известны')
@@ -273,14 +342,18 @@ function paintDiagnosis(root,d){
   const alt=ul(root,'dg-alt','Почему эта строка, а не соседняя')
   alt.append(el('li','dg-note',r.choice))
   for(const a of r.alternatives)item(alt,'restored',a.row+' → '+a.target,a.text)
+  const path=ul(root,'dg-path','Путь решения по отчёту')
+  for(const x of r.path)item(path,x.kind,x.label,x.text)
   item(head,'restored','Строки',r.matched.length?r.matched.join(' · '):'отчёт не называет выбранной строки')
   const checks=ul(root,'dg-checks','Проверки в порядке отчёта')
   for(const c of r.checks)item(checks,'restored','№'+c.n+' '+c.row+(c.outcome==='chosen'?' ✓':''),c.text)
+  const guards=ul(root,'dg-guards','Условия строк · восстановлено из исхода проверки')
+  for(const c of r.checks)item(guards,'restored','№'+c.n+' '+c.row,patternNames[c.pattern]+'; '+guardNames[c.guard]+(c.restart?' · строка с перезапуском':'')+' · '+c.shape)
   if(!r.checks.length)item(checks,'unknown','Проверки','отчёт не содержит проверенных строк')
   }
   const taken=ul(root,'dg-taken','Строки снимка')
   item(taken,d.taken.kind,'Снимок',d.taken.text)
-  for(const row of d.taken.rows)item(taken,'fact','Пройдена',row)
+  for(const x of d.taken.details||[])item(taken,x.kind,x.row,x.text)
   const req=ul(root,'dg-request','Заказ и эффект')
   if(!d.request.present)item(req,'unknown','Запрос',d.request.text)
   else{
@@ -290,6 +363,7 @@ function paintDiagnosis(root,d){
     for(const e of d.request.marks)item(req,'fact','Событие №'+e.n+' · '+eventName(e.code),'шаг '+(Number.isSafeInteger(e.step)?e.step:'—'))
     item(req,'unknown','Разрыв','Порядок журнала и событий двигателем не сравнивается. Отметка отправки не доказывает результат.')
   }
+  say('dg-gaps','Чего не хватает до доказательства',d.gaps.map((text,n)=>({kind:'unknown',label:'Разрыв №'+(n+1),text})))
   root.append(el('p','dg-foot','Факты — записи снимка и журнала. Восстановленное — повторное вычисление по отчёту, не прочитанное из журнала. Неизвестное экран не доказывает и не предполагает.'))
 }
 return {diagnose,paintDiagnosis}

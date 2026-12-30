@@ -35,7 +35,8 @@ class Node{
 globalThis.document={activeElement:null,createElement:tag=>new Node(tag)}
 const frame=()=>{document.activeElement=null;return new Node('div')}
 const all=root=>{const out=[];(function walk(n){out.push(n);n.children.forEach(walk)})(root);return out}
-const page=root=>all(root).map(n=>n.body).join('\n')
+// Inline spans read as one line, as they do on the page.
+const page=root=>all(root).map(n=>n.body+n.children.map(c=>c.tagName==='SPAN'?c.textContent:'\n'+c.textContent).join('')).join('\n')
 const button=(root,part,cls='')=>all(root).find(n=>n.tagName==='BUTTON'&&n.className.includes(cls)&&n.textContent.includes(part))
 // The last matching toggle or select button: the innermost run.
 const toggle=(root,label)=>all(root).filter(n=>n.tagName==='BUTTON'&&n.className==='rf-toggle'&&n.body===label).at(-1)
@@ -67,7 +68,8 @@ test('live model: trace kept out of the page, root selected, children on request
     assert.match(page(root),/Ключ запуска получен, в страницу не выводится/)
     assert.equal(button(root,'Parent','rf-select').attrs['aria-pressed'],'true')
     assert.equal(button(root,'▸ Потомки: 2','rf-toggle').attrs['aria-expanded'],'false')
-    assert.equal(button(root,'Child','rf-select'),undefined,'the child is not drawn before the request')
+    assert.equal(leaf(root,'Child'),undefined,'the child is not drawn in the tree before the request')
+    assert.ok(button(root,'Child','rf-overview-select'),'the overview names every run before the request')
     assert.match(page(root),/Запуск «Parent» · потомков в модели: 2 · подтверждено историей: 1 · не доставлено: 1/)
     assert.doesNotMatch(page(root),/успешн|успеха|выполнено|заверш[её]н успешно/i)
     button(root,'▸ Потомки: 2','rf-toggle').onclick()
@@ -261,5 +263,120 @@ test('local journals take the same path as the live model',()=>{
     leaf(live,'Probe').onclick()
     assert.match(page(live),/Родители: шаг 1 · запрос a → шаг 1 · запрос z/)
     assert.doesNotMatch(page(live),/root\/a/)
+  }finally{globalThis.mountTimeview=stub}
+})
+
+const overview=root=>all(root).find(n=>n.className==='rf-overview')
+const rows=root=>overview(root).children
+const okey=(root,name)=>rows(root).find(n=>n.children[0]?.tagName==='BUTTON'&&n.children[0].body===name).children[0].dataset.rfFocus
+const key=(root,from,k)=>{const e={key:k,target:{dataset:{rfFocus:from}},preventDefault(){e.stopped=true}}
+  root.children[0].onkeydown(e);return e}
+
+test('overview: one row per run and per undelivered link, the selected path marked, no outcome claimed',()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),reports=[],view=mountRunFamily(root,{onSelect:s=>reports.push(s)})
+    const model=family()
+    model.children[0].model.children=[link(hex('f'),'reply',1,run(hex('9'),'Grand',[]))]
+    model.history.events.push(ev('request_closed',6,{request:'timer-1'}),ev('request_sent',1,{request:'timer-2'}))
+    view(model)
+    assert.deepEqual(rows(root).map(n=>n.className),['rf-overview-row rf-selected rf-on-path','rf-overview-row',
+      'rf-overview-row','rf-overview-row'])
+        assert.match(rows(root)[1].children[1].textContent,/^связь подтверждена · шаг 3 · запрос timer-1 · нет записи о финише · событий: 2$/)
+    assert.equal(rows(root)[2].children[0].dataset.rfFocus,'o:0.0.0')
+    assert.equal(rows(root)[3].children[0].className,'rf-overview-gap')
+    assert.match(rows(root)[3].textContent,/^связь с родителем подтверждена · шаг 4 · запрос timer-2 · журнал потомка не получен$/)
+    assert.match(overview(root).attrs['aria-label'],/Все запуски/)
+    // Only the selected row is a tab stop.
+    assert.deepEqual(rows(root).filter(n=>n.children[0].tabIndex===0).length,1)
+    for(const secret of [ROOT,CHILD,hex('f'),hex('9'),hex('e')])assert.equal(page(root).includes(secret),false)
+    // The selected path as spans, the last hop marked.
+        assert.equal(rows(root)[0].children[0].attrs['aria-current'],'true')
+    key(root,'o:0','ArrowRight')
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0.0')
+    assert.equal(document.activeElement.textContent,'Child · на пути к выбранному')
+    assert.equal(rows(root)[1].className,'rf-overview-row rf-selected rf-on-path')
+    assert.equal(rows(root)[1].children[0].attrs['aria-current'],'true')
+    assert.match(page(root),/Родители: шаг 3 · запрос timer-1/)
+    assert.deepEqual(all(root).filter(n=>n.className==='rf-hop rf-hop-last').map(n=>n.textContent),['шаг 3 · запрос timer-1'])
+    assert.equal(reports.at(-1).id,CHILD_ID)
+    key(root,'o:0.0','ArrowRight')
+    key(root,'o:0.0.0','ArrowDown')
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0.0.0','a gap row is skipped')
+    key(root,'o:0.0.0','ArrowLeft')
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0.0')
+    key(root,'o:0.0','ArrowLeft')
+    key(root,'o:0','ArrowLeft')
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0','left of the root stays')
+    key(root,'o:0','End')
+    key(root,'o:0.0.0','End')
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0.0.0','End stays on the last run')
+    key(root,'o:0.0.0','Home')
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0')
+    assert.equal(key(root,'o:0','Enter').stopped,undefined,'other keys are left alone')
+    assert.equal(key(root,'t:0','ArrowDown').stopped,undefined,'the tree is left alone')
+    const shifted={key:'ArrowDown',shiftKey:true,target:{dataset:{rfFocus:'o:0'}},preventDefault(){throw Error('shift')}}
+    assert.doesNotThrow(()=>root.children[0].onkeydown(shifted))
+    assert.equal(document.activeElement.dataset.rfFocus,'o:0')
+  }finally{globalThis.mountTimeview=stub}
+})
+
+test('waits: only records with the same request are read; adjacency proves nothing',()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    // timer-1: closed later; timer-2: a record before the order; timer-3: none, no child; timer-4: none, undelivered child.
+    const events=[ev('machine_started',0),ev('request_sent',1,{request:'timer-2'}),ev('request_ordered',3,{request:'timer-1'}),
+      ev('request_ordered',4,{request:'timer-2'}),ev('request_ordered',5,{request:'timer-3'}),ev('request_ordered',6,{request:'timer-4'}),
+      ev('request_closed',7,{request:'timer-1'}),ev('other',8)]
+    view(run(ROOT,'Parent',events,[link(CHILD_ID,'timer-1',3,run(CHILD,'Child',childEvents())),link(hex('e'),'timer-4',6,null)]))
+    const waits=all(root).filter(n=>n.className.startsWith('rf-wait '))
+    assert.deepEqual(waits.map(n=>n.textContent),[
+      'Заказ «timer-1» · шаг 3 · дальше в истории есть запись request_closed с этим запросом · шаг 7 · журнал потомка доставлен',
+      // request_sent at step 1 is earlier than the order: it is not taken as a record of it.
+      'Заказ «timer-2» · шаг 4 · дальше в истории записей с этим запросом нет · потомка в модели нет',
+      'Заказ «timer-3» · шаг 5 · дальше в истории записей с этим запросом нет · потомка в модели нет',
+      'Заказ «timer-4» · шаг 6 · дальше в истории записей с этим запросом нет · журнал потомка не доставлен'])
+    assert.deepEqual(waits.map(n=>n.className),['rf-wait rf-wait-recorded','rf-wait rf-wait-unrecorded','rf-wait rf-wait-unrecorded','rf-wait rf-wait-unrecorded'])
+    assert.doesNotMatch(page(root),/успешн|удовлетвор|ожидает|открыт|закрыт|параллельн|причин/i)
+    assert.match(page(root),/заказов без потомка в модели: 2\./)
+    const before=page(root)
+    leaf(root,'Parent').onclick()
+    assert.equal(page(root),before,'choosing the current run redraws nothing new')
+    button(root,'▸','rf-toggle').onclick()
+    leaf(root,'Child').onclick()
+    assert.equal(all(root).filter(n=>n.className.startsWith('rf-wait ')).length,0,'the child has no orders')
+    assert.equal(rows(root)[2].children[0].className,'rf-overview-gap')
+    // A request ordered twice is ambiguous: no row. Many orders: the list is bounded and says so.
+    const many=run(ROOT,'Many',[ev('machine_started',0),ev('request_ordered',1,{request:'twice'}),ev('request_ordered',2,{request:'twice'}),
+      ev('request_ordered',null,{request:'nostep'})])
+    for(let n=0;n<1000;n++)many.history.events.push(ev('request_ordered',n+3,{request:'q'+n}))
+    view(many)
+    assert.equal(all(root).filter(n=>n.className.startsWith('rf-wait ')).length,200)
+    assert.ok(line(root,'Показано заказов: 200 из 1000.'))
+    assert.equal(all(root).filter(n=>n.textContent.includes('twice')).length,0)
+    assert.doesNotMatch(page(root),/nostep/)
+  }finally{globalThis.mountTimeview=stub}
+})
+
+test('overview names every unconfirmed link without guessing; a missing journal is never a result',()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    const events=[ev('machine_started',0),ev('request_ordered',1,{request:'r'}),ev('request_ordered',5,{request:'r'})]
+    view(run('t','Name',events,[link(hex('3'),'r',7,run(hex('4'),'Ghost',[])),{id:hex('6'),step:1,model:run(hex('7'),'NoRequest',[])},
+      link(hex('8'),'nope',null,null),link(hex('a'),'r',5,run('t','Name',[],[]))]))
+    assert.deepEqual(rows(root).slice(1).map(n=>n.children[1]?.textContent||n.children[0].textContent),[
+      'связь не подтверждена · шаг модели не совпадает с заказами · нет записи о финише · событий: 0',
+      'связь не подтверждена · потомок без запроса · нет записи о финише · событий: 0',
+      'связь с родителем не подтверждена · заказ не найден в истории родителя · журнал потомка не получен',
+      'связь подтверждена · шаг 5 · запрос r · нет записи о финише · событий: 0'])
+    assert.doesNotMatch(page(root),/успешн|выполнено|заверш[её]н успешно/i)
+    for(const bad of [undefined,{},[],{history:5,children:5}])assert.doesNotThrow(()=>view(bad))
+    view(null)
+    assert.equal(overview(root).children.length,0)
   }finally{globalThis.mountTimeview=stub}
 })
