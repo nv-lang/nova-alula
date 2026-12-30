@@ -7,11 +7,15 @@
 // of the destination. The program is one absolute file outside the checkout (the host's git): the
 // copy binds the same program under its own root. The identity is computed before the rename from
 // the manifest of the staging tree bound to the destination path, so nothing is read after the
-// publication. A destination inside the source, around it or inside the staging is refused before
-// the staging exists; a staging name that exists belongs to another publisher and is left alone. What is not supported is refused by name, never guessed: the rules of
+// publication; after it only the parent folder is synced, and a failure of that is reported as
+// `published; parent sync failed`, distinct from every refusal. A destination inside the source or
+// around it is refused before the staging exists; a staging name that exists belongs to another
+// publisher and is left alone. What is not supported is refused by name, never guessed: the rules of
 // `snapshot_identity` (no symlink or alternates in `.git`, no special file, no file over the limit)
-// and, here, a destination that is not an absolute clean path beside a canonical parent that does
-// not exist yet. The copy is built in `.<name>.alula-publish` (mode 0700) next to the destination and
+// and, here, setuid, setgid and sticky bits (never copied), and a destination that is not an
+// absolute clean path beside a canonical parent that does not exist yet. The copy is built in
+// `.<name>.alula-publish` (mode 0700, kept: the published root is private to its owner) next to the
+// destination, every file and folder of it synced before the rename, and it is
 // removed on every failure: a failure publishes nothing. Tests: copy_test.nv.
 
 module alula.process_snapshot
@@ -24,6 +28,9 @@ extern "C" fn mkdir(path *u8, mode int) -> int
 
 #cfg(os.linux)
 extern "C" fn renameat2(olddir int, oldpath *u8, newdir int, newpath *u8, flags int) -> int
+
+#cfg(os.linux)
+extern "C" fn fs_fsync_dir(path *u8) -> int
 
 // AT_FDCWD and RENAME_NOREPLACE of Linux: the rename fails with EEXIST instead of replacing.
 const AT_FDCWD = -100
@@ -96,6 +103,13 @@ fn new_file(full str, data []u8, mode int) Fs -> Result[(), str] {
         if n <= 0 { failure = "write"; break }
         at += n
     }
+    // The bytes reach the disk before the file is named by the rename.
+    if failure == "" {
+        match file.sync_all() {
+            Ok(_) => ()
+            Err(_) => { failure = "sync" }
+        }
+    }
     ro closed = file.close()
     if failure != "" { return Err("${failure} ${full}") }
     match closed {
@@ -118,6 +132,8 @@ fn copy_lines(source str, staging str, lines []TreeLine, prefix str, mut made []
         ro rel = "${prefix}${line.path}"
         ro from = "${source}/${rel}"
         ro to = "${staging}/${rel}"
+        // setuid, setgid and the sticky bit are not copied: the file is refused by name.
+        if (line.mode & 0o7000) != 0 { return Err("special permission bits ${rel}") }
         if line.kind == "d" {
             if unsafe { mkdir(c_str(to).ptr(), 0o700) } != 0 { return Err("mkdir ${to}") }
             made.push(CopiedDir { rel, mode: line.mode })
@@ -239,13 +255,16 @@ export fn publish_copy(source str, destination str, program str, expected str) F
         Ok(ls) => ls
         Err(_) => return Err("unsupported metadata")
     }
-    ro root_mode = match symlink_metadata(Path.posix(source)) {
-        Ok(m) => m.mode & 0o7777
-        Err(_) => return Err("missing source")
+    // Refused before anything is made: a bit the copy must not carry.
+    for line in work {
+        if (line.mode & 0o7000) != 0 { return Err("special permission bits ${line.path}") }
+    }
+    for line in meta {
+        if (line.mode & 0o7000) != 0 { return Err("special permission bits .git/${line.path}") }
     }
     // A staging name that exists is another publisher's: it is never used and never removed.
     if unsafe { mkdir(c_str(staging).ptr(), 0o700) } != 0 { return Err("staging exists") }
-    ro id = build(source, staging, destination, program, expected, logical, work, meta, root_mode)
+    ro id = build(source, staging, destination, program, expected, logical, work, meta)
     match id {
         Ok(id) => Ok(id)
         Err(e) => {
@@ -257,7 +276,7 @@ export fn publish_copy(source str, destination str, program str, expected str) F
 
 // Everything from the staging folder of this call to the rename. The value is the identity of the
 // destination; after the rename nothing is read.
-fn build(source str, staging str, destination str, program str, expected str, logical Sealed, work []TreeLine, meta []TreeLine, root_mode int) Fs -> Result[str, str] {
+fn build(source str, staging str, destination str, program str, expected str, logical Sealed, work []TreeLine, meta []TreeLine) Fs -> Result[str, str] {
     mut folders = []CopiedDir.new()
     match copy_lines(source, staging, work, "", folders) {
         Ok(_) => ()
@@ -306,16 +325,19 @@ fn build(source str, staging str, destination str, program str, expected str, lo
         Ok(id) => if id != expected { return Err("snapshot changed") }
         Err(_) => return Err("snapshot changed")
     }
+    // Every folder of the copy, the deepest first, then the staging root: the names are on the disk.
+    mut i = folders.len()
+    while i > 0 {
+        i -= 1
+        if unsafe { fs_fsync_dir(c_str("${staging}/${folders[i].rel}").ptr()) } != 0 { return Err("sync ${staging}/${folders[i].rel}") }
+    }
+    if unsafe { fs_fsync_dir(c_str(staging).ptr()) } != 0 { return Err("sync ${staging}") }
     // The identity of the destination, from the bytes that are about to carry its name.
     ro destination_text = match rebound(logical.text, source, destination) {
         Ok(t) => t
         Err(e) => return Err(e)
     }
     ro id = bound_id(destination_text, meta)
-    match set_permissions(Path.posix(staging), Permissions.from_mode(root_mode)) {
-        Ok(_) => ()
-        Err(_) => return Err("chmod ${staging}")
-    }
     ro moved = unsafe { renameat2(AT_FDCWD, c_str(staging).ptr(), AT_FDCWD, c_str(destination).ptr(), RENAME_NOREPLACE) }
     if moved != 0 {
         match symlink_metadata(Path.posix(destination)) {
@@ -323,6 +345,12 @@ fn build(source str, staging str, destination str, program str, expected str, lo
             Err(_) => return Err("rename failed")
         }
     }
+    // The rename is done and the copy is published; only its name may not be on the disk yet.
+    ro folder = match Path.posix(destination).parent() {
+        Some(p) => p.to_str().unwrap()
+        None => destination
+    }
+    if unsafe { fs_fsync_dir(c_str(folder).ptr()) } != 0 { return Err("published; parent sync failed") }
     Ok(id)
 }
 

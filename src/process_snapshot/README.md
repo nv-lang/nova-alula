@@ -26,8 +26,9 @@ See the [Process example](../../probes/process039/README.md).
 `publish_copy` turns the identity of one moment into a checkout the host owns. In order: the source
 identity (`snapshot_identity(source, program)`) must equal `expected`; the worktree and the whole `.git`
 (raw index, objects, configuration) are copied without git or a shell into `.<name>.alula-publish`
-(mode `0700`) beside the destination - files are created `0600` and then take the mode bits of the
-source, links are made anew, folders take their bits last; the copy is proven against the source by
+(mode `0700`, kept as the mode of the published root) beside the destination - files are created
+`0600`, synced, and then take the mode bits of the source, links are made anew, folders take their
+bits last; every file and folder is synced before the rename and the parent folder after it; the copy is proven against the source by
 kind, mode bits, size, digest and link target, and its manifest must be the manifest of the source
 under the staging root; the source identity is proven again; the destination identity is computed
 from that manifest bound to the destination path; the staging tree takes the mode of the source root
@@ -43,11 +44,15 @@ and is moved by `renameat2(RENAME_NOREPLACE)`. Nothing is read after the rename.
 | `staging exists` | `.<name>.alula-publish` exists: it belongs to another publisher and is left alone |
 | the message of `snapshot_identity` | the source is not sealed (`external metadata`, `invalid snapshot path`, ...) |
 | `snapshot mismatch`, `snapshot changed` | the source is not `expected`, before or after the copy |
+| `special permission bits <path>` | a setuid, setgid or sticky bit: it is never copied; refused before anything is made |
 | `copy differs` | the copy is not the source by bytes or mode bits |
+| `sync <path>`, `rename failed` | the disk or the filesystem refused (no `renameat2` on it) |
+| `published; parent sync failed` | the copy IS published under its destination; only the sync of the parent folder failed |
 
 A failure publishes nothing and removes only the staging this call made. The program is one absolute
 file outside the checkout (the host's git): the copy binds the same file under its own root, so the
-returned identity differs from `expected` only by the root it names. Hard links are not kept (each
+returned identity differs from `expected` only by the root it names. The published root is `0700`
+whatever the mode of the source root (the root mode is not bound). Hard links are not kept (each
 file is its own inode); a destination filesystem that lacks `renameat2` fails as `rename failed`.
 
 ## What is bound
