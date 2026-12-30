@@ -8,7 +8,86 @@ function add(box,tag,value,cls=''){
   return item
 }
 const labels={machine_started:'Старт',instance_pinned:'Закрепление',event_accepted:'Событие принято',request_ordered:'Запрос',request_sent:'Отправка',snapshot_ordered:'Сохранение',engine_resumed:'Возобновление',machine_finished:'Финиш',request_closed:'Закрытие'}
-const portrait=matchMedia('(max-width:520px)')
+const viewport=$('canvas')
+let vertical=true, framing='read', magnification=1
+function frameGraph(mode, factor=1, pointer=null){
+  if(!chart)return
+  const svg=viewport.querySelector('svg')
+  const layer=svg?.firstElementChild
+  if(!layer?.getBBox){chart.fit();return}
+  // A previous zoom may leave scrollbars that shrink the measured fit area.
+  if(mode==='all'||mode==='width'){
+    svg.style.width='100%'
+    svg.style.height='100%'
+    // SVG text bounds can vary with the previous scale due to font hinting.
+    const scale=layer.getCTM()?.a
+    if(scale>0)chart.zoomBy(1/scale)
+  }
+  const box=layer.getBBox()
+  const w=viewport.clientWidth, h=viewport.clientHeight
+  if(!w||!h||!box.width||!box.height)return
+  const rect=viewport.getBoundingClientRect()
+  const x=pointer?pointer.clientX-rect.left:w/2
+  const y=pointer?pointer.clientY-rect.top:h/2
+  const matrix=layer.getScreenCTM()
+  const anchor=matrix?new DOMPoint(rect.left+x,rect.top+y).matrixTransform(matrix.inverse()):null
+  const width=box.width+48,height=box.height+48
+  const target=mode==='all'?Math.min(w/width,h/height,1.5):
+    mode==='width'?w/width:
+    mode==='zoom'?Math.max(.03,Math.min(5,magnification*factor)):
+    Math.min(1.25,Math.max(.9,w/width))
+  framing=mode
+  const sw=Math.max(w,Math.ceil(width*target)),sh=Math.max(h,Math.ceil(height*target))
+  svg.style.width=sw+'px'
+  svg.style.height=sh+'px'
+  chart.fit()
+  const base=layer.getCTM().a
+  if(base>0)chart.zoomBy(target/base)
+  magnification=target
+  if(mode==='zoom'&&anchor){
+    const after=anchor.matrixTransform(layer.getScreenCTM())
+    viewport.scrollBy(after.x-rect.left-x,after.y-rect.top-y)
+  }else{
+    viewport.scrollTo((sw-w)/2,0)
+    if(mode==='read'){
+      const initial=svg.querySelector('[data-kind=node][data-active=true]')||svg.querySelector('[data-kind=node]')
+      if(initial){
+        const r=initial.getBoundingClientRect()
+        if(r.left<rect.left||r.right>rect.right)viewport.scrollLeft+=r.left+r.width/2-rect.left-w/2
+        if(r.top<rect.top||r.bottom>rect.bottom)viewport.scrollTop+=r.top-rect.top-32
+      }
+    }
+  }
+}
+viewport.addEventListener('wheel',e=>{
+  if(!chart)return
+  e.stopPropagation()
+  if(!e.ctrlKey&&!e.metaKey)return
+  e.preventDefault()
+  const unit=e.deltaMode===1?16:e.deltaMode===2?viewport.clientHeight:1
+  frameGraph('zoom',Math.exp(-Math.max(-400,Math.min(400,e.deltaY*unit))*.002),e)
+},{capture:true,passive:false})
+viewport.addEventListener('keydown',e=>{
+  if(!chart||e.ctrlKey||e.metaKey||e.altKey)return
+  if(!['0','+','=','-'].includes(e.key))return
+  e.stopPropagation()
+  e.preventDefault()
+  frameGraph(e.key==='0'?'all':'zoom',e.key==='-'?.8:1.25)
+},true)
+function describeTree(tree){
+  const first=tree.states.find(s=>s.node.name===tree.meta.initial)
+  const names=new Set(tree.states.map(s=>s.node.name))
+  const targets=[...new Set((first?.rows||[]).map(row=>row.to).filter(name=>names.has(name)))]
+  const ends=tree.states.filter(s=>s.node.kind==='end').map(s=>s.node.name)
+  const brief=items=>items.slice(0,4).join(', ')+(items.length>4?' и ещё '+(items.length-4):'')
+  const lines=['Старт — '+tree.meta.initial+'.']
+  if(targets.length)lines.push('Возможные переходы из старта — '+brief(targets)+'.')
+  if(ends.length)lines.push('Конечные состояния — '+brief(ends)+'.')
+  lines.push('Состояний — '+tree.states.length+', правил — '+
+    (tree.states.reduce((n,s)=>n+s.rows.length+s.accept.length,0)+tree.common.length+tree.ends.length)+'.')
+  return lines.join(' ')
+}
+
 const frozen=live&&location.pathname==='/frozen'
 const streaming=live&&!frozen
 const state=createViewerState({live:streaming})
@@ -117,8 +196,8 @@ function paint(delivery=false){
         new Set([first,mid,end,fallback]).size===4){
       for(const node of nodes){
         const rank=node.id===first?0:node.id===end?2:1
-        node.x=portrait.matches?(node.id===fallback?198:0):rank*213
-        node.y=portrait.matches?rank*120:(node.id===fallback?116:0)
+        node.x=vertical?(node.id===fallback?198:0):rank*213
+        node.y=vertical?rank*120:(node.id===fallback?116:0)
       }
     }
   }
@@ -131,7 +210,8 @@ function paint(delivery=false){
   }else try{
     if(!chart){
       $('canvas').replaceChildren()
-      chart=mountGraph($('canvas'),{nodes,edges},{onSelect,direction:portrait.matches?'vertical':'horizontal'})
+      chart=mountGraph($('canvas'),{nodes,edges},{onSelect,direction:vertical?'vertical':'horizontal'})
+      frameGraph('read')
     }else chart.update({nodes,edges})
   }catch(error){
     if(!(error instanceof RangeError))throw error
@@ -147,11 +227,11 @@ function paint(delivery=false){
       b.onclick=()=>onSelect({kind:'node',id:n.id})
     }
   }
-  for(const key of ['fit','closer','farther'])$(key).disabled=!routed
+  for(const key of ['fit','fit-width','closer','farther'])$(key).disabled=!routed
   put('meta',!tree?'СХЕМА ОТСУТСТВУЕТ':'АЛУЛА '+meta.alula_version+'   /   РЕВИЗИЯ '+meta.revision)
   put('title',meta.machine)
   put('status',(h?'Шаг '+(ev?.step??h.step):'Старт')+' · '+active)
-  put('note',!h?'Выберите состояние, чтобы посмотреть его правила.':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
+  put('note',!h?'Выберите узел для разбора правил. Колесо — прокрутка, Ctrl + колесо — масштаб.':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
   function details(){
     const area=$('detail')
     area.replaceChildren()
@@ -382,9 +462,8 @@ function renderDelivery(next,key,reset){
   }
   put('go-workspace',history?'Исполнение':'Схема')
   if(next&&!history&&!reportOnly){
-    overviewTitle.textContent='Как устроена машина'
-    overviewText.textContent='Старт · '+next.meta.initial+'   /   Состояний · '+next.states.length+'   /   Правил · '+
-      (next.states.reduce((n,s)=>n+s.rows.length+s.accept.length,0)+next.common.length+next.ends.length)
+    overviewTitle.textContent='Старт и возможные переходы'
+    overviewText.textContent=describeTree(next)
     moreInfo.hidden=true
   }
   familyPanel.hidden=!next?.children?.length
@@ -430,7 +509,7 @@ for(const [key,factor,title] of [['closer',1.5,'Увеличить граф'],['
   const button=$(key)
   button.setAttribute('aria-label',title)
   button.title=title
-  button.onclick=()=>chart?.zoomBy(factor)
+  button.onclick=()=>frameGraph('zoom',factor)
 }
 function bindJump(prefix,count,go){
   const input=$(prefix+'event-no')
@@ -464,14 +543,15 @@ const {clear:clearJump}=bindJump('',()=>events().length,i=>{
   seek(i)
   $('track').querySelector('.chosen')?.focus()
 })
-$('fit').onclick=()=>chart?.fit()
+$('fit').onclick=()=>frameGraph('all')
+$('fit-width').onclick=()=>frameGraph('width')
 $('back').onclick=()=>seek(cursor-1)
 $('forward').onclick=()=>seek(cursor+1)
 $('follow').onclick=()=>{
   state.follow(!(streaming&&follow))
   paint()
 }
-const resize=new ResizeObserver(()=>chart?.fit())
+const resize=new ResizeObserver(()=>frameGraph(framing))
 resize.observe($('canvas'))
 function rotate(){if(model){
   const keepJournal=journal
@@ -481,9 +561,13 @@ function rotate(){if(model){
     target?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
   }
   if(keepJournal)$('effects').click()
-  chart?.fit()
+  frameGraph('read')
 }}
-portrait.addEventListener('change',rotate)
+$('orientation').onclick=()=>{
+  vertical=!vertical
+  put('orientation',vertical?'Горизонтально':'Вертикально')
+  rotate()
+}
 mountExplanation()
 const trailRoot=add($('timeline'),'div','','event-trail')
 $('track').before(trailRoot)
@@ -654,7 +738,7 @@ function disposeViewer(event){
   clearTimeout(timer)
   request?.abort()
   resize.disconnect()
-  portrait.removeEventListener('change',rotate)
+  $('orientation').onclick=null
   state.destroy()
   chart?.destroy()
   timeline?.destroy()

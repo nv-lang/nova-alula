@@ -95,11 +95,10 @@ export async function inspectBrowser(binary,viewer,root,endpoint,pilot,cases){
         await visit(pathToFileURL(cases?file:exportPath).href+'?case='+index+'&width='+width)
         const geometry=await evaluate('('+measure.toString()+')()')
         assert.deepEqual(geometry.issues,[],width+' '+file+' '+JSON.stringify(geometry.issues))
-        const scales=await evaluate(`['closer','farther','fit'].map(key=>{
-          document.querySelector('.'+key).click()
-          return document.querySelector('[data-kind=node] rect').getBoundingClientRect().width
-        })`)
-        assert.ok(scales[0]>scales[1] && Math.abs(scales[1]-scales[2])<0.1,'zoom and fit')
+        const zoom=await evaluate('('+measureZoom.toString()+')()')
+        assert.ok(zoom.larger>zoom.start && Math.abs(zoom.back-zoom.start)<0.1,'zoom round trip')
+        assert.ok(zoom.widthOverflow<=1,'fit width')
+        assert.ok(zoom.overflow<=1 && Math.abs(zoom.fit-zoom.reset)<0.1,'fit entire graph '+width+' '+index+' '+JSON.stringify(zoom))
         summary.push({width,index,...geometry})
         await evaluate("document.querySelector('[data-kind=node]').focus()")
         for(const type of ['keyDown','keyUp'])await call('Input.dispatchKeyEvent',{type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13})
@@ -147,4 +146,22 @@ function measure(){
     }
   }
   return {nodes:nodes.length,labels:labels.length,minHeight:Math.min(...labels.map(x=>box(x).height)),issues}
+}
+
+// Reading mode can scroll. Only the explicit fit commands constrain the viewport.
+function measureZoom(){
+  const view=document.querySelector('.canvas')
+  const width=()=>view.querySelector('[data-kind=node] rect').getBoundingClientRect().width
+  function press(key){
+    document.querySelector('.'+key).click()
+    return width()
+  }
+  const start=width(),larger=press('closer'),back=press('farther')
+  press('fit-width')
+  const widthOverflow=view.scrollWidth-view.clientWidth
+  const fit=press('fit')
+  press('closer')
+  const reset=press('fit')
+  const overflow=Math.max(view.scrollHeight-view.clientHeight,view.scrollWidth-view.clientWidth)
+  return {start,larger,back,widthOverflow,fit,reset,overflow}
 }
