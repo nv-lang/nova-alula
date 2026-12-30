@@ -4,7 +4,7 @@ import subprocess
 import time
 
 
-def exercise(root, cli, repo, pack, item, effects, launches, sha):
+def exercise(root, cli, repo, pack, item, effects, launches, sha, tasks):
     slots = root / "slots"
     slots.mkdir()
     names = ["one", "two", "three", "four", "five", "six"]
@@ -43,6 +43,10 @@ def exercise(root, cli, repo, pack, item, effects, launches, sha):
         while not effects(name) and time.monotonic() < end:
             time.sleep(.025)
         assert effects(name) == b"x", (name, watcher.poll(), [effects(n) for n in names])
+
+    if tasks:
+        from task_inputs import verify_inputs
+        return verify_inputs(root, cli, first, entries, sha, publish, finish, pool, launches, effects)
 
     finish(publish(dict(first, items=entries[:3] + [dict(entries[3], artifact="f"*64)])), 1)
     foreign = root / "foreign"

@@ -6,7 +6,7 @@ import std.io.{ErrorKind}
 import alula.process_snapshot.{head_oid}
 
 type PoolPlan {
-    session str, owner str, batch str, root str, pool str, repo str, head str, executor str,
+    task_root str, session str, owner str, batch str, root str, pool str, repo str, head str, executor str,
     generation int, previous str, items []QueueItem, keys []str
 }
 
@@ -14,7 +14,12 @@ fn pool_current(session str) -> str => ".alula/${session}.current"
 
 fn pool_plan(raw str) -> Result[PoolPlan, str] {
     ro o = Json.parse(raw).ok().ok_or("invalid pool JSON")?.object().ok_or("expected pool object")?
-    if o.len() != 12 || o.get("version").ok_or("missing version")?.to_str() != "2" { return Err("invalid pool profile") }
+    ro version = o.get("version").ok_or("missing version")?.to_str()
+    ro task_root = if version == "3" && o.len() == 13 {
+        ro path = string_field(o, "task_root").ok_or("task_root")?
+        if !absolute_location(path) { return Err("invalid task_root") }
+        path
+    } else if version == "2" && o.len() == 12 { "" } else { return Err("invalid pool profile") }
     ro session = string_field(o, "session").ok_or("session")?
     ro owner = string_field(o, "owner").ok_or("owner")?
     ro batch = string_field(o, "batch").ok_or("batch")?
@@ -41,11 +46,11 @@ fn pool_plan(raw str) -> Result[PoolPlan, str] {
         keys.push(key)
         items.push(item)
     }
-    Ok(PoolPlan { session, owner, batch, root, pool, repo, head, executor, generation, previous, items, keys })
+    Ok(PoolPlan { task_root, session, owner, batch, root, pool, repo, head, executor, generation, previous, items, keys })
 }
 
 fn pool_successor(old PoolPlan, next PoolPlan) -> bool {
-    if old.generation != next.generation - 1 || old.session != next.session || old.owner != next.owner ||
+    if old.task_root != next.task_root || old.generation != next.generation - 1 || old.session != next.session || old.owner != next.owner ||
        old.batch != next.batch || old.root != next.root || old.pool != next.pool || old.repo != next.repo ||
        old.head != next.head || old.executor != next.executor || old.items.len() > next.items.len() { return false }
     for i in 0..old.items.len() {
@@ -79,6 +84,7 @@ fn pool_open(p PoolPlan) Fs -> bool {
     ro bound = "${p.owner} ${p.session} ${p.batch} ${digest(p.root)} ${digest(p.pool)}"
     if (queue_source(".alula/pool.binding").ok() ?? "") != bound ||
        (queue_source("${p.pool}/${p.session}.parent").ok() ?? "") != bound { return false }
+    if p.task_root != "" && !task_inputs(p) { return false }
     match head_oid("${p.repo}/.git") { Ok(value) => value == p.head, Err(_) => false }
 }
 

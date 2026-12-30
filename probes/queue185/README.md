@@ -156,3 +156,37 @@ window. The parent waits for its workers. Exit 3 with observer `stopped`
 or `window_elapsed` describes observation only. Exit 1 indicates an error,
 2 invalid arguments. Check instance journals for outcomes. No observer
 approves a change, sends a new batch or clears uncertain work by age.
+
+## Queue version 3 on Linux
+
+Add one field, `task_root`, to version 2 and set version to 3. Use a canonical
+absolute batch directory. Its `base` and `run/base` must each contain the full
+repository HEAD followed by one LF. Keep the same root for all generations.
+
+Run `alula queue-key ABSOLUTE_TASK_DIRECTORY` on a prepared input directory.
+Use the printed lowercase SHA-256 as both the item key and the directory name
+under `task_root/independent/`. The digest covers the concatenated lowercase
+hex SHA-256 values of these exact UTF-8 files, in order, without separators:
+
+```text
+base
+focus.owner
+plan/focus
+plan/overview
+plan/1.task
+plan/1.paths
+plan/1.check
+plan/accept
+```
+
+Files must be regular and at most 128 KiB each. The task base must match the
+batch. List one relative ASCII file name per LF-terminated line in 1.paths.
+Use letters, digits, underscore, dash, slash and dot. No leading slash, dot
+or dash, repeated dots or slashes, hidden components or trailing slash.
+List up to 256 paths per task and 4096 across the entire generation, including
+held items. Exact duplicates stop publication. This does not restrict process
+writes. Keep the inputs immutable and serialize any updates with publication.
+The owner still binds each key to the prepared artifact and authorized command.
+The executor checks file identity, not the meaning of free-form instructions.
+
+Run `python3 -IB probes/queue185/proof.py /absolute/path/to/alula --tasks`.

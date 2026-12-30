@@ -1,0 +1,70 @@
+module alula.standard_executor
+
+import std.fs.{Fs, Path, canonicalize}
+
+fn task_canonical(path str) Fs -> bool {
+    match canonicalize(Path.posix(path)) {
+        Ok(actual) => actual.display() == path
+        Err(_) => false
+    }
+}
+
+fn task_paths(raw str) -> Result[[]str, str] {
+    if !raw.ends_with("\n") { return Err("expected LF after each task path") }
+    mut paths = []str.new()
+    for path in raw[..raw.byte_len() - 1].split("\n") {
+        if path == "" || path.starts_with("/") || path.starts_with("-") || path.starts_with(".") ||
+           path.contains("/.") || path.contains("..") || path.contains("//") || path.ends_with("/") {
+            return Err("invalid task path")
+        }
+        for c in path.chars() {
+            if !c.is_ascii_lowercase() && !c.is_ascii_uppercase() && !c.is_ascii_digit() &&
+               c != '_' && c != '.' && c != '/' && c != '-' { return Err("invalid task character") }
+        }
+        if paths.len() >= 256 || paths.contains(path) { return Err("too many or duplicate paths") }
+        paths.push(path)
+    }
+    if paths.len() == 0 { return Err("no task paths") }
+    Ok(paths)
+}
+
+fn task_key(dir str, head str) Fs -> Result[(str, []str), str] {
+    if !task_canonical(dir) || !task_canonical("${dir}/plan") { return Err("invalid task directory") }
+    mut hashes = ""
+    mut paths = []str.new()
+    for file in ["base", "focus.owner", "plan/focus", "plan/overview", "plan/1.task", "plan/1.paths", "plan/1.check", "plan/accept"] {
+        ro raw = queue_source("${dir}/${file}")?
+        if file == "base" {
+            ro base = raw.trim_ascii()
+            if raw != "${base}\n" || (head != "" && base != head) ||
+               (base.byte_len() != 40 && base.byte_len() != 64) { return Err("invalid task base") }
+            for c in base.chars() {
+                if !c.is_ascii_digit() && !(c >= 'a' && c <= 'f') { return Err("invalid task base") }
+            }
+        }
+        if file == "plan/1.paths" { paths = task_paths(raw)? }
+        hashes = "${hashes}${digest(raw)}"
+    }
+    Ok((digest(hashes), paths))
+}
+
+fn task_inputs(p PoolPlan) Fs -> bool {
+    ro root = p.task_root
+    if !task_canonical(root) || !task_canonical("${root}/run") || !task_canonical("${root}/independent") { return false }
+    for file in ["base", "run/base"] {
+        if (queue_source("${root}/${file}").ok() ?? "") != "${p.head}\n" { return false }
+    }
+    mut occupied = []str.new()
+    for key in p.keys {
+        ro task_material = match task_key("${root}/independent/${key}", p.head) {
+            Ok(v) => v
+            Err(_) => return false
+        }
+        if task_material.0 != key { return false }
+        for path in task_material.1 {
+            if occupied.len() >= 4096 || occupied.contains(path) { return false }
+            occupied.push(path)
+        }
+    }
+    true
+}

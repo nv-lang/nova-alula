@@ -62,7 +62,7 @@ def check(root, cli):
         if pool:
             with (target / "executor.toml").open("a") as out:
                 out.write('\nslot_root = ' + json.dumps(str(pool)) + '\n')
-                if sys.argv[2:] == ["--pool"]:
+                if sys.argv[2:] in (["--pool"], ["--tasks"]):
                     out.write('queue_session = "demo"\n')
                 if isolate:
                     out.write('slot_isolation = "cgroup-v2"\n')
@@ -131,10 +131,10 @@ def check(root, cli):
         marker = root / ("effect-" + name)
         return marker.read_bytes() if marker.exists() else b""
 
-    if sys.argv[2:] == ["--pool"]:
+    if sys.argv[2:] in (["--pool"], ["--tasks"]):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from pool import exercise
-        return exercise(root, cli, repo, pack, item, effects, launches, sha)
+        return exercise(root, cli, repo, pack, item, effects, launches, sha, sys.argv[2] == "--tasks")
 
     if sys.argv[2:] == ["--delegated"]:
         pool = root / "pool"
