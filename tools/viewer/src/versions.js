@@ -1,5 +1,6 @@
 // Version track of one instance: segments of the journal bound to a pinned version, with the visits
-// of each segment and the confirmed boundaries between versions. The graph is not drawn here; the
+// of each segment and a break mark at every segment start. The data is an external fixture: the track
+// claims no confirmed migration and no confirmed state carry-over across a break. The graph is not drawn; the
 // host replaces the scheme from versionAt(). Only what the projection states is shown: a segment
 // without a tree keeps its events and says the lines are not bound. Source strings reach the page
 // through textContent only. paintVersions(root,model,cursor,seek) touches nothing but root.
@@ -100,7 +101,7 @@ function paint(root,model,cursor,seek){
   root.hidden=!versions.length
   if(!versions.length){root.replaceChildren();painted.delete(root);return}
   const inside=(a,b)=>here(cursor,events.length)&&cursor>=a&&cursor<=b
-  const plan=out.map((seg,i)=>({kind:seg.kind,bound:seg.kind==='version'&&out[i-1]?.kind==='version',from:seg.from,to:seg.to,
+  const plan=out.map((seg,i)=>({kind:seg.kind,bound:i>0,from:seg.from,to:seg.to,
     facts:factsOf(seg),visits:visitsOf(events,seg.from,seg.to)}))
   const key=JSON.stringify([events.length>0,plan])
 
@@ -111,7 +112,7 @@ function paint(root,model,cursor,seek){
       const active=inside(seg.from,seg.to)
       if(seg.kind==='version'){
         if(active)boxes[i].setAttribute('data-active','true');else boxes[i].removeAttribute('data-active')
-        ranges[i].textContent=seg.facts[3][1]+(active?' · текущая версия':'')
+        ranges[i].textContent=seg.facts[3][1]+(active?' · курсор здесь':'')
       }
       for(const v of seg.visits){
         const b=buttons[n++],current=inside(v[1],v[2])
@@ -126,22 +127,23 @@ function paint(root,model,cursor,seek){
 
   const notes={fontSize:'13px',overflowWrap:'anywhere'}
   const listStyle={listStyle:'none',margin:'6px 0 0',padding:'0',display:'flex',flexWrap:'wrap',gap:'6px'}
+  const itemStyle={minWidth:'0',maxWidth:'100%'}
   const goStyle={minHeight:'44px',minWidth:'0',maxWidth:'100%',overflowWrap:'anywhere',textAlign:'left'}
   el(root,'p','Версии сценария','vx-title').style.fontWeight='700'
   style(el(root,'p',events.length
-    ?'Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
-    :'Событий в истории нет: участки версий не построены.','vx-note'),notes)
+    ?'Источник: Внешняя фикстура. Каждый участок относится к событиям своей версии. Вход в состояние считается заново при каждом возвращении; повторный вход не стирает предыдущий.'
+    :'Источник: Внешняя фикстура. Событий в истории нет: участки версий не построены.','vx-note'),notes)
   const row=el(root,'div','','vx-row')
   style(row,{display:'flex',flexWrap:'wrap',gap:'8px',alignItems:'stretch'})
   plan.forEach(seg=>{
-    if(seg.bound)style(el(row,'p','│ Граница смены версии: после события №'+seg.from+' действует следующая версия.','vx-bound'),
+    if(seg.bound)style(el(row,'p','│ Разрыв · перенос состояния не подтверждён · до события №'+seg.from+' и с события №'+(seg.from+1)+'.','vx-bound'),
       {flexBasis:'100%',minWidth:'0',margin:'0',fontWeight:'700',borderTop:'2px solid currentColor',paddingTop:'6px',overflowWrap:'anywhere'})
     const box=el(row,'div','','vx-seg')
     style(box,{flex:'1 1 260px',minWidth:'0',padding:'8px',border:'1px solid currentColor',borderStyle:seg.kind==='version'?'solid':'dashed',overflowWrap:'anywhere'})
     const active=inside(seg.from,seg.to)
     if(seg.kind==='version'){
       if(active)box.setAttribute('data-active','true')
-      style(el(box,'p','Версия с события №'+(seg.from+1),'vx-head'),{margin:'0',fontWeight:'700'})
+      style(el(box,'p','Версия · события №'+(seg.from+1)+'–№'+(seg.to+1),'vx-head'),{margin:'0',fontWeight:'700'})
     }else el(box,'p','Версия не подтверждена','vx-gap').style.fontWeight='700'
     const facts=el(box,'dl','','vx-facts')
     style(facts,{margin:'4px 0',fontSize:'13px'})
@@ -149,15 +151,16 @@ function paint(root,model,cursor,seek){
       const pair=el(facts,'div','','vx-fact')
       style(pair,{display:'flex',flexWrap:'wrap',gap:'6px'})
       el(pair,'dt',term).style.fontWeight='700'
-      const dd=el(pair,'dd',k===3&&seg.kind==='version'&&active?value+' · текущая версия':value,k===3?'vx-range':'')
+      const dd=el(pair,'dd',k===3&&seg.kind==='version'&&active?value+' · курсор здесь':value,k===3?'vx-range':'')
       dd.style.margin='0'
     })
     const ul=el(box,'ul','','vx-visits')
     style(ul,listStyle)
     for(const v of seg.visits){
-      const current=inside(v[1],v[2]),b=el(ul,'button',(current?'● ':'◇ ')+visitName(v),'vx-go')
+      const current=inside(v[1],v[2]),li=el(ul,'li'),b=el(li,'button',(current?'● ':'◇ ')+visitName(v),'vx-go')
+      style(li,itemStyle)
       style(b,goStyle)
-      b.title='№'+v[1]+' · '+v[0]+' · вход '+v[3]+seg.facts[2]?.[2]
+      b.title='№'+(v[1]+1)+' · '+v[0]+' · вход '+v[3]+seg.facts[2]?.[2]
       b.onclick=()=>seek(v[1])
       if(current)b.setAttribute('aria-current','step')
     }

@@ -67,7 +67,7 @@ test('the container is shown again after a paint without versions',()=>{
   assert.equal(root.hidden,true)
   paintVersions(root,m,1,()=>{})
   assert.equal(root.hidden,false)
-  assert.match(root.textContent,/Версия с события №1/)
+  assert.match(root.textContent,/Версия · события №1–№2/)
 })
 
 test('versionAt follows journal order across the confirmed boundary',()=>{
@@ -98,7 +98,7 @@ test('two records claiming one start are not a confirmed binding',()=>{
   const {root}=paint(m,1)
   assert.match(root.textContent,/Версия не подтверждена/)
   assert.equal(find(root,'vx-seg').length,2,'one merged gap, one version')
-  assert.equal(find(root,'vx-bound').length,0,'a gap is not a migration boundary')
+  assert.equal(find(root,'vx-bound').length,1,'every segment after the first starts with a break mark')
   assert.match(text(find(root,'vx-seg')[0]),/события №1–№3/,'events 1–3 are one unconfirmed stretch')
 })
 
@@ -112,7 +112,7 @@ test('paint shows segments, boundary, visits and repeated entries in journal ord
   assert.equal(segs[1].getAttribute('data-active'),'true')
   const bounds=find(root,'vx-bound')
   assert.equal(bounds.length,1)
-  assert.match(bounds[0].textContent,/Граница смены версии: после события №3/)
+  assert.match(bounds[0].textContent,/│ Разрыв · перенос состояния не подтверждён · до события №3 и с события №4\./)
   assert.equal(bounds[0].parent,segs[0].parent,'the boundary is between segments in reading order')
   const visits=find(root,'vx-go')
   const names=visits.map(v=>v.textContent)
@@ -121,8 +121,8 @@ test('paint shows segments, boundary, visits and repeated entries in journal ord
     '● A · вход 2 · №6','◇ C · вход 1 · №8'])
   assert.deepEqual(visits.map(v=>v.getAttribute('aria-current')),[null,null,null,null,'step',null])
   assert.match(text(segs[0]),/Артефакт \| art-0 .* Контракт \| c-0/s)
-  assert.match(text(segs[1]),/Артефакт \| v2 .* Участок \| события №4–№8 · текущая версия/s)
-  assert.match(text(root),/Версия с события №1 .* Версия с события №4/)
+  assert.match(text(segs[1]),/Артефакт \| v2 .* Участок \| события №4–№8 · курсор здесь/s)
+  assert.match(text(root),/Версия · события №1–№3 .* Версия · события №4–№8/)
   visits[3].onclick()
   visits[4].onclick()
   assert.deepEqual(sought,[4,5],'a visit seeks its first event and later entries do not replace earlier ones')
@@ -162,7 +162,7 @@ test('an unconfirmed lead is a gap that offers its events without a tree claim',
   assert.equal(segs.length,2)
   assert.match(text(segs[0]),/Версия не подтверждена .* события №1–№2\. События показаны из журнала, строки не привязаны ни к одному дереву\./s)
   assert.equal(segs[0].getAttribute('data-active'),null)
-  assert.equal(find(root,'vx-bound').length,0,'a gap is not a migration boundary')
+  assert.equal(find(root,'vx-bound').length,1,'every segment after the first starts with a break mark')
   assert.deepEqual(segs[0].children.at(-1).children.map(b=>b.textContent),['◇ X · вход 1 · №1','● Y · вход 1 · №2'])
   assert.match(text(segs[1]),/Y · вход 1/s,'entry count restarts inside the version')
   find(segs[1],'vx-go')[0].onclick()
@@ -235,7 +235,7 @@ test('review: starts [0,3] on 14 events own the tail without gaps',()=>{
   assert.equal(segs.length,2)
   assert.equal(find(root,'vx-gap').length,0,'no unconfirmed stretch')
   assert.match(text(segs[0]),/Участок \| события №1–№3/)
-  assert.match(text(segs[1]),/Участок \| события №4–№14 · текущая версия/)
+  assert.match(text(segs[1]),/Участок \| события №4–№14 · курсор здесь/)
   assert.equal(find(root,'vx-bound').length,1)
 })
 
@@ -258,8 +258,8 @@ test('seeking keeps the same buttons so the focused one is not replaced',()=>{
   assert.deepEqual(find(root,'vx-go'),before)
   assert.deepEqual(boxes.map(b=>b.getAttribute('data-active')),[null,'true'])
   assert.deepEqual(after.map(b=>b.getAttribute('aria-current')),[null,null,null,'step'])
-  assert.match(text(boxes[1]),/события №3–№4 · текущая версия/)
-  assert.doesNotMatch(text(boxes[0]),/текущая версия/)
+  assert.match(text(boxes[1]),/события №3–№4 · курсор здесь/)
+  assert.doesNotMatch(text(boxes[0]),/курс здесь/)
   after[3].onclick()
   assert.deepEqual(sought,[1,3],'the kept buttons still seek')
   paintVersions(root,m,-1,()=>{})
@@ -285,4 +285,33 @@ test('a changed history or version rebuilds the container and drops the stale pl
   paintVersions(root,a,0,()=>{})
   assert.equal(root.hidden,false)
   assert.equal(find(root,'vx-go').length,2)
+})
+
+test('the fixture is named as the source and no migration is claimed as confirmed',()=>{
+  const m=model([ev('A'),ev('B'),ev('A')],[version(0),version(1),version(2)])
+  const {root}=paint(m,1)
+  assert.match(text(root),/^Версии сценария \| Источник: Внешняя фикстура\./)
+  assert.doesNotMatch(root.textContent,/миграц|Граница смены версии|действует следующая версия/i)
+  const bounds=find(root,'vx-bound')
+  assert.equal(bounds.length,2,'one break mark before each segment after the first')
+  for(const b of bounds){
+    assert.match(b.textContent,/│ Разрыв · перенос состояния не подтверждён · до события №\d+ и с события №\d+\./)
+    assert.equal(b.parent,bounds[0].parent)
+  }
+  assert.match(paint(model([], [version(0)])).root.textContent,/Источник: Внешняя фикстура\./)
+})
+
+test('visits are list items of buttons and titles count events from one',()=>{
+  const {root}=paint(model([ev('A'),ev('B'),ev('A'),ev('C')],[version(0)]),0)
+  for(const b of find(root,'vx-go')){
+    assert.equal(b.tagName,'button')
+    assert.equal(b.parent.tagName,'li')
+    assert.equal(b.parent.parent.tagName,'ul')
+    assert.equal(b.parent.parent.className,'vx-visits')
+    assert.equal(b.parent.style.minWidth,'0')
+    assert.match(b.title,/^№\d+ · /)
+  }
+  const titles=find(root,'vx-go').map(b=>b.title)
+  assert.deepEqual(titles,['№1 · A · вход 1','№2 · B · вход 1','№3 · A · вход 2','№4 · C · вход 1'])
+  assert.equal(find(root,'vx-go')[2].textContent,'◇ A · вход 2 · №3','the visible number matches the title')
 })
