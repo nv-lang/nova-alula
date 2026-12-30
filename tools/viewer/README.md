@@ -17,9 +17,9 @@
 NOVA_GC_LIB_DIR и NOVA_GC_INCLUDE_DIR из setup-env.sh версии 0.1.19.
 Смешение версий воспроизводит E_BOUND_UNKNOWN для Iter в std/collections/vec.
 
-Для повторяемой установки распакуйте nova195-edges-sdk.tar в отдельный
+Для повторяемой установки распакуйте nova195-navigation-sdk.tar в отдельный
 каталог SDK. SHA-256 исходного архива
-e3a65b7a12d2617cede099cdf8ab3de5607a691470e4f6b609cdb893a831163c.
+60ae2402cae9cbaa995665e15080c97522443449bba7cee0e261eb3bf285b348.
 Можно собрать каталог из двух указанных ниже ревизий. Из прежнего комплекта
 nova195-scroll-sdk.tar подходят только два файла tools/ui. В отдельном каталоге
 SDK установите новый client/graph.js по пути tools/viewer/src/graph.js.
@@ -36,14 +36,16 @@ git add tools/ui/nova.toml tools/ui/src/ui.nv
 
 * Из NovaUI b2d7fdc318dd195d4b10a7fd8b8a4ec5f122bf17 положите nova.toml
   и src/ui.nv в tools/ui с сохранением путей. Эти два файла нужны в индексе временной копии для проверки локального пакета компилятором.
-* В tools/viewer/src/graph.js установите клиент NovaUI 5aa23a5e9350b1bbe16cbcef615661eed3c209f1
-  с SHA256 5b76989a94d08bc3544e20aac72f44b3ae98abd64072d1090d268bd5077ee1ea.
+* В tools/viewer/src/graph.js установите клиент NovaUI f41bfe54eeb71c84f79843d3b42d96bf08bb449e
+  с SHA256 b36067297e3b29067cc17a75d1b3d370980f3af399635da4055f869b43caf67c.
   Файл не включён в Alula. Клиент
   встраивается при компиляции. Не подменяйте его модулем diagram для DAG.
 * Из tools/viewer выполните `nova build --strict-effects --toolchain clang src/viewer.nv -o viewer`.
   На Selectel запускайте сборку через nova-heavy-slot --targeted.
 
 ### Управление схемой
+
+Поиск по названию и идентификатору вызывается клавишей / внутри графа. Enter выбирает следующее совпадение, Shift+Enter — предыдущее. Мини-карта находится справа или снизу. Клик по ней переносит видимую область, клавиши со стрелками перемещают её, Enter вписывает весь граф. Кнопка «К событию» возвращает к текущей записи, «К старту» — к началу справочной схемы. [Проверки навигации](../../docs/tasks/195/navigation.ru.md).
 
 NovaUI обрабатывает прокрутку в режиме `wheel: 'scroll'`. Колесо прокручивает
 схему, Ctrl с колесом меняет масштаб вокруг указателя. «По ширине» вызывает

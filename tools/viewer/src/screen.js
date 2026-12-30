@@ -245,7 +245,7 @@ function paint(delivery=false){
   }else try{
     if(!chart){
       $('canvas').replaceChildren()
-      chart=mountGraph($('canvas'),{nodes,edges},{onSelect,wheel:'scroll',direction:vertical?'vertical':'horizontal'})
+      chart=mountScenarioGraph(viewport,{nodes,edges},onSelect,vertical)
       frameGraph('read')
     }else chart.update({nodes,edges})
   }catch(error){
@@ -268,6 +268,7 @@ function paint(delivery=false){
   put('status',(h?'Шаг '+(ev?.step??h.step):'Старт')+' · '+active)
   put('note',!h?'Выберите узел для разбора правил. Колесо — прокрутка, Ctrl + колесо — масштаб.':confirmed&&proof.size?'Строки снимка · '+[...proof].join(' · '):'Выбранная строка для этого события неизвестна')
   $('edge-tools').hidden=!routed
+  updateLocator(chart,active,ids.has(active),!!h)
   function highlight(){
     const focus=selection?.kind==='edge'?rows.find(e=>e.id===selection.id)?.from:selection?.id
     if(routed)showEdges(edges,focus||active)
@@ -303,9 +304,7 @@ function paint(delivery=false){
     if(!s)return
     if(schemaOnly){
       paintGuide(area,tree,name,target=>{
-        const node=[...$('canvas').querySelectorAll('[data-kind=node]')].find(el=>el.dataset.id===target)
-        if(node)node.dispatchEvent(new MouseEvent('click',{bubbles:true}))
-        else onSelect({kind:'node',id:target})
+        if(!chart?.focusNode?.(target))onSelect({kind:'node',id:target})
         const head=area.querySelector('h2')
         if(head){head.tabIndex=-1;head.focus({preventScroll:true});area.scrollTop=0}
       })
@@ -623,6 +622,8 @@ function rotate(){if(model){
   if(selection){
     const target=[...$('canvas').querySelectorAll('[data-kind]')].find(el=>el.dataset.id===selection.id&&el.dataset.kind===selection.kind)
     target?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+    const anchor=target?.querySelector('polygon')||target
+    anchor?.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'})
   }
   if(keepJournal)$('effects').click()
 }}

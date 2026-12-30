@@ -180,3 +180,24 @@ function mountPlayback() {
   stop()
   return {stop, update}
 }
+
+function mountScenarioGraph(container, data, onSelect, vertical) {
+  container.classList.toggle('map-vertical', vertical)
+  return mountGraph(container, data, {
+    onSelect, wheel:'scroll', search:true, minimap:true,
+    label:'Состояния и переходы',
+    direction:vertical ? 'vertical' : 'horizontal',
+    texts:{
+      search:'Состояние или переход',
+      none:'Совпадений нет',
+      minimap:'Мини-карта. Стрелки перемещают вид, Enter вписывает схему'
+    }
+  })
+}
+
+function updateLocator(graph, active, available, recorded) {
+  const button = $('locate-node')
+  button.disabled = !available || !graph?.focusNode
+  button.textContent = recorded ? 'К событию' : 'К старту'
+  button.onclick = () => graph?.focusNode(active)
+}
