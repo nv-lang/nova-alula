@@ -1,0 +1,66 @@
+module alula.standard_executor
+import std.fs.{Fs, real_fs}
+
+// A profile whose grants name a folder that is not a checkout: every refusal
+// before the disk is reached has its own message, and the disk refusals name
+// the grant.
+const OWNER = `{"version":1,"plan_id":"verify","folder":"/repo","grants":{"head":{"program":"/usr/bin/git","argv":["diff","--check","HEAD"],"stdin":""}},"checks":["head","head"]}`
+
+test "check profile: the destination is a clean absolute path outside the repository" {
+    assert(outside("/tmp/pack-1", "/repo"))
+    assert(outside("/repository/pack", "/repo"))
+    assert(outside("/tmp/pack", "/repo/"))
+    for bad in ["/repo", "/repo/pack", "/repo/a/b", "pack", "/repo/../repo/pack", "/repo//pack", "/repo/./pack", "/tmp/pack/", "/tmp//pack", "/", "/tmp/pa\u{0}ck"] {
+        assert(!outside(bad, "/repo"), bad)
+    }
+    assert(!outside("/", "/"))
+}
+
+test "check profile: exact keys and types, in profile and in grants" {
+    with Fs = real_fs() {
+        for bad in [
+            OWNER.replace("\"plan_id\":\"verify\",", ""),
+            OWNER.replace("\"version\":1", "\"version\":2"),
+            OWNER.replace("\"version\":1", "\"version\":\"1\""),
+            OWNER.replace("\"plan_id\":\"verify\"", "\"plan_id\":\"not a word\""),
+            OWNER.replace("\"folder\":\"/repo\"", "\"folder\":\"repo\""),
+            OWNER.replace("\"folder\":\"/repo\"", "\"folder\":7"),
+            OWNER.replace("\"grants\":{", "\"grants\":["),
+            OWNER.replace("\"grants\":{\"head\":{", "\"grants\":{\"head\":["),
+            OWNER.replace("\"version\":1", "\"version\":1,\"version\":1"),
+            OWNER.replace("\"grants\":{\"head\":{\"program\"", "\"grants\":{\"head\":{\"lifetime\":\"foreground\",\"program\""),
+            OWNER.replace(",\"stdin\":\"\"}", "}"),
+            OWNER.replace("\"argv\":[\"diff\",\"--check\",\"HEAD\"]", "\"argv\":\"diff\""),
+            OWNER.replace("\"argv\":[\"diff\",\"--check\",\"HEAD\"]", "\"argv\":[\"diff\",7]"),
+            OWNER.replace("\"program\":\"/usr/bin/git\"", "\"program\":\"git\""),
+            OWNER.replace("\"program\":\"/usr/bin/git\"", "\"program\":1"),
+            OWNER.replace("\"checks\":[\"head\",\"head\"]", "\"checks\":[]"),
+            OWNER.replace("\"checks\":[\"head\",\"head\"]", "\"checks\":\"head\""),
+            OWNER.replace("\"checks\":[\"head\",\"head\"]", "\"checks\":[\"head\",\"missing\"]"),
+            OWNER.replace("\"checks\":[\"head\",\"head\"]", "\"checks\":[\"head\",2]")
+        ] {
+            ro outcome = check_package(bad, "/tmp/pack-checks")
+            assert(outcome.is_err(), bad)
+        }
+        // An unknown check is refused before the disk: the message names the check.
+        ro absent = check_package(OWNER.replace("\"head\",\"head\"]", "\"head\",\"other\"]"), "/tmp/pack-checks")
+        assert(profile_reason(absent) == "check other has no grant")
+    }
+}
+
+test "check profile: a destination inside the repository is refused before the disk" {
+    with Fs = real_fs() {
+        for inside in ["/repo", "/repo/runs", "/repo/.git/runs"] {
+            ro outcome = check_package(OWNER, inside)
+            assert(profile_reason(outcome) == "destination inside repository", inside)
+        }
+        // Outside, the folder is read and the refusal names the grant.
+        ro outcome = check_package(OWNER, "/tmp/pack-checks")
+        assert(profile_reason(outcome).starts_with("snapshot head: "))
+        assert(load_grants("{\"version\":1,\"grants\":{}}").is_err())
+    }
+}
+
+fn profile_reason(result Result[CheckPackage, str]) -> str {
+    match result { Err(reason) => reason, Ok(_) => "" }
+}

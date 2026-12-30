@@ -358,6 +358,11 @@ fn build(source str, staging str, destination str, program str, expected str, lo
         Err(e) => return Err(Refused(e))
     }
     ro id = bound_id(destination_text, meta)
+    finish_publication(staging, destination, id)
+}
+
+#cfg(os.linux)
+fn finish_publication(staging str, destination str, id str) Fs -> Result[str, CopyFailure] {
     ro moved = unsafe { renameat2(AT_FDCWD, c_str(staging).ptr(), AT_FDCWD, c_str(destination).ptr(), RENAME_NOREPLACE) }
     if moved != 0 {
         match symlink_metadata(Path.posix(destination)) {
@@ -376,3 +381,36 @@ fn build(source str, staging str, destination str, program str, expected str, lo
 
 #cfg(!os.linux)
 export fn publish_copy(source str, destination str, program str, expected str) Fs -> Result[str, str] => Err("unsupported os")
+
+// The parent directory is private to the publisher. Fixed filenames only.
+// As for snapshot-copy, a successful rename consumes the staging pathname.
+#cfg(os.linux)
+export fn publish_checks(source str, destination str, machine str, registry str, config str, input str, manifest str) Fs -> Result[str, str] {
+    ro staging = place(source, destination)?
+    if unsafe { mkdir(c_str(staging).ptr(), 0o700) } != 0 { return Err("staging exists") }
+    for (name, body) in [("check_plan.alula.md", machine), ("registry.md", registry),
+        ("executor.toml", config), ("input.json", input), ("grant.json", manifest)] {
+        match new_file("${staging}/${name}", body.bytes(), 0o600) {
+            Ok(_) => ()
+            Err(_) => {
+                remove_tree(staging)
+                return Err("cannot write package")
+            }
+        }
+    }
+    if unsafe { fs_fsync_dir(c_str(staging).ptr()) } != 0 {
+        remove_tree(staging)
+        return Err("cannot sync package")
+    }
+    match finish_publication(staging, destination, Sha256.hash_str(manifest.bytes())) {
+        Ok(id) => Ok(id)
+        Err(Refused(reason)) => {
+            remove_tree(staging)
+            Err(reason)
+        }
+        Err(Uncertain(reason)) => Err(reason)
+    }
+}
+
+#cfg(!os.linux)
+export fn publish_checks(source str, destination str, machine str, registry str, config str, input str, manifest str) Fs -> Result[str, str] => Err("unsupported os")

@@ -1,0 +1,108 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonValue}
+import alula.process_snapshot.{snapshot_identity}
+
+// An owner profile is one exact invocation per named grant and an ordered
+// list of the grants to run, with repetitions. `check_package` turns it into
+// the texts of `grant.json` and `input.json` of a check plan
+// (probes/check_plan) after every grant is proven against the disk. Nothing is
+// written: the CLI publishes the texts into a new private directory that is
+// not the repository and not inside it.
+export type CheckPackage { manifest str, input str, folder str }
+
+fn quoted(text str) -> str => JsonValue.str(text).to_str()
+
+fn outside(destination str, folder str) -> bool {
+    if !destination.starts_with("/") || destination.bytes().contains(0) || destination.byte_len() > 4096 { return false }
+    for part in destination[1..].split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    ro root = if folder != "/" && folder.ends_with("/") { folder[..folder.byte_len() - 1] } else { folder }
+    destination != root && !destination.starts_with("${root}/")
+}
+
+// The argv of a profile grant as quoted JSON words, each a text without NUL.
+fn quoted_argv(value JsonValue, name str) -> Result[str, str] {
+    ro args = match value.array() { Some(items) => items, None => return Err("invalid argv ${name}") }
+    mut words = []str.new()
+    for arg in args {
+        ro item = arg.str().ok_or("invalid argument")?
+        if item.bytes().contains(0) { return Err("invalid argument") }
+        words.push(quoted(item))
+    }
+    Ok(words.join(","))
+}
+
+// One manifest entry: the profile invocation, the digest of the program and
+// the identity of the checkout, both read from the disk as it is now.
+fn profile_grant(name str, value JsonValue, folder str) Fs -> Result[str, str] {
+    if !word(name) || name.byte_len() > 64 { return Err("invalid grant name") }
+    ro g = match value.object() { Some(o) => o, None => return Err("invalid grant ${name}") }
+    if g.len() != 3 { return Err("invalid grant ${name}") }
+    for key in ["program", "argv", "stdin"] {
+        if !g.contains(key) { return Err("invalid grant ${name}") }
+    }
+    ro program = string_field(g, "program").ok_or("invalid grant ${name}")?
+    ro input = string_field(g, "stdin").ok_or("invalid grant ${name}")?
+    if input.byte_len() > 1048576 { return Err("invalid stdin") }
+    ro argv = quoted_argv(g.get("argv").ok_or("invalid grant ${name}")?, name)?
+    if !program.starts_with("/") || program.bytes().contains(0) { return Err("invalid grant path ${name}") }
+    ro snapshot = match snapshot_identity(folder, program) { Ok(s) => s, Err(reason) => return Err("snapshot ${name}: ${reason}") }
+    ro pinned = program_digest(program)?
+    Ok("{\"program\":${quoted(program)},\"program_sha256\":\"${pinned}\",\"argv\":[${argv}],\"folder\":${quoted(folder)},\"stdin\":${quoted(input)},\"lifetime\":\"foreground\",\"snapshot_id\":\"${snapshot}\"}")
+}
+
+fn profile_checks(value JsonValue) -> Result[[]str, str] {
+    ro items = match value.array() { Some(a) => a, None => return Err("invalid checks") }
+    if items.len() == 0 || items.len() > 4096 { return Err("invalid checks size") }
+    mut names = []str.new()
+    for item in items {
+        ro name = item.str().ok_or("invalid check")?
+        if !word(name) { return Err("invalid check") }
+        names.push(name)
+    }
+    Ok(names)
+}
+
+export fn check_package(profile str, destination str) Fs -> Result[CheckPackage, str] {
+    ro parsed = Json.parse(profile).ok().ok_or("invalid profile")?
+    ro owner = match parsed.object() { Some(o) => o, None => return Err("invalid profile") }
+    if owner.len() != 5 { return Err("invalid profile keys") }
+    for key in ["version", "plan_id", "folder", "grants", "checks"] {
+        if !owner.contains(key) { return Err("invalid profile keys") }
+    }
+    if match owner.get("version") { Some(v) => (v.int() ?? -1) != 1, None => true } { return Err("invalid profile version") }
+    ro plan_id = string_field(owner, "plan_id").ok_or("invalid plan id")?
+    if !word(plan_id) { return Err("invalid plan id") }
+    ro folder = string_field(owner, "folder").ok_or("invalid profile folder")?
+    if !folder.starts_with("/") || folder.bytes().contains(0) { return Err("invalid profile folder") }
+    ro grants = owner.get("grants").ok_or("invalid grants")?.object().ok_or("invalid grants")?
+    if grants.len() == 0 || grants.len() > 64 { return Err("invalid grants size") }
+    ro wanted = profile_checks(owner.get("checks").ok_or("invalid checks")?)?
+    if !outside(destination, folder) { return Err("destination inside repository") }
+    for name in wanted {
+        if !grants.contains(name) { return Err("check ${name} has no grant") }
+    }
+    mut entries = ""
+    for (name, value) in grants {
+        if entries.byte_len() > 0 { entries = "${entries}," }
+        entries = "${entries}${quoted(name)}:${profile_grant(name, value, folder)?}"
+    }
+    mut rows = []str.new()
+    mut size = 0
+    for name in wanted {
+        ro g = grants.get(name).ok_or("missing grant")?.object().ok_or("invalid grant")?
+        ro program = g.get("program").ok_or("missing program")?.to_str()
+        ro fed = g.get("stdin").ok_or("missing stdin")?.to_str()
+        ro argv = g.get("argv").ok_or("missing argv")?.to_str()
+        ro check = "{\"$record\":\"Check\",\"fields\":{\"name\":${quoted(name)},\"grant\":${quoted(name)},\"program\":${program},\"argv\":${argv},\"folder\":${quoted(folder)},\"stdin\":${fed}}}"
+        size += check.byte_len() + 1
+        if size > 16777216 { return Err("expanded checks exceed 16 MiB") }
+        rows.push(check)
+    }
+    ro checks = rows.join(",")
+    ro input = "{\"plan_id\":${quoted(plan_id)},\"fingerprint\":\"${digest(checks)}\",\"checks\":[${checks}]}"
+    ro manifest = "{\"version\":1,\"grants\":{${entries}},\"plan\":{\"field\":\"checks\",\"input_sha256\":\"${digest(input)}\"}}"
+    Ok(CheckPackage { manifest, input, folder })
+}
