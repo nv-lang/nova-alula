@@ -7,7 +7,7 @@
 
 # alula
 
-**Alula 0.39.0 · machine format 0.38 · Nova Oracle 0.1.20 alpha**
+**Alula 0.40.0 (in development) · machine format 0.38 · Nova Oracle 0.1.20 alpha**
 
 This release covers the language, library, CLI and standard executor.
 The [optional viewer](tools/viewer/README.md) has a separate build.
@@ -102,7 +102,7 @@ Since task 253 the program is **0.28.0**, the language **0.28** (AL-148 ... AL-1
 
 For direct free input and transition outcomes see the [engine guide](src/engine/README.md#signal-receipts).
 
-Alula 0.39.0 writes format 0.38 and reads compiled JSON trees from 0.37, 0.36, 0.35, 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
+Alula 0.40.0 writes format 0.38 and reads compiled JSON trees from 0.37, 0.36, 0.35, 0.34, 0.33 and 0.32. The Markdown reader accepts those older headers but uses the current expression grammar. Both Russian and English sources require `!`, `&&` and `||`. In a Markdown table write `\|\|` for disjunction. Machine `revision` is independent of the language version.
 
 Since 0.36 the rows of a machine read `input.<field>` directly: the conditions and actions of rows, "On entry", "On accept", the common events and the ends. A file of 0.35 keeps reading it only in the invariants of the input, the initial values and the upper bounds of the data, the Request, the Set, the profile and the idle term of a party; the check follows the version in the header of the file. In every version the input is not read before it is accepted (constants, the defaults of parameters, the limit of requests, the body of a function), and a library does not read the input of the machine that includes it. A file of 0.36, 0.37 or 0.38 reads a declared field only: the whole record of the input is not a value there, while a file of 0.35 may still read it where the input is read, as the CLI of 0.35.3 accepted. The report `input_reads` of a checked translation names the fields of the input by area and is not written into the tree.
 
@@ -126,7 +126,7 @@ Open questions to the methodology (a field with two JSON names named without its
 
 The [package manifest](nova.toml) declares HTTP and TLS. The [lock file](nova.lock.toml)
 pins HTTP 0.5.2, TLS 0.5.0 and the transitive dependency Compress 0.4.2.
-Alula 0.39.0 targets Nova Oracle 0.1.20 with Clang.
+Alula 0.40.0 targets Nova Oracle 0.1.20 with Clang.
 The v0.38.0 tag uses Oracle 0.1.19. Both releases write machine format 0.38.
 The Windows CLI of 0.35.1 was also tested with Oracle 0.1.19 RC11 and Clang; 0.35.2, 0.35.3 and 0.36.0 were checked on Linux with the official Oracle 0.1.19.
 
@@ -191,8 +191,8 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
-Download the [Nova Oracle 0.1.20 alpha SDK](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.20)
-for your platform. Verify the archive against the release's `SHA256SUMS`
+Load the Nova Oracle [0.1.20](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.20)
+alpha SDK for your platform. Verify the archive against the release's `SHA256SUMS`
 before extracting it. Use the compiler, std and runtime from that same archive.
 See [oracle.pin](oracle.pin) and [release readiness](docs/tasks/199-release-readiness.ru.md).
 On Selectel, run heavy checks through `nova-heavy-slot`.
@@ -284,11 +284,11 @@ The package gives the contract as code: [src/host/](src/host/README.md) (the hos
 
 ## Use as a dependency
 
-To use Alula 0.39.0, add this entry to the consumer's `nova.toml`.
+After the v0.40.0 tag is published, add this entry to the consumer's `nova.toml`.
 
 ```toml
 [dependencies]
-alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.39.0" }
+alula = { git = "https://github.com/nv-lang/nova-alula", version = "0.40.0" }
 ```
 
 and `import alula.machine.{...}`, `import alula.engine.{...}` and so on. The modules of the package are the ones in the table above; a consumer takes the library only (the tests of the
