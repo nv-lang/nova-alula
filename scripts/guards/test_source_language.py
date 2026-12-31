@@ -21,6 +21,11 @@ def lines(path, text, external=frozenset()):
 
 
 class SourceLanguage(unittest.TestCase):
+    def test_explicit_language_with_windows_line_endings(self):
+        for language in ('en', 'ru'):
+            text = f'- machine: Retry\r\n- language: {language}\r\n'
+            self.assertEqual(language_of('retry.alula.md', text), language)
+
     def test_a_russian_file_names_its_own_in_russian(self):
         text = RU + '\n## Данные\n\n| имя | тип | начальное |\n|---|---|---|\n| ответившие | []строка | [] |\n'
         self.assertEqual(lines('examples/x.alula.md', text), [])

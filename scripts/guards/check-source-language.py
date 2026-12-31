@@ -58,7 +58,7 @@ def language_of(path, text):
         return ""
     if ".en.alula.md" in path:
         return "en"
-    m = re.search(r"^- language:[ \t]*(\w+)[ \t]*$", text, re.M)
+    m = re.search(r"^- language:[ \t]*(\w+)[ \t]*\r?$", text, re.M)
     if m:
         return m.group(1)
     if re.search(r"^-\s*(?:machine|library)\s*:\s*\S", text, re.M) is None:
