@@ -186,10 +186,10 @@ The live store backend of the `сервис` party (`tools/service_call_backend.
 
 ## Build and check
 
-Load the Nova Oracle [0.1.20](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.20)
-environment with matching std and runtime. The link is the expected release location.
-Check [oracle.pin](oracle.pin) and [release readiness](docs/tasks/199-release-readiness.ru.md)
-before using preview builds.
+Download the [Nova Oracle 0.1.20 alpha SDK](https://github.com/nv-lang/nova/releases/tag/oracle-v0.1.20)
+for your platform. Verify the archive against the release's `SHA256SUMS`
+before extracting it. Use the compiler, std and runtime from that same archive.
+See [oracle.pin](oracle.pin) and [release readiness](docs/tasks/199-release-readiness.ru.md).
 On Selectel, run heavy checks through `nova-heavy-slot`.
 
 ```powershell
@@ -246,11 +246,11 @@ migration, Admission, the isolated executor probes and the live service
 store checks on the same source tree. The checker also builds and runs
 the five interprocess proofs (lock, admit, engine, executor and HTTP).
 From the root with the release CLI built, load the pinned Oracle 0.1.20
-through its `env.sh`. Use Python 3.11 or later and the local Nova dependency
+through its `setup-env.sh`. Use Python 3.11 or later and the local Nova dependency
 cache. On Selectel, run the builds and checker through `nova-heavy-slot`:
 
 ```sh
-. /path/to/oracle-0.1.20/env.sh
+. /path/to/nova-oracle-0.1.20-linux-x86_64/setup-env.sh
 nova-heavy-slot --targeted bash -c 'cd probes/file_identity &&
   nova build main.nv --toolchain clang --timeout 600 -o "$PWD/../../target/file-identity"'
 nova-heavy-slot --targeted bash scripts/check-linux-release.sh target/alula /path/to/alula-0.35.3 \
