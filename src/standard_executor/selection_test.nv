@@ -1,0 +1,189 @@
+module alula.standard_executor
+import std.text
+
+// The source of a test file from its lines.
+fn src(lines []str) -> str => lines.join("\n").concat("\n")
+
+fn good_lines() -> []str => [
+    "module novac.src.check",
+    "",
+    "// test \"D314Any: in a comment\"",
+    "fn helper() -> str => \"test \\\"D314Any: in a literal\\\"\"",
+    "",
+    "test \"D314Any\" {",
+    "    ro note = `test \"D314Any: in a backtick\"`",
+    "    // } test \"D314Any: once more\"",
+    "    assert(note.contains(\"{\"))",
+    "}",
+    "",
+    "test \"other: D314Any is named here\" { assert(true) }"
+]
+
+fn pick(name str, lines []str, more []str) -> Option[str] {
+    mut paths = ["only_test.nv"]
+    mut texts = [src(lines)]
+    if more.len() > 0 {
+        paths.push("second_test.nv")
+        texts.push(src(more))
+    }
+    select_test_file("novac.src.check", name, paths, texts)
+}
+
+test "selection: the one test of the name, or the one prefixed by it, chooses its file" {
+    assert(pick("D314Any", good_lines(), []str.new()) == Some("only_test.nv"))
+    assert(pick("other", good_lines(), []str.new()) == Some("only_test.nv"))
+    // NAME:... is the runner's way to one test: a test named NAME or NAME: anything
+    assert(pick("D314Any: in a comment", good_lines(), []str.new()) == None)
+    ro titled = ["module novac.src.check", "test \"D314Any: the long form\" { assert(true) }"]
+    assert(pick("D314Any", titled, []str.new()) == Some("only_test.nv"))
+    assert(pick("D314An", titled, []str.new()) == None)
+    assert(pick("D314Anyx", titled, []str.new()) == None)
+    // a name that only starts the same is not the name
+    assert(pick("other", ["module novac.src.check", "test \"otherwise\" { assert(true) }"], []str.new()) == None)
+    // the file is the second one
+    assert(pick("D314Any", ["module novac.src.check", "test \"a\" { assert(true) }"], ["module novac.src.check", "test \"D314Any\" { assert(true) }"]) == Some("second_test.nv"))
+}
+
+test "selection: comments and literals do not declare a test, and a nested line is not the top level" {
+    for lines in [
+        // commented out
+        ["module novac.src.check", "// test \"D314Any\" { assert(true) }"],
+        // inside a literal
+        ["module novac.src.check", "const s = \"test \\\"D314Any\\\"\""],
+        // inside a backtick literal, over lines
+        ["module novac.src.check", "const s = `", "test \"D314Any\" {", "}`"],
+        // a comment after code, then the next line is not a declaration
+        ["module novac.src.check", "const s = 1 // test \"D314Any\"", "assert(true)"],
+        // indented: not the top level
+        ["module novac.src.check", "fn f() {", "    test \"D314Any\" { assert(true) }", "}"],
+        // on the same line as the brace, the depth is not zero
+        ["module novac.src.check", "fn f() { test \"D314Any\" { assert(true) } }"],
+        // the word is not the first of the line
+        ["module novac.src.check", "export test \"D314Any\" { assert(true) }"],
+        ["module novac.src.check", "fn test \"D314Any\" { assert(true) }"],
+        ["module novac.src.check", "latest \"D314Any\" { assert(true) }"],
+        ["module novac.src.check", "testable \"D314Any\" { assert(true) }"],
+        // the comment ends with the line, and the title is the next line
+        ["module novac.src.check", "test // no title", "\"D314Any\" { assert(true) }"]
+    ] {
+        assert(pick("D314Any", lines, []str.new()) == None, lines.join("\\n"))
+    }
+    // a comment on the line before, and a comment after the declaration
+    assert(pick("D314Any", ["module novac.src.check", "//", "test \"D314Any\" { assert(true) } // the comment"], []str.new()) == Some("only_test.nv"))
+    // a brace that is only in a comment or a literal does not change the depth
+    ro balanced = [
+        "module novac.src.check",
+        "const open = \"{\"",
+        "const close = \"}\"",
+        "// {",
+        "test \"D314Any\" { assert(true) }"
+    ]
+    assert(pick("D314Any", balanced, []str.new()) == Some("only_test.nv"))
+    // a declaration that closes on the same line, then another test
+    ro two = ["module novac.src.check", "test \"a\" { assert(true) }", "test \"D314Any\" { assert(true) }"]
+    assert(pick("D314Any", two, []str.new()) == Some("only_test.nv"))
+    // a `//` inside a literal is text: the line is read whole
+    ro slashed = [
+        "module novac.src.check",
+        "test \"D314Any\" {",
+        "    ro u = \"http://x\"",
+        "    assert(u.contains(\"//\"))",
+        "}"
+    ]
+    assert(pick("D314Any", slashed, []str.new()) == Some("only_test.nv"))
+}
+
+test "selection: two tests of one name, in one file or in two, choose nothing" {
+    for lines in [
+        ["module novac.src.check", "test \"D314Any\" { assert(true) }", "test \"D314Any: again\" { assert(true) }"],
+        ["module novac.src.check", "test \"D314Any\" { assert(true) }", "test \"D314Any\" { assert(true) }"],
+        // one of them is commented out: then there is one
+        ["module novac.src.check", "// test \"D314Any\" { assert(true) }", "test \"D314Any\" { assert(true) }"]
+    ] {
+        ro outcome = pick("D314Any", lines, []str.new())
+        if lines.len() == 3 && lines[1].starts_with("//") {
+            assert(outcome == Some("only_test.nv"))
+        } else {
+            assert(outcome == None, lines.join("\\n"))
+        }
+    }
+    ro other = ["module novac.src.check", "test \"D314Any: in the second file\" { assert(true) }"]
+    assert(pick("D314Any", good_lines(), other) == None)
+    // the second file without a test of the name changes nothing
+    ro quiet = ["module novac.src.check", "test \"unrelated\" { assert(true) }"]
+    assert(pick("D314Any", good_lines(), quiet) == Some("only_test.nv"))
+    // a test of the name inside a function of another file is not one
+    ro nested = ["module novac.src.check", "fn f() {", "test \"D314Any\" { assert(true) }", "}"]
+    assert(pick("D314Any", good_lines(), nested) == Some("only_test.nv"))
+}
+
+test "selection: a text that is not this module's test file chooses nothing" {
+    for lines in [
+        // no module line
+        []str.new(),
+        ["test \"D314Any\" { assert(true) }"],
+        ["// module novac.src.check", "test \"D314Any\" { assert(true) }"],
+        // another module
+        ["module novac.src.check.other", "test \"D314Any\" { assert(true) }"],
+        ["module novac.src", "test \"D314Any\" { assert(true) }"],
+        // indented module line
+        ["  module novac.src.check", "test \"D314Any\" { assert(true) }"],
+        // something before the module line
+        ["const a = 1", "module novac.src.check", "test \"D314Any\" { assert(true) }"],
+        // not closed: a literal, a brace, an insertion
+        ["module novac.src.check", "test \"D314Any\" { assert(true) }", "const s = \"open"],
+        ["module novac.src.check", "test \"D314Any\" { assert(true) }", "fn f() {"],
+        ["module novac.src.check", "test \"D314Any\" { assert(true) }", "const s = \"\${open\""],
+        ["module novac.src.check", "test \"D314Any\" { assert(true) }", "}"],
+        // a title whose value is not known
+        ["module novac.src.check", "test \"\${title}\" { assert(true) }"],
+        ["module novac.src.check", "test `a\\b` { assert(true) }"],
+        ["module novac.src.check", "test \"bad\\qescape\" { assert(true) }"],
+        ["module novac.src.check", "test \"bad\\u{}\" { assert(true) }"],
+        ["module novac.src.check", "test \"bad\\u{110000}\" { assert(true) }"]
+    ] {
+        assert(pick("D314Any", lines, []str.new()) == None, lines.join("\\n"))
+    }
+    // escapes of the closed list are read
+    ro escaped = ["module novac.src.check", "test \"tab\\tand \\\"quotes\\\" and \\u{41}\" { assert(true) }"]
+    assert(select_test_file("novac.src.check", "tab\tand \"quotes\" and A", ["only_test.nv"], [src(escaped)]) == Some("only_test.nv"))
+    ro dollar = ["module novac.src.check", "test \"cost \\$5\" { assert(true) }"]
+    assert(select_test_file("novac.src.check", "cost $5", ["only_test.nv"], [src(dollar)]) == Some("only_test.nv"))
+    // a non-ASCII name is compared as text
+    ro cyrillic = ["module novac.src.check", "test \"таймер: раз\" { assert(true) }"]
+    assert(select_test_file("novac.src.check", "таймер", ["only_test.nv"], [src(cyrillic)]) == Some("only_test.nv"))
+    // an empty title is not the empty filter: the filter is never empty
+    assert(select_test_file("novac.src.check", "", ["only_test.nv"], [src(["module novac.src.check", "test \"\" { assert(true) }"])]) == None)
+}
+
+test "selection: paths and texts that are not a direct test file of the module choose nothing" {
+    ro text = src(good_lines())
+    for path in ["only_test.nv/../x", "/only_test.nv", "sub/only_test.nv", "./only_test.nv", "../only_test.nv", "only_test.nv/", "only.nv", "_test.nv", "only_test.nv.bak", "", "C:\\only_test.nv", "a\\only_test.nv"] {
+        assert(select_test_file("novac.src.check", "D314Any", [path], [text]) == None, path)
+    }
+    // the same file twice
+    assert(select_test_file("novac.src.check", "D314Any", ["only_test.nv", "only_test.nv"], [text, text]) == None)
+    // lengths differ, nothing changed, no module
+    assert(select_test_file("novac.src.check", "D314Any", ["only_test.nv"], []str.new()) == None)
+    assert(select_test_file("novac.src.check", "D314Any", []str.new(), []str.new()) == None)
+    assert(select_test_file("novac.src.check", "D314Any", []str.new(), [text]) == None)
+    assert(select_test_file("", "D314Any", ["only_test.nv"], [text]) == None)
+    // a path of a dot is not a file
+    assert(select_test_file("novac.src.check", "D314Any", ["./only_test.nv"], [text]) == None)
+    // a file with line feeds at the end of lines of a Windows text
+    ro crlf = "module novac.src.check\r\ntest \"D314Any\" { assert(true) }\r\n"
+    assert(select_test_file("novac.src.check", "D314Any", ["only_test.nv"], [crlf]) == Some("only_test.nv"))
+    // a text without its last line feed
+    ro bare = "module novac.src.check\ntest \"D314Any\" { assert(true) }"
+    assert(select_test_file("novac.src.check", "D314Any", ["only_test.nv"], [bare]) == Some("only_test.nv"))
+    // a text that is too large to read
+    mut large = src(good_lines())
+    while large.byte_len() <= SE_MAX_BYTES { large = large.concat(large) }
+    assert(select_test_file("novac.src.check", "D314Any", ["only_test.nv"], [large]) == None)
+    // too many files
+    mut many = []str.new()
+    for k in 0..SE_MAX_FILES + 1 { many.push("t${k}_test.nv") }
+    mut empties = []str.new()
+    for k in 0..SE_MAX_FILES + 1 { empties.push("module novac.src.check\n") }
+    assert(select_test_file("novac.src.check", "D314Any", many, empties) == None)
+}

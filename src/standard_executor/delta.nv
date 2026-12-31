@@ -1,0 +1,53 @@
+// delta.nv - the evidence of a delta, as the owner reads it back: a strict JSON object with exactly the fields
+// version, base, author and sha256 and nothing else. Pure: no file, no command, no Git. The caller supplies
+// the bytes, the expected base and author, the exact patch and the paths that really changed (it does not let this
+// file parse the patch).
+
+module alula.standard_executor
+
+import std.encoding.json.{Json, JsonObject}
+
+
+fn delta_text(o JsonObject, name str) -> Result[str, str] {
+    match o.get(name) {
+        Some(v) => match v.str() { Some(t) => Ok(t), None => Err("delta ${name} is not a text") }
+        None => Err("delta has no ${name}")
+    }
+}
+
+// The changed paths are nonempty, without repetition, a subset of the allowed paths and pairwise disjoint; the allowed
+// paths are disjoint too.
+fn delta_changed(changed []str, allowed []str) -> Result[(), str] {
+    if changed.len() == 0 || changed.len() > allowed.len() || allowed.len() > 256 { return Err("no changed paths") }
+    for path in allowed {
+        if path.contains("\n") || task_paths("${path}\n").is_err() { return Err("invalid allowed path") }
+    }
+    for path in changed {
+        if !allowed.contains(path) { return Err("changed path is not allowed: ${path}") }
+    }
+    if !task_disjoint(changed) { return Err("repeated or overlapping changed paths") }
+    if !task_disjoint(allowed) { return Err("overlapping allowed paths") }
+    Ok(())
+}
+
+/// The digest of the exact bytes of the evidence, only when every field is the expected one: version is the number 1,
+/// base and author are the expected texts, sha256 is the lower case hex digest of the exact nonempty patch (supplied
+/// by the caller, not read from the JSON), and the changed paths (supplied by the caller, independently of the patch)
+/// are nonempty, unique, a subset of the allowed ones and pairwise disjoint.
+export fn delta_check(raw str, base str, author str, patch str, allowed []str, changed []str) -> Result[str, str] {
+    ro root = match Json.parse(raw) { Ok(v) => v, Err(_) => return Err("evidence is not JSON") }
+    ro o = match root.object() { Some(fields) => fields, None => return Err("evidence is not an object") }
+    ro names = ["version", "base", "author", "sha256"]
+    for name in names {
+        if !o.contains(name) { return Err("evidence has no ${name}") }
+    }
+    if o.len() != names.len() { return Err("evidence has unknown fields") }
+    if (o.get("version").ok_or("missing version")?.int() ?? -1) != 1 { return Err("evidence version is not 1") }
+    if !task_base_valid(base) || delta_text(o, "base")? != base { return Err("evidence base is not the expected one") }
+    if author == "" || delta_text(o, "author")? != author { return Err("evidence author is not the expected one") }
+    if patch == "" { return Err("evidence patch is empty") }
+    ro sha = delta_text(o, "sha256")?
+    if !hex_digest(sha) || sha != digest(patch) { return Err("evidence sha256 is not the digest of the patch") }
+    delta_changed(changed, allowed)?
+    Ok(digest(raw))
+}

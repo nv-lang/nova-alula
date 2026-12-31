@@ -1,0 +1,151 @@
+module alula.standard_executor
+
+const DELTA_BASE = "41ba3cc241ba3cc241ba3cc241ba3cc241ba3cc2"
+
+fn delta_fixture(version str, base str, author str, sha str) -> str {
+    "{\"version\":${version},\"base\":\"${base}\",\"author\":\"${author}\",\"sha256\":\"${sha}\"}"
+}
+
+fn delta_evidence(patch str, changed []str, allowed []str) -> Result[str, str] {
+    ro raw = delta_fixture("1", DELTA_BASE, "owner", digest(patch))
+    delta_check(raw, DELTA_BASE, "owner", patch, allowed, changed)
+}
+
+test "delta evidence: the digest of the exact bytes for the expected fields and paths" {
+    ro patch = "diff --git a/src/a.nv b/src/a.nv\n+1\n"
+    ro raw = delta_fixture("1", DELTA_BASE, "owner", digest(patch))
+    ro d = (delta_check(raw, DELTA_BASE, "owner", patch, ["src/a.nv", "src/b.nv"], ["src/a.nv"]) ?? panic("expected valid delta evidence"))
+    assert(d == digest(raw) && d.byte_len() == 64)
+    // a subset of the allowed paths is a change; several paths in any order are one change
+    assert(delta_evidence(patch, ["src/b.nv"], ["src/a.nv", "src/b.nv"]).is_ok())
+    assert(delta_evidence(patch, ["src/b.nv", "src/a.nv"], ["src/a.nv", "src/b.nv"]).is_ok())
+    // the digest follows the exact bytes, not the parsed value
+    ro other = "{\"sha256\":\"${digest(patch)}\",\"author\":\"owner\",\"base\":\"${DELTA_BASE}\",\"version\":1}"
+    assert((delta_check(other, DELTA_BASE, "owner", patch, ["src/a.nv"], ["src/a.nv"]) ?? panic("expected valid delta evidence")) == digest(other))
+    assert(digest(other) != d)
+    // spaces between the members do not change the meaning, only the digest
+    ro spaced = "{ \"version\" : 1 , \"base\" : \"${DELTA_BASE}\" , \"author\" : \"owner\" , \"sha256\" : \"${digest(patch)}\" }"
+    assert((delta_check(spaced, DELTA_BASE, "owner", patch, ["src/a.nv"], ["src/a.nv"]) ?? panic("expected valid delta evidence")) == digest(spaced))
+    // a patch with non-ASCII text is digested by its UTF-8 bytes
+    ro utf8 = "diff\n+Алула\n"
+    assert(delta_evidence(utf8, ["src/a.nv"], ["src/a.nv"]).is_ok())
+}
+
+test "delta evidence: the shape, the version and the fields are exact" {
+    ro patch = "diff --git a/src/a.nv b/src/a.nv\n+1\n"
+    ro sha = digest(patch)
+    ro paths = ["src/a.nv"]
+    for bad in [
+        "",
+        "not json",
+        "[]",
+        "\"text\"",
+        "1",
+        "null",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":\"owner\"}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"sha256\":\"${sha}\"}",
+        "{\"version\":1,\"author\":\"owner\",\"sha256\":\"${sha}\"}",
+        "{\"base\":\"${DELTA_BASE}\",\"author\":\"owner\",\"sha256\":\"${sha}\"}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":\"owner\",\"sha256\":\"${sha}\",\"patch\":\"${patch}\"}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":\"owner\",\"sha256\":\"${sha}\",\"changed\":[\"src/a.nv\"]}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":\"owner\",\"sha256\":\"${sha}\",\"extra\":null}",
+        delta_fixture("2", DELTA_BASE, "owner", sha),
+        delta_fixture("0", DELTA_BASE, "owner", sha),
+        delta_fixture("-1", DELTA_BASE, "owner", sha),
+        delta_fixture("1.0", DELTA_BASE, "owner", sha),
+        delta_fixture("\"1\"", DELTA_BASE, "owner", sha),
+        delta_fixture("1e0", DELTA_BASE, "owner", sha),
+        delta_fixture("null", DELTA_BASE, "owner", sha),
+        delta_fixture("true", DELTA_BASE, "owner", sha),
+        "{\"version\":1,\"base\":1,\"author\":\"owner\",\"sha256\":\"${sha}\"}",
+        "{\"version\":1,\"base\":null,\"author\":\"owner\",\"sha256\":\"${sha}\"}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":[\"owner\"],\"sha256\":\"${sha}\"}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":\"owner\",\"sha256\":{\"hex\":\"${sha}\"}}",
+        "{\"version\":1,\"base\":\"${DELTA_BASE}\",\"author\":\"owner\",\"sha256\":123}",
+        // another base or author
+        delta_fixture("1", "41ba3cc341ba3cc341ba3cc341ba3cc341ba3cc3", "owner", sha),
+        delta_fixture("1", DELTA_BASE, "Owner", sha),
+        delta_fixture("1", "", "owner", sha),
+        delta_fixture("1", DELTA_BASE, "", sha),
+        delta_fixture("1", " 41ba3cc241ba3cc241ba3cc241ba3cc241ba3cc2", "owner", sha),
+        delta_fixture("1", DELTA_BASE, "owner ", sha),
+        "{\"version\":1,\"base\":\"41ba3cc241ba3cc241ba3cc241ba3cc241ba3cc2\\\\n\",\"author\":\"owner\",\"sha256\":\"${sha}\"}"
+    ] {
+        assert(delta_check(bad, DELTA_BASE, "owner", patch, paths, paths).is_err())
+    }
+    // the same evidence never matches another expected base or author
+    ro raw = delta_fixture("1", DELTA_BASE, "owner", sha)
+    assert(delta_check(raw, "41ba3cc341ba3cc341ba3cc341ba3cc341ba3cc3", "owner", patch, paths, paths).is_err())
+    assert(delta_check(raw, DELTA_BASE, "other", patch, paths, paths).is_err())
+    assert(delta_check(raw, "", "owner", patch, paths, paths).is_err())
+    assert(delta_check(raw, DELTA_BASE, "", patch, paths, paths).is_err())
+}
+
+test "delta evidence: sha256 is the digest of the exact nonempty patch" {
+    ro patch = "diff --git a/src/a.nv b/src/a.nv\n+1\n"
+    ro paths = ["src/a.nv"]
+    for bad in [
+        "",
+        digest(""),
+        digest("diff --git a/src/a.nv b/src/a.nv\n+2\n"),
+        // a trailing byte, a cut tail or another line ending is another patch
+        digest("${patch}\n"),
+        digest("diff --git a/src/a.nv b/src/a.nv\n+1"),
+        digest("diff --git a/src/a.nv b/src/a.nv\r\n+1\r\n"),
+        digest(" "),
+        digest(DELTA_BASE),
+        "A".repeat(64),
+        "${digest(patch)}0",
+        digest(patch)[..63],
+        "0".repeat(64),
+        "ab".repeat(31),
+        "zz".repeat(32)
+    ] {
+        assert(delta_check(delta_fixture("1", DELTA_BASE, "owner", bad), DELTA_BASE, "owner", patch, paths, paths).is_err())
+    }
+    // the supplied patch is checked against the digest, byte for byte
+    ro raw = delta_fixture("1", DELTA_BASE, "owner", digest(patch))
+    for wrong in ["", " ", digest(patch), "diff --git a/src/a.nv b/src/a.nv\n+2\n", "${patch}\n", "diff --git a/src/a.nv b/src/a.nv\n+1"] {
+        assert(delta_check(raw, DELTA_BASE, "owner", wrong, paths, paths).is_err())
+    }
+}
+
+test "delta evidence: the changed paths are nonempty, unique, exactly allowed and disjoint" {
+    ro patch = "diff --git a/src/a.nv b/src/a.nv\n+1\n"
+    ro allowed = ["src/a.nv", "src/b.nv", "docs/readme.md"]
+    for bad in [
+        []str.new(),
+        [""],
+        ["src/c.nv"],
+        ["src"],
+        ["src/"],
+        ["a.nv"],
+        ["SRC/A.NV"],
+        ["src/a.nv/"],
+        ["src/a.nv "],
+        [" src/a.nv"],
+        ["./src/a.nv"],
+        ["src//a.nv"],
+        ["docs"],
+        ["docs/readme.md/x.md"],
+        ["src/a.nv", "src/a.nv"],
+        ["src/a.nv", "src/a.nv", "src/b.nv"],
+        ["src/c.nv", "src/a.nv"],
+        ["src/a.nv", ""]
+    ] {
+        assert(delta_check(delta_fixture("1", DELTA_BASE, "owner", digest(patch)), DELTA_BASE, "owner", patch, allowed, bad).is_err())
+    }
+    // the allowed paths must be disjoint themselves
+    assert(delta_check(delta_fixture("1", DELTA_BASE, "owner", digest(patch)), DELTA_BASE, "owner", patch, ["src", "src/a.nv"], ["src"]).is_err())
+    assert(delta_check(delta_fixture("1", DELTA_BASE, "owner", digest(patch)), DELTA_BASE, "owner", patch, ["src/a.nv", "src/a.nv"], ["src/a.nv"]).is_err())
+    assert(delta_check(delta_fixture("1", DELTA_BASE, "owner", digest(patch)), DELTA_BASE, "owner", patch, []str.new(), []str.new()).is_err())
+    // a parent and its descendant are never one change, in either order; a sibling that sorts before is fine
+    assert(delta_evidence(patch, ["docs", "docs/readme.md"], ["docs", "docs/readme.md"]).is_err())
+    assert(delta_evidence(patch, ["docs/readme.md", "docs"], ["docs", "docs/readme.md"]).is_err())
+    assert(delta_evidence(patch, ["a.txt", "a/b"], ["a.txt", "a/b"]).is_ok())
+    // the same prefix without a slash boundary is two paths
+    assert(delta_evidence(patch, ["src/a.nv", "src/a.nvx"], ["src/a.nv", "src/a.nvx"]).is_ok())
+    for path in ["../escape", "/absolute", "a\nb", ".git/config", "a//b"] {
+        assert(delta_evidence(patch, [path], [path]).is_err())
+    }
+}
