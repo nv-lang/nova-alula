@@ -209,7 +209,31 @@ def check(root, cli):
     assert run(first, ["resume", "plan"], [], root / "trace-replay-first").stdout == p.stdout
     assert (instance / "inst.journal").read_bytes() == journal
     assert original == inventory(repo)
-    print("PASS pack-checks real repo: HEAD passed 0/3/0, cached exit 2 stops tail 0/2/0, "
+    # Reverse the fault. Only the working tree now carries the bad line.
+    git(repo, "reset", "-q", "HEAD", "--", "a")
+    (repo / "a").write_bytes(b"clean\nadded  \n")
+    opposite = root / "opposite"
+    shutil.copytree(repo, opposite)
+    assert git(opposite, *ARGV["cached"]) == b""
+    assert git(opposite, *ARGV["head"], expected=2) == expected_output
+    original = inventory(repo)
+    for ident, order, end, codes in [
+        ("index", ["cached"], "Passed", [0]),
+        ("work", ["cached", "head", "cached"], "Failed", [0, 2]),
+    ]:
+        dest = root / ident
+        pack(profile(ident, order), dest, order, ident)
+        instance = prepare(dest, ident)
+        sent = order[:len(codes)]
+        p = run(dest, ["resume", "plan"], sent, root / f"trace-resume-{ident}")
+        answer(p, ident, end, sent, len(order), codes)
+        journal = (instance / "inst.journal").read_bytes()
+        assert journal.count(b"admit process-") == len(sent)
+        replay = run(dest, ["resume", "plan"], [], root / f"trace-replay-{ident}")
+        assert (replay.returncode, replay.stdout) == (p.returncode, p.stdout)
+        assert (instance / "inst.journal").read_bytes() == journal
+        assert original == inventory(repo)
+    print("PASS cached clean and HEAD dirty, HEAD passed 0/3/0, cached exit 2 stops tail 0/2/0, "
           "first-check failure 0/1/0, admissions unchanged on replay, checkout untouched")
 
 
