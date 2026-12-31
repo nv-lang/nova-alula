@@ -26,6 +26,14 @@ int main(int argc, char **argv) {
 """
 
 
+def state(folder):
+    """Mode, timestamps and bytes of every file below `folder`: what a read-only
+    observer must leave untouched (access time excluded)."""
+    return {p.relative_to(folder): (p.stat().st_mode, p.stat().st_mtime_ns,
+                                    p.stat().st_ctime_ns, p.read_bytes())
+            for p in folder.rglob("*") if p.is_file()}
+
+
 def check(root, cli):
     repo, _ = prepare(root)
     original = inventory(repo)
@@ -64,10 +72,10 @@ def check(root, cli):
         return target / ".alula" / "phase"
 
     def status(path, phase="unknown", reason="unknown", code=None, request="process-1"):
-        before = inventory(path)
+        before = state(path.parent.parent)
         a, b = [run(root, ["process-status", path, request, *args]) for args in ([], ["--json"])]
         assert a.returncode == b.returncode == (3 if phase == "unknown" else 0), (a.stdout, a.stderr)
-        assert before == inventory(path) and a.stdout == b.stdout
+        assert before == state(path.parent.parent) and (a.stdout, a.stderr) == (b.stdout, b.stderr)
         assert str(marker).encode() not in a.stdout + a.stderr
         report = json.loads(a.stdout)
         assert report["format"] == "alula-process-status-v1"
@@ -79,6 +87,8 @@ def check(root, cli):
         if phase != "unknown":
             due = next(s for s in (path / "inst.journal").read_text().splitlines() if s.startswith("due "))
             assert report["deadline_ms"] == int(due.split()[2]) and report["gap"] == ""
+
+        return report
 
     for args in ([], [root, "process-0"], [root, "../process-1"], [root, "process-1", "--bogus"]):
         assert run(root, ["process-status", *args]).returncode == 2
@@ -125,7 +135,12 @@ def check(root, cli):
             word = raw.split()[-1]
             assert re.fullmatch(rb"proc-(before|running)-deadline:[0-9a-f]{64}", word)
             journal.write_bytes(raw.replace(word, b"NoResult"))
-            status(path)
+            # The due date survives a legacy refusal, but does not prove its cause.
+            legacy = status(path)
+            assert legacy == status(path)
+            due = next(s for s in raw.splitlines() if s.startswith(b"due "))
+            assert legacy["deadline_ms"] == int(due.split()[2]) and legacy["gap"] == "", legacy
+            assert journal.read_bytes() == raw.replace(word, b"NoResult")
             journal.write_bytes(raw.replace(word, word[:-1] + (b"0" if word[-1:] != b"0" else b"1")))
             status(path)
             journal.write_bytes(raw)
