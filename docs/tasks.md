@@ -47,3 +47,4 @@
 - [197. Подтверждение переноса экземпляра между версиями](tasks/197-migration-evidence.ru.md)
 - [198. Совместимость с Oracle 0.1.20](tasks/198-oracle020-acceptance.ru.md)
 - [199. Готовность Алулы 0.39 к выпуску](tasks/199-release-readiness.ru.md)
+- [200. Алула 0.40 и исполнение Pilot без прикладного хоста](tasks/200-release-040.ru.md)
