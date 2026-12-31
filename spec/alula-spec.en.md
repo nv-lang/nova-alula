@@ -2,6 +2,17 @@
 
 Translation of [spec/alula-spec.md](alula-spec.md); the Russian text is normative: on any difference the Russian text is correct.
 
+**Reading the version.** Alula 0.39.0 writes machines in format 0.38.
+Keep `alula_version: 0.38` in the table. The `revision` field belongs to
+the individual machine. Updating the program alone does not change it.
+Sections 1–12 form one specification. The [changelog](alula-changelog.en.md)
+distinguishes language changes from program changes.
+
+**Example for section 4.1.** In [Retry](../examples/retry.alula.md),
+rule `Ask#2` enters `Ask` again after a timeout. The state name stays the same,
+but the open request changes. The [step-by-step test](../examples/tests/retry-silent-rerun.alula.test.json)
+shows `agent-2` replacing `agent-1` and the attempt counter rising from 1 to 2.
+
 **Alula governs application behavior and processes. The host connects the application to the outside world.** The host may use Nova, JavaScript or another language. The machine defines the choice of actions, transitions and termination. The engine executes the tables. The host supplies observations and performs authorized external actions under section 7b.
 
 The aim is to describe a machine in one file without host-language code. To check behavior given the same inputs and external outcomes, compare the transitions, structured journal, data and queue.

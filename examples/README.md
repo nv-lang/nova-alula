@@ -1,12 +1,34 @@
-# examples: the examples of the language
+# Alula 0.39.0 examples
 
 These small machines and their tests illustrate the language. The Nova test module `alula.examples` embeds the core examples. The CLI also runs the scenarios in `chat/` and `admission/`.
 
 ```powershell
 # Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)
-nova build src/alula.nv -o target/alula.exe
+New-Item -ItemType Directory -Force target | Out-Null
+nova build --strict-effects --toolchain clang src/alula.nv -o target/alula.exe
+target/alula.exe --version           # CLI 0.39.0, machine format 0.38
 target/alula.exe test examples        # 113 tests (68 in tests/, 39 in chat/, 6 in admission/)
 ```
+
+## Retry and progress
+
+Run from the repository root. The [step test](tests/retry-silent-rerun.alula.test.json)
+checks that a timeout replaces the open request with `agent-2`. A later
+answer to that request takes [Retry](retry.alula.md) to `Review`.
+
+What happens if the only available event is a timeout?
+
+```powershell
+target/alula.exe verify examples/retry.alula.json --scenario examples/retry-timeout.scenario.json --progress
+```
+
+Expect exit **1** and a cycle through `Ask#2`. The [scenario](retry-timeout.scenario.json)
+starts in an active `Ask` and supplies no answer. The checker explores the table
+in memory. A planned `send` does not contact an agent. The result applies only to
+the supplied events. With `"initial": "Ask"` the machine would still be waiting
+for its start event and the timeout would select no row.
+
+## Example catalog
 
 `registry.md` and `journal.md` are the host "examples": the program takes them from the folder of the machines (spec 7a, AL-113; the form is in [src/machine/README.md](../src/machine/README.md)). The language itself holds
 one primitive (`new_id`) and 35 journal codes; the host of the examples adds the primitive `close_agent_turn` and 51 codes of the machines below (24 of the former examples, 20 of the new tables and 7 of `chat`, which also keeps them in its own `chat/journal.md`).

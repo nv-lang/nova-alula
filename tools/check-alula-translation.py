@@ -186,6 +186,14 @@ def selftest(ru, en, lru, len_):
 
 
 def main():
+    if sys.argv[1:] == ['--export-all']:
+        for language, first, continuation in (
+                ('ru', RU, RU_CONTINUATION), ('en', EN, EN_CONTINUATION)):
+            path = os.path.join(ROOT, 'spec', 'alula-full.' + language + '.md')
+            content = spec_bytes(first, continuation)
+            with open(path, 'wb') as output:
+                output.write(content)
+        return 0
     if '--export-ru' in sys.argv or '--export-en' in sys.argv:
         parts = (RU, RU_CONTINUATION) if '--export-ru' in sys.argv else (EN, EN_CONTINUATION)
         sys.stdout.buffer.write(spec_bytes(*parts))

@@ -7,6 +7,13 @@
 
 # alula
 
+**0.39.0 release candidate · machine format 0.38 · Nova Oracle 0.1.20**
+
+Start with the [runnable Retry example](examples/README.md#retry-and-progress).
+It shows why a new request can appear even when the state name stays the same.
+See the [Russian guide](docs/overview.md), [release notes](docs/release-039.ru.md)
+and [language specification](spec/alula-spec.en.md).
+
 **Alula governs application behavior and processes. The host connects the application to the outside world.**
 The host can be written in Nova, JavaScript or another language. Each runtime supports a specific set of machine features.
 
@@ -112,7 +119,8 @@ The seam of 2.25 (decided by the fact, item 44 of [docs/history.md](docs/history
 130 texts in 57 files of the tests of the package keep that form, and the tests of the readings and of the generator of 2.25 that take an example apart read the examples as they were, the snapshot [src/examples/v225/](src/examples/v225/); the scripts `tools/check-alula-*.py` read 2.26 only. The product set needs its owner: its machines send the signal of the machine `отмена` in an appeal of the agent, which 2.26 can not declare (only the signals of the protocol of a call); the script names the place.
 Open questions to the methodology (a field with two JSON names named without its owner, the JSON name of a nested machine, the `title` of a tree) are in the logs of the tasks 149, 151, 152 and 154 of the CrewHarness repository. Task 154 aligned the package with the clarified text of the specification (AL-104 ... AL-111): the label of a form with fields is "формы", the bare names of the elements, the places of the empty `[]`, `новый_ид`, `то же, запуск заново`.
 
-The [package manifest](nova.toml) lists the external HTTP dependency used by the service transport.
+The [package manifest](nova.toml) declares HTTP and TLS. The [lock file](nova.lock.toml)
+pins HTTP 0.5.2, TLS 0.5.0 and the transitive dependency Compress 0.4.2.
 Alula 0.39.0 targets Nova Oracle 0.1.20 with Clang.
 The v0.38.0 tag uses Oracle 0.1.19. Both releases write machine format 0.38.
 The Windows CLI of 0.35.1 was also tested with Oracle 0.1.19 RC11 and Clang; 0.35.2, 0.35.3 and 0.36.0 were checked on Linux with the official Oracle 0.1.19.
@@ -153,8 +161,10 @@ One folder under `src/` is one module `alula.<folder>` and one unit of tests (Or
 | `scripts/` | the build of the program, the guards (`scripts/guards/`), the generators of the files of the package |
 | `spikes/` | the notes and the reproductions of the defects of Oracle ([env](spikes/env/README.md)) |
 
-The language specification is split after section 6. The complete text can be exported with
-`python3 tools/check-alula-translation.py --export-ru` or `--export-en`.
+The language specification is split after section 6. Run
+`python tools/check-alula-translation.py --export-all` to build both single-file editions
+in `spec/alula-full.ru.md` and `spec/alula-full.en.md`. Use `--export-ru` or
+`--export-en` to write one edition to standard output.
 
 The specification, the samples and the table of words were kept by the methodology (`unitcraft/ai-dev-methodology`) until version 0.3.1; since version 0.3.2 the
 language is kept here, and the methodology keeps what is not the language: the journal, the glossary of the names, the specification of machines, the protocol of calls.
@@ -269,7 +279,7 @@ The package gives the contract as code: [src/host/](src/host/README.md) (the hos
 
 ## Use as a dependency
 
-In `nova.toml` of the consumer:
+Once the Alula `v0.39.0` tag is published, use this entry in the consumer's `nova.toml`.
 
 ```toml
 [dependencies]
