@@ -7,7 +7,12 @@
 
 # alula
 
-**0.39.0 release candidate · machine format 0.38 · Nova Oracle 0.1.20**
+**Alula 0.39.0 · machine format 0.38 · Nova Oracle 0.1.20 alpha**
+
+This release covers the language, library, CLI and standard executor.
+The [optional viewer](tools/viewer/README.md) has a separate build.
+Its pinned NovaUI `graph.js` is unavailable from public sources.
+You can build and use the core without NovaUI.
 
 Start with the [runnable Retry example](examples/README.md#retry-and-progress).
 It shows why a new request can appear even when the state name stays the same.
@@ -279,7 +284,7 @@ The package gives the contract as code: [src/host/](src/host/README.md) (the hos
 
 ## Use as a dependency
 
-Once the Alula `v0.39.0` tag is published, use this entry in the consumer's `nova.toml`.
+To use Alula 0.39.0, add this entry to the consumer's `nova.toml`.
 
 ```toml
 [dependencies]
