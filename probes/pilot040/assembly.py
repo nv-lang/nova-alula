@@ -10,10 +10,14 @@ import tempfile
 BASE = "1608624d08f099c10fa6703d981e73a976d9769a"
 TREE = "91b6d9ca911b3fd86b7ed3f8f145d947384a87a0"
 PATCH = "d5160e824e3206499fc38ae1c187a6bfcb2fe27af635e59857939eb769b9f3c6"
+CHECK_ID = "f09dccf4609c67f022208f387737ebc9620683942e261e4e0acdd33c864e8dea"
 UV = "1cfa32ff59c076ffb6ed735bbc8c18361558661f"
 
 
 def verify(repo, review, checks, root, cli=None):
+    identity = (checks / "identity").read_bytes()
+    assert sha256(identity).hexdigest() == CHECK_ID, "wrong Pilot check identity"
+    assert identity.startswith(f"{BASE}\n{TREE}\n".encode())
     objects = root / "objects"
     objects.mkdir()
     env = dict(PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
@@ -53,6 +57,7 @@ def verify(repo, review, checks, root, cli=None):
     assert len(rows) == 12 and len({row.split(b"\t")[0] for row in rows}) == 12
     assert all(re.fullmatch(rb"[0-9a-f]{64}\t[0-9a-f]{64}\t[0-9a-f]{40}", row) for row in rows)
     patches = []
+    items = []
     reviewers = set()
     occupied = set()
     for i, row in enumerate(rows):
@@ -107,6 +112,10 @@ def verify(repo, review, checks, root, cli=None):
         claim = set((job / "claim").read_bytes().splitlines())
         assert changed and changed <= allowed <= claim and not changed & occupied, i
         observe(delta, allowed, author.decode(), digest, tree)
+        if cli:
+            (root / f"{i}.patch").write_bytes(delta)
+            items.append(dict(author=author.decode(), tree=tree, sha256=digest,
+                              paths=[p.decode() for p in sorted(allowed)]))
         occupied.update(changed)
         patches.append(delta)
     git("read-tree", BASE)
@@ -120,10 +129,16 @@ def verify(repo, review, checks, root, cli=None):
     # Synthetic test identity for the combined file, never a reviewer receipt.
     observe(patch, occupied, "fixture-assembly", PATCH, TREE)
     if cli:
-        print("PASS CLI trees: 12 individual patches and combined patch")
+        manifest = json.dumps(dict(version=1, items=items)).encode()
+        (root / "manifest.json").write_bytes(manifest)
+        binding = sha256(manifest).hexdigest()
+        combined = subprocess.run([cli, "check-combined", checkout, root, BASE, pin, root, binding],
+                                  check=True, capture_output=True, timeout=600)
+        assert combined.stdout == f"{TREE} {binding}\n".encode()
+        print("PASS CLI trees: 12 individual patches, independent assembly and combined patch")
     path = "compiler-codegen/nova_rt/libuv"
     assert git("ls-tree", TREE, path) == f"160000 commit {UV}\t{path}\n".encode()
-    assert (checks / "identity").read_bytes().startswith(f"{BASE}\n{TREE}\n".encode())
+    assert (checks / "identity").read_bytes() == identity, "Pilot check identity changed"
     assert (checks / "results.tsv").read_bytes() == b"".join(f"{i}\t0\n".encode() for i in range(1, 15))
     assert (checks / "result").read_bytes() == f"tree\t{TREE}\nchecks\t14\nfailed\t0\nnext\tReview\n".encode()
     print("PASS reference only: combined tree, libuv gitlink, 12 entries, 14 recorded checks, Review")

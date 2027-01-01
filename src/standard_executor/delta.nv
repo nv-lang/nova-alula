@@ -11,16 +11,25 @@ import alula.process_runner.{observed_delta}
 // Owner-supplied arguments. This observation alone never authorizes a merge.
 #cfg(os.linux)
 fn check_delta_files(a []str) Fs Io Time -> int {
-    if a.len() != 10 { return 2 }
+    ro combined = a[1] == "check-combined"
+    if a.len() != (if combined { 8 } else { 10 }) { return 2 }
     ro root = a[2]
     ro parent = a[3]
     ro base = a[4]
-    if !task_base_valid(base) || !hex_digest(a[6]) || !word(a[5]) { return error("invalid delta identity") }
+    ro git_pin = if combined { a[5] } else { a[6] }
+    if !task_base_valid(base) || !hex_digest(git_pin) { return error("invalid delta identity") }
     if !task_canonical(root) || !task_canonical(parent) || parent == root || parent.starts_with("${root}/") {
         return error("invalid delta directories")
     }
     ro meta = match symlink_metadata(Path.posix(parent)) { Ok(m) => m, Err(_) => return error("missing scratch parent") }
     if !meta.is_dir() || (meta.mode & 0o077) != 0 { return error("private scratch parent required") }
+    if combined {
+        match combined_tree(root, parent, base, git_pin, a[6], a[7]) {
+            Ok(tree) => { report("${tree} ${a[7]}"); return 0 }
+            Err(e) => return error(e)
+        }
+    }
+    if !word(a[5]) { return error("invalid author") }
     ro allowed = match queue_source(a[7]) { Ok(s) => match task_paths(s) { Ok(v) => v, Err(e) => return error(e) }, Err(e) => return error(e) }
     ro raw = match queue_source(a[8]) { Ok(s) => s, Err(e) => return error(e) }
     match symlink_metadata(Path.posix(a[9])) {
@@ -30,20 +39,59 @@ fn check_delta_files(a []str) Fs Io Time -> int {
     ro patch = match text_file(a[9]) { Ok(s) => s, Err(e) => return error(e) }
     if patch.byte_len() > 1048576 { return error("patch exceeds 1 MiB") }
     ro pin = match delta_identity(raw, base, a[5], patch) { Ok(s) => s, Err(e) => return error(e) }
-    ro scratch = "${parent}/delta-${digest(raw)}"
-    if create_dir(Path.posix(scratch)).is_err() { return error("delta scratch unavailable") }
-    ro observed = if create_dir(Path.posix("${scratch}/objects")).is_ok() {
-        with Proc = real_proc() { observed_delta(root, scratch, base, a[6], patch) }
-    } else { None }
-    if remove_dir_all(Path.posix(scratch)).is_err() { return error("delta cleanup failed") }
-    ro pair = match observed { Some(v) => v, None => return error("delta not verified") }
-    ro tree = pair.0.trim()
-    if !task_base_valid(tree) || pair.0 != "${tree}\n" { return error("invalid delta tree") }
-    ro changed = match task_paths(pair.1) { Ok(v) => v, Err(e) => return error(e) }
-    match delta_changed(changed, allowed) {
-        Ok(_) => { report("${tree} ${pin}"); 0 }
+    match checked_tree(root, parent, base, git_pin, pin, [patch], allowed) {
+        Ok(tree) => { report("${tree} ${pin}"); 0 }
         Err(e) => error(e)
     }
+}
+
+#cfg(os.linux)
+fn checked_tree(root str, parent str, base str, git_pin str, pin str, patches []str, allowed []str) Fs Time -> Result[str, str] {
+    ro scratch = "${parent}/delta-${pin}"
+    if create_dir(Path.posix(scratch)).is_err() { return Err("delta scratch unavailable") }
+    ro observed = if create_dir(Path.posix("${scratch}/objects")).is_ok() {
+        with Proc = real_proc() { observed_delta(root, scratch, base, git_pin, patches) }
+    } else { None }
+    if remove_dir_all(Path.posix(scratch)).is_err() { return Err("delta cleanup failed") }
+    ro pair = match observed { Some(v) => v, None => return Err("delta not verified") }
+    ro tree = pair.0.trim()
+    if !task_base_valid(tree) || pair.0 != "${tree}\n" { return Err("invalid delta tree") }
+    ro changed = match task_paths(pair.1) { Ok(v) => v, Err(e) => return Err(e) }
+    delta_changed(changed, allowed)?
+    Ok(tree)
+}
+
+#cfg(os.linux)
+fn combined_tree(root str, parent str, base str, git_pin str, dir str, pin str) Fs Time -> Result[str, str] {
+    if !task_canonical(dir) || !hex_digest(pin) { return Err("invalid bundle") }
+    ro raw = queue_source("${dir}/manifest.json")?
+    if digest(raw) != pin { return Err("changed manifest") }
+    ro parsed = Json.parse(raw).ok().ok_or("invalid manifest")?
+    ro m = parsed.object().ok_or("expected manifest")?
+    if m.len() != 2 || m.get("version").ok_or("missing version")?.to_str() != "1" { return Err("invalid manifest version") }
+    ro items = m.get("items").ok_or("missing items")?.array().ok_or("expected items")?
+    if items.len() == 0 || items.len() > 64 { return Err("invalid delta count") }
+    mut patches = []str.new()
+    mut occupied = []str.new()
+    mut size = 0
+    for value in items {
+        ro item = value.object().ok_or("invalid item")?
+        if item.len() != 4 || !word(delta_text(item, "author")?) { return Err("invalid author or item shape") }
+        ro expected = delta_text(item, "tree")?
+        ro hash = delta_text(item, "sha256")?
+        ro paths = item.get("paths").ok_or("missing paths")?.array().ok_or("expected paths")?
+        mut allowed = []str.new()
+        for path in paths { allowed.push(path.str().ok_or("expected path")?) }
+        occupied.append(allowed)
+        if occupied.len() > 256 || !task_disjoint(occupied) { return Err("conflicting reservations") }
+        ro i = patches.len()
+        ro patch = queue_source("${dir}/${i}.patch")?
+        size += patch.byte_len()
+        if size > 1048576 || patch == "" || digest(patch) != hash { return Err("invalid patch") }
+        if checked_tree(root, parent, base, git_pin, pin, [patch], allowed)? != expected { return Err("wrong individual tree") }
+        patches.push(patch)
+    }
+    checked_tree(root, parent, base, git_pin, pin, patches, occupied)
 }
 
 #cfg(!os.linux)
