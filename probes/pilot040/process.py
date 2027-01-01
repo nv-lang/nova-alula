@@ -160,6 +160,41 @@ def check(root, cli):
         assert p.returncode == 0, (p.returncode, p.stderr)
         return fields
 
+    # A fixed environment is part of the authority, never caller input.
+    fixed = profile("fixed", ["head"])
+    owner = json.loads(fixed.read_bytes())
+    grant = owner["grants"]["head"]
+    for i, policy in enumerate([{"set": {"PATH": "/bin"}}, {"inherit": ["PATH"]},
+                                {"optional": ["HOME"]}, {"set": {"X": "", "x": ""}},
+                                {"set": {"X": "a\0b"}}]):
+        if i == 1:
+            owner.update(version=2, limits=dict(timeout_ms=30000, stdout_limit=65536, stderr_limit=65536))
+        grant["env"] = policy
+        fixed.write_text(json.dumps(owner))
+        refused = root / f"invalid-{i}"
+        p = run(root, ["pack-checks", str(fixed), str(refused)], [], root / f"trace-env-{i}")
+        assert p.returncode == 1 and not refused.exists(), (i, p.stderr)
+    grant["env"] = {"set": {"PATH": "/usr/bin:/bin"}}
+    fixed.write_text(json.dumps(owner))
+    dest = root / "fixed-package"
+    pack(fixed, dest, ["head"], "fixed")
+    instance = prepare(dest, "fixed")
+    manifest = dest / "grant.json"
+    saved = manifest.read_bytes()
+    assert json.loads(saved)["grants"]["head"]["env"] == grant["env"]
+    manifest.write_bytes(saved.replace(b"/usr/bin:/bin", b"/bin"))
+    p = run(dest, ["resume", "plan"], [], root / "trace-env-changed")
+    assert p.returncode != 0 and manifest.read_bytes() != saved
+    journal = instance / "inst.journal"
+    assert not journal.exists() or b"admit " not in journal.read_bytes()
+    manifest.write_bytes(saved)
+    first = run(dest, ["resume", "plan"], ["head"], root / "trace-env-first")
+    answer(first, "fixed", "Passed", ["head"], 1, [0])
+    recorded = journal.read_bytes()
+    replay = run(dest, ["resume", "plan"], [], root / "trace-env-repeat")
+    assert replay.returncode == 0 and replay.stdout == first.stdout and recorded == journal.read_bytes()
+    print("PASS fixed env, invalid profiles, drift before admission, restore and replay")
+
     # Passed plan on the repository as packed: HEAD three times.
     passing = root / "passing"
     order = ["head", "head", "head"]

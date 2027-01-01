@@ -39,6 +39,19 @@ compiler slot. Allow extra time beyond the test runner's own deadline.
 Each file limit (0–1048576 bytes) applies independently to each command.
 These settings are pinned through the instance configuration.
 
+Starting with Alula 0.40, a version 2 grant can also supply fixed variables.
+For example, add this member next to `program`, `argv` and `stdin`.
+
+```json
+"env": {"set": {"PATH": "/usr/bin:/bin", "NOVA_HOME": "/srv/check/nova-home"}}
+```
+
+Only literal strings are accepted. Names must be portable and unique even
+when compared without regard to case. Packing rejects `inherit` and `optional`.
+The manifest stores these values in plain text, so keep secrets out of it.
+The grant pins the executable named by `program`. If it launches another
+tool by path, verify that tool separately and keep the installation immutable.
+
 The answer carries at most 65536 bytes of each stream, hex encoded.
 The files `inst.process-N.stdout.v1` and `inst.process-N.stderr.v1` in
 the instance directory retain up to the configured limits. For each

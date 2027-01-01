@@ -26,9 +26,71 @@ def verify(repo, review, checks, root):
     patch = (review / "combined.patch").read_bytes()
     assert sha256(patch).hexdigest() == PATCH
     assert (review / "manifest").read_bytes() == f"{BASE}\n{TREE}\n{PATCH}\n".encode()
-    rows = (review / "included").read_bytes().splitlines()
+    included = (review / "included").read_bytes()
+    assert sha256(included).hexdigest() == "261b394767b3dd6ac40a4e12eb774b189e6f6f3a018d7f509532ab85d52d7f95"
+    rows = included.splitlines()
     assert len(rows) == 12 and len({row.split(b"\t")[0] for row in rows}) == 12
     assert all(re.fullmatch(rb"[0-9a-f]{64}\t[0-9a-f]{64}\t[0-9a-f]{40}", row) for row in rows)
+    patches = []
+    reviewers = set()
+    occupied = set()
+    for i, row in enumerate(rows):
+        key, digest, tree = row.decode("ascii").split("\t")
+        job = review.parents[1] / "independent" / key
+        run = job / ("resolution/run" if i in (9, 10) else "run")
+        task = run / "wave-1/task-1"
+        attempts = re.findall(rb"^attempt\t([1-9][0-9]*)$", (run / "decision").read_bytes(), re.M)
+        assert len(attempts) == 1, i
+        attempt = task / ("try-" + attempts[0].decode())
+        author = (attempt / "author.id").read_bytes().removesuffix(b"\n")
+        reviewer = (attempt / "reviewer.id").read_bytes().removesuffix(b"\n")
+        assert all(re.fullmatch(rb"thr_[a-z0-9]+", x) for x in (author, reviewer)), i
+        assert author != reviewer and reviewer not in reviewers, i
+        reviewers.add(reviewer)
+        receipt = author + b"\t" + digest.encode() + b"\n"
+        for name in ("author.receipt", "passed"):
+            assert (attempt / name).read_bytes() == receipt, (i, name)
+        assert (attempt / "reviewer.verified").read_bytes() == b"true\n", i
+        assert (attempt / "reviewer.report").read_bytes().splitlines()[-1] == b"APPROVE " + digest.encode(), i
+        delta = (review / f"{i}.patch").read_bytes()
+        assert delta and sha256(delta).hexdigest() == digest and delta == (task / "approved.patch").read_bytes(), i
+        if i == 9:
+            assert (run / "plan/1.patch").read_bytes() == delta
+        git("read-tree", BASE)
+        git("apply", "--cached", "--whitespace=error-all", "-", data=delta)
+        assert git("write-tree") == f"{tree}\n".encode(), i
+        changed = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", BASE).split(b"\0")[:-1])
+        declared = (run / "plan/1.paths").read_bytes()
+        if i == 11:
+            extra = b"novac/src/check/record_variant.nv\n"
+            for name in ("try-1/requested", "try-1/additional.reserve", "granted"):
+                assert (task / name).read_bytes() == extra, name
+            assert (run / "events").read_bytes().splitlines()[2:7] == [
+                b"collect\t1\t1\t1", b"scope\t1\t1\t1", b"grant\t1\t1\t1",
+                b"revise\t1\t2\t1", b"collect\t1\t2\t1"]
+            grant = (run / "perform-grant-1-1-1/output").read_bytes().splitlines()
+            assert len(grant) == 3 and grant[1] == b"finished Done" and grant[2].startswith(b"0::")
+            for n in (1, 2):
+                trial = task / f"try-{n}"
+                trial_patch = (trial / "change.patch").read_bytes()
+                git("read-tree", BASE)
+                git("apply", "--cached", "-", data=trial_patch)
+                paths = git("diff", "--cached", "--no-renames", "--name-only", "-z", BASE).split(b"\0")[:-1]
+                assert (extra.rstrip() in paths) == (n == 2)
+                if n == 2:
+                    declared += extra
+                    assert (trial / "author.prompt").read_bytes().splitlines()[14:18] == declared.splitlines()
+                assert set(paths) <= set(declared.splitlines())
+            assert declared == (job / "claim").read_bytes()
+        allowed = set(declared.splitlines())
+        claim = set((job / "claim").read_bytes().splitlines())
+        assert changed and changed <= allowed <= claim and not changed & occupied, i
+        occupied.update(changed)
+        patches.append(delta)
+    git("read-tree", BASE)
+    for delta in patches:
+        git("apply", "--cached", "--whitespace=error-all", "-", data=delta)
+    assert git("write-tree") == f"{TREE}\n".encode()
     git("read-tree", BASE)
     git("apply", "--cached", "--whitespace=error-all", "-", data=patch)
     assert git("write-tree") == f"{TREE}\n".encode()

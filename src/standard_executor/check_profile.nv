@@ -1,6 +1,7 @@
 module alula.standard_executor
 
 import std.encoding.json.{Json, JsonValue}
+import std.text
 import alula.process_snapshot.{snapshot_identity}
 
 // An owner profile is one exact invocation per named grant and an ordered
@@ -37,12 +38,29 @@ fn quoted_argv(value JsonValue, name str) -> Result[str, str] {
     Ok(words.join(","))
 }
 
-// One manifest entry: the profile invocation, the digest of the program and
-// the identity of the checkout, both read from the disk as it is now.
-fn profile_grant(name str, value JsonValue, folder str) Fs -> Result[str, str] {
+// Packing accepts literals only. Never resolve variables from the packing host.
+fn fixed_environment(value JsonValue) -> Result[str, str] {
+    ro policy = value.object().ok_or("invalid fixed environment")?
+    if policy.len() != 1 { return Err("expected only env.set") }
+    ro fixed = policy.get("set").ok_or("missing env.set")?.object().ok_or("invalid env.set")?
+    mut seen = []str.new()
+    for (name, literal) in fixed {
+        ro folded = name.to_ascii_lower()
+        if !valid_variable(name) || seen.contains(folded) { return Err("invalid or duplicate variable") }
+        seen.push(folded)
+        ro text = literal.str().ok_or("expected environment string")?
+        if text.bytes().contains(0) { return Err("invalid environment value") }
+    }
+    Ok(",\"env\":${value.to_str()}")
+}
+
+fn profile_grant(name str, value JsonValue, folder str, version int) Fs -> Result[str, str] {
     if !word(name) || name.byte_len() > 64 { return Err("invalid grant name") }
     ro g = match value.object() { Some(o) => o, None => return Err("invalid grant ${name}") }
-    if g.len() != 3 { return Err("invalid grant ${name}") }
+    ro has_env = version == 2 && g.contains("env")
+    if g.len() != (if has_env { 4 } else { 3 }) { return Err("invalid grant ${name}") }
+    mut suffix = ""
+    if has_env { suffix = fixed_environment(g.get("env").ok_or("missing environment")?)? }
     for key in ["program", "argv", "stdin"] {
         if !g.contains(key) { return Err("invalid grant ${name}") }
     }
@@ -53,7 +71,7 @@ fn profile_grant(name str, value JsonValue, folder str) Fs -> Result[str, str] {
     if !program.starts_with("/") || program.bytes().contains(0) { return Err("invalid grant path ${name}") }
     ro snapshot = match snapshot_identity(folder, program) { Ok(s) => s, Err(reason) => return Err("snapshot ${name}: ${reason}") }
     ro pinned = program_digest(program)?
-    Ok("{\"program\":${quoted(program)},\"program_sha256\":\"${pinned}\",\"argv\":[${argv}],\"folder\":${quoted(folder)},\"stdin\":${quoted(input)},\"lifetime\":\"foreground\",\"snapshot_id\":\"${snapshot}\"}")
+    Ok("{\"program\":${quoted(program)},\"program_sha256\":\"${pinned}\",\"argv\":[${argv}],\"folder\":${quoted(folder)},\"stdin\":${quoted(input)},\"lifetime\":\"foreground\",\"snapshot_id\":\"${snapshot}\"${suffix}}")
 }
 
 fn profile_checks(value JsonValue) -> Result[[]str, str] {
@@ -108,7 +126,7 @@ export fn check_package(profile str, destination str) Fs -> Result[CheckPackage,
     mut entries = ""
     for (name, value) in grants {
         if entries.byte_len() > 0 { entries = "${entries}," }
-        entries = "${entries}${quoted(name)}:${profile_grant(name, value, folder)?}"
+        entries = "${entries}${quoted(name)}:${profile_grant(name, value, folder, version)?}"
     }
     mut rows = []str.new()
     mut size = 0
