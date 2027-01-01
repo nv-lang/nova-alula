@@ -19,10 +19,6 @@ input and repeated in the result.
 Check { name str, grant str, program str, argv []str, folder str, stdin str }
 CheckResult { ordinal int, name str, grant str, outcome ProcessResult }
 PlanResult { plan_id str, fingerprint str, total int, results []CheckResult, reason str }
-ProcessRequest enum
-  | RunIt { grant str, program str, argv []str, folder str, stdin str }
-ProcessResult enum
-  | Completed { code int, stdout_hex str, stderr_hex str, stdout_total int, stderr_total int, stdout_truncated bool, stderr_truncated bool }
 ```
 
 ## Input

@@ -5,6 +5,11 @@ Revision 2 uses Alula 0.38 syntax and the 0.40 executor. It passes
 foreground command at a time through the standard Process party. No application
 worker is required. The Python program in this directory is a test fixture.
 
+The [registry](registry.md) declares `ProcessRequest` and `ProcessResult`.
+The [machine](check_plan.alula.md) imports them through the `process` service
+ID and uses `ProcessResult` in its own `CheckResult` record. Pass the same
+registry to `render` to keep these declarations out of generated Markdown.
+
 ## From an owner profile on Linux
 
 Copy [owner.json](owner.json) outside the checkout. The profile is trusted

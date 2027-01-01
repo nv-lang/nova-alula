@@ -3,31 +3,8 @@
 // end of the machine may name them; the loader finds the record again, checks the fields of the request and the parse against it (check.nv, `with_services`).
 module alula.machine_text
 
-import alula.machine.{ServiceEntry, TypeSpec, TypeDefs, RecordDef, VariantDef, FieldDef, spec_text, service_type_place, service_contract_types}
+import alula.machine.{ServiceEntry, RecordDef, VariantDef, FieldDef, spec_text, service_type_place, service_contract_types, service_contract_names}
 import alula.machine_table.{party_kind_spec_of_word, ContractFromService}
-
-// The names of the record and variant types that a spec uses (into `out`, in the order of their first appearance).
-fn svc_spec_names(spec TypeSpec, mut out []str) -> () {
-    match spec {
-        OptionalType(s) => svc_spec_names(s, out)
-        ListType(s) => svc_spec_names(s, out)
-        DictType { key, value } => {
-            svc_spec_names(key, out)
-            svc_spec_names(value, out)
-        }
-        FullDictType { key, value } => {
-            svc_spec_names(key, out)
-            svc_spec_names(value, out)
-        }
-        TupleType(items) => {
-            for i in items { svc_spec_names(i, out) }
-        }
-        RecordType(n) => out.push(n)
-        VariantType(n) => out.push(n)
-        DecodeOutcomeType(s) => svc_spec_names(s, out)
-        _ => ()
-    }
-}
 
 fn svc_field_json(f FieldDef) -> TxJ => jobj([kv("name", js(f.name)), kv("type", js(spec_text(f.spec)))])
 
@@ -141,26 +118,23 @@ fn services_collect(entries []TxEntry, sections []TxSection, services []ServiceE
     match section_of(sections, "Parties") {
         Some(sec) => {
             mut i = sec.first
+            mut next_table = i
+            mut kind_first = false
             while i < sec.last {
                 ro e = entries[i]
-                if e.kind == EN_ROW && e.cells.len() >= 3 && e.cells[2].text.trim_ascii() == kw(cx.words, "kind_party", "service") {
-                    ro id = e.cells[1].text.trim_ascii()
+                if e.kind == EN_ROW && i >= next_table {
+                    kind_first = party_kind_first(e, cx)
+                    next_table = tab_end(entries, i, sec.last, cx.words)
+                    i += 1
+                    continue
+                }
+                if e.kind == EN_ROW && e.cells.len() >= 3 && e.cells[if kind_first { 1 } else { 2 }].text.trim_ascii() == kw(cx.words, "kind_party", "service") {
+                    ro id = e.cells[if kind_first { 2 } else { 1 }].text.trim_ascii()
                     rows.push(TxPartyRow { ru: "", en: "", pairs: [kv("kind", js("service")), kv("id", js(id))] })
                     match svc_entry(services, id) {
                         Some(entry) => {
-                            mut want = []str.new()
-                            svc_spec_names(entry.input, want)
-                            svc_spec_names(entry.result, want)
-                            mut seen = []str.new()
-                            mut at = 0
-                            while at < want.len() {
-                                ro name = want[at]
-                                at += 1
-                                if seen.contains(name) { continue }
-                                seen.push(name)
+                            for name in service_contract_names(entry) {
                                 if !pair_has(cx.env.types, name) { pair_add(cx.env.types, name, name) }
-                                for r in entry.types.records { if r.name == name { for f in r.fields { svc_spec_names(f.spec, want) } } }
-                                for v in entry.types.variants { if v.name == name { for c in v.cases { for f in c.fields { svc_spec_names(f.spec, want) } } } }
                             }
                         }
                         None => ()
@@ -224,21 +198,11 @@ fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at
         match svc_entry(services, id) {
             None => note(cx, struct_error(at_line, 1, "в реестре хозяина нет записи сервиса `${id}`: запись находится по идентификатору стороны (AL-161)"))
             Some(entry) => {
-                mut added = []str.new()
-                mut want = []str.new()
-                svc_spec_names(entry.input, want)
-                svc_spec_names(entry.result, want)
-                mut at = 0
-                while at < want.len() {
-                    ro name = want[at]
-                    at += 1
-                    mut known = TxTypes { records, variants }
-                    if added.contains(name) { continue }
-                    added.push(name)
+                for name in service_contract_names(entry) {
+                    ro known = TxTypes { records, variants }
                     mut found = false
                     for r in entry.types.records {
                         if r.name == name {
-                            for f in r.fields { svc_spec_names(f.spec, want) }
                             ro incoming = svc_record_json(r)
                             if svc_has_name(known, []str.new(), name) {
                                 mut equal = false
@@ -252,7 +216,6 @@ fn services_import(rows []TxPartyRow, services []ServiceEntry, types TxTypes, at
                         for v in entry.types.variants {
                             if v.name == name {
                                 for c in v.cases {
-                                    for f in c.fields { svc_spec_names(f.spec, want) }
                                 }
                                 ro incoming = svc_variant_json(v)
                                 if svc_has_name(known, []str.new(), name) {

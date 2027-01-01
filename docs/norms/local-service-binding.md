@@ -4,14 +4,19 @@
 
 Follow [section 4.2 of the language specification](../../spec/alula-spec.en.md#42-appeal).
 Pass a typed value directly when it already represents the complete request.
-For example, the foreground Process binding with named grants in Alula 0.40 accepts
+Declare the contract once in the host registry. For example, the foreground
+Process binding with named grants in Alula 0.40 takes this registry input type
 
 ```alula
 ProcessRequest enum
   | RunIt { grant str, program str, argv []str, folder str, stdin str }
 ```
 
+The machine imports the input, result and their dependencies through the
+service ID. Use the local party name at the call site.
+
 ```markdown
+- Party: shell
 - Request: ProcessRequest.RunIt { grant: "log", program: input.program, argv: ["thread", "log", input.reviewer, "--all", "--json"], folder: input.folder, stdin: "" }
 ```
 
