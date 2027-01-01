@@ -1,5 +1,6 @@
 import {executionForest,forestModels,mountRunFamily} from './family.js'
 import {mountTimeview} from './timeview.js'
+import {waitTools as realWaits} from './waits.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -380,3 +381,194 @@ test('overview names every unconfirmed link without guessing; a missing journal 
     assert.equal(overview(root).children.length,0)
   }finally{globalThis.mountTimeview=stub}
 })
+
+const lw=root=>all(root).find(n=>n.className==='rf-link-waits')
+const lwRows=root=>all(lw(root)).filter(n=>n.className.startsWith('rf-lw '))
+const lwText=root=>lwRows(root).map(n=>n.children.map(c=>c.textContent).join(' | '))
+// A parent history: order → sent → closed for each request, at 10 ms per step; ids and the id are the same string.
+const cycleEvents=(...ids)=>[ev('machine_started',0),...ids.flatMap((id,n)=>[ev('request_ordered',n*3+1,{request:id}),ev('request_sent',n*3+2,{request:id}),ev('request_closed',n*3+3,{request:id})])].map(e=>({...e,record:{...e.record,at:1700000000000+e.record.step*10}}))
+const withWaits=fn=>{const stub=globalThis.waitTools;globalThis.waitTools=realWaits;try{return fn()}finally{globalThis.waitTools=stub}}
+
+test('link delays: a clean cycle of the parent by the confirmed order event; phases, comparison, jumps to parent events',()=>withWaits(()=>{
+  const stub=globalThis.mountTimeview,sought=[]
+  globalThis.mountTimeview=(box,model,cursor)=>{box.body='time';return{destroy(){}}}
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    const events=cycleEvents('a','b','c')
+    events.find(e=>e.code==='request_sent'&&e.record.request==='b').record.at+=20 // sent late: 30 ms before, 10 ms after
+    events.find(e=>e.code==='request_closed'&&e.record.request==='b').record.at+=20
+    events.find(e=>e.code==='request_closed'&&e.record.request==='c').record.at+=10           // 10 ms before, 20 ms after
+    view(run(ROOT,'Parent',events,[link(CHILD_ID,'a',1,run(CHILD,'Child',childEvents())),link(hex('e'),'b',4,run(hex('f'),'Second',[])),link(hex('9'),'c',7,null)]))
+    assert.equal(lw(root).attrs['aria-label'],'Задержки по связям с потомками')
+    assert.deepEqual(lwRows(root).map(n=>n.className),['rf-lw rf-lw-clean','rf-lw rf-lw-clean','rf-lw rf-lw-clean'])
+    const rows=lwRows(root)
+    assert.match(rows[0].children[0].textContent,/^Шаг 1 · запрос a$/)
+    assert.match(rows[0].children[1].textContent,/^заказ №2 → отправка №3 · до отправки 10 мс → конец №4 · после отправки 10 мс$/)
+    assert.match(rows[0].children[3].textContent,/^до отправки 10 мс, после отправки 10 мс: фазы одинаковы по длительности$/)
+    assert.match(rows[1].children[1].textContent,/^заказ №5 → отправка №6 · до отправки 30 мс → конец №7 · после отправки 10 мс/)
+    assert.match(rows[1].children[3].textContent,/^до отправки 30 мс, после отправки 10 мс: после отправки короче, чем до отправки$/)
+    assert.match(rows[2].children[3].textContent,/^до отправки 10 мс, после отправки 20 мс: после отправки дольше, чем до отправки$/,'a link without a delivered journal still has its delay on the parent')
+    // Jumps: the events of the parent, absolute indexes, through the same seek as the time axis.
+    const jumps=all(rows[1]).filter(n=>n.className==='rf-lw-go')
+    assert.deepEqual(jumps.map(n=>[n.textContent,n.dataset.index]),[['Начало','4'],['Отправка','5'],['Конец','6']])
+    assert.ok(jumps.every(n=>n.attrs['aria-label']&&n.attrs['aria-label'].includes('родителя')),'every jump has an accessible name')
+    jumps[2].onclick()
+    assert.match(page(root),/Выбрано событие №7 из 10 · request_closed · шаг 6/,'the exact event of the end, not the one before')
+    assert.equal(lwRows(root).length,3,'a seek redraws the details and keeps the delays')
+    assert.match(page(root),/По запуску чистых циклов 3: после отправки дольше в 1, до отправки дольше в 1, одинаково в 1\./)
+    assert.match(page(root),/что вызвало задержку, из них не следует/)
+    assert.equal(lw(root).tagName,'SECTION','a landmark region')
+    for(const secret of [ROOT,CHILD,hex('e'),hex('f')])assert.equal(page(root).includes(secret),false)
+    // No analysis module: said so, nothing invented.
+    const off=globalThis.waitTools;globalThis.waitTools=undefined
+    try{view(run(ROOT,'Parent',events,[link(CHILD_ID,'a',1,null)]));assert.ok(line(root,'Анализ задержек недоступен.'));assert.equal(lwRows(root).length,0)}
+    finally{globalThis.waitTools=off}
+    // History not loaded: known to be unknown.
+    view({meta:{machine:'M'},history:{},children:[{step:1,model:null}]})
+    assert.ok(line(root,'История не загружена: задержки по связям не известны.'))
+  }finally{globalThis.mountTimeview=stub}
+}))
+
+test('link delays: nothing gets a number unless the link and the cycle are unambiguous',()=>withWaits(()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    // two orders of 'twice'; 'reord' ordered again before its end; 'again' sent twice; 'stray' ends unsent; 'lost' never ends;
+    // 'past' has a decreasing mark; 'blind' has no marks; 'orphan' has a send without an order.
+    const events=[ev('machine_started',0),
+      ev('request_ordered',1,{request:'twice'}),ev('request_ordered',2,{request:'twice'}),ev('request_sent',3,{request:'twice'}),ev('request_closed',4,{request:'twice'}),
+      ev('request_ordered',1,{request:'reord'}),ev('request_sent',2,{request:'reord'}),ev('request_ordered',3,{request:'reord'}),ev('request_sent',3,{request:'reord'}),ev('request_closed',4,{request:'reord'}),
+      ev('request_ordered',1,{request:'again'}),ev('request_sent',2,{request:'again'}),ev('request_sent',3,{request:'again'}),ev('request_closed',4,{request:'again'}),
+      ev('request_ordered',1,{request:'stray'}),ev('request_closed',2,{request:'stray'}),ev('request_repeated',2,{request:'stray'}),
+      ev('request_ordered',1,{request:'lost'}),ev('request_sent',2,{request:'lost'}),
+      ev('request_ordered',1,{request:'past'}),ev('request_sent',2,{request:'past',at:1700000000000}),ev('request_closed',3,{request:'past'}),
+      ev('request_ordered',1,{request:'blind'}),ev('request_sent',2,{request:'blind',at:undefined}),ev('request_closed',3,{request:'blind'}),
+      ev('request_sent',9,{request:'orphan'})]
+    view(run(ROOT,'Parent',events,[link(hex('1'),'twice',1,null),link(hex('2'),'reord',1,null),link(hex('3'),'reord',3,null),link(hex('4'),'again',1,null),
+      link(hex('5'),'stray',1,null),link(hex('6'),'lost',1,null),link(hex('7'),'past',1,null),link(hex('8'),'blind',1,null),
+      link(hex('9'),'nope',1,null),link(hex('a'),'lost',null,null),{id:hex('b'),step:1,model:null}]))
+    const rows=lwRows(root),text=lwText(root)
+    assert.deepEqual(rows.map(n=>n.className),['rf-lw rf-lw-flagged','rf-lw rf-lw-flagged','rf-lw rf-lw-flagged','rf-lw rf-lw-flagged','rf-lw rf-lw-flagged',
+      'rf-lw rf-lw-flagged','rf-lw rf-lw-flagged','rf-lw rf-lw-flagged','rf-lw rf-lw-unconfirmed','rf-lw rf-lw-unconfirmed','rf-lw rf-lw-unconfirmed'])
+    assert.match(text[0],/Заказ оставлен повторным заказом/,'the first order left by the repetition has no number')
+    assert.match(text[1],/Заказ оставлен повторным заказом/,'the first order left by the repetition has no number')
+    assert.match(text[2],/заказ повторён до конца/,'the second order of a repeated request is flagged')
+    assert.match(text[3],/запрос отправлен более одного раза/)
+    assert.match(text[4],/Конец записан без отправки: интервалы неизвестны/)
+    assert.ok(!text.join('\n').includes('задержек нет'),'an unsent end claims nothing')
+    assert.match(text[5],/Шаг 1 · запрос lost .*Конец не записан/,'a missing step cannot claim another link’s order')
+    assert.match(text[6],/отметка времени убывает/)
+    assert.match(text[7],/нет отметки времени/)
+    assert.match(text[8],/Связь с родителем не подтверждена · заказ не найден в истории родителя · задержка не определена\./)
+    assert.match(text[9],/Шаг — · запрос lost .*не указан шаг родителя/,'a link must name its step')
+    assert.match(text[10],/потомок без запроса/)
+    assert.ok(line(root,'Чистых циклов по связям нет: числа задержек не показаны.'))
+    const single=frame()
+    mountRunFamily(single)(run(ROOT,'Parent',events,[link(hex('6'),'lost',1,null)]))
+    assert.match(lwText(single)[0],/Конец не записан в полученной истории: длительность не определена\./)
+    assert.match(page(root),/По истории запуска: повторный заказ до конца — 2; несколько отправок — 1; 2 отметки отправки или конца без заказа; 1 отметка времени отсутствует или непригодна; время убывает — 1\. Эти записи в задержки не входят\./)
+    assert.equal(lw(root).dataset.clean,'0')
+    const jumpsOf=li=>all(li).filter(n=>n.className==='rf-lw-go').map(n=>n.textContent).join(',')
+    assert.equal(jumpsOf(rows[4]),'Начало,Конец','no jump to a send that is not recorded')
+    assert.equal(jumpsOf(rows[0]),'Начало','the order left by a repetition has no send of its own')
+    assert.equal(jumpsOf(rows[3]),'Начало,Отправка,Конец','the first recorded send is the one to jump to')
+    assert.doesNotMatch(text.join('\n'),/\d+ мс|\d,\d+ с/,'no duration anywhere')
+    // A child without a step and a matching request: the only order of the request is not its order.
+    const loose=frame()
+    mountRunFamily(loose)(run(ROOT,'Parent',cycleEvents('a'),[link(hex('1'),'a',null,null)]))
+    assert.deepEqual(lwRows(loose).map(n=>n.className),['rf-lw rf-lw-unconfirmed'])
+    assert.match(lwText(loose)[0],/^Шаг — · запрос a \| Связь с родителем не подтверждена · не указан шаг родителя · задержка не определена\.$/)
+    assert.equal(lw(loose).dataset.clean,'0')
+    // Numbers of the marks are the places in the chosen run's own history: the same event is sought.
+    const nums=frame()
+    mountRunFamily(nums)(run(ROOT,'Parent',cycleEvents('a','b'),[link(hex('1'),'b',4,null)]))
+    assert.match(lwText(nums)[0],/^Шаг 4 · запрос b \| заказ №5 → отправка №6 · до отправки 10 мс → конец №7 · после отправки 10 мс/)
+    const toEnd=all(lwRows(nums)[0]).filter(n=>n.className==='rf-lw-go')
+    assert.deepEqual(toEnd.map(n=>n.dataset.index),['4','5','6'])
+    toEnd[0].onclick()
+    assert.match(page(nums),/Выбрано событие №5 из 7 · request_ordered · шаг 4/)
+    toEnd[2].onclick()
+    assert.match(page(nums),/Выбрано событие №7 из 7 · request_closed · шаг 6/)
+    // One order, two descendants: shared, not split.
+    const shared=frame()
+    mountRunFamily(shared)(run(ROOT,'Parent',cycleEvents('a'),[link(hex('1'),'a',1,null),link(hex('2'),'a',1,null)]))
+    assert.deepEqual(lwRows(shared).map(n=>n.className),['rf-lw rf-lw-unconfirmed','rf-lw rf-lw-unconfirmed'])
+    assert.match(lwText(shared)[0],/Несколько потомков указывают на один заказ/)
+    assert.equal(lw(shared).dataset.clean,'0')
+    // Versions: the same events inside an unambiguous segment are clean; a claimed start over the order is a gap.
+    const versions=starts=>({meta:{machine:'Parent'},history:{trace:ROOT,events:cycleEvents('a','b')},versions:starts.map(start=>({start})),
+      children:[link(hex('1'),'a',1,null),link(hex('2'),'b',4,null)]})
+    const ver=frame(),v=mountRunFamily(ver)
+    v(versions([0,4]))
+    assert.deepEqual(lwRows(ver).map(n=>n.className),['rf-lw rf-lw-clean','rf-lw rf-lw-clean'])
+    assert.equal(lw(ver).dataset.clean,'2')
+    // A version start between the order and its send leaves the order without one version: open, no number.
+    v(versions([0,2]))
+    assert.deepEqual(lwRows(ver).map(n=>n.className),['rf-lw rf-lw-flagged','rf-lw rf-lw-clean'])
+    assert.match(lwText(ver)[0],/Конец не записан в полученной истории: длительность не определена\./)
+    assert.equal(lw(ver).dataset.clean,'1')
+    // A start claimed twice is a gap: nothing inside it belongs to one version.
+    v(versions([0,4,4]))
+    assert.deepEqual(lwRows(ver).map(n=>n.className),['rf-lw rf-lw-clean','rf-lw rf-lw-flagged'])
+    assert.match(lwText(ver)[1],/вне однозначного участка версии/)
+    assert.equal(lw(ver).dataset.clean,'1')
+    v(versions([0,4]))
+    assert.equal(lw(ver).dataset.clean,'2','the delays follow the versions back')
+    // Nothing to compare: no links, no panel; many links: bounded.
+    v({meta:{machine:'M'},history:{trace:ROOT,events:cycleEvents('a')},children:[]})
+    assert.equal(lw(ver),undefined)
+    const many=[ev('machine_started',0)],kids=[]
+    for(let n=0;n<300;n++){many.push(ev('request_ordered',n*3+1,{request:'q'+n}),ev('request_sent',n*3+2,{request:'q'+n}),ev('request_closed',n*3+3,{request:'q'+n}));kids.push(link(hex('8'),'q'+n,n*3+1,null))}
+    v(run(ROOT,'Many',many,kids))
+    assert.equal(lwRows(ver).length,200)
+    assert.equal(lw(ver).dataset.clean,'200')
+    const more=all(ver).find(n=>n.className==='rf-lw-more')
+    assert.equal(more.textContent,'Показать ещё связи (100)')
+    more.onclick()
+    assert.equal(lwRows(ver).length,300,'the rest is one press away')
+    assert.equal(all(ver).filter(n=>n.className==='rf-lw-more').length,0)
+    assert.ok(lwText(ver).at(-1).includes('q299'))
+    v(null)
+    assert.equal(ver.children[0].children[3].children.length,0,'the delays are released with the details')
+  }finally{globalThis.mountTimeview=stub}
+}))
+
+test('link delays follow the history: growth updates the numbers, no leak of analysis between runs',()=>withWaits(()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    const events=[ev('machine_started',0),ev('request_ordered',1,{request:'a'}),ev('request_sent',2,{request:'a'})]
+    const model=()=>run(ROOT,'Parent',events,[link(CHILD_ID,'a',1,run(CHILD,'Child',childEvents()))])
+    view(model())
+    assert.deepEqual(lwRows(root).map(n=>n.className),['rf-lw rf-lw-flagged'])
+    assert.match(lwText(root)[0],/Конец не записан/)
+    events.push(ev('request_closed',3,{request:'a'}))
+    view(model())
+    assert.deepEqual(lwRows(root).map(n=>n.className),['rf-lw rf-lw-clean'])
+    assert.equal(lw(root).dataset.clean,'1')
+    assert.match(page(root),/Дерево запусков обновлено/)
+    // A repeated delivery keeps the drawn rows; a replace drops them with the details.
+    const before=lw(root)
+    view(model())
+    assert.equal(lw(root),before)
+    view(null)
+    assert.equal(root.children[0].children[3].children.length,0)
+    view(model())
+    assert.equal(lw(root).dataset.clean,'1')
+    view.destroy()
+    assert.equal(root.children.length,0)
+    // A cycle in the model: a run linked to itself. The delays are read for the chosen run only, once.
+    const loop=run(ROOT,'Loop',cycleEvents('a'),[])
+    loop.children=[link(hex('1'),'a',1,loop)]
+    const cyc=frame()
+    mountRunFamily(cyc)(loop)
+    assert.equal(lwRows(cyc).length,1)
+    assert.equal(lw(cyc).dataset.clean,'1')
+    assert.equal(count(cyc,'Повтор запуска внутри своей ветви: вложение не показано.'),0,'the tree is collapsed')
+    button(cyc,'▸','rf-toggle').onclick()
+    assert.equal(count(cyc,'Повтор запуска внутри своей ветви: вложение не показано.'),1)
+    assert.equal(lw(cyc).dataset.clean,'1')
+  }finally{globalThis.mountTimeview=stub}
+}))

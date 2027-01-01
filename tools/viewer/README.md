@@ -511,3 +511,5 @@ node tools/viewer/check-paged-live.mjs CLI VIEWER 41796 1000000 --snapshot
 [Маршруты, воспроизведение и привязка к правилу](../../docs/tasks/195/routes.ru.md)
 
 [№195. Как читать решение и ожидания запросов](../../docs/tasks/195/decision-contract.ru.md)
+
+[№195. Ввод вариантов в локальном режиме и задержки дочерних запусков](../../docs/tasks/195/interactive.ru.md)

@@ -176,6 +176,46 @@ async function decisions(page,{html,model}){
   }
 }
 
+// A synthetic parent with one attached child. Absolute event positions include the
+// unlinked request so a local offset cannot accidentally pass for a parent index.
+async function familyWaits(page,run){
+  const show=async (overrides={})=>{
+    const m=structuredClone(run.model)
+    const events=['request_ordered','request_ordered','request_sent','request_closed'].map((code,i)=>({
+      code,record:{request:i?'worker':'other',at:[1,10,20,45][i],state:'Wait',step:i+1}
+    }))
+    m.history={...m.history,state:'Wait',step:4,events,taken:[],journal:[]}
+    m.children=[{id:'a'.repeat(64),request:'worker',step:2,model:{
+      meta:{machine:'Worker'},history:{trace:'worker-private',events:[]},children:[]
+    }}]
+    if(overrides.split || overrides.local)m.versions=[0,overrides.local?1:2].map(start=>({start,tree:{meta:m.meta,states:m.states,ends:m.ends,common:m.common}}))
+    if(overrides.repeat)events[2].code='request_repeated'
+    if(overrides.missing)delete m.children[0].step
+    if(overrides.duplicate)m.children.push({...m.children[0],id:'b'.repeat(64)})
+    await visit(page,run.html.replace(/const initial=(.*),live=false/,()=> 'const initial='+JSON.stringify(m)+',live=false'))
+    return page.locator('.family-body')
+  }
+  const panel=await show()
+  const row=panel.locator('.rf-lw-clean')
+  assert.match(await row.innerText(),/10 мс[^]*25 мс/)
+  assert.match(await panel.locator('.rf-lw-longest').innerText(),/35 мс[^]*Worker/)
+  for(const i of [1,2,3]){
+    await row.locator('[data-index="'+i+'"]').press('Enter')
+    assert.ok((await panel.innerText()).includes('Выбрано событие №'+(i+1)+' из 4'))
+  }
+  assert.ok(!(await panel.innerText()).includes('worker-private'))
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  const local=await show({local:true})
+  assert.equal(await local.locator('.rf-lw-clean').count(),1)
+  await local.locator('.rf-lw-go').first().press('Enter')
+  assert.ok((await local.innerText()).includes('Выбрано событие №1 из 3'))
+  for(const key of ['split','repeat','duplicate','missing']){
+    const bad=await show({[key]:true})
+    assert.ok(await bad.locator('.rf-lw').count(),key)
+    assert.equal(await bad.locator('.rf-lw-clean').count(),0,key)
+  }
+}
+
 async function test(page,run){
   const errors=[]
   page.on('pageerror',e=>errors.push(e.message))
@@ -219,6 +259,7 @@ async function test(page,run){
   assert.deepEqual(await control(page,run,[...conflict,['c',30],['o',40],['s',50],['c',70]]),expected)
   assert.deepEqual(await control(page,run,[...conflict,...valid],conflict.length),expected)
   await checkLinks(page,valid.map((_,i)=>conflict.length+i),conflict.length+valid.length,[10,20])
+  await familyWaits(page,run)
   await decisions(page,run)
   assert.deepEqual(errors,[])
 }

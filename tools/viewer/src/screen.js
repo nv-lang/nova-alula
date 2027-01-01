@@ -529,7 +529,10 @@ function renderDelivery(next,key,reset){
     moreInfo.hidden=true
   }
   familyPanel.hidden=!next?.children?.length
-  updateFamily(familyPanel.hidden?null:latest)
+  // The family timeline is local to the last slice. Passing absolute version
+  // boundaries here would cut valid request intervals in two a second time.
+  const localFamily=latest?.versions?.length ? {...latest,versions:[]} : latest
+  updateFamily(familyPanel.hidden?null:localFamily)
   if(!next||reset){playback.stop();routeTools.reset()}
   if(!next)$('replay').disabled=true
   if(!next){
@@ -970,7 +973,7 @@ function mountSimulation(){
   navigation.before(box)
   overviewTitle.textContent='Что если…'
   overviewText.textContent='Выберите входные данные. Шаги вычислены Алулой заранее, внешние действия не выполнялись.'
-  mountBranches(box,examples,(id,focus)=>{
+  const render=(target,variants)=>mountBranches(target,variants,(id,focus)=>{
     if(focus&&chart?.focusNode?.(id))return
     const node=[...viewport.querySelectorAll('[data-kind=node]')].find(el=>el.dataset.id===id)
     node?.dispatchEvent(new MouseEvent('click',{bubbles:true}))
@@ -987,5 +990,9 @@ function mountSimulation(){
       if(heading){heading.tabIndex=-1;heading.focus()}
     }
   })
+  if(!data.dataset.key)return render(box,examples)
+  overviewText.textContent='Каждый вариант рассчитан с начала на одной копии машины. Запросы показаны как план, внешние действия не выполняются.'
+  import('/rehearsal-editor.mjs').then(({mountEditor})=>mountEditor(box,data.dataset.key,render))
+    .catch(()=>add(box,'p','Не удалось загрузить редактор. Откройте страницу заново.'))
 }
 mountSimulation()

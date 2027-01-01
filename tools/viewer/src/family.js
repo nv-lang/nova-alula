@@ -35,24 +35,27 @@ function read(model,depth,path){
     const ch=obj(c),request=ch?str(ch.request):'',step=ch?int(ch.step):null
     const found=request?attempts.filter(a=>a.request===request):[]
     const at=step==null?found:found.filter(a=>a.step===step)
-    const verdict=!request?'no-request':!found.length?'no-order':!at.length?'other-step':at.length>1?'ambiguous':'confirmed'
+    const verdict=!request?'no-request':!found.length?'no-order':!at.length?'other-step':at.length>1?'ambiguous':step==null||step<0?'no-step':'confirmed'
     return {id:ch&&typeof ch.id==='string'?str(ch.id):'',request,step,attempt:verdict==='confirmed'?at[0]:null,verdict,used:0,
       child:depth>0?read(ch?.model,depth-1,path+'.'+n):null,cut:depth<=0&&!!obj(ch?.model)}
   })
   for(const l of links)if(l.attempt)l.used=links.filter(o=>o.attempt===l.attempt).length
   for(const l of links)if(l.child)l.child.id=l.id
   const trace=typeof h.trace==='string'&&h.trace?h.trace:null
-  return {key:trace,path,name:str(meta.machine)||'Без имени',events,finished,links}
+  // starts: the version starts of the model; raw: the model as delivered, for waitTools only.
+  const starts=list(m.versions).map(v=>int(obj(v)?.start))
+  return {key:trace,path,name:str(meta.machine)||'Без имени',events,finished,links,starts,raw:m}
 }
 // The same tree as plain data: an exact comparison decides whether anything must be redrawn.
 function shape(run){
   const copy=r=>[r.key,r.id,r.name,r.finished,r.events,
-    r.links.map(l=>[l.id,l.request,l.step,l.verdict,l.used,l.attempt?l.attempt.i:-1,l.cut,l.child?copy(l.child):null])]
+    r.links.map(l=>[l.id,l.request,l.step,l.verdict,l.used,l.attempt?l.attempt.i:-1,l.cut,l.child?copy(l.child):null]),r.starts]
   return JSON.stringify(copy(run))
 }
 function linkNotes(l){
   const out=[]
   if(l.verdict==='no-request')out.push('Потомок без запроса: связь не подтверждена.')
+  else if(l.verdict==='no-step')out.push('Не указан шаг заказа в истории родителя.')
   else if(l.verdict==='no-order')out.push('Заказ «'+l.request+'» не найден в истории родителя: связь не подтверждена.')
   else if(l.verdict==='other-step')out.push('Шаг родителя из модели ('+l.step+') не совпадает с заказами в истории.')
   else if(l.verdict==='ambiguous')out.push('Попыток в истории родителя с этим запросом больше одной: с какой связан журнал, не известно.')
@@ -63,12 +66,25 @@ function linkNotes(l){
 }
 const via=l=>l.attempt?'шаг '+(l.attempt.step??'—')+' · запрос '+l.request:'связь с родителем не подтверждена'
 // Why a link is not confirmed, in one short phrase for the overview.
-const why=l=>({'no-request':'потомок без запроса','no-order':'заказ не найден в истории родителя','other-step':'шаг модели не совпадает с заказами',
+const why=l=>({'no-step':'не указан шаг родителя','no-request':'потомок без запроса','no-order':'заказ не найден в истории родителя','other-step':'шаг модели не совпадает с заказами',
   'ambiguous':'заказ неоднозначен'})[l.verdict]||''
 // One line of the overview for a link: what is known about it, and nothing about outcome.
 const linkState=l=>!l.child||l.cut
   ?'связь с родителем '+(l.attempt&&l.used===1?'подтверждена · '+via(l):'не подтверждена'+(why(l)?' · '+why(l):''))+' · '+(l.cut?'вложение глубже не показано':'журнал потомка не получен')
   :l.attempt&&l.used===1?'связь подтверждена · '+via(l):'связь не подтверждена · '+why(l)
+// Delays over the links of the chosen run to its descendants. The correlation is waitTools.analyze
+// of the run's own history: a link takes the cycle whose order is the event of its confirmed
+// attempt. A number is given only for a clean cycle: ordered → first sent → closed, no caveat, both
+// marks usable, inside one unambiguous version segment, and a link with a step of its own. Everything else is named and left without
+// a number: an unconfirmed link, a link shared by several descendants, a cycle with a caveat, a
+// request without a close, an order left by a repeated order, a record outside any version. The
+// numbers are distances between the records of the parent; they say nothing about the descendant
+// or about a cause. DOM and memory bounded by WAIT_ROWS rows at a time, the rest behind a button.
+const reasonWords={reorder:'заказ повторён до конца: отправка может относиться к любому из заказов',repeats:'запрос отправлен более одного раза',
+  unstamped:'нет отметки времени, задержка не определена',decreasing:'отметка времени убывает, задержка не определена',
+  unsent:'конец без отправки: интервалы неизвестны'}
+const plural=(n,[one,few,many])=>{const m=n%10,h=n%100;return m===1&&h!==11?one:m>=2&&m<=4&&(h<12||h>14)?few:many}
+const spanText=ms=>ms<1000?ms+' мс':ms<60000?(ms/1000).toFixed(2).replace('.',',')+' с':Math.floor(Math.round(ms/1000)/60)+' мин '+Math.round(ms/1000)%60+' с'
 // Orders of a run and what its own history and model hold for each. One pass over the
 // events of this version: for an order, only records with the same request at a later position are
 // counted. A request ordered more than once is ambiguous and skipped, as for links; an order without
@@ -127,7 +143,7 @@ function mountRunFamily(root,options){
   const detail=el(section,'section','','rf-detail')
   css(detail,{overflow:'auto',marginTop:'10px'})
   // events: the chosen event of every run met so far, by run key; a run keeps it while the family lives.
-  const state={run:null,open:new Set(),events:new Map(),sel:null,shape:null,tv:null,order:[]}
+  const state={run:null,open:new Set(),events:new Map(),sel:null,shape:null,tv:null,order:[],more:new Map()}
   let destroyed=false,time=null,eventLine=null
   const idof=run=>run.key||'p:'+run.path
   // The runs from the root to the one with this id, or nothing.
@@ -271,6 +287,98 @@ function mountRunFamily(root,options){
     find(section,n=>n.dataset?.rfFocus==='o:'+next.run.path)?.focus?.()
   }
   section.onkeydown=onKey
+  function linkDelays(box,run,seek){
+    const part=el(box,'section','','rf-link-waits')
+    part.setAttribute('aria-label','Задержки по связям с потомками')
+    el(part,'h4','Задержки по связям с потомками','rf-link-waits-title')
+    note(part,'До отправки — от заказа родителя до первой отправки, после отправки — от первой отправки до конца. '+
+      'Это расстояния между записями родителя по их отметкам времени, а не время потомка: что вызвало задержку, из них не следует. Запросы могут идти одновременно.')
+    if(typeof waitTools!=='object'||!waitTools||typeof waitTools.analyze!=='function'){note(part,'Анализ задержек недоступен.');return}
+    const a=waitTools.analyze(run.raw)
+    if(!a.loaded){note(part,'История не загружена: задержки по связям не известны.');return}
+    if(!run.links.length){note(part,'Потомков в модели нет: связей для сравнения нет.');return}
+    // The cycle of an order by its event; an order left by a repeated order has no kind and is known by its place.
+    const cycle=new Map(),left=new Set()
+    for(const c of a.cycles)cycle.set(c.o.i,c)
+    for(const c of a.open)cycle.set(c.o.i,c)
+    for(const c of a.broken){cycle.set(c.o.i,c);left.add(c.o.i)}
+    // Rows are drawn WAIT_ROWS at a time; the rest are behind a button, never hidden for good.
+    const id=idof(run),limit=WAIT_ROWS*(1+(state.more.get(id)||0)),shown=run.links.slice(0,limit)
+    let clean=0
+    const valid=c=>c?.kind==='cycle'&&!c.reasons.length&&c.before!==null&&c.after!==null
+    let longest=null
+    for(const link of run.links){
+      if(!link.attempt||link.used!==1)continue
+      const c=cycle.get(link.attempt.i)
+      if(!valid(c))continue
+      const elapsed=c.c.at-c.o.at
+      if(!longest||elapsed>longest.elapsed)longest={link,c,elapsed}
+    }
+    if(longest){
+      const {link,elapsed}=longest
+      const summary=el(part,'p','','rf-lw-longest')
+      el(summary,'strong','Самое долгое ожидание среди подтверждённых связей · '+spanText(elapsed))
+      el(summary,'span',' · '+(link.child?.name||'потомок без журнала')+' · запрос '+link.request+' · шаг '+link.step)
+    }
+    const list=el(part,'ul','','rf-lw-list')
+    function go(li,name,i){
+      const b=el(li,'button',name,'rf-lw-go')
+      b.dataset.index=String(i)
+      b.title='Перейти к событию №'+(i+1)+' родителя'
+      b.setAttribute('aria-label',name+' · '+b.title)
+      b.onclick=()=>seek(i)
+    }
+    for(const l of shown){
+      // A link without a step is bound to no order of its own, whatever its request: no numbers.
+      const bound=l.attempt&&l.used===1,c=bound?cycle.get(l.attempt.i):null
+      const lead='Шаг '+(l.step??'—')+' · запрос '+(l.request||'—'),li=el(list,'li','','rf-lw')
+      el(li,'p',lead,'rf-lw-lead')
+      if(!bound){
+        li.className='rf-lw rf-lw-unconfirmed'
+        el(li,'p',l.attempt?'Несколько потомков указывают на один заказ: связь неоднозначна, задержка не относится к одному потомку.'
+          :'Связь с родителем не подтверждена'+(why(l)?' · '+why(l):'')+' · задержка не определена.','rf-lw-note')
+        continue}
+      if(valid(c)){
+        li.className='rf-lw rf-lw-clean'
+        const marks=el(li,'p','','rf-lw-marks'),jumps=el(li,'p','','rf-lw-jumps')
+        el(marks,'span','заказ №'+(c.o.i+1),'rf-lw-mark');el(marks,'span',' → ','rf-lw-arrow')
+        el(marks,'span','отправка №'+(c.s.i+1)+' · до отправки '+spanText(c.before),'rf-lw-mark');el(marks,'span',' → ','rf-lw-arrow')
+        el(marks,'span','конец №'+(c.c.i+1)+' · после отправки '+spanText(c.after),'rf-lw-mark')
+        el(li,'p','до отправки '+spanText(c.before)+', после отправки '+spanText(c.after)+': '+
+          (c.before===c.after?'фазы одинаковы по длительности':'после отправки '+(c.after>c.before?'дольше':'короче')+', чем до отправки'),'rf-lw-compare')
+        go(jumps,'Начало',c.o.i);go(jumps,'Отправка',c.s.i);go(jumps,'Конец',c.c.i)
+        if(l.child)el(li,'p',l.child.name,'rf-lw-child')
+        clean++
+        continue
+      }
+      li.className='rf-lw rf-lw-flagged'
+      el(li,'p',!c?'Записи заказа вне однозначного участка версии: задержка не определена.'
+        :c.kind==='unsent'?'Конец записан без отправки: интервалы неизвестны.'
+        :left.has(c.o.i)?'Заказ оставлен повторным заказом: привязка дальнейших записей неоднозначна, задержка не определена.'
+        :a.open.includes(c)?'Конец не записан в полученной истории: длительность не определена'+(c.reasons.length?' · '+c.reasons.map(r=>reasonWords[r]).join('; '):'')+'.'
+        :'Последовательность повреждена: '+c.reasons.map(r=>reasonWords[r]).join('; ')+'.','rf-lw-note')
+      // Without numbers there is still a way to the records of the order.
+      if(c){const j=el(li,'p','','rf-lw-jumps');go(j,'Начало',c.o.i);if(c.s)go(j,'Отправка',c.s.i);if(c.c)go(j,'Конец',c.c.i)}
+    }
+    if(run.links.length>shown.length){
+      const rest=run.links.length-shown.length,more=el(part,'button','Показать ещё связи ('+rest+')','rf-lw-more')
+      press(more);more.dataset.rfFocus='w:'+run.path
+      more.onclick=()=>{state.more.set(id,(state.more.get(id)||0)+1);render()}
+    }
+    // What the history of the run holds in general, so that the rows can be read against it.
+    const i=a.issues,problems=[]
+    if(i.reorder)problems.push('повторный заказ до конца — '+i.reorder)
+    if(i.repeats)problems.push('несколько отправок — '+i.repeats)
+    if(i.skips)problems.push(i.skips+' '+plural(i.skips,['отметка','отметки','отметок'])+' отправки или конца без заказа')
+    if(i.unstamped)problems.push(i.unstamped+' '+plural(i.unstamped,['отметка','отметки','отметок'])+' времени отсутствует или непригодна')
+    if(i.decreasing)problems.push('время убывает — '+i.decreasing)
+    if(problems.length)note(part,'По истории запуска: '+problems.join('; ')+'. Эти записи в задержки не входят.')
+    const cmp=a.compare
+    if(cmp.count)note(part,'По запуску чистых циклов '+cmp.count+': после отправки дольше в '+cmp.afterLonger+', до отправки дольше в '+cmp.beforeLonger+
+      (cmp.equal?', одинаково в '+cmp.equal:'')+'. Сравнение по записям родителя, не по потомкам.')
+    if(!longest)note(part,'Чистых циклов по связям нет: числа задержек не показаны.')
+    part.dataset.clean=String(clean)
+  }
   function render(){
     const active=document.activeElement
     const focus=active&&root.contains(active)?active.dataset?.rfFocus:null
@@ -308,6 +416,7 @@ function mountRunFamily(root,options){
       }
       if(total>waits.length)note(detail,'Показано заказов: '+waits.length+' из '+total+'.')
     }
+    if(chosen.links.length)linkDelays(detail,chosen,seek)
     note(detail,chosen.finished?'Запись о финише есть. Она подтверждает завершение журнала, а не успех результата.'
       :'Записи о финише нет: запуск мог продолжаться или оборваться.')
     if(!chosen.events.length)note(detail,'История не загружена: события и время не известны.')
@@ -328,7 +437,7 @@ function mountRunFamily(root,options){
     const rewritten=!lost&&!other&&changed(run)
     const reset=lost||other||rewritten
     const news=other?'Смена запуска: выбор и раскрытие сброшены.':rewritten?'История запуска заменена: выбор и раскрытие сброшены.':''
-    if(reset){state.open.clear();state.events.clear();state.sel=null}
+    if(reset){state.open.clear();state.events.clear();state.more.clear();state.sel=null}
     state.run=run
     const next=run?shape(run):''
     if(next===state.shape&&!reset)return
@@ -339,7 +448,7 @@ function mountRunFamily(root,options){
     render()
   }
   const api=m=>update(m)
-  api.destroy=()=>{destroyed=true;stopTime();root.replaceChildren();state.run=null;state.shape=null;state.open.clear();state.events.clear();state.sel=null}
+  api.destroy=()=>{destroyed=true;stopTime();root.replaceChildren();state.run=null;state.shape=null;state.open.clear();state.events.clear();state.more.clear();state.sel=null}
   update(null)
   return api
 }

@@ -23,3 +23,5 @@
     CHROMIUM="$CHROME" node tools/viewer/check-simulation.mjs "$CLI" "$VIEWER"
     CHROMIUM="$CHROME" node tools/viewer/check-branch.mjs "$CLI" "$VIEWER"
     CHROMIUM="$CHROME" PLAYWRIGHT_MODULE="$PW" node tools/viewer/check-branch-acceptance.mjs "$CLI" "$VIEWER"
+
+[Свободный ввод и ожидания в семье запусков](interactive.ru.md)
