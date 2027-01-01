@@ -1,6 +1,7 @@
 # Run a pinned sequence of Process checks
 
-The machine uses Alula 0.38 syntax and the 0.39 candidate executor. It runs one
+Revision 2 uses Alula 0.38 syntax and the 0.40 executor. It passes
+`ProcessRequest.RunIt` directly to the service. It runs one
 foreground command at a time through the standard Process party. No application
 worker is required. The Python program in this directory is a test fixture.
 

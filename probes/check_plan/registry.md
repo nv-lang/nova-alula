@@ -8,9 +8,8 @@ language: en
 
 ```alula
 Check { name str, grant str, program str, argv []str, folder str, stdin str }
-ProcessCall enum
+ProcessRequest enum
   | RunIt { grant str, program str, argv []str, folder str, stdin str }
-ProcessRequest { call ProcessCall }
 ProcessResult enum
   | Completed { code int, stdout_hex str, stderr_hex str, stdout_total int, stderr_total int, stdout_truncated bool, stderr_truncated bool }
 ```

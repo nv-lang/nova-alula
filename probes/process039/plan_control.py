@@ -1,6 +1,7 @@
 """A later invalid command must prevent even the first launch."""
 import hashlib
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,9 @@ def proof(root, cli):
     source = Path(__file__).resolve().parents[1] / "check_plan"
     repo, _ = prepare(root)
     binary = "/usr/bin/tee"
+    if Path(binary).is_symlink():
+        # Pin a regular file while retaining argv[0] for multicall coreutils.
+        binary = shutil.copy(binary, str(root / "tee"))
     marker = root / "runs"
     snap = subprocess.check_output([cli, "snapshot-id", repo, binary], timeout=30).decode().strip()
     request = dict(program=binary, argv=["-a", str(marker)], folder=str(repo), stdin="x")

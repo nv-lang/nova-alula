@@ -8,9 +8,8 @@
 ## Types
 
 ```
-ProcessCall enum
+ProcessRequest enum
   | RunIt { grant str, program str, argv []str, folder str, stdin str }
-ProcessRequest { call ProcessCall }
 ProcessResult enum
   | Completed { code int, stdout_hex str, stderr_hex str, stdout_total int, stderr_total int, stdout_truncated bool, stderr_truncated bool }
 ```
@@ -45,11 +44,7 @@ ProcessResult enum
 
 ### Run — appeal
 - Party: process
-- Request:
-
-| request_field | expression |
-|---|---|
-| call | ProcessCall.RunIt { grant: "log", program: input.program, argv: ["thread", "log", input.reviewer, "--all", "--json"], folder: input.folder, stdin: "" } |
+- Request: ProcessRequest.RunIt { grant: "log", program: input.program, argv: ["thread", "log", input.reviewer, "--all", "--json"], folder: input.folder, stdin: "" }
 
 | Event | Condition | Actions | To |
 |---|---|---|---|

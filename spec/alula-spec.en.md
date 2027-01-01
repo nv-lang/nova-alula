@@ -502,6 +502,8 @@ The heading `### NAME — kind`: kind is `appeal`, `operation`, `fork`, `end`; *
 
 ### 4.2 Appeal
 
+**Choosing a service request form.** When one expression produces a value of the service input type, pass it directly as `- Request: <expression>`. This applies to an existing record and to an enum case with fields. Avoid introducing a single-field record just to carry that value. A field table is useful when assembling a record from individual fields. Match the input type in the registry. If an existing contract requires a record with a `call` field, preserve it until the contract changes by agreement.
+
 ```
 ### NAME — appeal
 - Party: <name from “Parties”>

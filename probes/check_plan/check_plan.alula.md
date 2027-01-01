@@ -1,7 +1,7 @@
 # Machine: CheckPlan
 
 - machine: CheckPlan
-- revision: 1
+- revision: 2
 - alula_version: 0.38
 - language: en
 
@@ -19,9 +19,8 @@ input and repeated in the result.
 Check { name str, grant str, program str, argv []str, folder str, stdin str }
 CheckResult { ordinal int, name str, grant str, outcome ProcessResult }
 PlanResult { plan_id str, fingerprint str, total int, results []CheckResult, reason str }
-ProcessCall enum
+ProcessRequest enum
   | RunIt { grant str, program str, argv []str, folder str, stdin str }
-ProcessRequest { call ProcessCall }
 ProcessResult enum
   | Completed { code int, stdout_hex str, stderr_hex str, stdout_total int, stderr_total int, stdout_truncated bool, stderr_truncated bool }
 ```
@@ -68,11 +67,7 @@ An empty plan ends with `Errored` and `total 0`; no check is sent.
 ### Run — appeal
 - Party: process
 
-- Request:
-
-| request_field | expression |
-|---|---|
-| call | ProcessCall.RunIt { grant: checks[index].grant, program: checks[index].program, argv: checks[index].argv, folder: checks[index].folder, stdin: checks[index].stdin } |
+- Request: ProcessRequest.RunIt { grant: checks[index].grant, program: checks[index].program, argv: checks[index].argv, folder: checks[index].folder, stdin: checks[index].stdin }
 
 | Event | Condition | Actions | To |
 |---|---|---|---|

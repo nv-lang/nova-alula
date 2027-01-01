@@ -61,7 +61,7 @@ sys.exit(int(mode == "error"))
         (root / "input.json").write_text(json.dumps(dict(program=str(program), folder=str(repo),
                                                           reviewer=reviewer)))
         return run(cli, "start", here / "thread-log.alula.md", "--registry",
-                   here.parent / "process039/registry.md", "--config", "executor.toml",
+                   here / "process-registry.md", "--config", "executor.toml",
                    "--input", "input.json", expected=expected)
 
     answer = launch("ok")

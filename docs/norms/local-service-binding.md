@@ -1,5 +1,27 @@
 # Explicit local binding for a service party
 
+## Choosing the request shape
+
+Follow [section 4.2 of the language specification](../../spec/alula-spec.en.md#42-appeal).
+Pass a typed value directly when it already represents the complete request.
+For example, the foreground Process binding with named grants in Alula 0.40 accepts
+
+```alula
+ProcessRequest enum
+  | RunIt { grant str, program str, argv []str, folder str, stdin str }
+```
+
+```markdown
+- Request: ProcessRequest.RunIt { grant: "log", program: input.program, argv: ["thread", "log", input.reviewer, "--all", "--json"], folder: input.folder, stdin: "" }
+```
+
+See the [machine](../../probes/pilot040/thread-log.alula.md) and its
+[registry](../../probes/pilot040/process-registry.md). The operator still pins
+the program and exact arguments. Use a field table when assembling a record
+field by field. Existing services keep their declared input types.
+
+## Local binding bundle
+
 Candidate for Alula 0.35.0. A machine declares the existing `service` party and
 uses the existing registry contract. The machine compiler freezes the same
 input and result types for all providers. Machine, registry and HTTP bundle

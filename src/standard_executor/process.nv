@@ -11,16 +11,29 @@ fn string_field(o JsonObject, key str) -> Option[str] {
     match o.get(key) { Some(v) => v.str(), None => None }
 }
 
+// A whole enum request uses the service codec. Older field tables wrap a
+// tagged ProcessCall inside the request record.
+fn process_call(text str) -> Option[(str, JsonObject)] {
+    ro request = Json.parse(text).ok()?.object()?
+    if request.contains("case") {
+        if request.len() != 2 || string_field(request, "case")? != "RunIt" { return None }
+        ro payload = request.get("fields")?.object()?
+        if payload.len() != 5 || string_field(payload, "grant")? == "" { return None }
+        return Some(("RunIt", payload))
+    }
+    ro call = request.get("fields")?.object()?.get("call")?.object()?
+    if string_field(call, "$variant")? != "ProcessCall" { return None }
+    Some((string_field(call, "name")?, call.get("fields")?.object()?))
+}
+
 fn launch_of(text str, cfg Settings, form str, pinned str) Fs Os -> Option[Launch] {
     ro raw = match text_file("${cfg.authority}/grant.json") { Ok(s) => s, Err(_) => return None }
     if digest(raw) != cfg.grant { return None }
     ro file = load_grants(raw).ok()?
     ro at = match select_grant(text, form, file) { Ok(i) => i, Err(_) => return None }
     ro grant = if file.manifest { file.grants[at].grant } else { match Json.parse(raw) { Ok(v) => v.object()?, Err(_) => return None } }
-    ro request = match Json.parse(text) { Ok(v) => v.object()?, Err(_) => return None }
-    ro call = request.get("fields")?.object()?.get("call")?.object()?
-    if string_field(call, "$variant")? != "ProcessCall" || string_field(call, "name")? != form { return None }
-    ro fields = call.get("fields")?.object()?
+    ro (name, fields) = process_call(text)?
+    if name != form { return None }
     ro resolved = match resolve_environment(grant, if file.manifest { 2 } else { 0 }) { Ok(e) => e, Err(_) => return None }
     // Under a manifest the pin covers every named entry.
     ro expected = if file.manifest { manifest_pin_with(file, at, resolved.pin).ok()? } else { resolved.pin }
@@ -80,11 +93,7 @@ fn exit_payload(code int, out Capture, err Capture) -> str {
 }
 
 fn operation(text str) -> Option[(str, str)] {
-    ro request = match Json.parse(text) { Ok(v) => v.object()?, Err(_) => return None }
-    ro call = request.get("fields")?.object()?.get("call")?.object()?
-    if string_field(call, "$variant")? != "ProcessCall" { return None }
-    ro name = string_field(call, "name")?
-    ro fields = call.get("fields")?.object()?
+    ro (name, fields) = process_call(text)?
     if name == "RunIt" || name == "StartIt" { return Some((name, "")) }
     if fields.len() != 1 { return None }
     Some((name, string_field(fields, "identifier")?))

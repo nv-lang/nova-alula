@@ -24,6 +24,17 @@
 
 ### Прямой вызов CLI из таблицы
 
+Для нового синхронного вызова с именованным разрешением достаточно одного
+типа в машине и [реестре](../../probes/pilot040/process-registry.md).
+
+```alula
+ProcessRequest enum
+  | RunIt { grant str, program str, argv []str, folder str, stdin str }
+```
+
+Запрос целиком задаётся строкой `- Request: ProcessRequest.RunIt { … }`.
+Старые таблицы с полем `call` и типом `ProcessCall` остаются совместимыми.
+
 В [ThreadLog](../../probes/pilot040/thread-log.alula.md) список аргументов
 задан прямо в строке запроса. Для входа `thr_r` процесс получает
 `["thread", "log", "thr_r", "--all", "--json"]`. Оболочка не участвует.
