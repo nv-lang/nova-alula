@@ -512,7 +512,8 @@ class Generator:
             push = f"{target}.push(Parameter {{ name: {literal(wire_name)}, value: text }})"
             if array:
                 actions = [f"ro encoded = {expr}",
-                           "for item in encoded.array().unwrap() {",
+                           f"ro items = encoded.array().ok_or({literal(node.path + ': expected array')})?",
+                           "for item in items {",
                            "    ro text = parameter_text(item)",
                            "    " + push, "}"]
             else:
