@@ -49,9 +49,9 @@ An empty plan ends with `Errored` and `total 0`; no check is sent.
 
 ## Parties
 
-| name | id | kind | setting | parse | profile | signals | counter |
+| name | kind | id | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
-| process | process | service | — | — | — | — | attempts |
+| process | service | process | — | — | — | — | attempts |
 
 ## States
 

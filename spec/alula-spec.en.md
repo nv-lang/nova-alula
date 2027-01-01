@@ -63,7 +63,7 @@ Markdown, sections in order:
 
 **The input and result of a called machine**. A party `machine <name>` names no types: the check takes the input type and the result type from the entry of the called machine in the host registry (the fields of its `## Input` and `- Result:`). The fields of the `Request` of an appeal to this party are exactly the input fields of the called machine: the same names, the expression of each field fits by type the type of the field of the called machine, the order is not significant; the field `profile` is by 4.2. Therefore an input that the callers pass by fields (`kind`, `session`, `context`, …) is declared by the called machine with the same fields, not with one record field; the record as a whole, if it is needed in the data, is built by `initial` with a record constructor (`AgentRequest { kind: input.kind, … }`, the “Agent step” sample). The result of the appeal is read with the result type of the called machine; the name of this type (for example `SessionStartResult`) is visible in the caller as a type from the registry entry, is included implicitly, and the caller declares no copies of the input and result types. The field types are compared by the compatibility of section 2: `int` and `int>=n` are compatible both ways — an expression of type `int` for a field `int>=0` of the called machine (or the reverse) are one field, the bound is checked by the called machine when it accepts the input (`input_rejected`, `reason=type`). The comparison of the registry entry with the file of the called machine is the product's (see the [changelog](alula-changelog.en.md), “Open items”).
 
-**`## Parties`.** The table `| name | id | kind | setting | parse | profile | signals | counter |` (Russian headings: `имя | идентификатор | вид | настройка | разбор | профиль | сигналы | счётчик`). The columns `setting` and `parse` stand after `kind`; for a party that does not need a column, it holds `—`.
+**`## Parties`.** The table `| name | kind | id | setting | parse | profile | signals | counter |` (Russian headings: `имя | вид | идентификатор | настройка | разбор | профиль | сигналы | счётчик`). The columns `setting` and `parse` stand after `id`; for a party that does not need a column, it holds `—`. The reader also accepts the earlier order `name | id | kind`. Rendering uses the order above. Party IDs remain unique across all kinds.
 
 | Kind | What it is |
 |---|---|
@@ -113,10 +113,10 @@ Summary of the kind properties (the source is the table of kinds of the package)
 Example (pilots; `gatekeeper` and the signals — “Agent step”, `machine`, the parse and the signals with data — “Meeting”). The party signals — the column “signals”, the signal fields — in braces; the signals of the enhanced gatekeeper — by the “Pause” library (section 9); the agent's profile is inside `agent_request`, therefore `—`. The columns `setting` and `parse` stand after `kind`: for a gatekeeper `setting` holds the project setting key, for `machine` and `agent` `parse` may hold the parse function, for the others `—`.
 
 ```
-| name | id | kind | setting | parse | profile | signals | counter |
-| agent | agent | agent(result TurnResult) | — | — | — | — | agent_attempt |
+| name | kind | id | setting | parse | profile | signals | counter |
+| agent | agent(result TurnResult) | agent | — | — | — | — | agent_attempt |
 | gatekeeper | gatekeeper | gatekeeper | elevated_attention_executor | — | — | allow, deny | gatekeeper_attempt |
-| enhanced | enhanced | enhanced(result GateOutcome) | — | — | — | continue { human_word str, author str, source str }, halt | enhanced_attempt |
+| enhanced | enhanced(result GateOutcome) | enhanced | — | — | — | continue { human_word str, author str, source str }, halt | enhanced_attempt |
 
 - Request limit: 1
 
@@ -599,7 +599,7 @@ Example (pilots). Signals with data — the record `signal(counted { findings: n
 | response: NeedsPermission { permission_request: request } |  | permission_request = request | Policy |
 | failure(reason in [FailCode.ConnectionLost, FailCode.Timeout, FailCode.NoResult]) |  | stop_reason = text(reason)<br>journal("turn_failed", reason: text(reason)) | Accounting |
 
-| name | id | kind | setting | parse | profile | signals | counter |
+| name | kind | id | setting | parse | profile | signals | counter |
 | gatekeeper | gatekeeper | gatekeeper | elevated_attention_executor | — | — | not counted, counted { findings []Finding } | gatekeeper_attempt |
 
 ### Gate3 — appeal                      // an excerpt of the “Meeting” pilot
