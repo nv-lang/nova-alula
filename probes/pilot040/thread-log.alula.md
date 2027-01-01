@@ -36,14 +36,14 @@ ProcessResult enum
 
 | name | kind | id | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
-| process | service | process | — | — | — | — | attempts |
+| shell | service | process | — | — | — | — | attempts |
 
 ## States
 
 - Initial state: Run
 
 ### Run — appeal
-- Party: process
+- Party: shell
 - Request: ProcessRequest.RunIt { grant: "log", program: input.program, argv: ["thread", "log", input.reviewer, "--all", "--json"], folder: input.folder, stdin: "" }
 
 | Event | Condition | Actions | To |

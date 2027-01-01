@@ -521,7 +521,7 @@ Pilot отдельная.
 ### Порядок колонок Parties в 0.40
 
 Каноническая запись начинается с `name | kind | id`. В ThreadLog это
-`process | service | process`. Прежнюю запись `name | id | kind` можно
+`shell | service | process`. Прежнюю запись `name | id | kind` можно
 читать без миграции. Формат дерева и правила выбора стороны сохраняются.
 Проверка `python3 -IB probes/pilot040/party_order.py /путь/к/alula`
 сравнивает деревья обоих вариантов побайтно на русском и английском

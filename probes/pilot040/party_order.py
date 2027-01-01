@@ -15,6 +15,17 @@ def run(*args, reject=False):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    here = Path(__file__).resolve().parent
+    binding = here / "thread-log.alula.md"
+    registry = here / "process-registry.md"
+    run("check", binding, "--registry", registry)
+    source = binding.read_text(encoding="utf-8")
+    row = next(line for line in source.splitlines() if line.startswith("| shell | service | process |"))
+    conflict = root / "conflict.alula.md"
+    conflict.write_text(source.replace(row, row + "\n| observer | free_input | process | — | — | — | close | — |"), encoding="utf-8")
+    result = subprocess.run([cli, "check", conflict, "--registry", registry], capture_output=True, timeout=60)
+    assert result.returncode == 1 and b"the id process is used by two parties" in result.stderr, result.stderr[:500]
+    print("PASS local name, explicit service, cross-kind ID conflict rejected")
     for name in ("registry.md", "journal.md"):
         (root / name).write_bytes(echo.with_name(name).read_bytes())
     tree = root / "echo.alula.json"
