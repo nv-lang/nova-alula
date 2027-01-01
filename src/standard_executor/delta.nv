@@ -41,12 +41,7 @@ fn check_delta_files(a []str) Fs Io Time -> int {
     if !word(a[5]) { return error("invalid author") }
     ro allowed = match queue_source(a[7]) { Ok(s) => match task_paths(s) { Ok(v) => v, Err(e) => return error(e) }, Err(e) => return error(e) }
     ro raw = match queue_source(a[8]) { Ok(s) => s, Err(e) => return error(e) }
-    match symlink_metadata(Path.posix(a[9])) {
-        Ok(m) if m.is_file() && m.len() <= 1048576 => {}
-        _ => return error("expected a regular patch up to 1 MiB")
-    }
-    ro patch = match text_file(a[9]) { Ok(s) => s, Err(e) => return error(e) }
-    if patch.byte_len() > 1048576 { return error("patch exceeds 1 MiB") }
+    ro patch = match delta_patch(a[9]) { Ok(s) => s, Err(e) => return error(e) }
     ro pin = match delta_identity(raw, base, a[5], patch) { Ok(s) => s, Err(e) => return error(e) }
     match checked_tree(root, parent, base, git_pin, pin, [patch], allowed) {
         Ok(tree) => { report("${tree} ${pin}"); 0 }
@@ -54,10 +49,29 @@ fn check_delta_files(a []str) Fs Io Time -> int {
     }
 }
 
+fn delta_patch(path str) Fs -> Result[str, str] {
+    match symlink_metadata(Path.posix(path)) {
+        Ok(m) if m.is_file() && m.len() <= 1048576 => {}
+        _ => return Err("expected a regular patch up to 1 MiB")
+    }
+    ro patch = text_file(path)?
+    if patch.byte_len() > 1048576 { return Err("patch exceeds 1 MiB") }
+    Ok(patch)
+}
+
 #cfg(os.linux)
 fn checked_tree(root str, parent str, base str, git_pin str, pin str, patches []str, allowed []str) Fs Time -> Result[str, str] {
-    ro scratch = "${parent}/delta-${pin}"
-    if create_dir(Path.posix(scratch)).is_err() { return Err("delta scratch unavailable") }
+    // A concurrent verifier or an interrupted process may own the first
+    // name. Never reuse or remove a directory we didn't create.
+    mut scratch = ""
+    for i in 0..32 {
+        ro path = "${parent}/delta-${pin}-${i}"
+        if create_dir(Path.posix(path)).is_ok() {
+            scratch = path
+            break
+        }
+    }
+    if scratch == "" { return Err("delta scratch unavailable") }
     ro observed = if create_dir(Path.posix("${scratch}/objects")).is_ok() {
         with Proc = real_proc() { observed_delta(root, scratch, base, git_pin, patches) }
     } else { None }

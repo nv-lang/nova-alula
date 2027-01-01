@@ -4,11 +4,11 @@ import std.os.{Os}
 import std.time.duration
 import std.fs.{Path, symlink_metadata}
 import std.io.{ErrorKind}
-import std.encoding.json.{JsonValue, JsonObject}
+import std.encoding.json.{Json, JsonValue, JsonObject}
 import alula.machine_table.{MachineDef, find_state, find_party, FreeInputParty}
 import alula.machine_run.{AlulaMachine, AlulaState}
-import alula.engine.{Time, Store, decode_snapshot, parse_journal_line}
-import alula.durable.{take, release, file_store, job_admitted, unsettled_send}
+import alula.engine.{Time, Snapshot, decode_snapshot, parse_journal_line}
+import alula.durable.{take, release, job_admitted, unsettled_send}
 
 type QueueResult { request str, status str, state str, reason str }
 
@@ -45,49 +45,52 @@ fn queue_bundle(item QueueItem, gate fn(MachineDef) -> Result[(), str]) Fs -> Re
 fn queue_idle(dir str, id str, b Bundle) Fs -> Result[Option[RunOutcome], str] {
     ro checked = checked_bundle(b)?
     ro pins = bundle_pins(id, b)
-    with Store = file_store(dir, "inst") {
-        ro saved = match Store.load(id) { Some(s) => s, None => return Err("missing snapshot") }
-        ro e = match decode_snapshot[AlulaState, AlulaMachine](checked.0, saved) {
-            Some(data) => data
-            None => return Err("invalid snapshot")
-        }
-        if e.pins.contract_id != pins.contract_id || e.pins.artifact_id != pins.artifact_id {
-            return Err("snapshot identity changed")
-        }
-        ro state = e.state.name
-        if e.final_kind == "answer" { return Ok(Some(CompletedRun { state, result: e.final_text })) }
-        if e.final_kind == "refusal" { return Ok(Some(RefusedRun { state, reason: e.final_text })) }
-        // An unverified child snapshot cannot settle an admitted request. An
-        // ordinary resume here would only write another engine_resumed.
-        if e.open_requests.len() == 1 {
-            ro req = e.open_requests[0]
-            ro journal = "${dir}/inst.journal"
-            ro waiting = "unknown ${req.id} waiting ${state}"
-            for child in checked.1.children {
-                if child.party != req.party || !job_admitted(journal, req.id) { continue }
-                ro expected = leaf_pins(pins.artifact_id, child.contract, req.id, req.input)
-                if !regular_child(dir, req.id) || saved_leaf(dir, child.machine, req.id, e.trace, expected).is_none() {
-                    return Ok(Some(StoppedRun(waiting)))
-                }
-            }
-            if provider_for(checked.1, req.party) == ProcessProvider &&
-               (operation(req.input) ?? ("", "")).0 == "RunIt" && unsettled_send(journal, req.id)? {
+    // Observers refuse a damaged envelope before entering the engine.
+    ro raw = text_file("${dir}/inst.snapshot")?
+    ro o = Json.parse(raw).ok().ok_or("invalid snapshot JSON")?.object().ok_or("invalid snapshot envelope")?
+    ro step = o.get("step").ok_or("missing snapshot step")?.int().ok_or("invalid snapshot step")?
+    ro data = o.get("data").ok_or("missing snapshot data")?.str().ok_or("invalid snapshot data")?
+    ro saved = Snapshot { step, data }
+    ro e = match decode_snapshot[AlulaState, AlulaMachine](checked.0, saved) {
+        Some(data) => data
+        None => return Err("invalid snapshot")
+    }
+    if e.pins.contract_id != pins.contract_id || e.pins.artifact_id != pins.artifact_id {
+        return Err("snapshot identity changed")
+    }
+    ro state = e.state.name
+    if e.final_kind == "answer" { return Ok(Some(CompletedRun { state, result: e.final_text })) }
+    if e.final_kind == "refusal" { return Ok(Some(RefusedRun { state, reason: e.final_text })) }
+    // An unverified child snapshot cannot settle an admitted request. An
+    // ordinary resume here would only write another engine_resumed.
+    if e.open_requests.len() == 1 {
+        ro req = e.open_requests[0]
+        ro journal = "${dir}/inst.journal"
+        ro waiting = "unknown ${req.id} waiting ${state}"
+        for child in checked.1.children {
+            if child.party != req.party || !job_admitted(journal, req.id) { continue }
+            ro expected = leaf_pins(pins.artifact_id, child.contract, req.id, req.input)
+            if !regular_child(dir, req.id) || saved_leaf(dir, child.machine, req.id, e.trace, expected).is_none() {
                 return Ok(Some(StoppedRun(waiting)))
             }
         }
-        if e.suspended { return Ok(Some(StoppedRun("suspended"))) }
-        if e.state.started && e.open_requests.len() == 0 {
-            ro machine = checked.0.def
-            ro i = find_state(machine, state)
-            if i >= 0 {
-                ro j = find_party(machine, machine.states[i].party)
-                if j >= 0 && machine.parties[j].kind == FreeInputParty {
-                    return Ok(Some(StoppedRun("pending ${state}")))
-                }
+        if provider_for(checked.1, req.party) == ProcessProvider &&
+           (operation(req.input) ?? ("", "")).0 == "RunIt" && unsettled_send(journal, req.id)? {
+            return Ok(Some(StoppedRun(waiting)))
+        }
+    }
+    if e.suspended { return Ok(Some(StoppedRun("suspended"))) }
+    if e.state.started && e.open_requests.len() == 0 {
+        ro machine = checked.0.def
+        ro i = find_state(machine, state)
+        if i >= 0 {
+            ro j = find_party(machine, machine.states[i].party)
+            if j >= 0 && machine.parties[j].kind == FreeInputParty {
+                return Ok(Some(StoppedRun("pending ${state}")))
             }
         }
-        Ok(None)
     }
+    Ok(None)
 }
 
 fn regular_child(dir str, id str) Fs -> bool {

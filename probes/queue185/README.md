@@ -191,3 +191,50 @@ The owner still binds each key to the prepared artifact and authorized command.
 The executor checks file identity, not the meaning of free-form instructions.
 
 Run `python3 -IB probes/queue185/proof.py /absolute/path/to/alula --tasks`.
+
+## Coordinator freeze (version 4, Linux)
+
+Use a new owner-controlled session. Start with the version 3 shape, set
+`version` to 4, and provide at least one item. Every item must use
+`action: "hold"` and add a single `origin` object with these fields.
+
+| Field | Required value |
+|---|---|
+| kind | `CoordinatorFreeze` |
+| wave, attempt | Owner-assigned positive integers up to 2147483647 |
+| slot | 1, corresponding to plan/1.* |
+| resolution | Boolean selecting the task's resolution subdirectory |
+| source | Eight-file key of the selected directory |
+| git | SHA256 of /usr/bin/git |
+| rights | SHA256 of the exact plan/1.paths bytes |
+| patch | SHA256 of the exact plan/1.patch bytes, nonempty, at most 1 MiB |
+| tree | Git tree ID after applying this delta alone to head |
+
+Both focus.owner files must equal the plan owner followed by LF. The
+selected paths must match the original task byte for byte. Rights extensions
+are outside this profile. Keep the private .alula directory outside the
+repository. Publish using queue-publish with the SHA256 of the raw plan.
+The executor uses an isolated Git index and object directory. Publication
+requires the computed tree and actual changed paths to match the pins and
+scope. Later generations preserve all earlier origins. Switching profiles
+requires a separate session.
+
+Read with `alula queue-origin SESSION ID --sha256 PLAN_SHA256`. On success
+the result is the lowercase SHA256 of the following UTF-8 bytes with no
+trailing newline in the hash input, followed by LF on stdout.
+
+```text
+alula-coordinator-freeze-v1
+PLAN_SHA256
+ID
+```
+
+The reader checks the current pointer, history, owner controls, task inputs
+and prepared bundle. It relies on the protected history for the Git result.
+Exit 3 without output means unconfirmed, including lock contention. An
+absent author receipt never selects this mode. This records responsibility
+for specific bytes. It does not prove original authorship, independent
+review, or permission to merge. The owner must protect the reservation
+and supply the expected plan pin independently of the submitter.
+
+Run `python3 -IB probes/pilot040/freeze.py /absolute/path/to/alula`.

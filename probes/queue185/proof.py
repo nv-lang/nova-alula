@@ -186,6 +186,17 @@ def check(root, cli):
     for name in ("alpha", "beta", "late", "other"):
         pack(name)
         assert not launches(name) and not effects(name)
+    snapshot = instance("alpha") / "inst.snapshot"
+    saved = snapshot.read_bytes()
+    for damaged in (b"invalid", b"[]", b"{}", b'{"step":"1","data":"x"}',
+                    b'{"step":1,"data":null}', b'{"step":1,"data":"broken"}'):
+        snapshot.write_bytes(damaged)
+        # A corrupt last item fails preflight for the whole queue, before beta.
+        refused = queue(plan(item("beta"), item("alpha")))
+        assert (refused.returncode, refused.stdout, refused.programs) == (1, b"", [str(cli)]), refused.stderr
+        assert not launches("beta") and not effects("beta")
+        assert snapshot.read_bytes() == damaged and not launches("alpha") and not effects("alpha")
+    snapshot.write_bytes(saved)
     for args in (["queue"], ["queue", manifest], ["queue", manifest, "--sha256"]):
         assert run(root, args).returncode == 2
 

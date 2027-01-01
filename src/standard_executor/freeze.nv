@@ -1,0 +1,130 @@
+module alula.standard_executor
+
+import std.encoding.json.{JsonValue}
+import std.fs.{Fs, Path, symlink_metadata}
+import std.os.{Os}
+import alula.engine.{Time}
+import alula.machine_table.{MachineDef}
+import alula.durable.{executable_reference, take, release}
+
+// A v4 history entry is an owner commitment to bytes, never a worker
+// receipt. The plan pin covers the coordinates, origin and task identity.
+type CoordinatorFreeze {
+    resolution bool, source str, git str, patch str, tree str, rights str, pin str
+}
+
+fn freeze_origin(value JsonValue) -> Result[CoordinatorFreeze, str] {
+    ro o = value.object().ok_or("expected origin")?
+    if o.len() != 10 || delta_text(o, "kind")? != "CoordinatorFreeze" {
+        return Err("expected CoordinatorFreeze")
+    }
+    for name in ["wave", "slot", "attempt"] {
+        ro v = o.get(name).ok_or("missing coordinate")?
+        ro n = v.int().ok_or("integer coordinate required")?
+        // This profile reads plan/1.* only. It cannot certify any other slot.
+        if n < 1 || n > 2147483647 || v.to_str() != "${n}" || (name == "slot" && n != 1) {
+            return Err("invalid coordinate")
+        }
+    }
+    ro resolution = o.get("resolution").ok_or("missing resolution")?.bool().ok_or("expected boolean")?
+    ro source = delta_text(o, "source")?
+    ro git = delta_text(o, "git")?
+    ro patch = delta_text(o, "patch")?
+    ro tree = delta_text(o, "tree")?
+    ro rights = delta_text(o, "rights")?
+    if !task_base_valid(tree) || !hex_digest(source) || !hex_digest(git) ||
+       !hex_digest(patch) || !hex_digest(rights) { return Err("invalid freeze pin") }
+    Ok(CoordinatorFreeze { resolution, source, git, patch, tree, rights, pin: digest(value.to_str()) })
+}
+
+// Never infer a coordinator from a missing author receipt. The exact
+// origin and all rights must already be in the pinned owner plan.
+fn freeze_source(p PoolPlan, i int) Fs -> Result[(str, []str), str] {
+    ro origin = p.freezes[i]
+    ro task = "${p.task_root}/independent/${p.keys[i]}"
+    ro dir = if origin.resolution { "${task}/resolution" } else { task }
+    if queue_source("${task}/focus.owner")? != "${p.owner}\n" ||
+       queue_source("${dir}/focus.owner")? != "${p.owner}\n" {
+        return Err("coordinator mismatch")
+    }
+    ro declared = task_key(task, p.head)?
+    ro actual = task_key(dir, p.head)?
+    if declared.0 != p.keys[i] || actual.0 != origin.source { return Err("task changed") }
+    ro paths = queue_source("${dir}/plan/1.paths")?
+    if digest(paths) != origin.rights || paths != queue_source("${task}/plan/1.paths")? {
+        return Err("freeze rights changed")
+    }
+    ro patch = delta_patch("${dir}/plan/1.patch")?
+    if patch == "" || digest(patch) != origin.patch { return Err("freeze patch changed") }
+    Ok((patch, task_paths(paths)?))
+}
+
+fn freeze_inputs(p PoolPlan) Fs -> bool {
+    ro state = "${p.root}/.alula"
+    if !task_canonical(state) || state == p.repo || state.starts_with("${p.repo}/") { return false }
+    match symlink_metadata(Path.posix(state)) {
+        Ok(m) if m.is_dir() && (m.mode & 0o077) == 0 => {}
+        _ => return false
+    }
+    for i in 0..p.freezes.len() {
+        if freeze_source(p, i).is_err() { return false }
+    }
+    true
+}
+
+// Run Git outside the publication lock. pool_commit checks the same
+// source pins again under the lock before advancing the current pointer.
+#cfg(os.linux)
+fn freeze_verify(p PoolPlan) Fs Time -> Result[(), str] {
+    for i in 0..p.freezes.len() {
+        ro origin = p.freezes[i]
+        ro source = freeze_source(p, i)?
+        ro tree = checked_tree(p.repo, "${p.root}/.alula", p.head, origin.git, origin.pin, [source.0], source.1)?
+        if tree != origin.tree { return Err("frozen tree mismatch") }
+    }
+    Ok(())
+}
+
+#cfg(!os.linux)
+fn freeze_verify(p PoolPlan) Fs Time -> Result[(), str] => Err("freeze requires Linux")
+
+fn freeze_current(session str, id str, pin str, gate fn(MachineDef) -> Result[(), str]) Fs -> Result[str, str] {
+    ro raw = queue_source(pool_current(session))?
+    if digest(raw) != pin { return Err("stale plan") }
+    ro p = pool_read(session, raw)?
+    if p.freezes.len() == 0 || !pool_latest(p) || !pool_open(p) { return Err("no current freeze") }
+    for item in p.items {
+        if item.id == id {
+            if !queue_present(".alula/${id}")? { return Err("instance unavailable") }
+            ro b = queue_bundle(item, gate)?
+            pool_bundle_check(p, item, b)?
+            if queue_source(pool_current(session))? != raw || !pool_latest(p) || !pool_open(p) {
+                return Err("freeze changed")
+            }
+            return Ok(digest("alula-coordinator-freeze-v1\n${pin}\n${id}"))
+        }
+    }
+    Err("unknown frozen instance")
+}
+
+fn read_freeze(a []str, gate fn(MachineDef) -> Result[(), str]) Fs Os Io -> int {
+    if a.len() != 6 || !word(a[2]) || a[2].byte_len() > 48 || !word(a[3]) ||
+       a[4] != "--sha256" || !hex_digest(a[5]) { return 2 }
+    ro session = a[2]
+    ro raw = queue_source(pool_current(session)).ok() ?? ""
+    ro p = match pool_read(session, raw) { Ok(v) => v, Err(_) => return 3 }
+    if p.freezes.len() == 0 || digest(raw) != a[5] || !pool_open(p) ||
+       (program_digest(executable_reference()).ok() ?? "") != p.executor { return 3 }
+    match take(".alula", "publish-${session}", session) {
+        Ok(Taken(consume lock)) => {
+            ro result = freeze_current(session, a[3], a[5], gate)
+            if release(lock).is_err() { return 3 }
+            match result {
+                Ok(pin) => { report(pin); 0 }
+                Err(_) => 3
+            }
+        }
+        Ok(NotTaken(_, _)) => 3
+        Err(_) => 3
+    }
+}

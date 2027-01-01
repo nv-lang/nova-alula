@@ -7,7 +7,7 @@ import alula.process_snapshot.{head_oid}
 
 type PoolPlan {
     task_root str, session str, owner str, batch str, root str, pool str, repo str, head str, executor str,
-    generation int, previous str, items []QueueItem, keys []str
+    generation int, previous str, items []QueueItem, keys []str, freezes []CoordinatorFreeze
 }
 
 fn pool_current(session str) -> str => ".alula/${session}.current"
@@ -15,7 +15,8 @@ fn pool_current(session str) -> str => ".alula/${session}.current"
 fn pool_plan(raw str) -> Result[PoolPlan, str] {
     ro o = Json.parse(raw).ok().ok_or("invalid pool JSON")?.object().ok_or("expected pool object")?
     ro version = o.get("version").ok_or("missing version")?.to_str()
-    ro task_root = if version == "3" && o.len() == 13 {
+    ro frozen = version == "4"
+    ro task_root = if (version == "3" || frozen) && o.len() == 13 {
         ro path = string_field(o, "task_root").ok_or("task_root")?
         if !absolute_location(path) { return Err("invalid task_root") }
         path
@@ -38,22 +39,31 @@ fn pool_plan(raw str) -> Result[PoolPlan, str] {
     if records.len() > 256 { return Err("pool too large") }
     mut items = []QueueItem.new()
     mut keys = []str.new()
+    mut freezes = []CoordinatorFreeze.new()
+    if frozen && records.len() == 0 { return Err("empty freeze plan") }
     for record in records {
-        ro item = queue_entry(record, 4)?
+        ro item = queue_entry(record, if frozen { 5 } else { 4 })?
+        if frozen {
+            if item.action != "hold" { return Err("frozen task must remain held") }
+            ro fields = record.object().ok_or("item")?
+            freezes.push(freeze_origin(fields.get("origin").ok_or("missing origin")?)?)
+        }
         ro key = string_field(record.object().ok_or("item")?, "key").ok_or("key")?
         if !hex_digest(key) || keys.contains(key) { return Err("invalid or duplicate task key") }
         for seen in items { if seen.id == item.id { return Err("duplicate id") } }
         keys.push(key)
         items.push(item)
     }
-    Ok(PoolPlan { task_root, session, owner, batch, root, pool, repo, head, executor, generation, previous, items, keys })
+    Ok(PoolPlan { task_root, session, owner, batch, root, pool, repo, head, executor, generation, previous, items, keys, freezes })
 }
 
 fn pool_successor(old PoolPlan, next PoolPlan) -> bool {
+    if (old.freezes.len() == 0) != (next.freezes.len() == 0) { return false }
     if old.task_root != next.task_root || old.generation != next.generation - 1 || old.session != next.session || old.owner != next.owner ||
        old.batch != next.batch || old.root != next.root || old.pool != next.pool || old.repo != next.repo ||
        old.head != next.head || old.executor != next.executor || old.items.len() > next.items.len() { return false }
     for i in 0..old.items.len() {
+        if old.freezes.len() > 0 && old.freezes[i].pin != next.freezes[i].pin { return false }
         if old.items[i].id != next.items[i].id || old.items[i].artifact != next.items[i].artifact ||
            old.keys[i] != next.keys[i] { return false }
     }
@@ -85,6 +95,7 @@ fn pool_open(p PoolPlan) Fs -> bool {
     if (queue_source(".alula/pool.binding").ok() ?? "") != bound ||
        (queue_source("${p.pool}/${p.session}.parent").ok() ?? "") != bound { return false }
     if p.task_root != "" && !task_inputs(p) { return false }
+    if p.freezes.len() > 0 && !freeze_inputs(p) { return false }
     match head_oid("${p.repo}/.git") { Ok(value) => value == p.head, Err(_) => false }
 }
 

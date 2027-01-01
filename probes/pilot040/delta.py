@@ -65,6 +65,16 @@ def verify(cli, root):
 
     tree = check(passed=True)
     assert check(passed=True) == tree
+    abandoned = scratch / ("delta-" + sha(evidence.read_bytes()) + "-0")
+    abandoned.mkdir()
+    (abandoned / "marker").write_bytes(b"reserved")
+    replay = subprocess.run([cli, "check-delta", repo, scratch, base, "alice", pin,
+                             paths, evidence, patch], capture_output=True, timeout=90, check=True)
+    assert replay.stdout.decode().split() == [tree, sha(evidence.read_bytes())]
+    assert list(scratch.iterdir()) == [abandoned] and inventory() == original
+    assert (abandoned / "marker").read_bytes() == b"reserved"
+    (abandoned / "marker").unlink()
+    abandoned.rmdir()
     check(extra)
     check(allowed="b\n")
     check(head="1" * 40)
