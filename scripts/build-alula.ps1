@@ -38,11 +38,18 @@ if ($compiler -ne $pin) {
     exit 2
 }
 
+. (Join-Path $PSScriptRoot 'release-evidence.ps1')
+if ($Release) {
+    & (Join-Path $PSScriptRoot 'test-release-evidence.ps1') | Out-Host
+    $beforeLocks = @(Get-AlulaLockEvidence)
+    $compilerHash = (Get-FileHash -LiteralPath (Get-Command nova -CommandType Application).Source).Hash
+}
 $exe = Join-Path $root 'target/alula.exe'
 & nova build src/alula.nv -o $exe --toolchain clang
 if ($LASTEXITCODE -ne 0) { Write-Error "nova build failed"; exit $LASTEXITCODE }
 if (-not (Test-Path -LiteralPath $exe)) { Write-Error "the build did not leave $exe"; exit 1 }
 
+if ($Release) { $cliHash = (Get-FileHash -LiteralPath $exe).Hash }
 if ($Test -or $Release) {
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         & python -I probes/process036/lifetime.py $exe
@@ -64,13 +71,26 @@ if ($Test -or $Release) {
         & python -I probes/file_identity/proof.py $identity
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    & $exe test (Join-Path $root 'examples')
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Test-AlulaSelection $exe (Join-Path $root 'examples') 117
 }
 
 if ($Release) {
+    Test-AlulaSelection $exe 'examples/pins' 4
+    Test-AlulaSelection $exe 'probes/check_plan' 3
+    Test-AlulaSelection $exe 'probes/service037' 3
+    foreach ($suite in @('transport', 'managed')) {
+        & python -IB "probes/child_lifecycle/${suite}_test.py"
+        if ($LASTEXITCODE -ne 0) { throw "Child lifecycle failed in $suite" }
+    }
     & python scripts/check-admission-release.py --alula $exe --alula-js $AlulaJs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $afterLocks = @(Get-AlulaLockEvidence)
+    if (($beforeLocks -join "`n") -cne ($afterLocks -join "`n") -or
+        $compilerHash -cne (Get-FileHash -LiteralPath (Get-Command nova -CommandType Application).Source).Hash -or
+        $cliHash -cne (Get-FileHash -LiteralPath $exe).Hash) {
+        throw 'Release inputs changed during verification'
+    }
+    Write-Host "Verified CLI SHA256 $cliHash"
 }
 
 Write-Output $exe

@@ -59,45 +59,7 @@ check_dependency_pins() {
         printf 'Dependency lock snapshot failed; see dependency-locks-before.log\n' >&2
         return 1
     fi
-    python3 -I - "${probe_locks[@]}" <<'PY' || return
-import sys
-import tomllib
-from pathlib import Path
-
-
-def packages(path):
-    with Path(path).open("rb") as lock:
-        return {pkg["name"]: pkg for pkg in tomllib.load(lock)["package"]}
-
-
-fields = ("source", "git", "commit")
-release = packages("nova.lock.toml")
-failed = False
-for path in sys.argv[1:]:
-    try:
-        probe = packages(path)
-    except (OSError, ValueError, KeyError) as error:
-        print(f"FAIL {path}: {error}")
-        failed = True
-        continue
-    matches = True
-    for name, package in release.items():
-        expected = tuple(package[field] for field in fields)
-        candidate = probe.get(name, {})
-        actual = tuple(candidate.get(field) for field in fields)
-        if actual != expected:
-            print(f"FAIL {path}: {name} {fields}: {actual!r}, expected {expected!r}")
-            matches = False
-            failed = True
-        # Transitive git entries may omit the registry version.
-        if "version" in package and "version" in candidate and candidate["version"] != package["version"]:
-            print(f"FAIL {path}: {name} version {candidate['version']!r}, expected {package['version']!r}")
-            matches = False
-            failed = True
-    if matches:
-        print(f"PASS {path}: {', '.join(release)} pins match nova.lock.toml")
-sys.exit(failed)
-PY
+    python3 -IB scripts/check-release-locks.py "${probe_locks[@]}" || return
     dependency_pins_verified=1
 }
 

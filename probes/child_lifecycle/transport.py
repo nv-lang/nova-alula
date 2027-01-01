@@ -36,8 +36,14 @@ def bb(action, child):
     require(cli, "bb unavailable")
     args = (["--parent-thread", child, "--include-hidden", "--limit", "1"]
             if action == "list" else [child])
-    result = subprocess.run([cli, "thread", action, *args, "--json"],
-                            capture_output=True, timeout=60, check=True)
+    command = [cli, "thread", action, *args, "--json"]
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=60, check=True)
+    except subprocess.CalledProcessError as exc:
+        # Windows BB exited before returning the observation. Never retry effects.
+        if action not in ("get", "list") or exc.returncode != 0xC0000409:
+            raise
+        result = subprocess.run(command, capture_output=True, timeout=60, check=True)
     return json.loads(result.stdout, object_pairs_hook=unique)
 
 

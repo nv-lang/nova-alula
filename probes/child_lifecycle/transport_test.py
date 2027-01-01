@@ -1,4 +1,6 @@
 import hashlib
+import subprocess
+from unittest.mock import patch, Mock
 import json
 import tempfile
 import unittest
@@ -6,15 +8,36 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from transport import dispatch, Refused
+from transport import bb, dispatch, Refused
 import work_fixture
+
+
+class ReadRecovery(unittest.TestCase):
+    @patch("transport.shutil.which", return_value="bb")
+    @patch("transport.subprocess.run")
+    def test_windows_read_failure(self, run, which):
+        crash = subprocess.CalledProcessError(0xC0000409, "bb")
+        for action in ("get", "list"):
+            run.reset_mock()
+            run.side_effect = [crash, Mock(stdout=b'{"ok":true}')]
+            self.assertEqual(bb(action, "thr_c"), {"ok": True})
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(*run.call_args_list)
+        for action, error, count in (("archive", crash, 1), ("stop", crash, 1),
+                                     ("get", subprocess.CalledProcessError(1, "bb"), 1),
+                                     ("list", crash, 2)):
+            run.reset_mock()
+            run.side_effect = [error, error]
+            with self.assertRaises(subprocess.CalledProcessError):
+                bb(action, "thr_c")
+            self.assertEqual(run.call_count, count)
 
 
 class Transport(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name)
+        self.root = Path(work.name).resolve(strict=True)
         self.data = dict(projectId="p", threadId="thr_c", parentThreadId="thr_p",
                          environmentId="e", hostId="h", path="/scratch/c",
                          scratchRoot="/scratch", policy="work", accepted=True,

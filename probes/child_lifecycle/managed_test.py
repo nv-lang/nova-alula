@@ -17,7 +17,7 @@ class ManagedTransport(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name)
+        self.root = Path(work.name).resolve(strict=True)
         self.data = dict(ticket="t", projectId="p", parentThreadId="thr_p",
                          threadId="thr_c", environmentId="e", hostId="h",
                          worktreeRoot="/copies", path="/copies/thr_c-1/nova",
