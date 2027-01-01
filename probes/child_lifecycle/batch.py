@@ -89,5 +89,6 @@ if __name__ == "__main__":
     for op in ops:
         case(tickets, 3, op + ":" + tickets[1])
     for plan, n in [([], 0), (tickets[:2], 3), (tickets + ["d"*64], 4),
-                    (tickets[:2] + tickets[:1], 3), (tickets[:1]*2, 2), ([""], 1)]:
+                    (tickets[:2] + tickets[:1], 3), (tickets[:2] + tickets[1:2], 3),
+                    (tickets[:1]*2, 2), ([""], 1)]:
         case(plan, n, invalid=True)

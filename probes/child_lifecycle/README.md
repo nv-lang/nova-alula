@@ -15,6 +15,12 @@ drains confirmed siblings and prevents Closed. A lost Process outcome can
 stop the executor itself. Reconcile from the owner's durable records before
 proceeding. Never infer that a missing answer permits a second spawn.
 
+Starts overlap, but waiting and cleanup follow reservation order. A running
+deadline delivered as a Process failure means Unknown, even if the worker
+later exits. Check process-status and the private ticket before cleaning
+up. No deadline is evidence that a worker stopped. A ready sibling may
+wait behind an earlier ticket until its wait returns.
+
 ## Driver obligations
 
 * Reserve privately, exclusively and durably. Bind each ticket to the

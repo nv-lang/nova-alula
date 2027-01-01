@@ -38,6 +38,9 @@ if fault == "ticket":
     ticket = "e" * 64
 if fault == "stderr":
     sys.stderr.write("x" * 1025)
+if fault == "deadline":
+    import time
+    time.sleep(4)
 sys.stdout.write(op + ":" + ticket)
 if fault == "lf":
     print()
@@ -74,9 +77,10 @@ def case(root, stop, fault):
         "PATH": "/usr/bin:/bin", "FAULT": fault if op == stop else "none"}}) for op in OPS}
     data = json.dumps(dict(version=1, grants=grants)).encode()
     (root / "grant.json").write_bytes(data)
+    timeout = 2000 if fault == "deadline" else 5000
     (root / "executor.toml").write_text(
         f'authority = "{root}"\ngrant_sha256 = "{sha(data)}"\n'
-        f'timeout_ms = 5000\nstdout_limit = 4096\nstderr_limit = 1024\n')
+        f'timeout_ms = {timeout}\nstdout_limit = 4096\nstderr_limit = 1024\n')
     (root / "input.json").write_text(json.dumps(
         dict(program=str(program), folder=str(repo), tickets=[ticket], required=1)))
 
@@ -102,7 +106,11 @@ def case(root, stop, fault):
         before = journal.read_bytes()
         calls = (root / "calls").read_text()
         assert calls == "".join(f"{op} {ticket} 0 {repo}\n" for op in sent), calls
-        assert before.count(b"admit process-") == before.count(b"done process-") == len(sent), before
+        assert before.count(b"admit process-") == len(sent), before
+        if fault == "deadline":
+            assert b"proc-running-deadline" in before, before
+        else:
+            assert before.count(b"done process-") == len(sent), before
         for line, op in zip(launches[1:], sent):
             assert f'execve("{program}", ' + json.dumps([str(program), op, ticket]) in line, line
         lines = out.decode().splitlines()
@@ -114,6 +122,8 @@ def case(root, stop, fault):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    for stop in ("spawn", "clean"):
+        case(root / f"{stop}-deadline", stop, "deadline")
     for stop in (None,) + OPS:
         for fault in ("op", "ticket", "lf", "huge", "rc", "stderr") if stop else ("",):
             case(Path(tmp) / f"{stop}-{fault}", stop, fault)

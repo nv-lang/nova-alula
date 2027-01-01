@@ -86,6 +86,7 @@ class Binding:
                 "outcome unknown")
         require(receipt["ok"] is True and receipt["threadId"] == self.child
                 and receipt["alreadyArchived"] is False
+                and type(receipt["archivedAt"]) is int
                 and receipt["archivedAt"] == after["archivedAt"] and
                 receipt["archivedThreadIds"] == [self.child],
                 "archive receipt mismatch")

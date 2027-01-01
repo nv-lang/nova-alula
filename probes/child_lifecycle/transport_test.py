@@ -84,6 +84,38 @@ class Transport(unittest.TestCase):
                 self.invoke(op)
         self.assertEqual(self.calls, ["archive"])
 
+    def test_changed_receiver_at_stop(self):
+        self.invoke("archive")
+        def change(action, child):
+            receipt = self.command(action, child)
+            if action == "stop":
+                self.thread["queuedMessageCount"] = 1
+            return receipt
+        with self.assertRaises(Refused):
+            dispatch("stop", "t", self.root, "h", change)
+        self.thread["queuedMessageCount"] = 0
+        with self.assertRaises(Refused):
+            self.invoke("stop")
+        self.assertEqual(self.calls, ["archive", "stop"])
+
+    def test_wrong_predecessor_and_checked_path(self):
+        self.invoke("archive")
+        self.missing = True
+        with self.assertRaises(Refused):
+            self.invoke("verify")
+        self.invoke("stop")
+        observed = []
+        def absent(path):
+            observed.append(path)
+            return True
+        dispatch("verify", "t", self.root, "h", self.command, absent)
+        self.assertEqual(observed, ["/scratch/c", "/scratch/c"])
+        (self.root / ".t.stop").write_text("wrong:7")
+        for op in ("verify", "stop"):
+            with self.assertRaises(Refused):
+                self.invoke(op)
+        self.assertEqual(self.calls, ["archive", "stop"])
+
     def test_nested_child(self):
         self.children.append(dict(id="thr_other"))
         with self.assertRaises(Refused):
