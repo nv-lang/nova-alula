@@ -12,6 +12,10 @@ cli, fixture, program = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 here = Path(__file__).resolve().parent
 
 
+sys.path.insert(0, str(here))
+from owner_fixture import install
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -61,6 +65,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "executor.toml").write_text(
         f'authority = "{tmp}"\ngrant_sha256 = "{sha(grant)}"\n'
         'timeout_ms = 5000\nstdout_limit = 65536\nstderr_limit = 1024\n')
+    native = subprocess.check_output([here / "attempt", sha(program), fixture, program, "owner", repo],
+                                     env=dict(BB_CLI=str(program), PATH="/usr/bin:/bin"), timeout=30)
+    install(root, dict(project(), folder=str(repo)), native)
     for mode in ("accept", "reject", "drift"):
         (fixture / "mode").write_text(mode)
         inputs = dict(project(), folder=str(repo))
@@ -68,7 +75,7 @@ with tempfile.TemporaryDirectory() as tmp:
             inputs["attempt"] += 1
         (root / "input.json").write_text(json.dumps(inputs))
         result = subprocess.run([cli, "start", here / "review-turn.alula.md", "--registry",
-                                 here / "process-registry.md", "--config", "executor.toml",
+                                 here / "review-registry.md", "--config", "executor.toml",
                                  "--input", "input.json"], cwd=root, capture_output=True, timeout=60)
         assert result.returncode == int(mode == "drift"), result
         lines = result.stdout.decode().splitlines()
@@ -80,6 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert lines[1:] == ["finished Done", "ALULA_" + mode.upper() + " " + read("challenge")]
             before = journal.read_bytes()
             assert before.count(b"admit process-") == before.count(b"done process-") == 7
+            assert before.count(b"admit files-") == before.count(b"done files-") == 2
             assert subprocess.check_output([cli, "resume", instance], cwd=root) == result.stdout
             assert journal.read_bytes() == before
     print("PASS native challenge through ReviewTurn, accept/reject, replay and attempt drift")

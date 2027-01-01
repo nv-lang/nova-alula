@@ -1,7 +1,7 @@
 # Machine: ReviewTurn
 
 - machine: ReviewTurn
-- revision: 4
+- revision: 5
 - alula_version: 0.38
 - language: en
 
@@ -61,6 +61,10 @@ Progress { stage ReviewStage, last int }
 | code | int | -1 | — |
 | body | ?str | none | — |
 | observed | str | "" | — |
+| sealing | bool | false | — |
+| first_identity | str | "" | — |
+| owner_identity | str | "" | — |
+| owner_pin | str | "" | — |
 | verified | bool | false | — |
 | answer | str | "" | — |
 
@@ -68,6 +72,7 @@ Progress { stage ReviewStage, last int }
 
 | name | kind | id | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
+| store | service | files | — | — | — | — | reads |
 | reader | service | process | — | — | — | — | attempts |
 
 ## Functions
@@ -128,6 +133,8 @@ receiptMatches(d DecodeOutcome(Receipt), key str, pin str, actor str) -> bool =>
   match d { Accepted { value } => value.key == key && value.digest == pin && value.answer == actor, Rejected { path } => false }
 issuedTo(record Issue, pin str, actor str, prompt str) -> bool =>
   record.prefix != "" && prompt != "" && spawnDigest(record.prefix, prompt) == pin && record.issued == sha256_text("pilot-" + pin + ":agent-1") && receiptMatches(decode(record.receipt), record.issued, pin, actor) && record.completed == "instance pilot-" + pin + "\nfinished Done\n" + actor + "\n"
+issueSeal(r Issue) -> str =>
+  sha256_text(sha256_text(r.prefix) + sha256_text(r.issued) + sha256_text(r.receipt) + sha256_text(r.completed))
 subject(p str, e str, s str) -> str => p + " " + e + " " + s
 ```
 
@@ -168,7 +175,30 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| input.author != input.parent && issuedTo(input.author_record, input.author_issue, input.author, input.author_prompt) && issuedTo(input.reviewer_record, input.reviewer_issue, input.reviewer, input.prompt) | | Owner |
+| input.author != input.parent && issuedTo(input.author_record, input.author_issue, input.author, input.author_prompt) && issuedTo(input.reviewer_record, input.reviewer_issue, input.reviewer, input.prompt) | owner_pin = sha256_text("alula-owner-v1\n" + input.evidence + sha256_text(input.parent) + sha256_text(input.server) + sha256_text(input.project) + sha256_text(input.host) + sha256_text(input.program) + sha256_text(input.folder) + sha256_text(input.turn) + sha256_text(input.request) + issueSeal(input.author_record) + issueSeal(input.reviewer_record)) | ReadOwner |
+| else | | Unknown |
+
+### ReadOwner — appeal
+- Party: store
+- Request: FilesRequest { call: FilesCall.ReadIt { name: "owner", offset: 0, limit: 65 } }
+
+| Event | Condition | Actions | To |
+|---|---|---|---|
+| response: Read { hex: data_hex, identity: ident } | | body = hex_to_text(data_hex)<br>owner_identity = ident | MatchOwner |
+| response: Changed { operation: op } | | | Unknown |
+| response: Exists { present: exists } | | | Unknown |
+| response: Listed { names: items } | | | Unknown |
+| failure(reason) | | | Unknown |
+
+### MatchOwner — fork
+
+| Condition | Actions | To |
+|---|---|---|
+| !has(body) | | Unknown |
+| require(body) != owner_pin | | Unknown |
+| owner_identity == "" | | Unknown |
+| !sealing | first_identity = owner_identity | Owner |
+| owner_identity == first_identity | | Done |
 | else | | Unknown |
 
 ### Owner — appeal
@@ -315,7 +345,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| !cut && code == 0 && has(body) && require(body) == observed | | Done |
+| !cut && code == 0 && has(body) && require(body) == observed | sealing = true | ReadOwner |
 | else | | Unknown |
 
 ### Done — end

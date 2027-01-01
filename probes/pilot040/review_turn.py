@@ -14,6 +14,9 @@ if not __debug__:
 
 cli = Path(sys.argv[1]).resolve(strict=True)
 here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here))
+from owner_fixture import install
+
 trace = shutil.which("strace")
 assert trace
 
@@ -114,12 +117,41 @@ def case(mode, steps, **changes):
                 record[field] += "x"
         if mode in ("malformed", "same"):
             inputs["evidence"] = evidence(inputs)
+        seal = install(root, inputs)
+        if mode == "owner-forged":
+            inputs["attempt"] += 1
+            inputs["evidence"] = evidence(inputs)
+        if mode == "owner-author":
+            inputs["author"] = "thr_substitute"
+            inputs["author_record"]["fields"]["receipt"] = json.dumps(dict(
+                json.loads(inputs["author_record"]["fields"]["receipt"]), answer=inputs["author"]))
+            inputs["author_record"]["fields"]["completed"] = inputs["author_record"]["fields"]["completed"].replace(
+                "thr_a", inputs["author"])
+            inputs["evidence"] = evidence(inputs)
+        if mode == "owner-turn":
+            inputs["turn"] = "t-2"
+        if mode == "owner-format":
+            inputs["author_record"]["fields"]["receipt"] += " "
+        if mode == "owner-server":
+            inputs["server"] = "alien"
+        if mode == "owner-suffix":
+            seal.write_bytes(seal.read_bytes() + b"x")
+        if mode == "owner-short":
+            seal.write_bytes(seal.read_bytes()[:-1])
+        if mode == "owner-missing":
+            seal.unlink()
+        if mode == "owner-link":
+            seal.rename(root / "copy")
+            seal.symlink_to(root / "copy")
+        reads = 2 if mode in ("owner-replace", "owner-rewrite", "owner-remove", "owner-grant") else int(steps > 0 or mode.startswith("owner-"))
         subject = " ".join(inputs[key] for key in ("patch", "evidence", "snapshot"))
         (fixture / "challenge").write_text(subject)
         (root / "input.json").write_text(json.dumps(inputs))
         success = steps == 7 and mode in ("ok", "utf8", "reject", "before-turn", "interleaved",
                                           "wider-request", "wide", "wide-reject")
-        start = ["start", here / "review-turn.alula.md", "--registry", here / "process-registry.md",
+        if success:
+            reads = 2
+        start = ["start", here / "review-turn.alula.md", "--registry", here / "review-registry.md",
                  "--config", "executor.toml", "--input", "input.json"]
         log = root / "trace"
         if mode in ("interrupt", "reread-interrupt"):
@@ -160,7 +192,7 @@ def case(mode, steps, **changes):
             assert len(launches) == (1 if i else steps + 1), (mode, launches)
             if i:
                 assert result == first
-                if steps:
+                if reads:
                     assert journal.read_bytes() == before
                 else:
                     assert not journal.exists() and not journal.is_symlink()
@@ -170,10 +202,13 @@ def case(mode, steps, **changes):
             first = result
             instance = result.split()[1].decode()
             journal = root / ".alula" / instance / "inst.journal"
-            if not steps:
+            if not reads:
                 assert not journal.exists() and not journal.is_symlink()
-            before = journal.read_bytes() if steps else b""
+            before = journal.read_bytes() if reads else b""
             assert before.count(b"admit process-") == before.count(b"done process-") == steps, before
+            assert before.count(b"admit files-") == before.count(b"done files-") == reads, before[:500]
+            if mode == "ok" and success:
+                seal.unlink()
             verdict = ("ALULA_REJECT " if mode in ("reject", "wide-reject") else "ALULA_ACCEPT ") + subject
             expected = ["finished Done", verdict] if success else ["finished Unknown"]
             assert result.decode().splitlines()[1:] == expected, (mode, result)
@@ -242,3 +277,8 @@ case("ok", 0, author_prompt="different")
 for role in ("author", "reviewer"):
     for field in ("prefix", "issued", "answer", "digest", "key", "pair", "completed", "receipt"):
         case(f"alter-{role}-{field}", 0)
+
+for fault in ("forged", "format", "author", "turn", "server", "suffix", "short", "missing", "link"):
+    case("owner-" + fault, 0)
+for fault in ("replace", "rewrite", "remove", "grant"):
+    case("owner-" + fault, 7)

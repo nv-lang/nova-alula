@@ -15,7 +15,7 @@ cp probes/pilot040/issuance/attempt_probe.nv "$D/src/standard_executor/"
 args=()
 if (( $# > 0 )); then
     args=("$(realpath -e -- "$1")")
-    cp probes/pilot040/{review-turn.alula.md,process-registry.md} "$D/"
+    cp probes/pilot040/{review-turn.alula.md,review-registry.md,owner_fixture.py} "$D/"
     cp probes/pilot040/issuance/compare_turn.py "$D/"
 fi
 cd "$D"
