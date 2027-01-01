@@ -22,7 +22,7 @@ function refuse(code, step) {
 const size = value => Buffer.byteLength(JSON.stringify(value))
 const integer = n => Number.isSafeInteger(n) && n >= 0
 
-export function validateBranch(branch) {
+export function validateBranch(branch, continuation=false) {
   if (!branch || typeof branch !== 'object' || Array.isArray(branch)) refuse('invalid_branch')
   if (Object.keys(branch).some(key => !['title','input','events'].includes(key))) refuse('invalid_branch')
   if (typeof branch.title !== 'string' || !branch.title.trim() || branch.title.length > LIMITS.title) {
@@ -33,7 +33,7 @@ export function validateBranch(branch) {
   if (events.length + 1 > LIMITS.steps) refuse('too_many_steps')
   if (branch.input !== undefined && size(branch.input) > LIMITS.input) refuse('too_large', 1)
   events.forEach((event, i) => {
-    const step = i + 2
+    const step = i + (continuation ? 1 : 2)
     if (size(event) > LIMITS.event) refuse('too_large', step)
     if (!event || typeof event !== 'object' || Array.isArray(event)
       || Object.keys(event).some(key => !KEYS.has(key))) refuse('invalid_event', step)
@@ -72,8 +72,24 @@ function sources(machine) {
   return {source, tree, sides}
 }
 
-export async function inspectBranch(cli, machine, branch) {
-  const events = validateBranch(branch)
+export async function inspectBranch(cli, machine, branch, anchor=null) {
+  const events = validateBranch(branch, !!anchor)
+  if (anchor && (branch.input !== undefined || !events.length)) refuse('invalid_continuation')
+  const start = {kind:'input', name:'start', input:JSON.stringify(branch.input)}
+  const inputs = anchor ? events : [start, ...events]
+  const incoming = inputs.map((e,i) => {
+    const step = (anchor?.step ?? 0) + i + 1
+    const at = e.at ?? (anchor ? anchor.at + i + 1 : 1000+i)
+    if (!integer(at) || !integer(step)) refuse('invalid_event', i+1)
+    return {id:'sim-'+i, trace:'simulation', step, at, ...e}
+  })
+  const {steps} = await inspectSequence(cli, machine, incoming, anchor?.snapshot, false)
+  return {title:branch.title, steps}
+}
+
+// Internal replay API. The caller must never send snapshots to the browser.
+export async function inspectSequence(cli, machine, incoming, initial, retain=true) {
+  if (!incoming.length || incoming.length > LIMITS.steps) refuse('invalid_sequence')
   if (typeof cli !== 'string' || !isAbsolute(cli) || typeof machine !== 'string' || !isAbsolute(machine)) {
     refuse('unsafe_path')
   }
@@ -94,13 +110,14 @@ export async function inspectBranch(cli, machine, branch) {
       execFile(cli, argv, {cwd:root, encoding:'utf8', maxBuffer:LIMITS.output, timeout:Math.ceil(left), killSignal:'SIGKILL'},
         (error, stdout) => error ? fail(error) : ok(stdout))
     })
-    const start = {kind:'input', name:'start', input:JSON.stringify(branch.input)}
-    let state = {state:tree.initial, started:false, input:null, data:null}
-    const steps = []
-    for (const [i, e] of [start, ...events].entries()) {
+    let state = initial ?? {state:tree.initial, started:false, input:null, data:null}
+    if (initial && ends.has(state.state)) refuse('event_after_finish', 1)
+    const steps = [], snapshots = []
+    let bytes = 0
+    for (const [i, e] of incoming.entries()) {
       const step = i + 1
       writeFileSync(snap, JSON.stringify(state))
-      writeFileSync(event, JSON.stringify({id:'sim-'+i, trace:'simulation', step, at:1000+i, ...e}))
+      writeFileSync(event, JSON.stringify(e))
       let report
       try {
         report = JSON.parse(await run(['inspect', file, snap, event, '--json']))
@@ -117,12 +134,17 @@ export async function inspectBranch(cli, machine, branch) {
       }
       const from = state.state
       state = report.after
+      if (retain) {
+        bytes += size(state)
+        if (bytes > LIMITS.output) refuse('too_large', step)
+        snapshots.push(state)
+      }
       steps.push({from, to:state.state, transition:report.transition, rows:report.matched_rows,
         orders:orders.map(order => order.kind)})
       // An end state completes the run: the next event, when present, is the extra one.
-      if (step <= events.length && (ends.has(state.state) || orders.some(order => order.kind === 'finish'))) refuse('event_after_finish', step + 1)
+      if (step < incoming.length && (ends.has(state.state) || orders.some(order => order.kind === 'finish'))) refuse('event_after_finish', step + 1)
     }
-    return {title:branch.title, steps}
+    return {steps, snapshots}
   } finally {
     rmSync(root, {recursive:true, force:true})
   }

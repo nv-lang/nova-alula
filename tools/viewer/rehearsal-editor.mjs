@@ -1,5 +1,5 @@
 // Inputs stay in this tab. The server returns only the public projection of one calculation.
-export function mountEditor(root,key,render) {
+export function mountEditor(root,key,render,origin=null) {
   function add(parent,tag,text='',cls='') {
     const node = document.createElement(tag)
     node.textContent = text
@@ -9,7 +9,8 @@ export function mountEditor(root,key,render) {
   }
   const editor = add(root,'fieldset','','rehearsal')
   add(editor,'legend','Новый расчёт')
-  add(editor,'p','Введите данные и рассчитайте A. Измените одно событие и рассчитайте B. Изменения черновика не меняют готовые расчёты.')
+  if(origin)add(editor,'p','Продолжение после шага '+origin.step+'. Шаги вариантов нумеруются с 1. Внешние действия остаются планом. При смене события черновики удаляются.')
+  else add(editor,'p','Введите данные и рассчитайте A. Измените одно событие и рассчитайте B. Изменения черновика не меняют готовые расчёты.')
   const controls = add(editor,'div','','sim-buttons')
   function button(parent,text,action) {
     const el = add(parent,'button',text)
@@ -18,8 +19,10 @@ export function mountEditor(root,key,render) {
     return el
   }
   const restore = ['A','B'].map((name,i) => button(controls,'Вернуть ввод '+name,() => load(i)))
+  if(origin)button(controls,'Взять за A пересчёт журнала',()=>calculate(0,true))
   const input = add(add(editor,'label','Стартовые данные (JSON, необязательно)'),'textarea','','rh-input')
   input.rows = 2
+  if(origin)input.parentElement.remove()
   const list = add(editor,'div','','rh-list')
   const more = button(editor,'Добавить событие',() => appendEvent().focus())
   const actions = add(editor,'div','','sim-buttons')
@@ -32,10 +35,11 @@ export function mountEditor(root,key,render) {
   const types = {input:'Сигнал',answered:'Ответ',progress:'Ход работы',refused:'Отказ',expired:'Истечение срока'}
 
   function update() {
-    restore.forEach((b,i) => { b.disabled = !slots[i] })
-    run[1].disabled = !slots[0]
+    restore.forEach((b,i) => { b.disabled = !slots[i]?.draft })
+    run[0].disabled = !!origin && !events.length
+    run[1].disabled = !slots[0] || run[0].disabled
     more.disabled = events.length >= 63
-    events.forEach(({title},i) => { title.textContent = 'Событие '+(i+1)+' · шаг '+(i+2) })
+    events.forEach(({title},i) => { title.textContent = 'Событие '+(i+1)+' · шаг '+(i+(origin?1:2)) })
   }
   function appendEvent(initial={}) {
     const block = add(list,'fieldset')
@@ -69,7 +73,8 @@ export function mountEditor(root,key,render) {
     for (const e of draft.events) appendEvent(e)
     update()
     status.textContent = 'Восстановлен ввод '+(i ? 'B' : 'A')
-    input.focus()
+    if(origin)list.querySelector('select')?.focus()
+    else input.focus()
   }
   function read({fields}) {
     const event = {}
@@ -82,13 +87,16 @@ export function mountEditor(root,key,render) {
     }
     return event
   }
-  async function calculate(i) {
+  async function calculate(i,reference=false) {
     if (editor.disabled) return
     const title = i ? 'B' : 'A'
     let draft, body
     try {
-      draft = {input:input.value,events:events.map(read)}
-      body = JSON.stringify({title,events:draft.events,input:input.value.trim() ? JSON.parse(input.value) : undefined})
+      if(reference)body = JSON.stringify({index:origin.index,reference:true})
+      else {
+        draft = {input:input.value,events:events.map(read)}
+        body = JSON.stringify({title,index:origin?.index,events:draft.events,input:input.value.trim() ? JSON.parse(input.value) : undefined})
+      }
     } catch (error) {
       status.textContent = error instanceof SyntaxError ? 'Проверьте JSON стартовых данных.' : error.message
       return
@@ -99,6 +107,7 @@ export function mountEditor(root,key,render) {
       const response = await fetch('/inspect',{
         method:'POST',headers:{'Content-Type':'application/json','X-Rehearsal':key},body
       })
+      if (origin && !origin.valid()) return
       if (!response.ok) {
         const step = response.status === 422 ? (await response.json()).step : null
         status.textContent = response.status === 503 ? 'Расчёт занят. Повторите позже.' :
@@ -107,18 +116,25 @@ export function mountEditor(root,key,render) {
         return
       }
       const result = await response.json()
-      result.title = 'Расчёт '+title
+      if (origin && !origin.valid()) return
+      if(reference && !result.steps.length) {
+        status.textContent = 'После этой точки нет принятых событий. Введите продолжение для A.'
+        return
+      }
+      result.title = reference ? 'Пересчёт журнала' : 'Расчёт '+title
       slots[i] = {draft,result}
       comparison.replaceChildren()
       render(comparison,slots.map(s => s.result))
-      status.textContent = 'Рассчитан вариант '+title+' · шагов '+result.steps.length
+      status.textContent = reference ? 'A восстановлен по принятым событиям. Введите альтернативу для B.' :
+        'Рассчитан вариант '+title+' · шагов '+result.steps.length
       update()
     } catch {
       status.textContent = 'Расчёт недоступен. Проверьте локальный процесс.'
     } finally {
       editor.disabled = false
-      run[i].focus()
+      if (!origin || origin.valid()) run[i].focus()
     }
   }
+  if(origin)appendEvent().focus()
   update()
 }

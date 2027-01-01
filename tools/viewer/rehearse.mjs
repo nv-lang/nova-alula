@@ -6,31 +6,46 @@ import {statSync, copyFileSync, mkdtempSync, readFileSync, rmSync} from 'node:fs
 import {tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {inspectBranch,LIMITS} from './inspect-branch.mjs'
+import {copyInstance,replayAnchors} from './replay-anchor.mjs'
 
-const [cli, viewer, source] = process.argv.slice(2).map(p => resolve(p))
-if (!source || process.argv.length !== 5) throw Error('node rehearse.mjs CLI VIEWER MACHINE.json')
+const fromRun = process.argv[4] === '--from'
+if (process.argv.length !== (fromRun ? 6 : 5)) throw Error('node rehearse.mjs CLI VIEWER (MACHINE.json | --from DIR)')
+const [cli, viewer] = process.argv.slice(2,4).map(p => resolve(p))
+const source = resolve(process.argv.at(-1))
 const root = mkdtempSync(join(tmpdir(), 'rehearse-'))
 process.once('exit', () => rmSync(root, {recursive:true, force:true}))
-const machine = join(root, 'machine.alula.json')
+const instance = fromRun ? copyInstance(source,root) : null
+const machine = join(instance ?? root, 'machine.alula.json')
 function copy(path,target,limit) {
   const stat = statSync(path)
   if (!stat.isFile() || stat.size > limit) throw Error('Invalid machine package')
   copyFileSync(path,target)
 }
-copy(source,machine,LIMITS.machine)
-for (const name of ['registry.md','journal.md']) {
+if (!fromRun) copy(source,machine,LIMITS.machine)
+if (!fromRun) for (const name of ['registry.md','journal.md']) {
   try { copy(join(dirname(source),name), join(root,name), LIMITS.side) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
 }
-const shell = execFileSync(viewer, [machine], {
-  cwd:root, encoding:'utf8', maxBuffer:16*1024*1024, timeout:30000
-})
+let shell
+try {
+  shell = execFileSync(viewer, [instance ?? machine], {
+    cwd:root, stdio:['ignore','pipe','ignore'], encoding:'utf8', maxBuffer:16*1024*1024, timeout:30000
+  })
+} catch (error) {
+  const reason=error.stdout?.trim()
+  const known=['artifact mismatch','trace mismatch','snapshot mismatch','event mismatch','snapshot state mismatch']
+  console.error('rehearse: '+(known.includes(reason)?reason:'viewer недоступен или отверг копию'))
+  process.exit(1)
+}
 if (!shell.includes('<body>') || !shell.includes('rehearsal-editor.mjs')) {
   throw Error('Rebuild viewer with the rehearsal editor')
 }
 const editor = readFileSync(new URL('./rehearsal-editor.mjs',import.meta.url))
 const token = randomBytes(32).toString('hex')
-const html = shell.replace('<body>', '<body><script id="simulation-cases" type="application/json" data-key="'+token+'">[]</script>')
+// Only public event positions reach the browser. The snapshots stay here.
+const anchors = instance ? await replayAnchors(cli,instance).catch(() => null) : null
+const points = instance ? JSON.stringify(anchors ? [...anchors.keys()] : null) : '[]'
+const html = shell.replace('<body>', '<body><script id="simulation-cases" type="application/json" data-key="'+token+'">'+points+'</script>')
 const maxBytes = 128*1024
 let host
 let busy = false
@@ -59,7 +74,16 @@ const server = createServer({requestTimeout:10000,headersTimeout:5000}, async (r
     if (busy) return send(503)
     busy = true
     try {
-      const result = await inspectBranch(cli,machine,input)
+      let anchor = null
+      if (instance) {
+        anchor = anchors?.get(input.index)
+        if (!anchor) return send(422, '{"step":null}', 'application/json')
+        if (input.reference === true && Object.keys(input).length === 2) {
+          return send(200,JSON.stringify({steps:anchor.reference}),'application/json')
+        }
+        delete input.index
+      }
+      const result = await inspectBranch(cli,machine,input,anchor)
       return send(200,JSON.stringify(result),'application/json')
     } finally { busy = false }
   } catch (error) {
