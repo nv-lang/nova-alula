@@ -6,6 +6,8 @@ umask 077
 D=$(mktemp -d /tmp/alula-review.XXXXXXXX)
 trap 'rm -rf -- "$D"' EXIT
 cp -R src nova.toml nova.lock.toml "$D/"
+cp probes/pilot040/issuance/attempt_review*.nv "$D/src/standard_executor/"
+cp probes/pilot040/issuance/review_observation.nv "$D/src/process_runner/"
 cp --parents tools/service_call_{backend,store,protection}.py probes/check_plan/{check_plan.alula.md,registry.md} "$D/"
 cp probes/pilot040/issuance/{proof.py,bb-double} "$D/"
 cp probes/pilot040/issuance/checkattempt.nv "$D/src/"
