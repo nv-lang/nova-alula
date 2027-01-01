@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import managed
+import work_fixture
 
 
 class ManagedTransport(unittest.TestCase):
@@ -36,6 +37,7 @@ class ManagedTransport(unittest.TestCase):
                         environmentProviderInstanceKey="thr_c-1", heldBy=None, status="ready",
                         workspaceProvisionType="managed-worktree",
                         lifecycle=dict(phase="active", teardown=None))
+        self.git = work_fixture.prepare(self.root, self.data)
         self.current = ["refs/heads/" + self.data["branch"], self.data["head"]]
         self.effects, self.probes, self.children = [], [], []
         self.elapsed, self.after, self.lost = 0, 3, ""
@@ -80,6 +82,17 @@ class ManagedTransport(unittest.TestCase):
         return managed.dispatch(op, "t", self.root, "h", self.command,
                                 lambda path: self.current, self.missing,
                                 lambda: self.elapsed, self.tick)
+
+    def test_release_moves_during_child_listing(self):
+        original = self.command
+        def move(op, child):
+            if op == "list":
+                self.git("commit", "--allow-empty", "-qm", "later")
+            return original(op, child)
+        self.command = move
+        with self.assertRaises(managed.Refused):
+            self.invoke("archive")
+        self.assertEqual(self.effects, [])
 
     def test_head_changes_during_child_listing(self):
         original = self.command

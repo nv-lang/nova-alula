@@ -12,7 +12,7 @@ def digest(b):
     return sha256(b).hexdigest()
 
 
-def proof(cli, root):
+def proof(cli, root, owner="owner", reviewer="other"):
     fixture = Path(__file__).parent
     for name in ("child.alula.md", "merge.alula.md", "registry.md", "bb_double.py"):
         shutil.copyfile(fixture / name, root / name)
@@ -49,8 +49,8 @@ def proof(cli, root):
     report = root / "report"
     report.write_bytes(b"passed")
     evidence = digest(digest(report.read_bytes()).encode())
-    policy = dict(version=1, state="Review", signal="decide", owner="owner",
-                  reviewer="other", after=7, instance=str(d), candidate="candidate",
+    policy = dict(version=1, state="Review", signal="decide", owner=owner,
+                  reviewer=reviewer, after=7, instance=str(d), candidate="candidate",
                   evidence="evidence", reported="", reports=[str(report)],
                   required={"output": 2}, output={"approved": "decision"},
                   source=dict(project="project", host="host", server="server",
@@ -70,7 +70,7 @@ def proof(cli, root):
         assert before == {f.name: f.read_bytes() for f in d.iterdir() if f.is_file()}
 
     status = dict(serverId="server", project=dict(id="project"),
-                  thread=dict(id="owner", parentThreadId="other", environment=dict(hostId="host")))
+                  thread=dict(id=owner, parentThreadId=reviewer, environment=dict(hostId="host")))
     write("input", dict(value=1, base=base, candidate=sha, evidence=evidence))
     (root / "config").write_text('leaf_child = "child.alula.md"\nreview = ' + json.dumps(policy) + "\n")
     cmd(cli, "prepare", "merge.alula.md", "--id", "demo", "--registry", "registry.md",
@@ -78,11 +78,11 @@ def proof(cli, root):
     assert b"pending Review" in cmd(cli, "resume", "demo", rc=3)
     pin = digest(snap.read_bytes())
     args = ["--decision", "8", "--snapshot", pin]
-    event = dict(seq=8, threadId="owner", type="client/turn/requested",
-                 data=dict(source="tell", senderThreadId="other",
+    event = dict(seq=8, threadId=owner, type="client/turn/requested",
+                 data=dict(source="tell", senderThreadId=reviewer,
                            input=[dict(type="text", text=f"ALULA_ACCEPT {sha} {evidence} {pin}")]))
     write("events.json", [event])
-    for key in ["project", "host", "server", "owner", "other"]:
+    for key in ["project", "host", "server", owner, reviewer]:
         (root / "status.json").write_text(json.dumps(status).replace(f'"{key}"', '"wrong"'))
         refused(*args)
     assert all(json.loads(line) == ["status", "--json"]

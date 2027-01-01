@@ -76,3 +76,37 @@ teardown. Keep observing only with the original path and archive identity,
 confirmed archive and stop receipts, teardown status running and
 needsRecovery false. Phases may repeat or advance within the original
 deadline. Any regression fails. This observation alone never proves removal.
+
+## Work tickets with a confirmed fast-forward
+
+The owner reserves the work policy before issuing a child. Keep the
+ticket directory, Alula instance and release checkout under the owner's
+exclusive control, separate from the child. Never import these records
+from the submitting worker. Serialize release updates with cleanup.
+The transport checks the local release checkout. It cannot certify a
+remote push or protect an owner directory writable by the child.
+
+For work, accepted and merged must both be true. Pin head to the exact
+child commit. Include a work object with the following fields:
+
+* repo and branch identify the canonical local release checkout and short
+  branch name. base is the pre-merge SHA. Both revisions use SHA-1 Git IDs.
+* patch is the SHA256 of the bytes from
+  `git diff --no-ext-diff --no-textconv --no-renames --binary --full-index BASE HEAD --`.
+* instance, artifact, snapshot, base and evidence match the executor's
+  merge receipt. receipt is the SHA256 of its exact bytes. reports lists
+  the canonical report paths in review policy order.
+* reviewer is independent of the child and its parent. reviewSnapshot
+  identifies the decision snapshot, distinct in purpose from the later
+  merge snapshot. Store the exact event bytes hashed by the executor as
+  `<ticket>.accept` next to the ticket. This profile uses the candidate
+  commit in the decision, not a patch digest.
+
+The final instance must have the matching review and merge events in
+order. A decision alone cannot replace the merge receipt. Squash,
+partial transfers, subsequent branch movement and mismatched decisions
+require separate reconciliation. No operation here merges code.
+
+Run `python3 -IB probes/child_lifecycle/work.py /absolute/path/to/alula`
+on Linux. This combines the real executor and a private Git fast-forward
+with a simulated BB log and simulated environment operations.

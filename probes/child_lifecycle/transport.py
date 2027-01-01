@@ -3,7 +3,8 @@
 
 <ticket>.json binds ticket, projectId, parentThreadId, threadId, environmentId,
 hostId, path, scratchRoot, policy (review/work), report (sibling filename),
-sha256 (lowercase report digest), accepted and merged (true for work).
+sha256 (lowercase report digest), accepted and merged (true for work),
+and for work the exact release and decision bindings described in README.md.
 ALULA_SELECTEL_HOST_ID binds BB to the operator's selectel SSH destination.
 Keep this directory private, persistent and outside the child's scratch.
 Preserve incomplete markers for reconciliation after ambiguous commands.
@@ -119,6 +120,88 @@ def unique(pairs):
     return result
 
 
+def work_evidence(data, root):
+    """Local protected owner store. Only the exact fast-forward profile."""
+    if data["policy"] != "work":
+        return
+    work = data.get("work")
+    require(isinstance(work, dict), "missing work binding")
+    candidate = data["head"]
+    base = work["base"]
+    require(re.fullmatch("[a-f0-9]{40}", candidate) and
+            re.fullmatch("[a-f0-9]{40}", base) and candidate != base, "invalid revision")
+    for key in ("snapshot", "artifact", "evidence", "reviewSnapshot", "patch", "receipt"):
+        require(re.fullmatch("[a-f0-9]{64}", work[key]), "invalid digest")
+    require(re.fullmatch("thr_[a-zA-Z0-9]+", work["reviewer"]) and
+            work["reviewer"] not in (data["threadId"], data["parentThreadId"]),
+            "reviewer is not independent")
+    instance = Path(work["instance"])
+    repo = Path(work["repo"])
+    for path in (repo, instance):
+        require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
+                "noncanonical owner path")
+    receipt = instance / ("merge-" + work["snapshot"] + ".json")
+    require(not receipt.is_symlink() and receipt.is_file() and receipt.stat().st_size <= 8192,
+            "missing merge receipt")
+    raw = receipt.read_bytes()
+    obj = json.loads(raw, object_pairs_hook=unique)
+    require(hashlib.sha256(raw).hexdigest() == work["receipt"] and isinstance(obj, dict)
+            and type(obj.get("version")) is int and obj.get("clean") is True
+            and obj == dict(version=1, instance=str(instance), artifact=work["artifact"],
+                            snapshot=work["snapshot"], candidate=candidate, head=candidate,
+                            evidence=work["evidence"], base=base, clean=True, outcome="merged"),
+            "merge receipt mismatch")
+    verdict = root / (data["ticket"] + ".accept")
+    expected = f'ALULA_ACCEPT {candidate} {work["evidence"]} {work["reviewSnapshot"]}'
+    require(not verdict.is_symlink() and verdict.is_file(), "missing decision")
+    decision = verdict.read_bytes()
+    event = json.loads(decision, object_pairs_hook=unique)
+    owner = data["parentThreadId"]
+    reviewer = work["reviewer"]
+    require(event["type"] == "client/turn/requested" and event["threadId"] == owner
+            and type(event["seq"]) is int and event["seq"] > 0
+            and event["data"]["source"] == "tell" and event["data"]["senderThreadId"] == reviewer
+            and event["data"]["input"] == [dict(type="text", text=expected)], "unconfirmed review")
+    fingerprint = hashlib.sha256(decision).hexdigest()
+    snapshot = instance / "inst.snapshot"
+    require(snapshot.is_file() and not snapshot.is_symlink(), "invalid final snapshot")
+    state = json.loads(json.loads(snapshot.read_bytes(), object_pairs_hook=unique)["data"],
+                       object_pairs_hook=unique)
+    require(state["final_kind"] == "answer" and state["pins"]["artifact_id"] == work["artifact"]
+            and state["seen_events"] == [
+                dict(producer=f"review:{owner}:{reviewer}", event_id=str(event["seq"]), fingerprint=fingerprint),
+                dict(producer="merge", event_id=fingerprint, fingerprint=work["receipt"])],
+            "review and merge not confirmed together")
+    reports = work["reports"]
+    require(isinstance(reports, list) and reports and len(set(reports)) == len(reports), "invalid reports")
+    hashes = hashlib.sha256()
+    for name in reports:
+        path = Path(name)
+        require(path.is_absolute() and path.resolve(strict=True) == path and path.is_file()
+                and path.stat().st_size <= 268435456, "invalid report")
+        hashes.update(hashlib.sha256(path.read_bytes()).hexdigest().encode())
+    require(hashes.hexdigest() == work["evidence"], "reports changed")
+
+    def git(*args):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        return subprocess.check_output(["git", "--no-optional-locks", "--no-replace-objects",
+                                        "-C", str(repo), *args], env=env, timeout=30)
+
+    def current():
+        return (git("symbolic-ref", "--quiet", "HEAD") ==
+                ("refs/heads/" + work["branch"] + "\n").encode() and
+                git("rev-parse", "--verify", "HEAD") == (candidate + "\n").encode())
+
+    require(git("rev-parse", "--show-toplevel").decode().rstrip("\n") == repo.as_posix()
+            and current(), "wrong release checkout")
+    git("merge-base", "--is-ancestor", base, candidate)
+    patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary",
+                "--full-index", base, candidate, "--")
+    require(patch and hashlib.sha256(patch).hexdigest() == work["patch"] and
+            not git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+            and current(), "release changed")
+
+
 def dispatch(operation, ticket, root, host, run=bb, missing=absent):
     require(operation in ("archive", "stop", "verify"), "unexpected command")
     require(re.fullmatch("[a-zA-Z0-9_-]{1,100}", ticket), "invalid ticket")
@@ -142,6 +225,7 @@ def dispatch(operation, ticket, root, host, run=bb, missing=absent):
     report = root / data["report"]
 
     def evidence():
+        work_evidence(data, root)
         require(report != record and not report.is_symlink() and report.is_file()
                 and report.stat().st_size > 0 and record.read_bytes() == raw and
                 hashlib.sha256(report.read_bytes()).hexdigest() == data["sha256"],
@@ -171,8 +255,13 @@ def dispatch(operation, ticket, root, host, run=bb, missing=absent):
         with marker.open("x", encoding="ascii") as output:
             os.fsync(output.fileno())
             if operation == "archive":
-                after = binding.archive_once(run)
+                def checked(action, child):
+                    if action == "archive":
+                        evidence()
+                    return run(action, child)
+                after = binding.archive_once(checked)
             else:
+                evidence()
                 receipt = run("stop", binding.child)
                 require(receipt["ok"] is True and receipt["threadId"] == binding.child
                         and receipt["progress"] == "complete" and receipt["status"] == "idle",

@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from transport import dispatch, Refused
+import work_fixture
 
 
 class Transport(unittest.TestCase):
@@ -32,6 +33,7 @@ class Transport(unittest.TestCase):
         self.calls = []
         self.children = []
         self.lose = self.missing = False
+        self.git = work_fixture.prepare(self.root, self.data)
 
     def command(self, action, child):
         self.assertEqual(child, "thr_c")
@@ -54,6 +56,35 @@ class Transport(unittest.TestCase):
     def invoke(self, op):
         (self.root / "t.json").write_text(json.dumps(self.data))
         return dispatch(op, "t", self.root, "h", self.command, lambda p: self.missing)
+
+    def test_flags_alone_are_not_evidence(self):
+        del self.data["work"]
+        with self.assertRaises(Refused):
+            self.invoke("archive")
+        self.assertEqual(self.calls, [])
+
+    def test_wrong_work(self):
+        work = self.data["work"]
+        for key, wrong in [("reviewer", "thr_c"), ("reviewer", "thr_p"),
+                           ("branch", "foreign"), ("artifact", "0"*64),
+                           ("receipt", "0"*64), ("patch", "0"*64),
+                           ("reviewSnapshot", "0"*64), ("evidence", "0"*64)]:
+            old = work[key]
+            work[key] = wrong
+            with self.subTest(key=key), self.assertRaises(Refused):
+                self.invoke("archive")
+            work[key] = old
+        verdict = self.root / "t.accept"
+        verdict.write_bytes(verdict.read_bytes().replace(b"ACCEPT", b"REJECT"))
+        with self.assertRaises(Refused):
+            self.invoke("archive")
+        self.assertEqual(self.calls, [])
+
+    def test_not_merged(self):
+        self.git("reset", "--soft", self.data["work"]["base"])
+        with self.assertRaises(Refused):
+            self.invoke("archive")
+        self.assertEqual(self.calls, [])
 
     def test_receipts_and_replay(self):
         for op in ("archive", "stop") * 2:

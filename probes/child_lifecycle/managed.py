@@ -24,7 +24,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from transport import Binding, Refused, absent, bb, require, unique
+from transport import Binding, Refused, absent, bb, require, unique, work_evidence
 
 
 # No path or ref is interpolated into a shell command. The only remote
@@ -167,6 +167,7 @@ def dispatch(operation, ticket, root, host, run=bb, inspect=checkout, missing=ab
     stamp = hashlib.sha256(raw).hexdigest()
 
     def evidence():
+        work_evidence(data, root)
         require(report != record and not report.is_symlink() and report.is_file()
                 and report.stat().st_size > 0 and not record.is_symlink()
                 and record.read_bytes() == raw and
