@@ -45,3 +45,13 @@ sha256sum --quiet --strict --check "$logs/steps.sha256"
 echo changed >> "$logs/examples.log"
 if sha256sum --status --check "$logs/steps.sha256"; then exit 1; fi
 echo 'PASS release evidence'
+
+printf 'a\nb\n' > "$tmp/plan"
+for rows in 'a 0' 'b 0 a 0' 'a 0 a 0' 'a 0 b 1' 'a 0 b 0 c 0' 'a 0 b 0'; do
+    { printf 'step\texit\n'; printf '%s\t%s\n' $rows; } > "$tmp/results"
+    if release_complete "$tmp/results" "$tmp/plan"; then
+        [[ "$rows" == 'a 0 b 0' ]]
+    else
+        [[ "$rows" != 'a 0 b 0' ]]
+    fi
+done

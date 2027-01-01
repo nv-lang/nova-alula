@@ -109,6 +109,7 @@ check oracle check_oracle
 check dependency-locks-before record_dependency_locks
 check dependency-pins check_dependency_pins
 
+check release-unittests python3 -IB scripts/test-release-unittests.py
 check release-evidence bash scripts/test-release-evidence.sh
 check examples "$cli" test examples
 check release-pins "$cli" test examples/pins
@@ -145,28 +146,28 @@ check migration-receipt python3 -I probes/migration197/proof.py "$cli"
 check migration-journal python3 -I probes/migration197/journal.py "$cli"
 check inspect python3 -I probes/inspect/proof.py "$cli"
 check explain python3 -I probes/explain/proof.py "$cli"
-check compare-history env ALULA_CLI="$cli" python3 -I tools/test_alula_compare.py
-check compare-native env ALULA_CLI="$cli" ALULA_NATIVE_COMPARE=1 python3 -I tools/test_alula_compare.py -k test_real_
+check compare-history python3 -IB scripts/release-unittests.py compare-history "$cli"
+check compare-native python3 -IB scripts/release-unittests.py compare-native "$cli"
 check verify-native python3 -I tools/test_alula_verify.py "$cli" --native
 check verify-progress python3 -I probes/native_analysis/progress.py --native "$cli"
 check analysis-native python3 -I probes/native_analysis/proof.py --native "$cli"
 check verify-scenarios python3 -I tools/test_alula_verify.py "$cli"
 check invariants python3 -I probes/invariants/proof.py "$cli"
-check authority env ALULA_CLI="$cli" python3 -I tools/test_alula_authority.py
-check authority-native env ALULA_CLI="$cli" ALULA_NATIVE_AUTHORITY=1 python3 -I tools/test_alula_authority.py -k test_real_
+check authority python3 -IB scripts/release-unittests.py authority "$cli"
+check authority-native python3 -IB scripts/release-unittests.py authority-native "$cli"
 check journal-lineage python3 -I probes/explain/journal_proof.py "$cli"
 check explain-history env ALULA_CLI="$cli" python3 -I probes/explain/test_lookup.py
 check explain-history-native python3 -I probes/explain/history_native.py "$cli"
 check typed-operations python3 -I probes/typed039/proof.py "$cli"
 check batch-recovery-cli python3 -I probes/recover039/proof.py "$cli"
-check recovery-trace python3 -I tools/test_recovery_trace.py
+check recovery-trace python3 -IB scripts/release-unittests.py recovery-trace "$cli"
 check fault-record python3 -EsB tools/fault_matrix.py record --cli "$cli" --out "$logs/matrix.json"
 check fault-check "$cli" test --faults "$logs/matrix.json"
 check fault-replay python3 -EsB tools/fault_matrix.py replay "$logs/matrix.json" --cli "$cli"
 check fault-mutate python3 -EsB tools/fault_matrix.py mutate "$logs/matrix.json" --checker "'$cli' test --faults"
 check timer-recovery python3 -I probes/deadline/proof.py "$cli"
 check timer-ack python3 -I probes/deadline/ack.py "$cli"
-check timer-scheduler python3 -I tools/test_watch_timers.py
+check timer-scheduler python3 -IB scripts/release-unittests.py timer-scheduler "$cli"
 check timer-discovery python3 -I probes/timer_supervisor/proof.py "$cli"
 check file-identity python3 -I probes/file_identity/proof.py "$identity"
 
@@ -257,4 +258,8 @@ check service-store-native-strict test_live_store --strict-effects
 check dependency-locks sha256sum --check "$logs/dependency-locks.sha256"
 
 sha256sum --check --strict --quiet "$logs/steps.sha256" || failed=1
+release_complete "$logs/results.tsv" scripts/linux-release-steps.txt || failed=1
+if (( failed == 0 )); then
+    (cd "$logs" && sha256sum inputs.log results.tsv steps.sha256 > complete.tmp && mv complete.tmp complete.sha256)
+fi
 exit "$failed"

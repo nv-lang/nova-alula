@@ -72,3 +72,10 @@ check() {
         printf 'PASS %s\n' "$name"
     fi
 }
+
+release_complete() {
+    awk -F '\t' 'NR==FNR {plan[++n]=$0; next}
+        FNR==1 {if ($0!="step\texit") bad=1; next}
+        {i++; if (NF!=2 || $1!=plan[i] || $2 !~ /^0$/) bad=1}
+        END {exit (bad || !n || i!=n)}' "$2" "$1"
+}
