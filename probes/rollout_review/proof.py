@@ -1,4 +1,5 @@
 """Native replay + progress + rollout CAS on a private test policy."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -9,7 +10,20 @@ host, cli = (Path(s).resolve() for s in sys.argv[1:])
 root = Path(__file__).resolve().parents[2]
 history = root / "probes/compare/history.json"
 doc = json.loads(history.read_bytes())
-old, new = [(history.parent / v["path"]).resolve() for v in doc["versions"].values()]
+
+
+def package(work, key):
+    version = doc["versions"][key]
+    directory = work / key
+    directory.mkdir()
+    machine = directory / Path(version["path"]).name
+    for path, pin in [(machine, version), (directory / "registry.md", version["registry"]),
+                      (directory / "journal.md", version["journal"])]:
+        data = (history.parent / pin["path"]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin["sha256"]:
+            raise ValueError(f"history pin mismatch for {key}/{path.name}")
+        path.write_bytes(data)
+    return machine
 
 
 def run(*args, cwd):
@@ -19,9 +33,7 @@ def run(*args, cwd):
 
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
-    for src in (old.parent / "registry.md", old.parent / "journal.md", new):
-        (work / src.name).write_bytes(src.read_bytes())
-    new = work / new.name
+    old, new = package(work, "old"), package(work, "new")
     snap, event = work / "snapshot.json", work / "event.json"
     state = doc["initial"]
     for entry in doc["events"][:2]:
@@ -42,6 +54,11 @@ with tempfile.TemporaryDirectory() as tmp:
         print(name, result)
 
     check("changed", new, history, scenario, "accepted divergent=true")
+    registry = new.parent / "registry.md"
+    original = registry.read_bytes()
+    registry.write_bytes(original + b"\n")
+    check("drift", new, history, scenario, "denied verification used a different machine, registry or journal")
+    registry.write_bytes(original)
     check("cycle", new, history, root / "probes/verify/retry-progress.json",
           "denied candidate progress")
     for v in doc["versions"].values():

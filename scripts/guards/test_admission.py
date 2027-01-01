@@ -50,7 +50,7 @@ class Admission(unittest.TestCase):
 
     def test_archive_of_the_corpus_of_035(self):
         with tempfile.TemporaryDirectory() as tmp:
-            source = gate['archive'](gate['CORPUS_035'], Path(tmp) / 'src')
+            source = gate['archive'](gate['TAG_0353'], Path(tmp) / 'src')
             old = gate['read_inputs'](source / corpus.DIRECTORY, corpus.DIGESTS_035)
             self.assertEqual(gate['expected_report'](old, '0.35')['alula_version'], '0.35')
             for name in ('choose.alula.md', 'flags.alula.md'):

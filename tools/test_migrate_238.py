@@ -12,6 +12,12 @@ tool = runpy.run_path(str(ROOT / 'tools' / 'migrate-alula-238.py'))
 migrate = tool['migrate']
 lib_hash = tool['lib_hash']
 CLI = None
+SOURCE = '082874013c7cb29de1cc1d4688cbd86c455d0065'  # v0.37.0
+TARGET = '0261e48beb5b87afe04dc3f2f96348b4c718c6bc'  # v0.38.0
+
+
+def example(commit, path):
+    return subprocess.check_output(['git', 'show', f'{commit}:examples/{path}'], cwd=ROOT)
 
 
 class Migration(unittest.TestCase):
@@ -22,14 +28,14 @@ class Migration(unittest.TestCase):
             (root / 'libs').mkdir()
             baseline = {}
             for path in paths:
-                baseline[path] = subprocess.check_output(['git', 'show', f'8ad4c72a7f687ff20f3e2cd907c7323e3bee72b1:examples/{path}'], cwd=ROOT)
+                baseline[path] = example(SOURCE, path)
                 (root / path).write_bytes(baseline[path])
             self.assertEqual(len(migrate([root], dry=True)), 4)
             self.assertEqual({p: (root / p).read_bytes() for p in paths}, baseline)
             self.assertEqual(len(migrate([root])), 4)
             self.assertEqual(migrate([root]), [])
             for path in paths:
-                self.assertEqual((root / path).read_bytes(), (ROOT / 'examples' / path).read_bytes(), path)
+                self.assertEqual((root / path).read_bytes(), example(TARGET, path), path)
 
             if CLI:
                 built = root / 'compiled.json'

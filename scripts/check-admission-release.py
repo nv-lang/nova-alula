@@ -15,6 +15,7 @@ import admission
 from machine_version import machine_version
 
 CORPUS_035 = admission.CORPUS_035
+TAG_0353 = '376f4f32983734ec8a07e331646941a56b81de24'
 
 
 def read_inputs(folder, digests=None):
@@ -130,10 +131,10 @@ def main():
     parser.add_argument('--alula', type=Path, required=True, help='native release CLI')
     parser.add_argument('--alula-js', type=Path, help='Alula.js checkout (with src/index.mjs): requires the matching verify-admission profile')
     parser.add_argument('--corpus-035', action='store_true',
-                        help='the cross-environment run on the corpus of 0.35: needs git with the commit of the corpus (a '
+                        help='the cross-environment run on the corpus of 0.35: needs git with the v0.35.3 commit (a '
                              'plain source archive without it fails), the CLI of 0.35.3 and Alula.js')
     parser.add_argument('--alula-035', type=Path, help='the native CLI of 0.35.3 for --corpus-035')
-    parser.add_argument('--corpus-commit', default=CORPUS_035, choices=[CORPUS_035], help='the commit holding the corpus of 0.35')
+    parser.add_argument('--corpus-commit', default=CORPUS_035, choices=[CORPUS_035], help='the historical corpus ID in the JS report')
     args = parser.parse_args()
     try:
         cli = args.alula.resolve(strict=True)
@@ -156,7 +157,9 @@ def main():
             raise ValueError('--corpus-035 needs --alula-035 and --alula-js')
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            source = archive(args.corpus_commit, Path(tmp) / 'src')
+            # The published tag carries the same eight pinned inputs. The
+            # historical corpus commit need not be reachable in a fresh clone.
+            source = archive(TAG_0353, Path(tmp) / 'src')
             package_035 = run([args.alula_035.resolve(strict=True), '--version'], ROOT).split()[1]
             if package_035 != '0.35.3':
                 raise ValueError(f'the CLI of the corpus of 0.35 is {package_035}, expected 0.35.3')
@@ -166,7 +169,7 @@ def main():
             report = js_report(args.alula_035.resolve(strict=True), source, args.alula_js.resolve(strict=True), package_035)
             expected = expected_report(files, version='0.35')
             expected.update(corpus=CORPUS_035, cliVersion=package_035,
-                            cliTag='376f4f32983734ec8a07e331646941a56b81de24')
+                            cliTag=TAG_0353)
             check_report(report, expected)
             print(f'cross-environment 0.35: PASS, native {package_035} and Alula.js on the corpus of {args.corpus_commit[:10]}')
             print(report)
