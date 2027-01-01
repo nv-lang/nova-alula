@@ -1,0 +1,61 @@
+module alula.process_runner
+
+import std.os.{Command, Child, Proc, Ports}
+import std.io.{IoError, ErrorKind}
+import std.time.duration
+import alula.durable.{SendResult}
+
+#cfg(os.windows)
+const SELECTION_SWITCH = "--selection-events-handle"
+#cfg(!os.windows)
+const SELECTION_SWITCH = "--selection-events-fd"
+
+#cfg(feature.selection)
+fn observed_start(cmd Command, selection bool) Proc -> Result[Child, IoError] {
+    if !selection { return cmd.start() }
+    consume ports = Ports.new()
+    ports.result_arg(SELECTION_SWITCH)?
+    cmd.start_with(ports)
+}
+
+#cfg(feature.selection)
+fn collect_selection(consume handle Child, spec Launch, budget int, grace int, leaf str, deadline int, confirm fn(str) Fs -> bool) Proc Fs Time -> SendResult {
+    consume child = handle
+    consume reader = match child.take_result() {
+        Some(consume rx) => rx
+        None => return Lost("selection-pipe")
+    }
+    // One atomic event fits the dedicated pipe. A blocked oversized producer
+    // remains subject to the same group deadline and stream drains.
+    ro result = collect_child(child, spec, budget, "", grace, leaf)
+    match result {
+        ExitV1(_, _, _) => ()
+        _ => return result
+    }
+    ro left = deadline - (Time.now().unix_millis() as int)
+    if left <= 0 { return Refused("Timeout") }
+    ro event = match reader.read_limited(4096, left.to_millis()) {
+        Ok(Done(consume bytes)) => match bytes.to_str() { Ok(s) => s, Err(_) => return Refused("NoResult") }
+        _ => return Refused("NoResult")
+    }
+    match result {
+        ExitV1(code, out, err) => {
+            if code == 0 && event == "" { return result }
+            if code == 1 && !out.truncated() && !err.truncated() && confirm(event) { return result }
+            Refused("NoResult")
+        }
+        _ => result
+    }
+}
+
+#cfg(!feature.selection)
+fn observed_start(cmd Command, selection bool) Proc -> Result[Child, IoError] {
+    if selection { return Err(IoError.new(ErrorKind.InvalidInput, "D492 unavailable")) }
+    cmd.start()
+}
+
+#cfg(!feature.selection)
+fn collect_selection(consume handle Child, spec Launch, budget int, grace int, leaf str, deadline int, confirm fn(str) Fs -> bool) Proc Fs Time -> SendResult {
+    ro _ = collect_child(handle, spec, budget, "", grace, leaf)
+    Lost("selection-unavailable")
+}

@@ -1,0 +1,62 @@
+module alula.standard_executor
+import std.encoding.json.{JsonObject}
+import std.fs.{Path, canonicalize, symlink_metadata}
+import std.text
+
+// The operator pins the complete changed direct-file set, module, root,
+// invocation and both argv vectors. Only a verified empty selection can
+// deliver code 1 to the machine. Other nonzero exits refuse the request.
+fn selection_match(file GrantFile, index int, line str) Fs -> Option[str] {
+    ro entry = file.grants[index]
+    ro g = entry.grant
+    ro policy = g.get("selection")?.object()?
+    if policy.len() != 5 || entry.name != "selection_primary" || file.grants.len() != 2 { return None }
+    ro retry = file.grants[1 - index]
+    if retry.name != "selection_replacement" || retry.grant.contains("selection") { return None }
+    if entry_parts(entry)? != entry_parts(retry)? { return None }
+    if string_field(g, "stdin")? != "" || string_field(retry.grant, "stdin")? != "" { return None }
+    ro base = string_field(g, "folder")?
+    ro dir = string_field(policy, "directory")?
+    if dir.contains("\n") || task_paths("${dir}\n").is_err() { return None }
+    ro root = "${base}/${dir}"
+    ro module_name = string_field(policy, "module")?
+    ro name = string_field(policy, "filter")?
+    ro id = string_field(policy, "run_id")?
+    if !word(id) || name.starts_with("-") { return None }
+    ro count = empty_selection_count(line, 1, id, name, [root])?
+    ro files = policy.get("changed")?.array()?
+    if files.len() == 0 || files.len() > SE_MAX_FILES || count < files.len() { return None }
+    mut paths = []str.new()
+    mut texts = []str.new()
+    mut remaining = SE_MAX_BYTES
+    for item in files {
+        ro path = se_basename(item.str()?)?
+        ro full = "${root}/${path}"
+        ro file_path = Path.posix(full)
+        if canonicalize(file_path).ok()?.to_str()? != full { return None }
+        ro meta = symlink_metadata(file_path).ok()?
+        if !meta.kind.is_file() || meta.size < 0 || meta.size > remaining { return None }
+        ro text = text_file(full).ok()?
+        if text.byte_len() != meta.size { return None }
+        remaining -= meta.size
+        paths.push(path)
+        texts.push(text)
+    }
+    ro selected = select_test_file(module_name, name, paths, texts)?
+    ro stem = selected[..selected.byte_len()-3]
+    if stem == name || !word(stem) { return None }
+    if !selection_args(g, ["test", root, "--filter", name, "--jobs", "1", "--timeout", "1200", "--run-id", id]) { return None }
+    if !selection_args(retry.grant, ["test", root, "--filter", stem, "--jobs", "1", "--timeout", "1200"]) { return None }
+    if verify_entry(entry).is_err() { return None }
+    Some(selected)
+}
+
+fn selection_args(g JsonObject, expected []str) -> bool {
+    ro values = match g.get("argv") { Some(v) => v, None => return false }
+    ro elements = match values.array() { Some(list) => list, None => return false }
+    mut actual = []str.new()
+    for item in elements {
+        match item.str() { Some(s) => actual.push(s), None => return false }
+    }
+    actual == expected
+}

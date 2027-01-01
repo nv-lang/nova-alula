@@ -181,8 +181,13 @@ export fn run_managed(spec Launch, folder str, fingerprint str, token str, deadl
 // The authority lock covers the final check and OS handoff. The host must
 // keep the checkout private and immutable throughout the child lifetime.
 export fn run_checked(spec Launch, folder str, fingerprint str, token str, deadline int, job str, grace int, leaf str, check_inputs fn() Fs -> bool) Fs Os Proc Time -> SendResult {
+    run_observed(spec, folder, fingerprint, token, deadline, job, grace, leaf, check_inputs, false, fn(line str) Fs -> bool { false })
+}
+
+export fn run_observed(spec Launch, folder str, fingerprint str, token str, deadline int, job str, grace int, leaf str, check_inputs fn() Fs -> bool, selection bool, confirm fn(str) Fs -> bool) Fs Os Proc Time -> SendResult {
     mut command = command_of(spec)
     ro foreground = job == ""
+    if selection && !foreground { return Refused("NoResult") }
     match take(folder, "authority", token) {
         Ok(Taken(consume lock)) => {
             ro granted = match read(Path.posix("${folder}/grant.json")) {
@@ -197,7 +202,7 @@ export fn run_checked(spec Launch, folder str, fingerprint str, token str, deadl
                 ro _ = release(lock)
                 return Refused(if foreground { blocked } else { "NoResult" })
             }
-            match command.start() {
+            match observed_start(command, selection) {
                 Err(_) => {
                     ro _ = release(lock)
                     return Refused(if foreground { "proc-start-error" } else { "NoResult" })
@@ -218,7 +223,8 @@ export fn run_checked(spec Launch, folder str, fingerprint str, token str, deadl
                     if job != "" && !on_disk(write_whole("${job}.started", token.bytes(), "start")) { return Lost("receipt") }
                     ro remaining = deadline - (Time.now().unix_millis() as int)
                     // Even a deadline crossed during start must go through stop and drain.
-                    ro result = collect_child(child, spec, remaining, job, grace, leaf)
+                    ro result = if selection { collect_selection(child, spec, remaining, grace, leaf, deadline, confirm) }
+                        else { collect_child(child, spec, remaining, job, grace, leaf) }
                     match result {
                         Refused("Timeout") if foreground => return Refused("proc-running-deadline")
                         _ => return result
