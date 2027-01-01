@@ -1,0 +1,46 @@
+# ChildLifecycle
+
+The owner reserves one to three distinct tickets before work starts. Pin
+`required`, the ordered `tickets`, `program` and `folder` with that decision.
+Use the standard Process registry in ../pilot040/process-registry.md.
+For each zero-based index i, grant exactly six commands. For example,
+`spawn0` grants argv ["spawn", tickets[0]] with empty stdin. The remaining
+operations are wait, archive, stop, clean and verify, with the same suffix
+on the grant name only. The driver receives no path from the machine.
+
+The machine issues all starts before waiting. A completed operation needs
+exit 0, neither stream truncated and stdout exactly `operation:ticket`
+without a newline. A bad receipt skips all further effects on that ticket,
+drains confirmed siblings and prevents Closed. A lost Process outcome can
+stop the executor itself. Reconcile from the owner's durable records before
+proceeding. Never infer that a missing answer permits a second spawn.
+
+## Driver obligations
+
+* Reserve privately, exclusively and durably. Bind each ticket to the
+  project, parent, host, policy and unique scratch before starting. Confirm
+  a distinct child and environment and persist the binding before success.
+* wait requires a saved final report. For edits also require the integrator's
+  acceptance and the integrated revision in the release branch. Preserve
+  changes on uncertainty. For read-only work compare with the original.
+* Recheck ownership before each effect. Archive, then stop. Clean only the
+  owned, inactive copy. Use the environment manager for managed copies.
+* verify independently observes the archived idle child, saved report,
+  stopped worker and absent scratch. A prior clean receipt is insufficient.
+
+The parent must require Closed and compare the returned ordered tickets
+with its original reservation. An absent instance, Unknown, shortened list
+or changed order cannot complete the batch. The machine cannot enforce this
+on a caller that bypasses it or authenticate a dishonest executable.
+
+## Linux acceptance
+
+From the repository root with Git, Python 3 and strace installed:
+
+```sh
+python3 -IB probes/child_lifecycle/batch.py /absolute/path/to/alula
+python3 -IB probes/child_lifecycle/proof.py /absolute/path/to/alula
+```
+
+Both use local doubles. They never start real agents. The tests cover the
+ordered calls, failure at each stage, malformed plans and two resume passes.
