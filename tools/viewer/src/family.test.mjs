@@ -3,6 +3,12 @@ import {mountTimeview} from './timeview.js'
 import {waitTools as realWaits} from './waits.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {readFileSync} from 'node:fs'
+// The delays of the family come from delays.js, which reads waitTools and runDiff from the bundle
+// scope: the three are loaded here in the bundle order, as for the delays tests.
+const bundle=['waits.js','run-diff.js','delays.js'].map(f=>readFileSync(new URL(f,import.meta.url),'utf8').replace(/^export .*$/gm,''))
+  .join('\n')+'\nexport {delayTools}'
+globalThis.delayTools=(await import('data:text/javascript;base64,'+Buffer.from(bundle).toString('base64'))).delayTools
 
 function log(trace,...requests){
   return ['',...requests].map((request,step)=>JSON.stringify({trace,request,step,
@@ -287,7 +293,7 @@ test('overview: one row per run and per undelivered link, the selected path mark
         assert.match(rows(root)[1].children[1].textContent,/^связь подтверждена · шаг 3 · запрос timer-1 · нет записи о финише · событий: 2$/)
     assert.equal(rows(root)[2].children[0].dataset.rfFocus,'o:0.0.0')
     assert.equal(rows(root)[3].children[0].className,'rf-overview-gap')
-    assert.match(rows(root)[3].textContent,/^связь с родителем подтверждена · шаг 4 · запрос timer-2 · журнал потомка не получен$/)
+    assert.match(rows(root)[3].textContent,/^связь с родителем подтверждена · шаг 4 · запрос timer-2 · журнал потомка не получен · задержки потомка не известны: журнал не получен$/)
     assert.match(overview(root).attrs['aria-label'],/Все запуски/)
     // Only the selected row is a tab stop.
     assert.deepEqual(rows(root).filter(n=>n.children[0].tabIndex===0).length,1)
@@ -341,7 +347,9 @@ test('waits: only records with the same request are read; adjacency proves nothi
       'Заказ «timer-3» · шаг 5 · дальше в истории записей с этим запросом нет · потомка в модели нет',
       'Заказ «timer-4» · шаг 6 · дальше в истории записей с этим запросом нет · журнал потомка не доставлен'])
     assert.deepEqual(waits.map(n=>n.className),['rf-wait rf-wait-recorded','rf-wait rf-wait-unrecorded','rf-wait rf-wait-unrecorded','rf-wait rf-wait-unrecorded'])
-    assert.doesNotMatch(page(root),/успешн|удовлетвор|ожидает|открыт|закрыт|параллельн|причин/i)
+    // The list of orders itself says nothing about open or closed; the delays block below it may.
+    const orders=page(root).slice(0,page(root).indexOf('Задержки запуска'))
+    assert.doesNotMatch(orders,/успешн|удовлетвор|ожидает|открыт|закрыт|параллельн|причин/i)
     assert.match(page(root),/заказов без потомка в модели: 2\./)
     const before=page(root)
     leaf(root,'Parent').onclick()
@@ -357,8 +365,11 @@ test('waits: only records with the same request are read; adjacency proves nothi
     view(many)
     assert.equal(all(root).filter(n=>n.className.startsWith('rf-wait ')).length,200)
     assert.ok(line(root,'Показано заказов: 200 из 1000.'))
-    assert.equal(all(root).filter(n=>n.textContent.includes('twice')).length,0)
-    assert.doesNotMatch(page(root),/nostep/)
+    assert.equal(all(root).filter(n=>n.className.startsWith('rf-wait ')&&n.textContent.includes('twice')).length,0)
+    // the delays block names the same request as damaged, with no duration
+    assert.ok(all(root).some(n=>n.className==='rf-delay rf-delay-unknown'&&n.textContent.includes('twice')&&!/\d+ мс/.test(n.textContent)))
+    // an order without a step stays out of the list of orders; the delays name it only as an open request
+    assert.doesNotMatch(page(root).slice(0,page(root).indexOf('Задержки запуска')),/nostep/)
   }finally{globalThis.mountTimeview=stub}
 })
 
@@ -379,6 +390,193 @@ test('overview names every unconfirmed link without guessing; a missing journal 
     for(const bad of [undefined,{},[],{history:5,children:5}])assert.doesNotThrow(()=>view(bad))
     view(null)
     assert.equal(overview(root).children.length,0)
+  }finally{globalThis.mountTimeview=stub}
+})
+
+// Delays of the family: the waits of every run on the map, counted once, the unknown apart.
+const T=1700000000000
+const timed=(code,at,request='',step=1)=>({code,record:{step,state:'Run',at:at===null?null:T+at,request}})
+const parentWaits=()=>[timed('machine_started',0,'',1),timed('request_ordered',100,'timer-1',2),timed('request_sent',300,'timer-1',3),timed('request_ordered',400,'timer-2',4),
+  timed('request_sent',450,'timer-2',5),timed('request_closed',500,'timer-2',6),timed('request_closed',900,'timer-1',7)]
+const delaysBox=root=>all(root).find(n=>n.className.split(' ').includes('rf-delays'))
+const delayRows=root=>delaysBox(root)?delaysBox(root).children:[]
+const delayText=root=>page(root).slice(page(root).indexOf('Задержки запуска'))
+
+test('delays on the map: where the run waited, how much once, the child inside the order, and the unknown apart',()=>{
+  const stub=globalThis.mountTimeview,sought=[]
+  globalThis.mountTimeview=(box,model,cursor,seek)=>({seek,destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    const child=run(CHILD,'Child',[timed('machine_started',400,'',1),timed('machine_finished',600,'',2)])
+    const undelivered=run(ROOT,'Parent',[...parentWaits(),timed('request_ordered',950,'timer-3',8),timed('request_sent',null,'timer-3',9)],[link(CHILD_ID,'timer-1',2,child),link(hex('e'),'timer-3',8,null)])
+    view(undelivered)
+    // the overview: every run with its union, nothing summed
+    assert.match(rows(root)[0].textContent,/ожидание 800 мс \(объединение\)/)
+    assert.match(rows(root)[1].textContent,/задержек не измерено/,'the child has no requests')
+    const text=delayText(root)
+    assert.match(text,/Полных циклов без оговорок: 2\. Ожидание до отправки \(объединение\): 250 мс, после отправки \(объединение\): 600 мс, всего: 800 мс\. Пересекающиеся и вложенные интервалы учтены один раз; сложение по отдельности дало бы 900 мс\./)
+    assert.match(text,/Заказ «timer-1» · №2 → №3 → №7 · до отправки 200 мс · после отправки 600 мс/)
+    assert.match(text,/журнал потомка №1 → №2 · 200 мс · внутри интервала родителя/)
+    assert.match(text,/Заказ «timer-2» · №4 → №5 → №6 · до отправки 50 мс · после отправки 50 мс/)
+    // unknown: an open order and an unstamped record are named, never given a duration
+    assert.match(text,/Неизвестно: не закрыто и последовательность повреждена — 1; отметок времени нет или они непригодны — 1\. Длительность этих запросов не определена\./)
+    assert.match(text,/Заказ «timer-3» · №8 → №9 · закрытия в полученной истории нет: задержка после отправки не определена · до отправки не определена · нет отметки времени, задержка не определена/)
+    assert.doesNotMatch(delayRows(root).find(n=>n.textContent.includes('timer-3')).textContent,/\d+ мс/,'no duration for a damaged request')
+    assert.ok(text.includes('Ожидание всей семьи: 800 мс — объединение интервалов всех запусков, если часы запусков сопоставимы (это не проверяется).'),'the family total is conditional on comparable clocks')
+    for(const bad of ['undefined','NaN','null',ROOT,CHILD])assert.equal(text.includes(bad),false,bad)
+    // the buttons seek the events of the chosen run: order, send, close
+    const buttons=all(delaysBox(root)).filter(n=>n.tagName==='BUTTON')
+    assert.deepEqual(buttons.map(b=>b.textContent),['Заказ','Отправка','Закрытие','Заказ','Отправка','Закрытие','Заказ','Отправка'])
+    assert.deepEqual(buttons.map(b=>b.dataset.index),['3','4','5','1','2','6','7','8'])
+    assert.match(buttons[4].title,/отправке: событие №3/)
+    for(const b of buttons){b.onclick();assert.ok(page(root).includes('Выбрано событие №'+(Number(b.dataset.index)+1)+' из 9'),'the button moves the cursor of the chosen run: '+b.dataset.index)}
+    // rows are bounded
+    const many=run(ROOT,'Many',[timed('machine_started',0,'',1)])
+    for(let n=0;n<globalThis.delayTools.LIMIT+20;n++)many.history.events.push(timed('request_ordered',n+1,'q'+n,n+2))
+    view(many)
+    assert.equal(delayRows(root).length,globalThis.delayTools.LIMIT)
+    assert.match(delayText(root),/Показано запросов: 200 из 220\./)
+    assert.equal(delaysBox(root).owner,detail(root),'the block lives in the detail of the chosen run')
+    // the chosen child: the order of the parent around it, its own journal inside
+    view(undelivered)
+    button(root,'▸','rf-toggle').onclick()
+    leaf(root,'Child').onclick()
+    assert.match(delayText(root),/История не загружена|Запросов в истории этого запуска нет: задержки не измерены\./)
+    assert.match(page(root),/Ожидание родителя по этому запуску: заказ «timer-1» · №2 → №7 · до отправки 200 мс · после отправки 600 мс · весь интервал 800 мс\. журнал потомка №1 → №2 · 200 мс · внутри интервала родителя\./)
+    assert.doesNotMatch(page(root),/Ожидание всей семьи/,'the family number is shown with the root')
+    // a child whose parent's order never closed in the parent's history: unknown, not zero
+    const open=[timed('machine_started',0,'',1),timed('request_ordered',100,'timer-1',2)]
+    view(run(ROOT,'Parent',open,[link(CHILD_ID,'timer-1',2,run(CHILD,'Child',[timed('machine_started',400,'',1)]))]))
+    button(root,'▸','rf-toggle').onclick()
+    leaf(root,'Child').onclick()
+    assert.match(page(root),/Ожидание родителя: заказ «timer-1» · закрытия без оговорок в истории родителя нет: длительность не известна\./)
+    assert.match(rows(root)[0].textContent,/ожидание не определено/)
+    // no history, no requests, no delays block text that would invent a number
+    view({meta:{machine:'M'},history:{events:'no'}})
+    assert.match(delayText(root),/История не загружена: задержки не известны\./)
+  }finally{globalThis.mountTimeview=stub}
+})
+function detail(root){return all(root).find(n=>n.className==='rf-detail')}
+
+test('delays against a saved run: the change per cycle and in total, unmatched named, reset with the run',async()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    const model=run(ROOT,'Parent',parentWaits())
+    view(model)
+    assert.match(page(root),/Сравнить задержки с файлом запуска/)
+    assert.doesNotMatch(page(root),/Сравнение с сохранённым запуском/)
+    const picker=all(root).find(n=>n.tagName==='INPUT')
+    const file=text=>({size:Buffer.byteLength(text),arrayBuffer:async()=>new TextEncoder().encode(text).buffer})
+    const saved=(one,send,close,last)=>JSON.stringify({format:'alula-run-v1',machine:'Parent',versions:[{start:0,revision:null}],taken:null,
+      events:[['machine_started',0],['request_ordered',100],['request_sent',one],['request_ordered',400],['request_sent',send],['request_closed',close],['request_closed',last]]
+        .map(([code,at],i)=>({step:i+1,code,state:'Run',at:T+at}))})
+    // No IDs in the saved file. Neither of the nested requests is attributable.
+    const slow=()=>{
+      let resolve,reject
+      const promise=new Promise((yes,no)=>{resolve=yes;reject=no})
+      picker.files=[{size:10,arrayBuffer:()=>promise}]
+      return {done:picker.onchange(),resolve,reject}
+    }
+    const a=slow(),b=slow()
+    picker.files=[file(saved(300,400,560,900))]
+    await picker.onchange()
+    const text=delayText(root)
+    assert.match(text,/Сопоставленных циклов нет.*Не сопоставлено: 2/)
+    assert.equal(all(delaysBox(root)).filter(n=>n.className==='rf-delay-change').length,0)
+    const previous=page(root)
+    a.resolve(await file(saved(300,400,560,900).replace('Parent','Other')).arrayBuffer())
+    b.reject(Error('stale'))
+    await Promise.all([a.done,b.done])
+    assert.equal(page(root),previous)
+    leaf(root,'Parent').onclick()
+    view({...model,history:{...model.history,events:[...model.history.events]}})
+    assert.match(page(root),/Сравнение с сохранённым запуском/)
+    const stale=slow()
+    const other=family()
+    other.history.trace=OTHER
+    view(other)
+    stale.resolve(await file(saved(300,400,560,900)).arrayBuffer())
+    await stale.done
+    assert.doesNotMatch(page(root),/Сравнение с сохранённым запуском/)
+    // an unreadable file says so and changes nothing
+    view(model)
+    picker.files=[file('{')]
+    await picker.onchange()
+    assert.match(page(root),/Не удалось прочитать файл запуска/)
+    assert.doesNotMatch(page(root),/к записи сравнения/)
+    // nothing to bind: the records diverge at once
+    picker.files=[file(JSON.stringify({format:'alula-run-v1',machine:'Parent',versions:[{start:0,revision:null}],taken:null,
+      events:[{step:1,code:'other',state:null,at:5}]}))]
+    await picker.onchange()
+    assert.match(delayText(root),/Записи совпадают до расхождения в №1: сопоставлены только циклы до него\./)
+    assert.match(delayText(root),/Сопоставленных циклов нет\./)
+    // the same records under another machine, and a run without a machine name: refused
+    picker.files=[file(saved(300,400,560,900).replace('"machine":"Parent"','"machine":"Other"'))]
+    await picker.onchange()
+    assert.match(delayText(root),/Файл сравнения другой машины: задержки не сопоставлены\./)
+    assert.doesNotMatch(page(root),/к записи сравнения/)
+    // another run: the chosen file is dropped, so it is chosen again for the run without a name
+    view(run('t','',parentWaits()))
+    assert.doesNotMatch(page(root),/Сравнение с сохранённым/)
+    picker.files=[file(saved(300,400,560,900))]
+    await picker.onchange()
+    assert.match(delayText(root),/У запуска нет имени машины: задержки не сопоставлены\./)
+    assert.doesNotMatch(page(root),/к записи сравнения/)
+    view.destroy()
+    assert.equal(root.children.length,0)
+  }finally{globalThis.mountTimeview=stub}
+})
+
+test('without delays.js in the bundle the map is the same and says nothing about delays',()=>{
+  const stub=globalThis.mountTimeview,tool=globalThis.delayTools
+  globalThis.mountTimeview=()=>({destroy(){}})
+  delete globalThis.delayTools
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    view(run(ROOT,'Parent',parentWaits(),[link(CHILD_ID,'timer-1',2,run(CHILD,'Child',[timed('machine_started',400,'',1)]))]))
+    assert.doesNotMatch(page(root),/Задержки запуска|объединение|Сравнить задержки|задержки потомка/)
+    assert.match(page(root),/Запуск «Parent» · потомков в модели: 1/)
+  }finally{globalThis.mountTimeview=stub;globalThis.delayTools=tool}
+})
+
+test('two versions on the map: a request is not joined across the border and not compared across an incompatible one',async()=>{
+  const stub=globalThis.mountTimeview
+  globalThis.mountTimeview=()=>({destroy(){}})
+  try{
+    const root=frame(),view=mountRunFamily(root)
+    const events=[timed('machine_started',0,'',1),timed('request_ordered',100,'a',2),timed('request_sent',300,'a',3),timed('version_start',350,'',4),timed('request_closed',400,'a',5),
+      timed('request_ordered',500,'b',6),timed('request_sent',600,'b',7),timed('request_closed',700,'b',8),timed('request_ordered',800,'c',9),timed('request_sent',850,'c',10),timed('request_closed',900,'c',11)]
+    const model=run(ROOT,'Parent',events)
+    model.versions=[{start:0,tree:{meta:{revision:1}}},{start:3,tree:{meta:{revision:2}}}]
+    view(model)
+    const text=delayText(root)
+    assert.match(text,/Участки версий запуска: 2; запрос не соединяется через границу или разрыв участка\./)
+    assert.match(text,/Заказ «a» · №2 → №3 · закрытия в полученной истории нет: задержка после отправки не определена · до отправки 200 мс/)
+    assert.doesNotMatch(text,/Заказ «a» · №2 → №3 → №5/,'the close after the border is not the close of a')
+    assert.match(text,/Заказ «b» · №6 → №7 → №8 · до отправки 100 мс · после отправки 100 мс/)
+    assert.match(text,/Ожидание до отправки \(объединение\): 150 мс, после отправки \(объединение\): 150 мс, всего: 300 мс\./)
+    // the file has no border where the run has one: b and c are not compared
+    const picker=all(root).find(n=>n.tagName==='INPUT')
+    const file=text=>({size:Buffer.byteLength(text),arrayBuffer:async()=>new TextEncoder().encode(text).buffer})
+    const saved=v=>JSON.stringify({format:'alula-run-v1',machine:'Parent',versions:v,taken:null,
+      events:events.map(e=>({step:e.record.step,code:e.code,state:'Run',at:e.record.at}))})
+    picker.files=[file(saved([{start:0,revision:2}]))]
+    await picker.onchange()
+    assert.match(delayText(root),/Сопоставленных циклов нет\. Не сопоставлено: 2 — граница версий внутри цикла или на другом месте, чем в записи сравнения\./)
+    assert.doesNotMatch(page(root),/к записи сравнения/)
+    // the same borders in the file: compared; the request across the border still takes no part
+    picker.files=[file(saved([{start:0,revision:1},{start:3,revision:2}]))]
+    await picker.onchange()
+    assert.match(delayText(root),/Сопоставлено циклов: 2\./)
+    assert.equal(all(delaysBox(root)).filter(n=>n.className==='rf-delay-change').length,2)
+    // appended history keeps the versions; the same run with other borders is drawn anew
+    const grown=run(ROOT,'Parent',[...events,timed('machine_finished',1000,'',12)])
+    grown.versions=model.versions
+    view(grown)
+    assert.match(delayText(root),/Сопоставлено циклов: 2\./)
+    view(null)
   }finally{globalThis.mountTimeview=stub}
 })
 

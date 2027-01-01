@@ -7,6 +7,10 @@
 // survive repeated delivery and appended history and are cleared when the run or its history is
 // replaced. A child without a journal is named missing, never successful. Source strings reach the
 // page through textContent only. mountTimeview of the surrounding module draws the selected run.
+// With delays.js in the bundle every run carries its request waits: the overview names the union of
+// the confirmed intervals, the chosen run lists each order with its two waits, its child and the
+// unknown part, and optionally the change against a run saved by run-diff. Overlapping intervals
+// are counted once; a number across two runs is marked as conditional on comparable clocks.
 const mountRunFamily=(()=>{
 const obj=v=>v&&typeof v==='object'&&!Array.isArray(v)?v:null
 const list=v=>Array.isArray(v)?v:[]
@@ -25,6 +29,8 @@ function read(model,depth,path){
   const m=obj(model)
   if(!m)return null
   const h=obj(m.history)||{},meta=obj(m.meta)||{}
+  // Version segments as the model states them: start and, when bound, the revision of the tree.
+  const versions=list(m.versions).map(v=>({start:int(obj(v)?.start),revision:int(obj(v)?.tree?.meta?.revision)})).filter(v=>v.start!==null)
   const events=list(h.events).map(plain),attempts=[]
   let finished=false
   events.forEach((e,i)=>{
@@ -42,14 +48,12 @@ function read(model,depth,path){
   for(const l of links)if(l.attempt)l.used=links.filter(o=>o.attempt===l.attempt).length
   for(const l of links)if(l.child)l.child.id=l.id
   const trace=typeof h.trace==='string'&&h.trace?h.trace:null
-  // starts: the version starts of the model; raw: the model as delivered, for waitTools only.
-  const starts=list(m.versions).map(v=>int(obj(v)?.start))
-  return {key:trace,path,name:str(meta.machine)||'Без имени',events,finished,links,starts,raw:m}
+  return {raw:m,key:trace,path,name:str(meta.machine)||'Без имени',machine:str(meta.machine),events,versions,finished,links}
 }
 // The same tree as plain data: an exact comparison decides whether anything must be redrawn.
 function shape(run){
-  const copy=r=>[r.key,r.id,r.name,r.finished,r.events,
-    r.links.map(l=>[l.id,l.request,l.step,l.verdict,l.used,l.attempt?l.attempt.i:-1,l.cut,l.child?copy(l.child):null]),r.starts]
+  const copy=r=>[r.key,r.id,r.name,r.machine,r.finished,r.events,r.versions,
+    r.links.map(l=>[l.id,l.request,l.step,l.verdict,l.used,l.attempt?l.attempt.i:-1,l.cut,l.child?copy(l.child):null])]
   return JSON.stringify(copy(run))
 }
 function linkNotes(l){
@@ -90,6 +94,9 @@ const spanText=ms=>ms<1000?ms+' мс':ms<60000?(ms/1000).toFixed(2).replace('.',
 // counted. A request ordered more than once is ambiguous and skipped, as for links; an order without
 // a step is skipped. Nothing here says that an order is open, closed, progressing or done: a record
 // with the same request is a record, and its absence is an absence. At most WAIT_ROWS rows are returned.
+// Delays of each run for the map: the request waits of waits.js through delays.js, counted once per
+// run object. Without that module in the bundle the map shows no delays and says nothing about them.
+const delayTool=()=>typeof delayTools==='undefined'?globalThis.delayTools:delayTools
 const WAIT_ROWS=200
 function waitRows(run){
   const orders = new Map()
@@ -143,8 +150,43 @@ function mountRunFamily(root,options){
   const detail=el(section,'section','','rf-detail')
   css(detail,{overflow:'auto',marginTop:'10px'})
   // events: the chosen event of every run met so far, by run key; a run keeps it while the family lives.
-  const state={run:null,open:new Set(),events:new Map(),sel:null,shape:null,tv:null,order:[],more:new Map()}
+  const state={run:null,open:new Set(),events:new Map(),sel:null,shape:null,tv:null,order:[],more:new Map(),saved:null}
+  // A run saved by run-diff, chosen by the user, for the change of the delays of the chosen run.
+  // Built with the first run when delays.js is in the bundle; it comes after the tree (2) and the
+  // detail (3), whose places the tests and the keyboard rely on.
+  let generation=0,savedRow=null,savedNote=null,picker=null
+  function mountSource(){
+    if(savedRow||!delayTool())return
+    savedRow=el(section,'div','','rf-delay-source')
+    savedNote=el(savedRow,'span','','rf-delay-source-note')
+    savedNote.setAttribute('role','status')
+    picker=el(savedRow,'input','','rf-delay-file')
+    picker.type='file';picker.accept='.json';picker.hidden=true
+    const pick=el(savedRow,'button','Сравнить задержки с файлом запуска','rf-delay-pick')
+    press(pick)
+    pick.onclick=()=>picker.click()
+    picker.onchange=async()=>{
+      const file=picker.files?.[0],tool=delayTool()
+      picker.value=''
+      if(!file)return
+      const ticket=++generation
+      try{
+        const run=await tool.read(file)
+        if(destroyed||ticket!==generation)return
+        state.saved=run
+        savedNote.textContent='Файл запуска прочитан · записей '+run.events.length+'. Соответствие запросов — реконструкция.'
+        live.textContent='Задержки сопоставлены с сохранённым запуском.'
+        render()
+      }catch{
+        if(!destroyed&&ticket===generation)savedNote.textContent='Не удалось прочитать файл запуска. Нужна запись сравнения до 128 МиБ.'
+      }
+    }
+  }
   let destroyed=false,time=null,eventLine=null
+  const analysed=new WeakMap()
+  const stats=run=>{const t=delayTool();if(!t||!run)return null;if(!analysed.has(run))analysed.set(run,t.ofEvents(run.events,run.versions));return analysed.get(run)}
+  // The family keeps an unloaded history as no events: both leave the delays unknown.
+  const brief=(d,r)=>!d.loaded||!r.events.length?'задержки не известны':!d.requests?'задержек не измерено':d.wait.ms===null?'ожидание не определено':'ожидание '+delayTool().span(d.wait.ms)+' (объединение)'
   const idof=run=>run.key||'p:'+run.path
   // The runs from the root to the one with this id, or nothing.
   const chain=(run,id,done=[])=>{if(idof(run)===id)return[...done,run]
@@ -249,6 +291,7 @@ function mountRunFamily(root,options){
       const li=el(overview,'li','','rf-overview-row'+(selected?' rf-selected':'')+(on?' rf-on-path':''))
       if(row.gap){
         el(li,'p',linkState(row.gap),'rf-overview-gap')
+        if(row.gap.attempt&&row.gap.used===1)el(li,'p',' · задержки потомка не известны: журнал не получен','rf-overview-delay').style.fontSize='13px'
         continue
       }
       const r=row.run,pick=el(li,'button',r.name,'rf-select rf-overview-select')
@@ -260,7 +303,99 @@ function mountRunFamily(root,options){
       pick.onclick=()=>choose(r)
       if(on)el(pick,'span',' · на пути к выбранному','rf-mark')
       el(li,'span',(row.parent?linkState(row.parent):'корень')+' · '+(r.finished?'финиш записан':'нет записи о финише')+' · событий: '+r.events.length,'rf-overview-status').style.fontSize='13px'
+    const d=stats(r)
+    if(d)el(li,'span',' · '+brief(d,r),'rf-overview-delay').style.fontSize='13px'
     }
+  }
+  // Delays of the chosen run and of its place in the family: confirmed intervals and their union,
+  // the unknown part, the child of each order and, when a run is saved for comparison, the change
+  // against it. Rows seek the chosen run's time axis; nothing here claims an outcome.
+  function renderDelays(box,chosen,run){
+    const tool=delayTool()
+    if(!tool)return
+    const d=stats(chosen),span=v=>tool.span(v)
+    note(box,'Задержки запуска «'+chosen.name+'»').className='rf-note rf-delays-title'
+    if(!d.loaded||!chosen.events.length){note(box,'История не загружена: задержки не известны.');return}
+    // The link of the chosen run in its parent, and the parent itself.
+    const lineage=chain(run,idof(chosen)),parentRun=lineage.at(-2)
+    const parent=parentRun?parentRun.links.find(l=>l.child&&idof(l.child)===idof(chosen))||null:null
+    // The order of the parent around the chosen run, with this run's journal inside it.
+    const parentWait=()=>{
+      if(!parent)return
+      const line=parent.attempt&&parent.used===1?stats(parentRun).cycles.filter(c=>c.id===parent.request):[]
+      if(line.length===1&&line[0].kind==='cycle'&&!line[0].reasons.length){
+        const c=line[0]
+        note(box,'Ожидание родителя по этому запуску: заказ «'+c.id+'» · №'+(c.o.i+1)+' → №'+(c.c.i+1)+' · до отправки '+span(c.before)+' · после отправки '+span(c.after)+
+          ' · весь интервал '+span(c.o.at===null||c.c.at===null||c.c.at<c.o.at?null:c.c.at-c.o.at)+'. '+tool.childNote(chosen.events,[c.o.at,c.c.at])+'.')
+      }else note(box,'Ожидание родителя: заказ «'+parent.request+'» · закрытия без оговорок в истории родителя нет: длительность не известна.')
+    }
+    if(!d.requests){note(box,'Запросов в истории этого запуска нет: задержки не измерены.');parentWait();return}
+    note(box,'Задержка до отправки — от заказа до первой отправки, после отправки — от первой отправки до закрытия, по отметкам '+
+      'времени записей одного запуска. Полных циклов без оговорок: '+d.clean+'. Ожидание до отправки (объединение): '+span(d.before.ms)+
+      ', после отправки (объединение): '+span(d.after.ms)+', всего: '+span(d.wait.ms)+'. Пересекающиеся и вложенные интервалы учтены один раз'+
+      (d.wait.overlaps?'; сложение по отдельности дало бы '+span(d.wait.sum)+'.':'.'))
+    const unknown=tool.gaps(d)
+    if(unknown.length)note(box,'Неизвестно: '+unknown.join('; ')+'. Длительность этих запросов не определена.')
+    if(chosen.versions.length)note(box,'Участки версий запуска: '+chosen.versions.length+'; запрос не соединяется через границу или разрыв участка. Сравнение с файлом — только внутри участка с той же границей и ревизией.')
+    const saved=state.saved,cmp=tool.against(d,saved,chosen.machine)
+    if(saved){
+      const head={unnamed:'У запуска нет имени машины: задержки не сопоставлены.',
+        incompatible:'Файл сравнения другой машины: задержки не сопоставлены.',invalid:'Файл сравнения не читается как запуск: задержки не сопоставлены.',
+        different:'Записи совпадают до расхождения в №'+(cmp.limit+1)+': сопоставлены только циклы до него.',
+        prefix:'Запись сравнения короче: сопоставлены только циклы до №'+(cmp.limit+1)+'.',equal:'Коды, шаги и состояния записей совпадают.'}[cmp.kind]
+      if(head)note(box,'Сравнение с сохранённым запуском: '+head)
+      const why=[]
+      if(cmp.unmatched)why.push(cmp.unmatched+' — запросы в записи сравнения идут впереплет, привязка без идентификаторов неоднозначна')
+      if(cmp.boundary)why.push(cmp.boundary+' — граница версий внутри цикла или на другом месте, чем в записи сравнения')
+      if(cmp.revision)why.push(cmp.revision+' — ревизия участка отличается от записи сравнения')
+      if(!['invalid','unnamed','incompatible'].includes(cmp.kind))note(box,(cmp.rows.length?'Сопоставлено циклов: '+cmp.rows.length+'. '+tool.tallyText(tool.tally(cmp.rows)):'Сопоставленных циклов нет.')+
+        (why.length?' Не сопоставлено: '+why.join('; ')+'.':'.'))
+      if(cmp.rows.length)note(box,'В файле сравнения нет идентификаторов запросов: отправка и закрытие привязаны к заказу по порядку записей '+
+        'и только там, где между ними нет других запросов. Это реконструкция по равным записям, не записанный факт.')
+    }
+    const list=el(box,'ul','','rf-waits rf-delays')
+    list.setAttribute('aria-label','Задержки запросов запуска')
+    css(list,{paddingLeft:'clamp(8px,3vw,18px)',margin:'6px 0 0'})
+    const byCycle=new Map(cmp.rows.map(r=>[r.cycle,r]))
+    const go=(li,name,i,what)=>{const b=el(li,'button',name,'rf-delay-go');b.dataset.index=String(i)
+      b.title='Перейти к '+what+': событие №'+(i+1);b.setAttribute('aria-label',b.title);b.onclick=()=>seek(i)}
+    const marks=(li,c,what)=>{go(li,'Заказ',c.o.i,'заказу');if(c.s)go(li,'Отправка',c.s.i,'отправке');if(c.c)go(li,'Закрытие',c.c.i,'закрытию');li.dataset.kind=what}
+    const linkOf=c=>chosen.links.filter(l=>l.attempt&&l.used===1&&l.request===c.id)
+    for(const c of d.cycles.slice(0,tool.LIMIT)){
+      const r=byCycle.get(c)
+      if(c.kind!=='cycle'||c.reasons.length){
+        const li=el(list,'li','','rf-delay rf-delay-unknown')
+        el(li,'span','Заказ «'+c.id+'» · №'+(c.o.i+1)+' → №'+(c.c.i+1)+' · '+(c.kind==='unsent'?'закрыт без отправки: задержек нет':c.reasons.map(x=>tool.reasonText[x]).join('; ')+' · задержка не определена'),'rf-delay-line')
+        marks(li,c,'unknown')
+        continue
+      }
+      const li=el(list,'li','','rf-delay rf-delay-cycle')
+      el(li,'span','Заказ «'+c.id+'» · №'+(c.o.i+1)+' → №'+(c.s.i+1)+' → №'+(c.c.i+1)+' · до отправки '+span(c.before)+' · после отправки '+span(c.after),'rf-delay-line')
+      const l=linkOf(c)
+      if(l.length===1)el(li,'span',' · '+(l[0].cut?'вложение глубже не показано':!l[0].child?'потомок не доставлен: задержки потомка не известны':tool.childNote(l[0].child.events,[c.o.at,c.c.at])),'rf-delay-child')
+      if(r)el(li,'span',' · к записи сравнения: до отправки '+tool.change(r.delta.before)+' (там '+span(r.before)+'), после отправки '+tool.change(r.delta.after)+' (там '+span(r.after)+')','rf-delay-change')
+      marks(li,c,'cycle')
+    }
+    for(const c of d.broken.slice(0,tool.LIMIT)){
+      const li=el(list,'li','','rf-delay rf-delay-unknown')
+      el(li,'span','Заказ «'+c.id+'» · №'+(c.o.i+1)+(c.s?' → №'+(c.s.i+1):'')+' · повторный заказ до закрытия: привязка закрытия неоднозначна, задержка не определена','rf-delay-line')
+      marks(li,{...c,c:null},'broken')
+    }
+    for(const c of d.open.slice(0,tool.LIMIT)){
+      const li=el(list,'li','','rf-delay rf-delay-unknown')
+      const why=c.reasons.length?' · '+c.reasons.map(x=>tool.reasonText[x]).join('; '):''
+      el(li,'span',c.stage===1?'Заказ «'+c.id+'» · №'+(c.o.i+1)+' · заказан и не отправлен: задержка не определена'+why
+        :'Заказ «'+c.id+'» · №'+(c.o.i+1)+' → №'+(c.s.i+1)+' · закрытия в полученной истории нет: задержка после отправки не определена · до отправки '+span(c.before)+why,'rf-delay-line')
+      marks(li,{...c,c:null},'open')
+    }
+    const more=d.cycles.length+d.broken.length+d.open.length-list.children.length
+    if(more>0)note(box,'Показано запросов: '+list.children.length+' из '+(d.cycles.length+d.broken.length+d.open.length)+'.')
+    parentWait()
+    // Across runs the stamps belong to different journals: the number holds only if their clocks are comparable.
+    const parts=[],walkAll=r=>{for(const p of stats(r)?.parts||[])parts.push(p);for(const l of r.links)if(l.child&&!l.cut)walkAll(l.child)}
+    parts.length=0;walkAll(run)
+    note(box,'Ожидание всей семьи: '+span(tool.union(parts).ms)+' — объединение интервалов всех запусков, если часы запусков сопоставимы (это не проверяется). '+
+      'Положение журнала потомка относительно интервала родителя верно при том же условии.')
   }
   // Arrow keys on a row of the overview: up and down along the rows, left to the parent,
   // right to the first child with a journal. The selection follows the focus.
@@ -386,7 +521,10 @@ function mountRunFamily(root,options){
     overview.replaceChildren();tree.replaceChildren();detail.replaceChildren()
     summary.textContent=''
     const run=state.run
+    if(savedRow)savedRow.hidden=true
     if(!run)return
+    mountSource()
+    if(savedRow)savedRow.hidden=false
     const confirmed=run.links.filter(l=>l.attempt&&l.used===1&&l.child).length
     const claimed=new Set(run.links.map(l=>l.attempt?.i)),unclaimed=run.events.filter((e,i)=>e.code==='request_ordered'&&e.request&&!claimed.has(i)).length
     summary.textContent='Запуск «'+run.name+'» · потомков в модели: '+run.links.length+' · подтверждено историей: '+confirmed+
@@ -421,6 +559,7 @@ function mountRunFamily(root,options){
       :'Записи о финише нет: запуск мог продолжаться или оборваться.')
     if(!chosen.events.length)note(detail,'История не загружена: события и время не известны.')
     else eventLine=note(detail,eventText(chosen,state.sel.index))
+    renderDelays(detail,chosen,run)
     time=el(detail,'div','','rf-time')
     drawTime(time,chosen,chosen.events.length?state.sel.index:-1)
     if(focus)find(section,n=>n.dataset?.rfFocus===focus)?.focus?.()
@@ -437,7 +576,7 @@ function mountRunFamily(root,options){
     const rewritten=!lost&&!other&&changed(run)
     const reset=lost||other||rewritten
     const news=other?'Смена запуска: выбор и раскрытие сброшены.':rewritten?'История запуска заменена: выбор и раскрытие сброшены.':''
-    if(reset){state.open.clear();state.events.clear();state.more.clear();state.sel=null}
+    if(reset){generation++;state.open.clear();state.events.clear();state.more.clear();state.sel=null;state.saved=null;if(savedNote)savedNote.textContent=''}
     state.run=run
     const next=run?shape(run):''
     if(next===state.shape&&!reset)return
@@ -448,7 +587,7 @@ function mountRunFamily(root,options){
     render()
   }
   const api=m=>update(m)
-  api.destroy=()=>{destroyed=true;stopTime();root.replaceChildren();state.run=null;state.shape=null;state.open.clear();state.events.clear();state.more.clear();state.sel=null}
+  api.destroy=()=>{destroyed=true;stopTime();root.replaceChildren();state.run=null;state.shape=null;state.open.clear();state.events.clear();state.more.clear();state.sel=null;state.saved=null;if(picker)picker.onchange=null}
   update(null)
   return api
 }

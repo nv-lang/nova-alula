@@ -235,7 +235,8 @@ function paint(root,model,seek){
       c.o.i,(c.s||c.o).i,'началу','open-damaged'))
   }
 }
-return {analyze,paint}
+// span, plural and reasonText are shared with the delays of the run family (delays.js, family.js).
+return {analyze,paint,span,plural,reasonText}
 })()
 
 // Refresh only on delivery or opening. A cursor movement must not rebuild the list.

@@ -1,5 +1,7 @@
 // Inputs are independent offline inspector traces from one machine file.
 function mountBranches(box,examples,showNode,findRule){
+  // A prepared lattice of own answers opens the free walk instead of fixed variants.
+  if(!Array.isArray(examples))return mountAnswers(box,examples,showNode,findRule,add,{compare:compareBranches,differing})
   const kinds={send:'отправить запрос',cancel:'отменить',save:'сохранить',journal:'записать в журнал',finish:'завершить',signal:'подать сигнал',refusal:'отказ'}
   const names={from:'исходное состояние',to:'новое состояние',transition:'обновление состояния',rows:'правила',orders:'план действий'}
   const plan=step=>step.orders.map(k=>kinds[k]||k).join(' → ')

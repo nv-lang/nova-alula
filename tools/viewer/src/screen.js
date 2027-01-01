@@ -965,7 +965,7 @@ if(live){
 }
 
 // The offline generator supplies only public names and verified expected answers.
-function mountSimulation(){
+function mountSimulationPanel(){
   const data=document.getElementById('simulation-cases')
   if(!data||live||model?.history||!model)return
   const examples=JSON.parse(data.textContent)
@@ -995,4 +995,4 @@ function mountSimulation(){
   import('/rehearsal-editor.mjs').then(({mountEditor})=>mountEditor(box,data.dataset.key,render))
     .catch(()=>add(box,'p','Не удалось загрузить редактор. Откройте страницу заново.'))
 }
-mountSimulation()
+mountSimulationPanel()
