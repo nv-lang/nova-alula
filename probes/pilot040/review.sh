@@ -13,14 +13,19 @@ module alula.standard_executor
 import std.os.{Os, Proc}
 import std.text
 EOF
-sed -n '/^fn attempt_fixture/,/^}/p' src/standard_executor/attempt_review_test.nv >>src/standard_executor/attempt_probe.nv
+sed -n '/^fn attempt_fixture/,/^}/p; /^fn spawn_fixture/,/^}/p' src/standard_executor/attempt_review_test.nv >>src/standard_executor/attempt_probe.nv
 cat >>src/standard_executor/attempt_probe.nv <<'EOF'
 export fn attempt_probe(pin str) Fs Os Proc Time -> int {
     mut a = attempt_fixture()
+    ro author = spawn_fixture("thr_a", "write")
+    ro reviewer = spawn_fixture("thr_r", "read")
+    a.author = "thr_a"
+    a.author_issue = author.completed.split("\n").collect()[0].strip_prefix("instance pilot-") ?? panic("author")
+    a.reviewer_issue = reviewer.completed.split("\n").collect()[0].strip_prefix("instance pilot-") ?? panic("reviewer")
     a.reviewer = "thr_r"
     a.prompt = digest("read")
     ro b = ReviewReader { project: "proj", host: "linux", server: "server", sha256: pin }
-    match read_attempt(a, b, "thr_p") {
+    match read_attempt(a, b, "thr_p", author, reviewer) {
         Some(decision) => {
             if decision.turn != "t-1" { return 7 }
             if decision.approved { return 0 }
@@ -51,7 +56,10 @@ def sha(x): return sha256(x.encode()).hexdigest()
 mode=open(__file__+'.mode').read()
 argv=sys.argv[1:]
 reviewer="thr_r"
-subject=' '.join(['7'*64,sha('\n'.join(['alula-review-v2','0'*64,'demo','1','1'*64,'2','3','4','author','A','2'*64,'reviewer',reviewer,'3'*64,sha('read'),'5'*40,'6'*40,'7'*64,'8'*64,'9'*64,'a'*64])),'a'*64])
+def issue(prompt):
+ manifest='"/bin/bb"\n"thr_p"\n"thread"\n"spawn"\n'+sha(prompt)
+ return sha(json.dumps(dict(instruction='PilotSpawn',input=sha(manifest)),separators=(',',':')))
+subject=' '.join(['7'*64,sha('\n'.join(['alula-review-v2','0'*64,'demo','1','1'*64,'2','3','4','author','thr_a',issue('write'),'reviewer',reviewer,issue('read'),sha('read'),'5'*40,'6'*40,'7'*64,'8'*64,'9'*64,'a'*64])),'a'*64])
 reply=('ALULA_REJECT ' if mode=='reject' else 'ALULA_ACCEPT ')+subject
 if mode=='legacy': reply='APPROVE '+'7'*64
 if argv==['status','--json']:

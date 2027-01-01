@@ -112,10 +112,32 @@ fn attempt_child(raw str, binding ReviewReader, owner str, reviewer str) -> Opti
 
 type AttemptDecision { turn str, approved bool, answer_sha256 str }
 
+// Captured by the owner at admission. Never accept these from the machine.
+type SpawnReceipt { manifest str, issued str, receipt str, completed str }
+
+fn confirmed_spawn(r SpawnReceipt, owner str, expected str, thread str) -> Option[str] {
+    if r.manifest.byte_len() >= 65536 || r.receipt.byte_len() > 65536 ||
+       !word(thread) || !thread.starts_with("thr_") || thread == "thr_" || thread == owner { return None }
+    ro lines = r.manifest.split("\n").collect()
+    if lines.len() < 5 || lines[1] != "\"${owner}\"" || lines[2] != "\"thread\"" ||
+       lines[3] != "\"spawn\"" { return None }
+    ro prompt = lines[lines.len() - 1]
+    if !hex_digest(prompt) { return None }
+    ro input = digest(r.manifest)
+    ro fingerprint = digest("{\"instruction\":\"PilotSpawn\",\"input\":\"${input}\"}")
+    ro instance = "pilot-${fingerprint}"
+    if fingerprint != expected || r.issued != digest("${instance}:agent-1") ||
+       receipt_answer(r.receipt.bytes(), r.issued, fingerprint)? != thread ||
+       r.completed != "instance ${instance}\nfinished Done\n${thread}\n" { return None }
+    Some(prompt)
+}
+
 // A read-only observation. The caller still has to recheck the protected
 // issuance, current snapshot and rights under the owner's lock before use.
-fn read_attempt(a AttemptReview, binding ReviewReader, owner str) Fs Os Proc Time -> Option[AttemptDecision] {
+fn read_attempt(a AttemptReview, binding ReviewReader, owner str, author SpawnReceipt, reviewer SpawnReceipt) Fs Os Proc Time -> Option[AttemptDecision] {
     if !word(owner) || owner == a.reviewer || attempt_subject(a).is_none() { return None }
+    if confirmed_spawn(author, owner, a.author_issue, a.author).is_none() ||
+       confirmed_spawn(reviewer, owner, a.reviewer_issue, a.reviewer)? != a.prompt { return None }
     ro pin = binding.sha256
     ro status = Json.parse(bb_observation(pin, 0)?).ok()?.object()?
     ro thread = status.get("thread")?.object()?

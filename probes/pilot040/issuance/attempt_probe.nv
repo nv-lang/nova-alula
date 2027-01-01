@@ -1,0 +1,71 @@
+module alula.standard_executor
+import std.io.{stdout}
+import std.os.{Os, Proc}
+import std.text
+import std.fs.{read, Path}
+import std.encoding.json.{Json}
+
+fn pilot_bytes(path str) Fs -> Option[str] {
+    read(Path.posix(path)).ok()?.to_str().ok()
+}
+
+fn pilot_issue(dir str, role str, bb str) Fs -> Option[str] {
+    ro d = "${dir}/${role}.agent/"
+    ro prompt = pilot_bytes("${d}prompt")?
+    ro manifest = pilot_bytes("${d}manifest")?
+    ro expected = ["\"${bb}\"", "\"thr_p\"", "\"thread\"", "\"spawn\"", "\"--prompt-file\"", "\"${d}prompt\"", "\"--json\"", digest(prompt)].join("\n")
+    if manifest != expected { return None }
+    ro request = pilot_bytes("${d}agent.json")?
+    if request != "{\"instruction\":\"PilotSpawn\",\"input\":\"${digest(manifest)}\"}" { return None }
+    ro key = pilot_bytes("${d}issued")?
+    ro receipt = pilot_bytes("${d}receipt")?
+    ro o = Json.parse(receipt).ok()?.object()?
+    ro id = string_field(o,"answer")?
+    if !hex_digest(key) || string_field(o,"key")? != key || string_field(o,"digest")? != digest(request) ||
+        "${id}\n" != pilot_bytes("${dir}/${role}.id")? ||
+        pilot_bytes("${d}completed")? != "instance pilot-${digest(request)}\nfinished Done\n${id}\n" { return None }
+    Some(digest(request))
+}
+
+fn pilot_record(dir str, bb str) Fs -> Option[AttemptReview] {
+    Some(AttemptReview {
+        repo: digest(pilot_bytes("${dir}/repo")?), instance: "demo", generation: 1,
+        key: digest(pilot_bytes("${dir}/task")?), wave: 2, slot: 3, attempt: 4,
+        author: pilot_bytes("${dir}/author.id")?.trim_end(), reviewer: pilot_bytes("${dir}/reviewer.id")?.trim_end(),
+        author_issue: pilot_issue(dir,"author",bb)?, reviewer_issue: pilot_issue(dir,"reviewer",bb)?,
+        prompt: digest(pilot_bytes("${dir}/reviewer.agent/prompt")?),
+        base: pilot_bytes("${dir}/base")?, tree: pilot_bytes("${dir}/tree")?,
+        patch: digest(pilot_bytes("${dir}/change.patch")?), rights: digest(pilot_bytes("${dir}/rights")?),
+        checks: digest(pilot_bytes("${dir}/checks")?), snapshot: digest(pilot_bytes("${dir}/snapshot")?)
+    })
+}
+
+fn saved_spawn(dir str, role str) Fs -> Option[SpawnReceipt] {
+    ro d = "${dir}/${role}.agent"
+    Some(SpawnReceipt {
+        manifest: pilot_bytes("${d}/manifest")?, issued: pilot_bytes("${d}/issued")?,
+        receipt: pilot_bytes("${d}/receipt")?, completed: pilot_bytes("${d}/completed")?
+    })
+}
+
+export fn attempt_probe(args []str) Fs Os Proc Time Io -> int {
+    ro dir = args[2]
+    ro a = match pilot_record(dir,args[3]) { Some(v) => v, None => { return 3 } }
+    ro subject = match attempt_subject(a) { Some(v) => v, None => { return 3 } }
+    ro author = match saved_spawn(dir, "author") { Some(v) => v, None => return 3 }
+    ro reviewer = match saved_spawn(dir, "reviewer") { Some(v) => v, None => return 3 }
+    if confirmed_spawn(author, "thr_p", a.author_issue, a.author).is_none() ||
+       confirmed_spawn(reviewer, "thr_p", a.reviewer_issue, a.reviewer) != Some(a.prompt) { return 3 }
+    if args[4] == "challenge" {
+        mut o = stdout()
+        ro written = o.write(subject.bytes())
+        return 0 }
+    ro path = "${dir}/challenge"
+    if pilot_bytes(path) != Some(subject) { return 3 }
+    ro b = ReviewReader { project: "proj", host: "linux", server: "server", sha256: args[1] }
+    ro decision = match read_attempt(a,b,"thr_p",author,reviewer) { Some(v) => v, None => { return 3 } }
+    ro again = match pilot_record(dir,args[3]) { Some(v) => v, None => { return 3 } }
+    if attempt_subject(again) != Some(subject) || pilot_bytes(path) != Some(subject) { return 3 }
+    if decision.approved { return 0 }
+    2
+}
