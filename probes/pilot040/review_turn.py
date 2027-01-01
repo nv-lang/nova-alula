@@ -147,7 +147,7 @@ def case(mode, steps, **changes):
         subject = " ".join(inputs[key] for key in ("patch", "evidence", "snapshot"))
         (fixture / "challenge").write_text(subject)
         (root / "input.json").write_text(json.dumps(inputs))
-        success = steps == 7 and mode in ("ok", "utf8", "reject", "before-turn", "interleaved",
+        success = steps == 8 and mode in ("ok", "utf8", "reject", "before-turn", "interleaved",
                                           "wider-request", "wide", "wide-reject")
         if success:
             reads = 2
@@ -197,7 +197,7 @@ def case(mode, steps, **changes):
                 else:
                     assert not journal.exists() and not journal.is_symlink()
                 continue
-            for line, op in zip(launches[1:], ("status", "show", "output", "log", "show", "output", "log")):
+            for line, op in zip(launches[1:], ("status", "show", "output", "log", "show", "output", "log", "status")):
                 assert f'execve("{program}", ' + json.dumps([str(program)] + commands[op]) in line, line
             first = result
             instance = result.split()[1].decode()
@@ -215,21 +215,23 @@ def case(mode, steps, **changes):
         print("PASS", mode, list(changes), steps)
 
 
-case("wide", 7)
-case("wide-reject", 7)
+for fault in ("server", "owner", "host", "project", "error", "cut"):
+    case("final-" + fault, 8)
+case("wide", 8)
+case("wide-reject", 8)
 for mode in ("wide-second-answer", "wide-second-turn", "wide-foreign-thread", "wide-cancelled",
              "wide-late-input", "wide-duplicate-seq", "wide-foreign-turn", "wide-wrong-request",
              "wide-mentions", "wide-final-conflict", "wide-late-cancel",
              "fraction", "boolean", "bad-note", "null-scope", "bad-item", "late-answer",
              "empty-input", "empty-array"):
     case(mode, 4)
-case("interleaved", 7)
-case("wider-request", 7)
+case("interleaved", 8)
+case("wider-request", 8)
 case("interrupt", 4)
-case("before-turn", 7)
+case("before-turn", 8)
 case("before-foreign", 4)
-case("ok", 7)
-case("reject", 7)
+case("ok", 8)
+case("reject", 8)
 for mode in ("bad-server", "bad-owner", "bad-host", "bad-project"):
     case(mode, 1)
 for mode in ("parent", "busy"):
@@ -257,7 +259,7 @@ for mode in ("turn", "seq", "note", "log-cut", "log-error", "interrupt"):
 for field in ("patch", "evidence", "snapshot"):
     for bad in ("A"*64, "a"*63, "a"*65, "a"*63 + "g", "a"*63 + "\n"):
         case("ok", 0, **{field: bad})
-case("utf8", 7)
+case("utf8", 8)
 for field in ("repo", "key", "author_issue", "reviewer_issue", "checks", "rights"):
     case("ok", 0, **{field: "e"*64})
 for field in ("wave", "generation", "slot", "attempt"):
@@ -281,4 +283,4 @@ for role in ("author", "reviewer"):
 for fault in ("forged", "format", "author", "turn", "server", "suffix", "short", "missing", "link"):
     case("owner-" + fault, 0)
 for fault in ("replace", "rewrite", "remove", "grant"):
-    case("owner-" + fault, 7)
+    case("owner-" + fault, 8)

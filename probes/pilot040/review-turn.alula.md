@@ -221,6 +221,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
+| verified && sealing | | ReadOwner |
 | verified | | Inspect |
 | else | | Unknown |
 
@@ -345,7 +346,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| !cut && code == 0 && has(body) && require(body) == observed | sealing = true | ReadOwner |
+| !cut && code == 0 && has(body) && require(body) == observed | sealing = true | Owner |
 | else | | Unknown |
 
 ### Done — end

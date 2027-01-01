@@ -67,7 +67,10 @@ with tempfile.TemporaryDirectory() as tmp:
         'timeout_ms = 5000\nstdout_limit = 65536\nstderr_limit = 1024\n')
     native = subprocess.check_output([here / "attempt", sha(program), fixture, program, "owner", repo],
                                      env=dict(BB_CLI=str(program), PATH="/usr/bin:/bin"), timeout=30)
-    install(root, dict(project(), folder=str(repo)), native)
+    owner = install(root, dict(project(), folder=str(repo)), native)
+    identity = subprocess.check_output([here / "attempt", sha(program), fixture, program,
+                                        "observe", repo, native.decode(), owner.parent], timeout=30).decode()
+    assert identity
     for mode in ("accept", "reject", "drift"):
         (fixture / "mode").write_text(mode)
         inputs = dict(project(), folder=str(repo))
@@ -86,8 +89,53 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             assert lines[1:] == ["finished Done", "ALULA_" + mode.upper() + " " + read("challenge")]
             before = journal.read_bytes()
-            assert before.count(b"admit process-") == before.count(b"done process-") == 7
+            assert before.count(b"admit process-") == before.count(b"done process-") == 8
             assert before.count(b"admit files-") == before.count(b"done files-") == 2
             assert subprocess.check_output([cli, "resume", instance], cwd=root) == result.stdout
+            captured = root / "captured"
+            captured.write_bytes(result.stdout)
+            command = [here / "attempt", sha(program), fixture, program, "current", repo,
+                       native.decode(), owner.parent, instance, captured, sha(captured), identity]
+
+            def current(expected, args=command):
+                r = subprocess.run(args, capture_output=True, timeout=30,
+                                   env=dict(BB_CLI=str(program), PATH="/usr/bin:/bin"))
+                assert r.returncode == expected and not r.stdout, (mode, r)
+
+            expected = 0 if mode == "accept" else 2
+            current(expected)
+            current(3, command[:6] + ["0" * 64] + command[7:])
+            current(3, command[:8] + ["other"] + command[9:])
+            if mode == "accept":
+                paths = ["repo", "task", "base", "tree", "rights", "checks", "snapshot",
+                         "change.patch", "challenge"]
+                for role in ("author", "reviewer"):
+                    paths.append(role + ".id")
+                    paths.extend(role + ".agent/" + k for k in
+                                 ("manifest", "prompt", "issued", "receipt", "completed", "agent.json"))
+                for target in [fixture / k for k in paths] + [owner, captured]:
+                    original = target.read_bytes()
+                    saved = target.with_name(target.name + ".saved")
+                    assert not saved.exists()
+                    target.rename(saved)
+                    try:
+                        if target == owner:
+                            target.write_bytes(original)
+                            current(3)
+                        if target == captured:
+                            target.write_bytes(original.replace(b"ALULA_ACCEPT", b"ALULA_REJECT"))
+                        elif target.name == "receipt":
+                            target.write_bytes(original + b" ")
+                        else:
+                            target.write_bytes(original + b"x")
+                        if target.name == "rights":
+                            assert subprocess.check_output([cli, "resume", instance], cwd=root) == result.stdout
+                        current(3)
+                        target.unlink()
+                        current(3)
+                    finally:
+                        saved.replace(target)
+                print("PASS stale replay and 25 changed + 25 missing owner inputs")
+            current(expected)
             assert journal.read_bytes() == before
     print("PASS native challenge through ReviewTurn, accept/reject, replay and attempt drift")
