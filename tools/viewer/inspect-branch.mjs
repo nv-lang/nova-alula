@@ -22,7 +22,7 @@ function refuse(code, step) {
 const size = value => Buffer.byteLength(JSON.stringify(value))
 const integer = n => Number.isSafeInteger(n) && n >= 0
 
-function validate(branch) {
+export function validateBranch(branch) {
   if (!branch || typeof branch !== 'object' || Array.isArray(branch)) refuse('invalid_branch')
   if (Object.keys(branch).some(key => !['title','input','events'].includes(key))) refuse('invalid_branch')
   if (typeof branch.title !== 'string' || !branch.title.trim() || branch.title.length > LIMITS.title) {
@@ -73,7 +73,7 @@ function sources(machine) {
 }
 
 export async function inspectBranch(cli, machine, branch) {
-  const events = validate(branch)
+  const events = validateBranch(branch)
   if (typeof cli !== 'string' || !isAbsolute(cli) || typeof machine !== 'string' || !isAbsolute(machine)) {
     refuse('unsafe_path')
   }
