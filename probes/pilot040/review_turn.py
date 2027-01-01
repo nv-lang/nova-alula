@@ -27,7 +27,10 @@ def case(mode, steps, **changes):
         root = Path(tmp)
         repo = root / "repo"
         program = root / "bb-double"
-        shutil.copyfile(here / "issuance/bb-double", program)
+        # Pin the complete double including its event generator in a single grant.
+        source = (here / "issuance/bb-double").read_bytes()
+        header, body = source.split(b"\n", 1)
+        program.write_bytes(header + b"\n" + (here / "wide_fixture.py").read_bytes() + b"\n" + body)
         program.chmod(0o700)
         fixture = root / "fixture"
         (fixture / "reviewer.agent").mkdir(parents=True)
@@ -57,15 +60,17 @@ def case(mode, steps, **changes):
         grants = {op: dict(common, argv=args) for op, args in commands.items()}
         data = json.dumps(dict(version=1, grants=grants)).encode()
         (root / "grant.json").write_bytes(data)
+        limit = 65536 if mode.startswith("wide-") or mode == "wide" else 4096
         (root / "executor.toml").write_text(
             f'authority = "{tmp}"\ngrant_sha256 = "{sha(data)}"\n'
-            'timeout_ms = 5000\nstdout_limit = 4096\nstderr_limit = 1024\n')
+            f'timeout_ms = 5000\nstdout_limit = {limit}\nstderr_limit = 1024\n')
         inputs = dict(program=str(program), folder=str(repo), reviewer="thr_r", author="thr_a",
                       server="server", parent="thr_p", project="proj", host="linux", turn="t-1", request="req",
                       prompt="one attempt", patch="a"*64, evidence="b"*64, snapshot="c"*64)
         inputs.update(changes)
         (root / "input.json").write_text(json.dumps(inputs))
-        success = steps == 5 and mode in ("ok", "reject", "before-turn")
+        success = steps == 5 and mode in ("ok", "reject", "before-turn", "interleaved",
+                                          "wider-request", "wide", "wide-reject")
         start = ["start", here / "review-turn.alula.md", "--registry", here / "process-registry.md",
                  "--config", "executor.toml", "--input", "input.json"]
         log = root / "trace"
@@ -115,14 +120,22 @@ def case(mode, steps, **changes):
             journal = root / ".alula" / instance / "inst.journal"
             before = journal.read_bytes()
             assert before.count(b"admit process-") == before.count(b"done process-") == steps, before
-            verdict = ("ALULA_REJECT " if mode == "reject" else "ALULA_ACCEPT ") + subject
+            verdict = ("ALULA_REJECT " if mode in ("reject", "wide-reject") else "ALULA_ACCEPT ") + subject
             expected = ["finished Done", verdict] if success else ["finished Unknown"]
             assert result.decode().splitlines()[1:] == expected, (mode, result)
         print("PASS", mode, list(changes), steps)
 
 
-case("interleaved", 4)
-case("wider-request", 4)
+case("wide", 5)
+case("wide-reject", 5)
+for mode in ("wide-second-answer", "wide-second-turn", "wide-foreign-thread", "wide-cancelled",
+             "wide-late-input", "wide-duplicate-seq", "wide-foreign-turn", "wide-wrong-request",
+             "wide-mentions", "wide-final-conflict", "wide-late-cancel",
+             "fraction", "boolean", "bad-note", "null-scope", "bad-item", "late-answer",
+             "empty-input", "empty-array"):
+    case(mode, 4)
+case("interleaved", 5)
+case("wider-request", 5)
 case("interrupt", 4)
 case("before-turn", 5)
 case("before-foreign", 4)

@@ -1,34 +1,17 @@
 # Machine: ReviewTurn
 
 - machine: ReviewTurn
-- revision: 1
+- revision: 2
 - alula_version: 0.38
 - language: en
 
 ## Types
 
 ```
-ThreadInfo { id str, parentThreadId str, status str, queuedMessageCount int, projectId str }
-Environment { hostId str }
-Project { id str }
-OwnerThread { id str, environment Environment }
-Status { serverId str, project Project, thread OwnerThread }
-View { thread ThreadInfo, environment Environment }
 Report { output str }
-Scope { turnId str }
-TextItem { type str, text str }
-Requested { requestId str, source str, input []TextItem }
-Started { }
-AcceptedInput { clientRequestId str }
-Message { item TextItem }
-Finished { status str }
-BeforeTurn { seq int, threadId str, type str, data Requested }
-BeginTurn { seq int, threadId str, scope Scope, type str }
-RequestedEvent { seq int, threadId str, scope Scope, type str, data Requested }
-StartedEvent { seq int, threadId str, scope Scope, type str, data Started }
-AcceptedInputEvent { seq int, threadId str, scope Scope, type str, data AcceptedInput }
-MessageEvent { seq int, threadId str, scope Scope, type str, data Message }
-FinishedEvent { seq int, threadId str, scope Scope, type str, data Finished }
+Expected { reviewer str, turn str, request str, prompt str, answer str }
+ReviewStage enum Empty | Requested | Started | Admitted | Answered | Finished | Invalid
+Progress { stage ReviewStage, last int }
 ```
 
 ## Input
@@ -71,16 +54,55 @@ FinishedEvent { seq int, threadId str, scope Scope, type str, data Finished }
 ## Functions
 
 ```
-origin(d DecodeOutcome(Status), server str, parent str, project str, host str) -> bool => match d { Accepted { value } => value.serverId == server && value.thread.id == parent && value.project.id == project && value.thread.environment.hostId == host, Rejected { path } => false }
-bound(d DecodeOutcome(View), reviewer str, parent str, project str, host str) -> bool => match d { Accepted { value } => value.thread.id == reviewer && value.thread.parentThreadId == parent && value.thread.status == "idle" && value.thread.queuedMessageCount == 0 && value.thread.projectId == project && value.environment.hostId == host, Rejected { path } => false }
+stringValue(d DecodeOutcome(str)) -> str => match d { Accepted { value } => value, Rejected { path } => "" }
+numberValue(d DecodeOutcome(int)) -> int => match d { Accepted { value } => value, Rejected { path } => -1 }
+part(raw str, key str) -> str => json_field(raw, key) ?? ""
+wordAt(raw str, key str) -> str => stringValue(decode(part(raw, key)))
+numberAt(raw str, key str) -> int => numberValue(decode(part(raw, key)))
+origin(raw str, server str, parent str, project str, host str) -> bool
+  { let owner = part(raw, "thread"); wordAt(raw, "serverId") == server && wordAt(owner, "id") == parent && wordAt(part(raw, "project"), "id") == project && wordAt(part(owner, "environment"), "hostId") == host }
+bound(raw str, reviewer str, parent str, project str, host str) -> bool
+  { let child = part(raw, "thread"); wordAt(child, "id") == reviewer && wordAt(child, "parentThreadId") == parent && wordAt(child, "status") == "idle" && numberAt(child, "queuedMessageCount") == 0 && wordAt(child, "projectId") == project && wordAt(part(raw, "environment"), "hostId") == host }
 report(d DecodeOutcome(Report)) -> str => match d { Accepted { value } => value.output, Rejected { path } => "" }
-issued(r Requested, request str, prompt str) -> bool => r.source == "spawn" && r.requestId == request && r.input == [TextItem { type: "text", text: prompt }]
-tailMatches(a AcceptedInputEvent, m MessageEvent, f FinishedEvent, reviewer str, turn str, request str, answer str) -> bool => a.threadId == reviewer && m.threadId == reviewer && f.threadId == reviewer && a.scope.turnId == turn && m.scope.turnId == turn && f.scope.turnId == turn && a.seq < m.seq && m.seq < f.seq && a.type == "turn/input/accepted" && a.data.clientRequestId == request && m.type == "item/completed" && m.data.item.type == "agentMessage" && m.data.item.text == answer && f.type == "turn/completed" && f.data.status == "completed"
-linked(e (RequestedEvent, StartedEvent, AcceptedInputEvent, MessageEvent, FinishedEvent), reviewer str, turn str, request str, prompt str, answer str) -> bool => e.0.threadId == reviewer && e.0.scope.turnId == turn && e.0.type == "client/turn/requested" && e.0.seq == 1 && e.1.threadId == reviewer && e.1.scope.turnId == turn && e.1.type == "turn/started" && e.0.seq < e.1.seq && e.1.seq < e.2.seq && issued(e.0.data, request, prompt) && tailMatches(e.2, e.3, e.4, reviewer, turn, request, answer)
-observed(d DecodeOutcome((RequestedEvent, StartedEvent, AcceptedInputEvent, MessageEvent, FinishedEvent)), reviewer str, turn str, request str, prompt str, answer str) -> bool => match d { Accepted { value } => linked(value, reviewer, turn, request, prompt, answer), Rejected { path } => false }
-priorLinked(e (BeforeTurn, BeginTurn, AcceptedInputEvent, MessageEvent, FinishedEvent), reviewer str, turn str, request str, prompt str, answer str) -> bool => e.0.threadId == reviewer && e.0.type == "client/turn/requested" && e.0.seq == 1 && e.1.threadId == reviewer && e.1.scope.turnId == turn && e.1.type == "turn/started" && e.0.seq < e.1.seq && e.1.seq < e.2.seq && issued(e.0.data, request, prompt) && tailMatches(e.2, e.3, e.4, reviewer, turn, request, answer)
-priorObserved(d DecodeOutcome((BeforeTurn, BeginTurn, AcceptedInputEvent, MessageEvent, FinishedEvent)), reviewer str, turn str, request str, prompt str, answer str) -> bool => match d { Accepted { value } => priorLinked(value, reviewer, turn, request, prompt, answer), Rejected { path } => false }
-history(raw str, reviewer str, turn str, request str, prompt str, answer str) -> bool => observed(decode(raw), reviewer, turn, request, prompt, answer) || priorObserved(decode(raw), reviewer, turn, request, prompt, answer)
+singleText(xs []str, prompt str) -> bool =>
+  length(xs) == 1 && wordAt(xs[0], "type") == "text" && wordAt(xs[0], "text") == prompt && (!has(json_field(xs[0], "mentions")) || part(xs[0], "mentions") == "[]")
+issued(raw str, request str, prompt str) -> bool
+  { let xs = json_items(part(raw, "input")); wordAt(raw, "source") == "spawn" && wordAt(raw, "requestId") == request && has(xs) && singleText(require(xs), prompt) }
+threadNote(k str) -> bool =>
+  k == "client/thread/start" || k == "system/thread-provisioning" || k == "thread/identity" || k == "thread/extensionState/updated" || k == "provider.env-resolved" || k == "thread/name/updated"
+turnNote(k str) -> bool =>
+  k == "item/started" || k == "item/reasoning/textDelta" || k == "item/agentMessage/delta" || k == "thread/contextWindowUsage/updated" || k == "thread/tokenUsage/updated"
+otherItem(k str) -> bool =>
+  k == "reasoning" || k == "commandExecution" || k == "fileRead" || k == "planSteps"
+afterItem(stage ReviewStage, item str, answer str) -> ReviewStage
+  { let k = wordAt(item, "type"); if k == "agentMessage" && stage == ReviewStage.Admitted && wordAt(item, "text") == answer { ReviewStage.Answered } else { if otherItem(k) && stage == ReviewStage.Admitted { stage } else { ReviewStage.Invalid } } }
+afterTurn(stage ReviewStage, k str, payload str, expected Expected) -> ReviewStage =>
+  if k == "turn/started" && stage == ReviewStage.Requested { ReviewStage.Started } else {
+    if k == "turn/input/accepted" && stage == ReviewStage.Started && wordAt(payload, "clientRequestId") == expected.request { ReviewStage.Admitted } else {
+      if k == "item/completed" { afterItem(stage, part(payload, "item"), expected.answer) } else {
+        if k == "turn/completed" && stage == ReviewStage.Answered && wordAt(payload, "status") == "completed" { ReviewStage.Finished } else {
+          if turnNote(k) && (stage == ReviewStage.Started || stage == ReviewStage.Admitted || stage == ReviewStage.Answered) { stage } else { ReviewStage.Invalid }
+        }
+      }
+    }
+  }
+scopeMatches(scope str, turn str) -> bool =>
+  wordAt(scope, "turnId") == turn && (!has(json_field(scope, "kind")) || wordAt(scope, "kind") == "turn")
+threadScope(scope str) -> bool => wordAt(scope, "kind") == "thread" && !has(json_field(scope, "turnId"))
+opening(seq int, k str, scope str, payload str, expected Expected) -> ReviewStage =>
+  if seq == 1 && k == "client/turn/requested" && (scope == "" || threadScope(scope) || scopeMatches(scope, expected.turn)) && issued(payload, expected.request, expected.prompt) { ReviewStage.Requested } else { ReviewStage.Invalid }
+advance(stage ReviewStage, seq int, k str, scope str, payload str, expected Expected) -> ReviewStage =>
+  if stage == ReviewStage.Empty { opening(seq, k, scope, payload, expected) } else {
+    if threadNote(k) && threadScope(scope) { stage } else {
+      if scopeMatches(scope, expected.turn) { afterTurn(stage, k, payload, expected) } else { ReviewStage.Invalid }
+    }
+  }
+consumeEvent(s Progress, raw str, expected Expected) -> Progress
+  { let n = numberAt(raw, "seq"); if s.stage == ReviewStage.Invalid || n <= s.last || wordAt(raw, "threadId") != expected.reviewer { Progress { stage: ReviewStage.Invalid, last: s.last } } else { Progress { stage: advance(s.stage, n, wordAt(raw, "type"), part(raw, "scope"), part(raw, "data"), expected), last: n } } }
+scanLog(xs []str, expected Expected) -> Progress =>
+  xs.fold(Progress { stage: ReviewStage.Empty, last: 0 }, |s, e| consumeEvent(s, e, expected))
+history(raw str, reviewer str, turn str, request str, prompt str, answer str) -> bool
+  { let xs = json_items(raw); has(xs) && scanLog(require(xs), Expected { reviewer: reviewer, turn: turn, request: request, prompt: prompt, answer: answer }).stage == ReviewStage.Finished }
 subject(p str, e str, s str) -> str => p + " " + e + " " + s
 ```
 
@@ -101,7 +123,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| !cut && code == 0 && has(body) | verified = origin(decode(require(body)), input.server, input.parent, input.project, input.host) | OwnerCheck |
+| !cut && code == 0 && has(body) | verified = origin(require(body), input.server, input.parent, input.project, input.host) | OwnerCheck |
 | else | | Unknown |
 
 ### OwnerCheck — fork
@@ -124,7 +146,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| !cut && code == 0 && has(body) | verified = bound(decode(require(body)), input.reviewer, input.parent, input.project, input.host) | InspectCheck |
+| !cut && code == 0 && has(body) | verified = bound(require(body), input.reviewer, input.parent, input.project, input.host) | InspectCheck |
 | else | | Unknown |
 
 ### InspectCheck — fork
@@ -193,7 +215,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| !cut && code == 0 && has(body) | verified = bound(decode(require(body)), input.reviewer, input.parent, input.project, input.host) | ConfirmCheck |
+| !cut && code == 0 && has(body) | verified = bound(require(body), input.reviewer, input.parent, input.project, input.host) | ConfirmCheck |
 | else | | Unknown |
 
 ### ConfirmCheck — fork

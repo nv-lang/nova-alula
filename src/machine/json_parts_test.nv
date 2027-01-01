@@ -1,0 +1,101 @@
+module alula.machine
+
+// json_items and json_field read parts of a serialized JSON value as text; a part that is absent,
+// invalid or of the wrong shape is Null rather than an error.
+
+test "json_items lists the elements of an array in order" {
+    assert(eis(call("json_items", [lit_text("[1,2,3]")]), SomeV(List([Text("1"), Text("2"), Text("3")]))))
+    assert(eis(call("json_items", [lit_text("[]")]), SomeV(List([]Value.new()))))
+    assert(eis(call("json_items", [lit_text("  [ \"a\\\"b\" , null , true , 1.5 ] ")]),
+        SomeV(List([Text("\"a\\\"b\""), Text("null"), Text("true"), Text("1.5")]))))
+    assert(eis(call("json_items", [lit_text("[[1],[2,{\"k\":[]}]]")]), SomeV(List([Text("[1]"), Text("[2,{\"k\":[]}]")]))))
+}
+
+fn part_test_field(i int, key str) -> Expr {
+    ro items = call("json_items", [lit_text(`[{"a":1,"b":[2]},{"b":[2],"a":1},{"a":{"c":null}}]`)])
+    ro item = index_of(call("require", [items]), lit_int(i))
+    call("json_field", [item, lit_text(key)])
+}
+
+test "json_items keeps nested objects as independent serialized values" {
+    assert(eis(part_test_field(0, "a"), SomeV(Text("1"))))
+    assert(eis(part_test_field(0, "b"), SomeV(Text("[2]"))))
+    assert(eis(part_test_field(1, "a"), SomeV(Text("1"))))
+    assert(eis(part_test_field(1, "b"), SomeV(Text("[2]"))))
+    ro nested = call("require", [part_test_field(2, "a")])
+    assert(eis(call("json_field", [nested, lit_text("c")]), SomeV(Text("null"))))
+    assert(eis(call("json_items", [nested]), Null))
+}
+
+test "JSON projection does not promote fractions to integer tokens" {
+    assert(eis(call("json_field", [lit_text(`{"seq":1.0}`), lit_text("seq")]), SomeV(Text("1.0"))))
+    assert(eis(call("json_items", [lit_text(`[{"a":1,"a":2}]`)]), Null))
+}
+
+test "json_items respects the evaluator list budget" {
+    mut parts = []str.new()
+    for _ in 0..MAX_ITEMS { parts.push("0") }
+    ro exact = "[${parts.join(",")}]"
+    ro values = call("require", [call("json_items", [lit_text(exact)])])
+    assert(eis(call("length", [values]), Int(MAX_ITEMS)))
+    parts.push("1")
+    ro over = "[${parts.join(",")}]"
+    assert(eerr(call("json_items", [lit_text(over)])) == "out_of_budget@$")
+}
+
+test "json_items is Null for anything but an array" {
+    for bad in ["", " ", "null", "true", "1", "\"text\"", "{}", "{\"a\":1}", "1 2", "[1,]", "[1 2]", "[", "[1,2", "[[1]]]"] {
+        assert(eis(call("json_items", [lit_text(bad)]), Null))
+    }
+}
+
+test "json_field returns the serialized value of a top-level field" {
+    assert(eis(call("json_field", [lit_text("{\"a\":1}"), lit_text("a")]), SomeV(Text("1"))))
+    assert(eis(call("json_field", [lit_text("{\"a\":{\"x\":[1,null]}}"), lit_text("a")]), SomeV(Text("{\"x\":[1,null]}"))))
+    assert(eis(call("json_field", [lit_text("{\"a\":\"q\\\"z\"}"), lit_text("a")]), SomeV(Text("\"q\\\"z\""))))
+    assert(eis(call("json_field", [lit_text("{\"a\":null}"), lit_text("a")]), SomeV(Text("null"))))
+    assert(eis(call("json_field", [lit_text("{\"a\":[]}"), lit_text("a")]), SomeV(Text("[]"))))
+    assert(eis(call("json_field", [lit_text("{}"), lit_text("a")]), Null))
+}
+
+test "json_field distinguishes a null field from a missing one" {
+    assert(eis(call("json_field", [lit_text("{\"a\":null}"), lit_text("a")]), SomeV(Text("null"))))
+    assert(eis(call("json_field", [lit_text("{\"b\":null}"), lit_text("a")]), Null))
+    assert(eis(call("json_field", [lit_text("{\"a\":null,\"b\":1}"), lit_text("b")]), SomeV(Text("1"))))
+}
+
+test "json_field reads escaped keys" {
+    assert(eis(call("json_field", [lit_text("{\"a\\\"b\":1}"), lit_text("a\"b")]), SomeV(Text("1"))))
+    assert(eis(call("json_field", [lit_text("{\"a\\\"b\":1}"), lit_text("a")]), Null))
+    assert(eis(call("json_field", [lit_text("{\"a\\\\b\":1}"), lit_text("a\\b")]), SomeV(Text("1"))))
+    assert(eis(call("json_field", [lit_text("{\"\\u0410\":1}"), lit_text("А")]), SomeV(Text("1"))))
+    assert(eis(call("json_field", [lit_text("{\"tab\\there\":1}"), lit_text("tab\there")]), SomeV(Text("1"))))
+    assert(eis(call("json_field", [lit_text("{\"k\":1,\"\\u006b\":2}"), lit_text("k")]), Null))
+}
+
+test "json_field is Null for anything but an object member" {
+    for bad in ["", " ", "null", "true", "1", "\"text\"", "[]", "[1]", "{\"a\":1,}", "{\"a\" 1}", "{a:1}", "{", "{\"a\":1", "{\"a\":1}1", "{\"a\":1,\"a\":2}", "{\"a\":1,\"\\u0061\":2}"] {
+        assert(eis(call("json_field", [lit_text(bad), lit_text("a")]), Null))
+    }
+}
+
+test "json_field is not recursive" {
+    assert(eis(call("json_field", [lit_text("{\"a\":{\"b\":1}}"), lit_text("b")]), Null))
+    assert(eis(call("json_field", [lit_text("{\"a\":[{\"b\":1}]}"), lit_text("b")]), Null))
+    assert(eis(call("json_field", [lit_text("{\"a.b\":1}"), lit_text("a.b")]), SomeV(Text("1"))))
+}
+
+test "json_parts require text arguments" {
+    assert(eerr(call("json_items", [lit_int(1)])).starts_with("type_mismatch@"))
+    assert(eerr(call("json_items", [lit_null()])).starts_with("type_mismatch@"))
+    assert(eerr(call("json_field", [lit_text("{\"a\":1}"), lit_int(1)])).starts_with("type_mismatch@"))
+    assert(eerr(call("json_field", [lit_int(1), lit_text("a")])).starts_with("type_mismatch@"))
+}
+
+test "json_parts require the exact arity" {
+    assert(eerr(call("json_items", []Expr.new())).starts_with("bad_arity@"))
+    assert(eerr(call("json_items", [lit_text("[]"), lit_text("x")])).starts_with("bad_arity@"))
+    assert(eerr(call("json_field", [lit_text("{}")])).starts_with("bad_arity@"))
+    assert(eerr(call("json_field", []Expr.new())).starts_with("bad_arity@"))
+    assert(eerr(call("json_field", [lit_text("{}"), lit_text("a"), lit_text("b")])).starts_with("bad_arity@"))
+}
