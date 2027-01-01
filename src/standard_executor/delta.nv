@@ -1,11 +1,53 @@
-// delta.nv - the evidence of a delta, as the owner reads it back: a strict JSON object with exactly the fields
-// version, base, author and sha256 and nothing else. Pure: no file, no command, no Git. The caller supplies
-// the bytes, the expected base and author, the exact patch and the paths that really changed (it does not let this
-// file parse the patch).
+// Owner observations and pure checks for a patch applied to a pinned Git base.
 
 module alula.standard_executor
 
 import std.encoding.json.{Json, JsonObject}
+import std.fs.{Path, create_dir, remove_dir_all, symlink_metadata}
+import std.os.{Proc, real_proc}
+import std.time.duration
+import alula.process_runner.{observed_delta}
+
+// Owner-supplied arguments. This observation alone never authorizes a merge.
+#cfg(os.linux)
+fn check_delta_files(a []str) Fs Io Time -> int {
+    if a.len() != 10 { return 2 }
+    ro root = a[2]
+    ro parent = a[3]
+    ro base = a[4]
+    if !task_base_valid(base) || !hex_digest(a[6]) || !word(a[5]) { return error("invalid delta identity") }
+    if !task_canonical(root) || !task_canonical(parent) || parent == root || parent.starts_with("${root}/") {
+        return error("invalid delta directories")
+    }
+    ro meta = match symlink_metadata(Path.posix(parent)) { Ok(m) => m, Err(_) => return error("missing scratch parent") }
+    if !meta.is_dir() || (meta.mode & 0o077) != 0 { return error("private scratch parent required") }
+    ro allowed = match queue_source(a[7]) { Ok(s) => match task_paths(s) { Ok(v) => v, Err(e) => return error(e) }, Err(e) => return error(e) }
+    ro raw = match queue_source(a[8]) { Ok(s) => s, Err(e) => return error(e) }
+    match symlink_metadata(Path.posix(a[9])) {
+        Ok(m) if m.is_file() && m.len() <= 1048576 => {}
+        _ => return error("expected a regular patch up to 1 MiB")
+    }
+    ro patch = match text_file(a[9]) { Ok(s) => s, Err(e) => return error(e) }
+    if patch.byte_len() > 1048576 { return error("patch exceeds 1 MiB") }
+    ro pin = match delta_identity(raw, base, a[5], patch) { Ok(s) => s, Err(e) => return error(e) }
+    ro scratch = "${parent}/delta-${digest(raw)}"
+    if create_dir(Path.posix(scratch)).is_err() { return error("delta scratch unavailable") }
+    ro observed = if create_dir(Path.posix("${scratch}/objects")).is_ok() {
+        with Proc = real_proc() { observed_delta(root, scratch, base, a[6], patch) }
+    } else { None }
+    if remove_dir_all(Path.posix(scratch)).is_err() { return error("delta cleanup failed") }
+    ro pair = match observed { Some(v) => v, None => return error("delta not verified") }
+    ro tree = pair.0.trim()
+    if !task_base_valid(tree) || pair.0 != "${tree}\n" { return error("invalid delta tree") }
+    ro changed = match task_paths(pair.1) { Ok(v) => v, Err(e) => return error(e) }
+    match delta_changed(changed, allowed) {
+        Ok(_) => { report("${tree} ${pin}"); 0 }
+        Err(e) => error(e)
+    }
+}
+
+#cfg(!os.linux)
+fn check_delta_files(a []str) Fs Io Time -> int => error("delta verification requires Linux")
 
 
 fn delta_text(o JsonObject, name str) -> Result[str, str] {
@@ -35,6 +77,12 @@ fn delta_changed(changed []str, allowed []str) -> Result[(), str] {
 /// by the caller, not read from the JSON), and the changed paths (supplied by the caller, independently of the patch)
 /// are nonempty, unique, a subset of the allowed ones and pairwise disjoint.
 export fn delta_check(raw str, base str, author str, patch str, allowed []str, changed []str) -> Result[str, str] {
+    ro pin = delta_identity(raw, base, author, patch)?
+    delta_changed(changed, allowed)?
+    Ok(pin)
+}
+
+fn delta_identity(raw str, base str, author str, patch str) -> Result[str, str] {
     ro root = match Json.parse(raw) { Ok(v) => v, Err(_) => return Err("evidence is not JSON") }
     ro o = match root.object() { Some(fields) => fields, None => return Err("evidence is not an object") }
     ro names = ["version", "base", "author", "sha256"]
@@ -42,12 +90,12 @@ export fn delta_check(raw str, base str, author str, patch str, allowed []str, c
         if !o.contains(name) { return Err("evidence has no ${name}") }
     }
     if o.len() != names.len() { return Err("evidence has unknown fields") }
-    if (o.get("version").ok_or("missing version")?.int() ?? -1) != 1 { return Err("evidence version is not 1") }
+    ro version = o.get("version").ok_or("missing version")?
+    if (version.int() ?? -1) != 1 || version.to_str() != "1" { return Err("evidence version is not 1") }
     if !task_base_valid(base) || delta_text(o, "base")? != base { return Err("evidence base is not the expected one") }
     if author == "" || delta_text(o, "author")? != author { return Err("evidence author is not the expected one") }
     if patch == "" { return Err("evidence patch is empty") }
     ro sha = delta_text(o, "sha256")?
     if !hex_digest(sha) || sha != digest(patch) { return Err("evidence sha256 is not the digest of the patch") }
-    delta_changed(changed, allowed)?
     Ok(digest(raw))
 }

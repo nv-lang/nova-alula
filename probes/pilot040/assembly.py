@@ -1,6 +1,7 @@
 """Verify the frozen Pilot reference in an isolated index. Never authorize a merge."""
 from hashlib import sha256
 from pathlib import Path
+import json
 import re
 import subprocess
 import sys
@@ -12,7 +13,7 @@ PATCH = "d5160e824e3206499fc38ae1c187a6bfcb2fe27af635e59857939eb769b9f3c6"
 UV = "1cfa32ff59c076ffb6ed735bbc8c18361558661f"
 
 
-def verify(repo, review, checks, root):
+def verify(repo, review, checks, root, cli=None):
     objects = root / "objects"
     objects.mkdir()
     env = dict(PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
@@ -22,6 +23,26 @@ def verify(repo, review, checks, root):
     def git(*args, data=None):
         return subprocess.run(["git", *args], cwd=root, env=env, input=data, check=True,
                               stdout=subprocess.PIPE, timeout=120).stdout
+
+    if cli:
+        checkout = root / "checkout"
+        subprocess.run(["/usr/bin/git", "init", "-q", checkout], check=True, timeout=30,
+                       env=dict(PATH="/usr/bin:/bin", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"))
+        (checkout / ".git/objects/info/alternates").write_text(str(repo / "objects") + "\n")
+        (checkout / ".git/HEAD").write_text(BASE + "\n")
+        pin = sha256(Path("/usr/bin/git").read_bytes()).hexdigest()
+
+    def observe(data, paths, author, digest, expected):
+        if not cli:
+            return
+        evidence = json.dumps(dict(version=1, base=BASE, author=author, sha256=digest)).encode()
+        (root / "paths").write_bytes(b"".join(p + b"\n" for p in sorted(paths)))
+        (root / "evidence").write_bytes(evidence)
+        (root / "patch").write_bytes(data)
+        result = subprocess.run([cli, "check-delta", checkout, root, BASE, author, pin,
+                                 root / "paths", root / "evidence", root / "patch"],
+                                check=True, capture_output=True, timeout=180)
+        assert result.stdout == f"{expected} {sha256(evidence).hexdigest()}\n".encode()
 
     patch = (review / "combined.patch").read_bytes()
     assert sha256(patch).hexdigest() == PATCH
@@ -85,6 +106,7 @@ def verify(repo, review, checks, root):
         allowed = set(declared.splitlines())
         claim = set((job / "claim").read_bytes().splitlines())
         assert changed and changed <= allowed <= claim and not changed & occupied, i
+        observe(delta, allowed, author.decode(), digest, tree)
         occupied.update(changed)
         patches.append(delta)
     git("read-tree", BASE)
@@ -95,6 +117,10 @@ def verify(repo, review, checks, root):
     git("apply", "--cached", "--whitespace=error-all", "-", data=patch)
     assert git("write-tree") == f"{TREE}\n".encode()
     assert git("diff", "--binary", "--abbrev=10", BASE, TREE) == patch
+    # Synthetic test identity for the combined file, never a reviewer receipt.
+    observe(patch, occupied, "fixture-assembly", PATCH, TREE)
+    if cli:
+        print("PASS CLI trees: 12 individual patches and combined patch")
     path = "compiler-codegen/nova_rt/libuv"
     assert git("ls-tree", TREE, path) == f"160000 commit {UV}\t{path}\n".encode()
     assert (checks / "identity").read_bytes().startswith(f"{BASE}\n{TREE}\n".encode())
@@ -104,7 +130,8 @@ def verify(repo, review, checks, root):
 
 
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) != 4:
-        sys.exit("python3 -IB assembly.py BARE_REPO REVIEW_DIR CHECK_DIR")
+    if not __debug__ or len(sys.argv) not in (4, 5):
+        sys.exit("python3 -IB assembly.py BARE_REPO REVIEW_DIR CHECK_DIR [CLI]")
     with tempfile.TemporaryDirectory() as tmp:
-        verify(*(Path(p).resolve(strict=True) for p in sys.argv[1:]), Path(tmp))
+        verify(*(Path(p).resolve(strict=True) for p in sys.argv[1:4]), Path(tmp),
+               Path(sys.argv[4]).resolve(strict=True) if len(sys.argv) == 5 else None)

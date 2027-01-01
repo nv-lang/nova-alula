@@ -59,6 +59,37 @@ fn git_line(root str, args []str) Fs Proc Time -> Option[str] {
     observation_output(run_argv(spec))
 }
 
+// The operator owns the Git checkout and a fresh private scratch directory.
+// Keep even newly written objects outside the checkout.
+fn index_query(root str, scratch str, args []str, data str) Fs Proc Time -> Option[str] {
+    mut argv = ["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "-C", root]
+    argv.append(args)
+    ro spec = Launch { program: "/usr/bin/git", argv, cwd: "/",
+        environment: [LaunchVariable { name: "GIT_CONFIG_NOSYSTEM", value: "1" },
+                      LaunchVariable { name: "GIT_CONFIG_GLOBAL", value: "/dev/null" },
+                      LaunchVariable { name: "GIT_NO_LAZY_FETCH", value: "1" },
+                      LaunchVariable { name: "GIT_INDEX_FILE", value: "${scratch}/index" },
+                      LaunchVariable { name: "GIT_OBJECT_DIRECTORY", value: "${scratch}/objects" },
+                      LaunchVariable { name: "GIT_ALTERNATE_OBJECT_DIRECTORIES", value: "${root}/.git/objects" }],
+        input: data.bytes(), stdout_limit: 131072, stderr_limit: 16384, timeout_ms: 30000 }
+    observation_output(run_argv(spec))
+}
+
+export fn observed_delta(root str, scratch str, base str, git_hash str, patch str) Fs Proc Time -> Option[(str, str)] {
+    if !reader_pin("/usr/bin/git", git_hash) || root.contains(":") || root.contains("\n") { return None }
+    if canonicalize(Path.posix("${root}/.git/objects")).ok()?.display() != "${root}/.git/objects" { return None }
+    ro head = ["rev-parse", "--verify", "HEAD"]
+    if index_query(root, scratch, head, "")? != "${base}\n" { return None }
+    if index_query(root, scratch, ["read-tree", base], "")? != "" { return None }
+    if index_query(root, scratch, ["apply", "--cached", "--whitespace=error-all", "-"], patch)? != "" { return None }
+    ro tree = index_query(root, scratch, ["write-tree"], "")?
+    ro paths = index_query(root, scratch, ["diff", "--cached", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--ignore-submodules=none", "--name-only", base, "--"], "")?
+    if index_query(root, scratch, head, "")? != "${base}\n" { return None }
+    Some((tree, paths))
+}
+
 // Only an existing clean branch at the exact fast-forward target qualifies.
 export fn observed_merge(root str, branch str, sha str, base str, git_hash str) Fs Proc Time -> Option[str] {
     if canonicalize(Path.posix(root)).ok()?.display() != root || !reader_pin("/usr/bin/git", git_hash) { return None }
