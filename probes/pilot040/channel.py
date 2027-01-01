@@ -16,7 +16,9 @@ def unique(pairs):
 
 
 def confirmed(rc, raw, run_id, name, roots):
-    if rc != 1 or len(raw) > 4096 or raw.count(b"\n") != 1 or not raw.endswith(b"\n"):
+    if not run_id or not name or not roots or not all(roots) or any(not 33 <= ord(c) <= 126 for c in run_id):
+        return False
+    if rc != 1 or len(raw) > 4096 or b"\r" in raw or raw.count(b"\n") != 1 or not raw.endswith(b"\n"):
         return False
     try:
         event = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
@@ -65,7 +67,9 @@ def probe(nova, source):
             assert not confirmed(1, raw, rid + "x", name, roots)
             assert not confirmed(1, raw, rid, name + "x", roots)
             assert not confirmed(1, raw, rid, name, roots[::-1])
-            for bad in (b"", raw[:-1], raw * 2, p.stderr, b'{"schema":1,' + raw[1:]):
+            assert confirmed(1, raw.rjust(4096), rid, name, roots)
+            for bad in (b"", raw[:-1], raw * 2, raw.rjust(4097), raw[:-1] + b"\r\n",
+                        p.stderr, b'{"schema":1,' + raw[1:]):
                 assert not confirmed(1, bad, rid, name, roots)
             print("PASS one event, two roots, discovered", json.loads(raw)["discovered_files"])
 
