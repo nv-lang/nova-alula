@@ -1,0 +1,56 @@
+// Isolated D492 preview probe. Copy next to selection_event.nv in a scratch
+// module, together with the production string_field helper. Inherit stdout
+// and stderr separately from the dedicated pipe. No retries or real grants.
+module alula.standard_executor
+import std.os.{Os, args, Command, Ports, Proc, Stdio}
+import std.io.{IoError}
+import std.time.duration
+
+#cfg(os.windows)
+const EVENT_SWITCH = "--selection-events-handle"
+#cfg(!os.windows)
+const EVENT_SWITCH = "--selection-events-fd"
+
+fn selection_probe(nova str, roots []str, id str, skip bool) Proc Io -> Result[(), IoError] {
+    ro name = "AbsentPilot${id}"
+    mut cmd = Command.new(nova)
+    cmd.stdout(Stdio.Inherit)
+    cmd.stderr(Stdio.Inherit)
+    cmd.args(["test", roots[0], roots[1], "--filter", name, "--run-id", id])
+    if skip { cmd.args(["--skip", "AnotherName"]) }
+    consume ports = Ports.new()
+    ports.result_arg(EVENT_SWITCH)?
+    consume child = cmd.start_with(ports)?
+    consume rx = match child.take_result() {
+        Some(consume reader) => reader
+        None => panic("missing dedicated result pipe")
+    }
+    match rx.read_limited(65536, 60.to_seconds())? {
+        Done(consume bytes) => {
+            ro status = child.wait_timeout(10.to_seconds())? ?? panic("runner still alive after EOF")
+            ro code = status.code()
+            ro line = bytes.to_str() ?? panic("invalid selection event encoding")
+            println("run=${id} code=${code} bytes=${bytes.len()} event=${line}")
+            assert(code == 1)
+            if skip {
+                assert(line == "")
+            } else {
+                assert((empty_selection_count(line, code, id, name, roots) ?? 0) > 0)
+                assert(empty_selection_count(line, code, id.concat("x"), name, roots).is_none())
+                assert(empty_selection_count(line, code, id, name, [roots[1], roots[0]]).is_none())
+            }
+            Ok(())
+        }
+        Overflow => panic("selection event overflow")
+        TimedOut => panic("selection event timeout")
+    }
+}
+
+fn main() Os Proc Io -> () {
+    ro a = args()
+    assert(a.len() == 5 && a[4] != "")
+    ro roots = [a[2], a[3]]
+    selection_probe(a[1], roots, a[4].concat("A"), false) ?? panic("empty selection probe failed")
+    selection_probe(a[1], roots, a[4].concat("B"), true) ?? panic("skip probe failed")
+    println("PASS CH-18")
+}
