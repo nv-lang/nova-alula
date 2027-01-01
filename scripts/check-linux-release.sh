@@ -14,34 +14,12 @@ output=$(realpath -e -- "$5")
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 logs=$(mktemp -d -- "$output/alula-linux-release.XXXXXXXX")
-{
-    printf 'source commit: '
-    git rev-parse HEAD
-    git status --short
-    if [[ -e "$js/.git" ]]; then
-        printf 'Alula.js commit: '
-        git -C "$js" rev-parse HEAD
-        git -C "$js" status --short
-    fi
-    sha256sum -- "$cli" "$old_cli" "$identity" "$js/src/index.mjs"
-} > "$logs/inputs.log"
+source scripts/release-evidence.sh
+release_inputs > "$logs/inputs.log"
 printf 'step\texit\n' > "$logs/results.tsv"
 printf 'logs: %s\n' "$logs"
 
 failed=0
-check() {
-    local name=$1 rc=0
-    shift
-    "$@" > "$logs/$name.log" 2>&1 || rc=$?
-    printf '%s\t%s\n' "$name" "$rc" >> "$logs/results.tsv"
-    if (( rc != 0 )); then
-        printf 'FAIL %s (%s) — %s\n' "$name" "$rc" "$logs/$name.log"
-        failed=1
-    else
-        printf 'PASS %s\n' "$name"
-    fi
-}
-
 check_oracle() {
     local version
     version=$(nova --version) || return
@@ -131,6 +109,7 @@ check oracle check_oracle
 check dependency-locks-before record_dependency_locks
 check dependency-pins check_dependency_pins
 
+check release-evidence bash scripts/test-release-evidence.sh
 check examples "$cli" test examples
 check release-pins "$cli" test examples/pins
 review_issuance() {
@@ -140,6 +119,8 @@ review_issuance() {
 check review-issuance review_issuance
 check review-turn python3 -IB probes/pilot040/review_turn.py "$cli"
 check coordinator-freeze python3 -IB probes/pilot040/freeze.py "$cli"
+check child-single python3 -IB probes/child_lifecycle/proof.py "$cli"
+check child-batch python3 -IB probes/child_lifecycle/batch.py "$cli"
 check child-transport python3 -IB probes/child_lifecycle/transport_test.py
 check child-managed python3 -IB probes/child_lifecycle/managed_test.py
 check child-work python3 -IB probes/child_lifecycle/work.py "$cli"
@@ -275,4 +256,5 @@ check service-store-native test_live_store
 check service-store-native-strict test_live_store --strict-effects
 check dependency-locks sha256sum --check "$logs/dependency-locks.sha256"
 
+sha256sum --check --strict --quiet "$logs/steps.sha256" || failed=1
 exit "$failed"
