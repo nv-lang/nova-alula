@@ -1,0 +1,87 @@
+module alula.standard_executor
+import std.text
+
+test "review log: single spawn, prompt, answer and completed turn" {
+    ro request = `{"seq":1,"threadId":"thr_r","type":"client/turn/requested","data":{"source":"spawn","input":[{"type":"text","text":"read"}]}}`
+    ro start = `{"seq":13,"threadId":"thr_r","type":"turn/started","scope":{"turnId":"t-1"}}`
+    ro answer = `{"seq":157,"threadId":"thr_r","type":"item/completed","scope":{"turnId":"t-1"},"data":{"item":{"type":"agentMessage","text":"result"}}}`
+    ro end = `{"seq":160,"threadId":"thr_r","type":"turn/completed","scope":{"turnId":"t-1"},"data":{"status":"completed"}}`
+    ro raw = "[${request},${start},${answer},${end}]"
+    ro prompt = digest("read")
+    assert((attempt_turn(raw, "thr_r", prompt, "result") ?? "") == "t-1")
+    assert(attempt_turn(raw, "thr_r", prompt, "other").is_none())
+    assert(attempt_turn(raw, "thr_r", digest("changed"), "result").is_none())
+    for bad in [raw.replace("spawn", "tell"), raw.replace("thr_r", "thr_x"),
+        raw.replace("157", "13"), raw.replace(end, end.replace("t-1", "t-2")),
+        raw.replace(end, end.replace("completed", "failed")),
+        "[${request},${start},${answer}]", "[${request},${start},${end}]",
+        raw.replace(end, end.concat(",").concat(start.replace("13", "161"))),
+        raw.replace(end, end.concat(",").concat(request.replace("1", "161"))),
+        raw.replace(answer, answer.concat(",").concat(answer.replace("157", "158")))] {
+        assert(attempt_turn(bad, "thr_r", prompt, "result").is_none())
+    }
+}
+
+test "review reader checks owner, idle status, project, queue and host" {
+    ro b = ReviewReader { project: "proj", host: "linux", server: "server", sha256: digest("reader") }
+    ro raw = `{"thread":{"id":"thr_r","parentThreadId":"thr_p","projectId":"proj","status":"idle","queuedMessageCount":0},"environment":{"hostId":"linux"}}`
+    assert(attempt_idle(raw, b, "thr_p", "thr_r"))
+    for bad in [raw.replace("thr_r", "thr_x"), raw.replace("thr_p", "thr_x"),
+        raw.replace("idle", "active"), raw.replace("linux", "other"), raw.replace("0", "1"),
+        raw.replace("proj\"", "else\"")] {
+        assert(!attempt_idle(bad, b, "thr_p", "thr_r"))
+    }
+}
+
+fn attempt_fixture() -> AttemptReview {
+    AttemptReview {
+        repo: "0".repeat(64), instance: "demo", generation: 1, key: "1".repeat(64),
+        wave: 2, slot: 3, attempt: 4, author: "A", reviewer: "R",
+        author_issue: "2".repeat(64), reviewer_issue: "3".repeat(64), prompt: "4".repeat(64),
+        base: "5".repeat(40), tree: "6".repeat(40), patch: "7".repeat(64),
+        rights: "8".repeat(64), checks: "9".repeat(64), snapshot: "a".repeat(64)
+    }
+}
+
+test "attempt v2: fixed vector and exact one-shot reply" {
+    ro a = attempt_fixture()
+    ro evidence = "dc637048449d61ccd4faa732f46d54a3c0d80bcc1eb05af49a5a8b782f48cfae"
+    ro s = "${a.patch} ${evidence} ${a.snapshot}"
+    assert((attempt_subject(a) ?? "") == s)
+    ro yes = "{\"output\":\"ALULA_ACCEPT ${s}\"}"
+    assert(attempt_output(a, yes) ?? false)
+    assert(!(attempt_output(a, yes.replace("ACCEPT", "REJECT")) ?? true))
+    for bad in ["", "{}", "{\"output\":false}", yes.replace("ACCEPT ", "ACCEPT  "),
+            yes.replace("ALULA_ACCEPT", "APPROVE"), yes.replace("output", "text"),
+            yes.replace("ALULA_ACCEPT", "ALULA_REJECT ${s}\\nALULA_ACCEPT"),
+            yes.replace("output", "output\":\"\",\"output"), yes.replace("output", "id\":1,\"output"),
+            yes.replace(evidence, a.patch), yes.replace(a.snapshot, a.patch), yes.replace(a.patch, a.snapshot)] {
+        assert(attempt_output(a, bad).is_none())
+    }
+}
+
+test "attempt v2: old reply cannot authorize a different issuance or scope" {
+    mut a = attempt_fixture()
+    ro s = attempt_subject(a) ?? panic("valid attempt required")
+    ro old = "{\"output\":\"ALULA_ACCEPT ${s}\"}"
+    a.attempt = 5
+    assert(attempt_output(a, old).is_none())
+    a = attempt_fixture()
+    a.rights = digest("extended")
+    assert(attempt_output(a, old).is_none())
+    a = attempt_fixture()
+    a.reviewer_issue = digest("other issuance")
+    assert(attempt_output(a, old).is_none())
+    a = attempt_fixture()
+    a.checks = digest("other reports")
+    assert(attempt_output(a, old).is_none())
+    a = attempt_fixture()
+    a.author = "R"
+    assert(attempt_subject(a).is_none())
+    a = attempt_fixture()
+    a.reviewer_issue = "2".repeat(64)
+    assert(attempt_subject(a).is_none())
+    a = attempt_fixture()
+    a.generation = 0
+    assert(attempt_subject(a).is_none())
+}

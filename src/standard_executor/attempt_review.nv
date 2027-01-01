@@ -1,0 +1,127 @@
+module alula.standard_executor
+
+import std.encoding.json.{Json}
+import std.os.{Os, Proc}
+import std.time.duration
+import alula.process_runner.{bb_observation, bb_review_observation}
+
+// Protocol 2. Inputs come from the executor's private records, never from
+// the published challenge or the reviewer's checkout. Issuance precedes the
+// challenge; neither the challenge nor the reply is part of the prompt.
+type AttemptReview {
+    repo str, instance str, generation int, key str, wave int, slot int, attempt int,
+    author str, reviewer str, author_issue str, reviewer_issue str, prompt str,
+    base str, tree str, patch str, rights str, checks str, snapshot str
+}
+
+fn attempt_subject(a AttemptReview) -> Option[str] {
+    if !word(a.instance) || !word(a.author) || !word(a.reviewer) || a.author == a.reviewer ||
+       a.author_issue == a.reviewer_issue || a.generation < 1 || a.wave < 1 || a.slot < 1 ||
+       a.attempt < 1 || !task_base_valid(a.base) || !task_base_valid(a.tree) ||
+       a.base.byte_len() != a.tree.byte_len() { return None }
+    // Each variable field is a digest, Git id, positive decimal or ASCII word.
+    // LF is therefore unambiguous. Bind both role and position.
+    for pin in [a.repo, a.key, a.author_issue, a.reviewer_issue, a.prompt,
+                a.patch, a.rights, a.checks, a.snapshot] {
+        if !hex_digest(pin) { return None }
+    }
+    ro evidence = digest(["alula-review-v2", a.repo, a.instance, "${a.generation}", a.key,
+        "${a.wave}", "${a.slot}", "${a.attempt}", "author", a.author, a.author_issue,
+        "reviewer", a.reviewer, a.reviewer_issue, a.prompt, a.base, a.tree,
+        a.patch, a.rights, a.checks, a.snapshot].join("\n"))
+    Some("${a.patch} ${evidence} ${a.snapshot}")
+}
+
+// Only for a trusted final output from the single-use reviewer. This parser
+// cannot establish completion or provenance. None is not a negative decision.
+fn attempt_output(a AttemptReview, raw str) -> Option[bool] {
+    if raw.byte_len() > 65536 { return None }
+    ro subject = attempt_subject(a)?
+    ro o = Json.parse(raw).ok()?.object()?
+    if o.len() != 1 { return None }
+    ro reply = string_field(o, "output")?
+    if reply == "ALULA_ACCEPT ${subject}" { return Some(true) }
+    if reply == "ALULA_REJECT ${subject}" { return Some(false) }
+    None
+}
+
+// output alone carries no turn id. Match it against a complete, single-turn
+// log. BB may omit deltas, so seq is strictly increasing but not contiguous.
+fn attempt_turn(raw str, reviewer str, prompt str, reply str) -> Option[str] {
+    ro events = Json.parse(raw).ok()?.array()?
+    mut last = 0
+    mut turn = ""
+    mut requested = false
+    mut seen = false
+    mut done = false
+    for event in events {
+        ro item = event.object()?
+        ro seq = selection_count(item, "seq")?
+        if seq <= last || string_field(item, "threadId")? != reviewer { return None }
+        last = seq
+        ro kind = string_field(item, "type")?
+        if kind == "client/turn/requested" {
+            if requested || seq != 1 { return None }
+            ro request = item.get("data")?.object()?
+            if string_field(request, "source")? != "spawn" { return None }
+            ro inputs = request.get("input")?.array()?
+            if inputs.len() != 1 { return None }
+            ro entry = inputs[0].object()?
+            if string_field(entry, "type")? != "text" || digest(string_field(entry, "text")?) != prompt { return None }
+            requested = true
+        } else if kind == "turn/started" {
+            if !requested || turn != "" { return None }
+            turn = string_field(item.get("scope")?.object()?, "turnId")?
+            if !word(turn) { return None }
+        } else if kind == "turn/completed" || kind == "item/completed" {
+            if done || turn == "" || string_field(item.get("scope")?.object()?, "turnId")? != turn { return None }
+            ro data = item.get("data")?.object()?
+            if kind == "turn/completed" {
+                if !seen || string_field(data, "status")? != "completed" { return None }
+                done = true
+            } else {
+                ro record = data.get("item")?.object()?
+                if string_field(record, "type")? == "agentMessage" {
+                    if seen || string_field(record, "text")? != reply { return None }
+                    seen = true
+                }
+            }
+        } else if kind.starts_with("turn/") && kind != "turn/input/accepted" { return None }
+    }
+    if done { Some(turn) } else { None }
+}
+
+fn attempt_idle(raw str, binding ReviewReader, owner str, reviewer str) -> bool {
+    match attempt_child(raw, binding, owner, reviewer) { Some(ok) => ok, None => false }
+}
+
+fn attempt_child(raw str, binding ReviewReader, owner str, reviewer str) -> Option[bool] {
+    ro data = Json.parse(raw).ok()?.object()?
+    ro child = data.get("thread")?.object()?
+    Some(string_field(child, "id")? == reviewer && string_field(child, "parentThreadId")? == owner &&
+        string_field(child, "projectId")? == binding.project && string_field(child, "status")? == "idle" &&
+        selection_count(child, "queuedMessageCount")? == 0 &&
+        string_field(data.get("environment")?.object()?, "hostId")? == binding.host)
+}
+
+type AttemptDecision { turn str, approved bool, answer_sha256 str }
+
+// A read-only observation. The caller still has to recheck the protected
+// issuance, current snapshot and rights under the owner's lock before use.
+fn read_attempt(a AttemptReview, binding ReviewReader, owner str) Fs Os Proc Time -> Option[AttemptDecision] {
+    if !word(owner) || owner == a.reviewer || attempt_subject(a).is_none() { return None }
+    ro pin = binding.sha256
+    ro status = Json.parse(bb_observation(pin, 0)?).ok()?.object()?
+    ro thread = status.get("thread")?.object()?
+    if string_field(status, "serverId")? != binding.server ||
+       string_field(status.get("project")?.object()?, "id")? != binding.project ||
+       string_field(thread, "id")? != owner ||
+       string_field(thread.get("environment")?.object()?, "hostId")? != binding.host { return None }
+    if !attempt_idle(bb_review_observation(pin, a.reviewer, "show")?, binding, owner, a.reviewer) { return None }
+    ro raw = bb_review_observation(pin, a.reviewer, "output")?
+    ro approved = attempt_output(a, raw)?
+    ro answer = string_field(Json.parse(raw).ok()?.object()?, "output")?
+    ro turn = attempt_turn(bb_review_observation(pin, a.reviewer, "log")?, a.reviewer, a.prompt, answer)?
+    if !attempt_idle(bb_review_observation(pin, a.reviewer, "show")?, binding, owner, a.reviewer) { return None }
+    Some(AttemptDecision { turn, approved, answer_sha256: digest(answer) })
+}
