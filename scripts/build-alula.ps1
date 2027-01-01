@@ -44,8 +44,10 @@ if ($Release) {
     $beforeLocks = @(Get-AlulaLockEvidence)
     $compilerHash = (Get-FileHash -LiteralPath (Get-Command nova -CommandType Application).Source).Hash
 }
+$buildFlags = @('--toolchain', 'clang')
+if ($Release) { $buildFlags += @('--mode', 'release', '--strict-effects') }
 $exe = Join-Path $root 'target/alula.exe'
-& nova build src/alula.nv -o $exe --toolchain clang
+& nova build src/alula.nv -o $exe @buildFlags
 if ($LASTEXITCODE -ne 0) { Write-Error "nova build failed"; exit $LASTEXITCODE }
 if (-not (Test-Path -LiteralPath $exe)) { Write-Error "the build did not leave $exe"; exit 1 }
 
@@ -63,7 +65,7 @@ if ($Test -or $Release) {
         $identity = Join-Path $root 'target/file-identity.exe'
         Push-Location -LiteralPath (Join-Path $root 'probes/file_identity')
         try {
-            & nova build main.nv -o $identity --toolchain clang
+            & nova build main.nv -o $identity @buildFlags
             if ($LASTEXITCODE -ne 0) { throw 'file identity probe build failed' }
         } finally {
             Pop-Location

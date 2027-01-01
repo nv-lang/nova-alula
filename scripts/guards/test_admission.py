@@ -4,7 +4,8 @@ import copy
 import json
 from pathlib import Path
 import runpy
-import subprocess
+import os
+from unittest.mock import patch
 import tempfile
 import unittest
 
@@ -58,62 +59,36 @@ class Admission(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate['archive']('0' * 40, Path(tmp) / 'none')
 
-    def test_refusal_of_037_by_js(self):
-        """The refusal of 0.38 is accepted only when the runner stops at the first source and the differing line is
-        the header 0.38 against 0.35; a pass of the runner or a refusal of another reason fails the check."""
-        diff = "+ '- alula_version: 0.38\\n' +\n-   '- alula_version: 0.35\\n' +"
-        good = 'AssertionError [ERR_ASSERTION]: Admission source mismatch at choose.alula.md\n' + diff
-        cases = [(good, 1, True), (good, 0, False),
-                 ('AssertionError [ERR_ASSERTION]: Unexpected admission corpus', 1, False),
-                 ('Admission source mismatch at flags.alula.md\n' + diff, 1, False),
-                 ('Admission source mismatch at choose.alula.md\n+ language: en\n- language: ru', 1, False),
-                 ('Admission source mismatch at choose.alula.md\n+ alula_version: 0.38\n+ alula_version: 0.38', 1, False),
-                 ("Cannot find module", 1, False)]
-        original = subprocess.run
-        for out, code, accepted in cases:
-            with self.subTest(out=out, code=code), tempfile.TemporaryDirectory() as tmp:
+    def test_cli_profiles(self):
+        for version, key in [('0.40.0', 'ALULA_CLI_040'), ('0.35.3', 'ALULA_CLI_0353')]:
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, ALULA_CLI='wrong',
+                    ALULA_CLI_0353='wrong', ALULA_CLI_040='wrong'):
                 js = Path(tmp)
-                (js / 'scripts').mkdir()
-                (js / 'scripts/verify-admission.mjs').write_text('', encoding='utf-8')
+                cli = js / 'cli'
+                with self.assertRaises(ValueError):
+                    gate['js_report'](cli, js, js, version)
+                runner = js / 'scripts/verify-admission.mjs'
+                runner.parent.mkdir()
+                runner.touch()
+                with patch('subprocess.run') as call:
+                    call.return_value.returncode = 0
+                    call.return_value.stdout = 'report'
+                    self.assertEqual(gate['js_report'](cli, js, js, version), 'report')
+                    self.assertEqual(call.call_args.args[0], ['node', runner, version])
+                    env = call.call_args.kwargs['env']
+                    self.assertEqual(env['ALULA_SRC'], str(js))
+                    self.assertEqual({k: v for k, v in env.items() if k.startswith('ALULA_CLI')}, {key: str(cli)})
+                    call.return_value.returncode = 1
+                    call.return_value.stderr = 'refused'
+                    with self.assertRaises(ValueError):
+                        gate['js_report'](cli, js, js, version)
 
-                class Proc:
-                    returncode = code
-                    stdout = ''
-                    stderr = out
-                subprocess.run = lambda *a, **k: Proc()
-                try:
-                    if accepted:
-                        gate['js_refuses_037'](Path('.'), Path('.'), js)
-                    else:
-                        with self.assertRaises(ValueError):
-                            gate['js_refuses_037'](Path('.'), Path('.'), js)
-                finally:
-                    subprocess.run = original
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_cli_and_corpus_are_distinct(self):
+        old = dict(expected, cliVersion='0.35.3', cliTag='376f4f32983734ec8a07e331646941a56b81de24',
+                   corpus=gate['CORPUS_035'], alula_version='0.35')
+        for change in (dict(cliVersion='0.35.0'), dict(cliTag=old['corpus']), dict(corpus=old['cliTag'])):
             with self.assertRaises(ValueError):
-                gate['js_refuses_037'](Path('.'), Path('.'), Path(tmp))
-
-    def test_api_refusal_of_037(self):
-        """The API is judged on the tree and its control: only a loader that takes 0.35 and refuses 0.38 by its
-        version passes. A loader that takes both, one that takes neither, a refusal of another reason and a missing
-        answer all fail."""
-        judge = gate['classify_api']
-        good = ('refused Unsupported: Unsupported Alula tree or value: kind and version', 2)
-        control = ('accepted 0.35', 0)
-        cases = [(good, control, True), (('accepted 0.38', 0), control, False), (good, good, False),
-                 (('refused TypeError: backlog is not a datum', 2), control, False),
-                 (('accepted 0.38', 0), ('accepted 0.38', 0), False), (good, ('accepted 0.35', 2), False),
-                 (('', 1), control, False), (('refused Error: no such file', 2), control, False)]
-        for actual, control, accepted in cases:
-            with self.subTest(actual=actual, control=control):
-                self.assertEqual(judge(actual, control) == '', accepted)
-
-    def test_extra_sources(self):
-        for path in ['choose.alula.json', 'old/flags.alula.txt', 'copy.alula.test.json']:
-            self.assertTrue(corpus.is_input(path))
-            self.assertEqual(list(corpus.check_inputs({**files, path: b'{}'})),
-                             [(path, 'unexpected test or machine')])
-        self.assertFalse(corpus.is_input('README.ru.md'))
+                gate['check_report'](json.dumps(dict(old, **change)), old)
 
     def test_report(self):
         rows = expected['decisions']

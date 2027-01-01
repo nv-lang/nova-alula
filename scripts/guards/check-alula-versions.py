@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / 'lib'))
 import guardlib
+from machine_version import machine_version
 
 # The older versions every reader of this release keeps; a reader may keep more.
 OLDER = ('0.32', '0.33', '0.34', '0.35', '0.36', '0.37')
@@ -41,7 +42,7 @@ def check(files, report):
     except (ValueError, KeyError, TypeError) as error:
         report('nova.toml', str(error))
         return
-    version = '0.38' if package.startswith(('0.39.', '0.40.')) else package.rsplit('.', 1)[0]
+    version = machine_version(package)
     one('src/alula_cli/help.nv', r'^export const PROGRAM_VERSION = "([^"]+)"', package)
     one('README.md', r'^alula\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', package)
     build = files.get('README.md', '').partition('## Build and check\n')[2].split('\n## ', 1)[0]
