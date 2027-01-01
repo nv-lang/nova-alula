@@ -69,12 +69,12 @@ def case(mode, steps, **changes):
                       prompt="one attempt", patch="a"*64, evidence="b"*64, snapshot="c"*64)
         inputs.update(changes)
         (root / "input.json").write_text(json.dumps(inputs))
-        success = steps == 5 and mode in ("ok", "reject", "before-turn", "interleaved",
+        success = steps == 7 and mode in ("ok", "reject", "before-turn", "interleaved",
                                           "wider-request", "wide", "wide-reject")
         start = ["start", here / "review-turn.alula.md", "--registry", here / "process-registry.md",
                  "--config", "executor.toml", "--input", "input.json"]
         log = root / "trace"
-        if mode == "interrupt":
+        if mode in ("interrupt", "reread-interrupt"):
             child = subprocess.Popen([cli, *start], cwd=root, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
@@ -95,11 +95,11 @@ def case(mode, steps, **changes):
             assert (fixture / "left").exists()
             journal, = (root / ".alula").glob("*/inst.journal")
             before = journal.read_bytes()
-            assert before.count(b"admit process-") == 4 and before.count(b"done process-") == 3
+            assert before.count(b"admit process-") == steps and before.count(b"done process-") == steps - 1
             for _ in range(2):
                 result = run(trace, "--seccomp-bpf", "-f", "-qq", "-e", "trace=execve,execveat",
                              "-o", log, cli, "resume", journal.parent.name, rc=3)
-                assert b"unknown process-4" in result and journal.read_bytes() == before
+                assert f"unknown process-{steps}".encode() in result and journal.read_bytes() == before
                 assert log.read_text().count("execve") == 1
             print("PASS interrupted history, two resumes without launch")
             return
@@ -111,14 +111,20 @@ def case(mode, steps, **changes):
                         if "execve(" in line or "execveat(" in line]
             assert len(launches) == (1 if i else steps + 1), (mode, launches)
             if i:
-                assert result == first and journal.read_bytes() == before
+                assert result == first
+                if steps:
+                    assert journal.read_bytes() == before
+                else:
+                    assert not journal.exists() and not journal.is_symlink()
                 continue
-            for line, op in zip(launches[1:], ("status", "show", "output", "log", "show")):
+            for line, op in zip(launches[1:], ("status", "show", "output", "log", "show", "output", "log")):
                 assert f'execve("{program}", ' + json.dumps([str(program)] + commands[op]) in line, line
             first = result
             instance = result.split()[1].decode()
             journal = root / ".alula" / instance / "inst.journal"
-            before = journal.read_bytes()
+            if not steps:
+                assert not journal.exists() and not journal.is_symlink()
+            before = journal.read_bytes() if steps else b""
             assert before.count(b"admit process-") == before.count(b"done process-") == steps, before
             verdict = ("ALULA_REJECT " if mode in ("reject", "wide-reject") else "ALULA_ACCEPT ") + subject
             expected = ["finished Done", verdict] if success else ["finished Unknown"]
@@ -126,21 +132,21 @@ def case(mode, steps, **changes):
         print("PASS", mode, list(changes), steps)
 
 
-case("wide", 5)
-case("wide-reject", 5)
+case("wide", 7)
+case("wide-reject", 7)
 for mode in ("wide-second-answer", "wide-second-turn", "wide-foreign-thread", "wide-cancelled",
              "wide-late-input", "wide-duplicate-seq", "wide-foreign-turn", "wide-wrong-request",
              "wide-mentions", "wide-final-conflict", "wide-late-cancel",
              "fraction", "boolean", "bad-note", "null-scope", "bad-item", "late-answer",
              "empty-input", "empty-array"):
     case(mode, 4)
-case("interleaved", 5)
-case("wider-request", 5)
+case("interleaved", 7)
+case("wider-request", 7)
 case("interrupt", 4)
-case("before-turn", 5)
+case("before-turn", 7)
 case("before-foreign", 4)
-case("ok", 5)
-case("reject", 5)
+case("ok", 7)
+case("reject", 7)
 for mode in ("bad-server", "bad-owner", "bad-host", "bad-project"):
     case(mode, 1)
 for mode in ("parent", "busy"):
@@ -159,3 +165,12 @@ for field in ("turn", "request", "prompt"):
     case("ok", 4, **{field: "other"})
 for field in ("parent", "busy", "queued", "id", "host", "project"):
     case("second-" + field, 5)
+for mode in ("double-complete", "bad-request-scope", "not-text"):
+    case(mode, 4)
+for mode in ("answer", "output-cut", "output-error"):
+    case("reread-" + mode, 6)
+for mode in ("turn", "seq", "note", "log-cut", "log-error", "interrupt"):
+    case("reread-" + mode, 7)
+for field in ("patch", "evidence", "snapshot"):
+    for bad in ("A"*64, "a"*63, "a"*65, "a"*63 + "g", "a"*63 + "\n"):
+        case("ok", 0, **{field: bad})

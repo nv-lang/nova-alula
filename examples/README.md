@@ -1,14 +1,24 @@
-# Alula 0.39.0 examples
+# Alula 0.40.0 examples
 
-These small machines and their tests illustrate the language. The Nova test module `alula.examples` embeds the core examples. The CLI also runs the scenarios in `chat/` and `admission/`.
+These small machines and their tests illustrate the language. The Nova test module `alula.examples` embeds the core examples. The CLI also runs the scenarios in `chat/`, `admission/` and `pins/`.
 
 ```powershell
 # Load the Nova Oracle environment first: "Build and check" in the root README.md (the version is pinned in oracle.pin)
 New-Item -ItemType Directory -Force target | Out-Null
 nova build --strict-effects --toolchain clang src/alula.nv -o target/alula.exe
-target/alula.exe --version           # CLI 0.39.0, machine format 0.38
-target/alula.exe test examples        # 113 tests (68 in tests/, 39 in chat/, 6 in admission/)
+target/alula.exe --version           # CLI 0.40.0, machine format 0.38
+target/alula.exe test examples        # 117 tests (68 core, 39 chat, 6 admission, 4 pins)
 ```
+
+## Checking a release pin
+
+Run `target/alula.exe test examples/pins` with Alula 0.40. The
+[Pin machine](pins/pin.alula.md) checks both strings with
+`is_lower_hex(value, 64)` before comparing them. Two copies of `af`
+produce `Malformed`. Two different valid digests produce `Different`.
+The caller supplies the protected expected digest and the independently
+computed digest of the delivered file. This check alone says nothing
+about who supplied either string.
 
 ## Retry and progress
 

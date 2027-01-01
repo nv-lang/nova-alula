@@ -7,9 +7,9 @@
 
 ## Parties
 
-| name | id | kind | setting | parse | profile | signals | counter |
+| name | kind | id | setting | parse | profile | signals | counter |
 |---|---|---|---|---|---|---|---|
-| gitlab | gitlab | service | — | — | — | — | attempts |
+| gitlab | service | gitlab | — | — | — | — | attempts |
 
 ## States
 

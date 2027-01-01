@@ -1,7 +1,7 @@
 # Machine: ReviewTurn
 
 - machine: ReviewTurn
-- revision: 2
+- revision: 3
 - alula_version: 0.38
 - language: en
 
@@ -42,6 +42,7 @@ Progress { stage ReviewStage, last int }
 | cut | bool | false | — |
 | code | int | -1 | — |
 | body | ?str | none | — |
+| observed | str | "" | — |
 | verified | bool | false | — |
 | answer | str | "" | — |
 
@@ -108,7 +109,14 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 ## States
 
-- Initial state: Owner
+- Initial state: Pins
+
+### Pins — fork
+
+| Condition | Actions | To |
+|---|---|---|
+| is_lower_hex(input.patch, 64) && is_lower_hex(input.evidence, 64) && is_lower_hex(input.snapshot, 64) | | Owner |
+| else | | Unknown |
 
 ### Owner — appeal
 - Party: reader
@@ -199,7 +207,7 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| verified | | Confirm |
+| verified | observed = require(body) | Confirm |
 | else | | Unknown |
 
 ### Confirm — appeal
@@ -222,7 +230,39 @@ subject(p str, e str, s str) -> str => p + " " + e + " " + s
 
 | Condition | Actions | To |
 |---|---|---|
-| verified | | Done |
+| verified | | RepeatOutput |
+| else | | Unknown |
+
+### RepeatOutput — appeal
+- Party: reader
+- Request: ProcessRequest.RunIt { grant: "output", program: input.program, argv: ["thread", "output", input.reviewer, "--json"], folder: input.folder, stdin: "" }
+
+| Event | Condition | Actions | To |
+|---|---|---|---|
+| response: Completed { code: c, stdout_hex: out, stderr_hex: err, stdout_total: n, stderr_total: m, stdout_truncated: a, stderr_truncated: b } |  | code = c<br>cut = !( !a && !b )<br>body = hex_to_text(out) | RepeatOutputCheck |
+| failure(reason) |  |  | Unknown |
+
+### RepeatOutputCheck — fork
+
+| Condition | Actions | To |
+|---|---|---|
+| !cut && code == 0 && has(body) && report(decode(require(body))) == answer | | RepeatHistory |
+| else | | Unknown |
+
+### RepeatHistory — appeal
+- Party: reader
+- Request: ProcessRequest.RunIt { grant: "log", program: input.program, argv: ["thread", "log", input.reviewer, "--all", "--json"], folder: input.folder, stdin: "" }
+
+| Event | Condition | Actions | To |
+|---|---|---|---|
+| response: Completed { code: c, stdout_hex: out, stderr_hex: err, stdout_total: n, stderr_total: m, stdout_truncated: a, stderr_truncated: b } |  | code = c<br>cut = !( !a && !b )<br>body = hex_to_text(out) | RepeatHistoryCheck |
+| failure(reason) |  |  | Unknown |
+
+### RepeatHistoryCheck — fork
+
+| Condition | Actions | To |
+|---|---|---|
+| !cut && code == 0 && has(body) && require(body) == observed | | Done |
 | else | | Unknown |
 
 ### Done — end

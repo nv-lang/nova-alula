@@ -1,8 +1,8 @@
 # Как работает Алула
 
-## Первый запуск на 0.39.0
+## Первый запуск на 0.40.0
 
-Программа 0.39.0 читает и записывает формат 0.38. Оставьте в таблице
+Программа 0.40.0 читает и записывает формат 0.38. Оставьте в таблице
 `alula_version: 0.38`. Для сборки нужны Oracle 0.1.20, его стандартная
 библиотека и среда исполнения, а также Clang. [Инструкция по сборке](../README.md#build-and-check).
 
@@ -14,7 +14,7 @@ alula test examples
 alula verify examples/retry.alula.json --scenario examples/retry-timeout.scenario.json --progress
 ```
 
-Первая проверка выполняет 113 тестов. Последняя команда намеренно
+Первая проверка выполняет 117 тестов. Последняя команда намеренно
 возвращает код 1. Разберём, почему оба результата верны.
 
 | Какие события получает [Retry](../examples/retry.alula.md) | Что видно в результате |
@@ -401,3 +401,13 @@ python tools/check-alula-translation.py --export-all
 
 - Образцы: [spec/samples/agent-step.alula.md](../spec/samples/agent-step.alula.md) («Шаг агента»; английский близнец — [spec/samples/agent-step.en.alula.md](../spec/samples/agent-step.en.alula.md)) и [spec/samples/meeting-definitions.alula.md](../spec/samples/meeting-definitions.alula.md) («Совещание агентов»).
 - Типы данных и как они работают вместе — [docs/data-types.md](data-types.md).
+
+
+## Как сравнить отпечатки
+
+Выполните `alula test examples/pins`. [Машина Pin](../examples/pins/pin.alula.md)
+сначала проверяет формат обеих строк через `is_lower_hex(value, 64)`
+(в русской записи `строчные_hex`). Две одинаковые строки `af` дают
+`Malformed`, поскольку каждая короче 64 цифр. Корректные строки с разным
+содержимым дают `Different`. Совпадение даёт `Match`. Ожидаемый отпечаток
+берут из доверенной записи выпуска, второй вычисляют по полученному файлу.

@@ -132,6 +132,12 @@ check dependency-locks-before record_dependency_locks
 check dependency-pins check_dependency_pins
 
 check examples "$cli" test examples
+check release-pins "$cli" test examples/pins
+check review-turn python3 -IB probes/pilot040/review_turn.py "$cli"
+check coordinator-freeze python3 -IB probes/pilot040/freeze.py "$cli"
+check child-transport python3 -IB probes/child_lifecycle/transport_test.py
+check child-managed python3 -IB probes/child_lifecycle/managed_test.py
+check child-work python3 -IB probes/child_lifecycle/work.py "$cli"
 check guards sh scripts/guards/run-all.sh --ci
 check ordered python3 tools/test_ordered_comparison.py "$cli"
 check migration python3 tools/test_migrate_238.py --alula "$cli"
