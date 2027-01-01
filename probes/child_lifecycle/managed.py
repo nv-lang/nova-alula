@@ -33,10 +33,11 @@ GIT_PROBE = r"""
 import json, os, subprocess, sys
 p = json.load(sys.stdin)
 def git(*args):
-    return subprocess.check_output(["git", "--no-optional-locks", "-C", p, *args])
+    return subprocess.check_output(["git", "--no-optional-locks", "--no-replace-objects",
+                                    "-c", "core.fsmonitor=false", "-C", p, *args])
 if (not os.path.isabs(p) or os.path.realpath(p) != p
         or git("rev-parse", "--show-toplevel").decode().rstrip("\n") != p
-        or git("status", "--porcelain=v1", "--ignored", "--untracked-files=all", "-z")):
+        or git("status", "--porcelain=v1", "--ignored", "--ignore-submodules=none", "--untracked-files=all", "-z")):
     sys.exit(1)
 print(json.dumps([git("symbolic-ref", "--quiet", "HEAD").decode().rstrip("\n"),
                   git("rev-parse", "--verify", "HEAD").decode().rstrip("\n")]))
@@ -167,7 +168,7 @@ def dispatch(operation, ticket, root, host, run=bb, inspect=checkout, missing=ab
     stamp = hashlib.sha256(raw).hexdigest()
 
     def evidence():
-        work_evidence(data, root)
+        work_evidence(data, root, managed=True)
         require(report != record and not report.is_symlink() and report.is_file()
                 and report.stat().st_size > 0 and not record.is_symlink()
                 and record.read_bytes() == raw and
@@ -234,6 +235,7 @@ def dispatch(operation, ticket, root, host, run=bb, inspect=checkout, missing=ab
             # BB reads during archive_once may span a checkout change.
             if action == "archive":
                 verify_checkout()
+                require(binding.observe(run)["archivedAt"] is None, "archive state changed")
             return run(action, child)
 
         if operation == "archive":

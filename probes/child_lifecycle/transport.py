@@ -120,13 +120,16 @@ def unique(pairs):
     return result
 
 
-def work_evidence(data, root):
-    """Local protected owner store. Only the exact fast-forward profile."""
+def work_evidence(data, root, *, managed=False):
+    """Local protected owner store. Managed transfers require an extra reviewed report."""
     if data["policy"] != "work":
         return
     work = data.get("work")
     require(isinstance(work, dict), "missing work binding")
-    candidate = data["head"]
+    candidate = work.get("transfer", data["head"])
+    if "transfer" in work:
+        require(managed and re.fullmatch("[a-f0-9]{40}", data["head"])
+                and data["head"] != candidate, "invalid transfer profile")
     base = work["base"]
     require(re.fullmatch("[a-f0-9]{40}", candidate) and
             re.fullmatch("[a-f0-9]{40}", base) and candidate != base, "invalid revision")
@@ -175,11 +178,17 @@ def work_evidence(data, root):
     reports = work["reports"]
     require(isinstance(reports, list) and reports and len(set(reports)) == len(reports), "invalid reports")
     hashes = hashlib.sha256()
+    transfer = None
+    if "transfer" in work:
+        require(len(reports) >= 2, "missing transfer report")
     for name in reports:
         path = Path(name)
         require(path.is_absolute() and path.resolve(strict=True) == path and path.is_file()
                 and path.stat().st_size <= 268435456, "invalid report")
-        hashes.update(hashlib.sha256(path.read_bytes()).hexdigest().encode())
+        content = path.read_bytes()
+        if "transfer" in work and name == reports[-1]:
+            transfer = content
+        hashes.update(hashlib.sha256(content).hexdigest().encode())
     require(hashes.hexdigest() == work["evidence"], "reports changed")
 
     def git(*args):
@@ -194,6 +203,10 @@ def work_evidence(data, root):
 
     require(git("rev-parse", "--show-toplevel").decode().rstrip("\n") == repo.as_posix()
             and current(), "wrong release checkout")
+    if transfer is not None:
+        from transfer import document
+        bundle = root / (data["ticket"] + ".bundle")
+        require(transfer == document(data, bundle, git), "unconfirmed transfer")
     git("merge-base", "--is-ancestor", base, candidate)
     patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary",
                 "--full-index", base, candidate, "--")

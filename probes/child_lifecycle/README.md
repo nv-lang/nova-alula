@@ -103,10 +103,33 @@ child commit. Include a work object with the following fields:
   commit in the decision, not a patch digest.
 
 The final instance must have the matching review and merge events in
-order. A decision alone cannot replace the merge receipt. Squash,
-partial transfers, subsequent branch movement and mismatched decisions
-require separate reconciliation. No operation here merges code.
+order. A decision alone cannot replace the merge receipt. Branch movement or a changed
+decision requires separate reconciliation. No operation here merges code.
 
 Run `python3 -IB probes/child_lifecycle/work.py /absolute/path/to/alula`
 on Linux. This combines the real executor and a private Git fast-forward
 with a simulated BB log and simulated environment operations.
+
+## Managed selective transfer on Linux
+
+By default the release candidate must equal the child head. To select a
+different candidate explicitly, set work.transfer to its full commit ID
+before review. Keep head pinned to the original child. The patch, review
+and merge receipt cover the actual release candidate. Both commits must
+descend from base. There is no fallback from a failed exact check.
+
+Quiesce all writers through teardown. With the child still at head,
+preserve a self-contained `git bundle create /owner/TICKET.bundle HEAD` in
+the private ticket directory. Persist the bundle before review. Include
+the exact bytes of transfer.document(data, bundle, git) last in reports
+after the test results. The git callback returns raw Git stdout from the
+release repository. The reviewer must inspect the retained, edited,
+added and identical paths, including deletions. A common path alone
+cannot prove that particular lines were accepted.
+
+Before cleanup the probe imports the bundle into an empty bare repository,
+checks connectivity and recomputes the inventory and bundle digest.
+The bundle remains with the owner. This profile covers committed UTF-8
+paths with ordinary Git blobs. Changed gitlinks and disjoint path sets
+require manual reconciliation. External objects such as LFS content
+need separate preservation. Keep the unmanaged profile on exact commits.

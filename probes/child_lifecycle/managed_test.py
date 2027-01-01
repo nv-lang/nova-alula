@@ -83,6 +83,21 @@ class ManagedTransport(unittest.TestCase):
                                 lambda path: self.current, self.missing,
                                 lambda: self.elapsed, self.tick)
 
+    def test_turn_during_final_checkout(self):
+        class Checkout(list):
+            def __eq__(self, value):
+                if self.checked:
+                    thread["queuedMessageCount"] = 1
+                self.checked = True
+                return super().__eq__(value)
+        thread = self.thread
+        self.current = Checkout(self.current)
+        self.current.checked = False
+        with self.assertRaises(managed.Refused):
+            self.invoke("archive")
+        self.assertEqual(thread["queuedMessageCount"], 1)
+        self.assertEqual(self.effects, [])
+
     def test_release_moves_during_child_listing(self):
         original = self.command
         def move(op, child):

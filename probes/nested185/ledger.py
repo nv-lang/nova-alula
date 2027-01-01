@@ -12,7 +12,7 @@ def digest(b):
     return sha256(b).hexdigest()
 
 
-def proof(cli, root, owner="owner", reviewer="other"):
+def proof(cli, root, owner="owner", reviewer="other", extra=None):
     fixture = Path(__file__).parent
     for name in ("child.alula.md", "merge.alula.md", "registry.md", "bb_double.py"):
         shutil.copyfile(fixture / name, root / name)
@@ -40,18 +40,29 @@ def proof(cli, root, owner="owner", reviewer="other"):
         return g("rev-parse", "HEAD")
 
     g("init", "-q", "--initial-branch=release")
+    if extra:
+        (repo / "deleted").write_text("obsolete")
+        g("add", "deleted")
     base = commit("base")
     g("switch", "-qc", "candidate")
+    if extra:
+        g("rm", "deleted")
+        (repo / "same").write_bytes(b"\x00same")
+        (repo / "added").write_text("owner")
+        g("add", "same", "added")
     sha = commit("candidate")
     g("switch", "-q", "release")
     d = root / ".alula" / "demo"
     snap = d / "inst.snapshot"
     report = root / "report"
     report.write_bytes(b"passed")
-    evidence = digest(digest(report.read_bytes()).encode())
+    reports = [report]
+    if extra:
+        reports.append(extra(repo, base, sha))
+    evidence = digest("".join(digest(path.read_bytes()) for path in reports).encode())
     policy = dict(version=1, state="Review", signal="decide", owner=owner,
                   reviewer=reviewer, after=7, instance=str(d), candidate="candidate",
-                  evidence="evidence", reported="", reports=[str(report)],
+                  evidence="evidence", reported="", reports=list(map(str, reports)),
                   required={"output": 2}, output={"approved": "decision"},
                   source=dict(project="project", host="host", server="server",
                               sha256=digest(reader.read_bytes())),
@@ -108,9 +119,11 @@ def proof(cli, root, owner="owner", reviewer="other"):
     dirty.touch()
     refused(*merge)
     dirty.unlink()
-    report.write_bytes(b"passed ")
-    refused(*merge)
-    report.write_bytes(b"passed")
+    for path in reports:
+        saved = path.read_bytes()
+        path.write_bytes(saved + b" ")
+        refused(*merge)
+        path.write_bytes(saved)
     write("events.json", [])
     refused(*merge)
     write("events.json", [event])
