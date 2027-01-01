@@ -13,7 +13,11 @@ registry to `render` to keep these declarations out of generated Markdown.
 ## Checking executable reads on Linux
 
 Run `python3 -IB probes/check_plan/proof.py /absolute/path/to/alula --trace-reads`
-with strace on PATH. The three successful commands use one executable and
+with strace on PATH. The eight scenarios run without tracing. The first
+reports elapsed seconds for preparation, resume and replay. A separate
+fresh run under strace counts opens and launches only. Tracing itself
+can significantly increase wall time, so use the untraced run for timing.
+The three successful commands use one executable and
 one checkout. Preparation reads the executable once. Resume reads it once
 for the manifest and twice per command, at admission and handoff. Replaying
 the completed plan reads it zero times and starts no commands.

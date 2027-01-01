@@ -19,7 +19,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def exercise(root, mode, code):
+def exercise(root, mode, code, trace_reads=False):
     repo, _ = prepare(root)
     ledger = root / "runs"
     snap = sp.check_output([cli, "snapshot-id", repo, program], timeout=30).decode().strip()
@@ -43,16 +43,20 @@ def exercise(root, mode, code):
     start = [cli, "prepare", here / "check_plan.alula.md", "--id", "verify",
              "--registry", here / "registry.md", "--config", "executor.toml", "--input", "input.json"]
     def invoke(args, **options):
-        if "--trace-reads" not in sys.argv or mode != "stderr":
-            return sp.run(args, cwd=root, timeout=60, **options)
+        if not trace_reads:
+            begin = time.monotonic()
+            result = sp.run(args, cwd=root, timeout=60, **options)
+            if mode == "stderr":
+                print("untraced", "replay" if replaying else args[1],
+                      "seconds", round(time.monotonic() - begin, 3))
+            return result
         trace = root / "reads.trace"
-        begin = time.monotonic()
         p = sp.run(["strace", "-f", "-qq", "-s", "4096", "-e", "trace=openat,execve",
                     "-o", trace, *args], cwd=root, timeout=60, **options)
         lines = trace.read_text().splitlines()
         reads = sum(f'openat(AT_FDCWD, "{program}", O_RDONLY' in line for line in lines)
         launches = sum(f'execve("{program}",' in line for line in lines)
-        print(args[1], "opens", reads, "launches", launches, "seconds", round(time.monotonic() - begin, 3))
+        print("traced", "replay" if replaying else args[1], "opens", reads, "launches", launches)
         # One observation per preflight, then a fresh admission and handoff per command.
         expected = (1, 0) if args[1] == "prepare" else ((0, 0) if replaying else (7, 3))
         assert (reads, launches) == expected
@@ -105,3 +109,7 @@ for mode, code in [("stderr", 0), ("one", 1), ("seven", 7), ("ten", 10), ("e255"
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp), mode, code)
         print("PASS", mode)
+
+if "--trace-reads" in sys.argv:
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(Path(tmp), "stderr", 0, trace_reads=True)
