@@ -133,6 +133,11 @@ check dependency-pins check_dependency_pins
 
 check examples "$cli" test examples
 check release-pins "$cli" test examples/pins
+review_issuance() {
+    require_build_prerequisites || return
+    bash probes/pilot040/issuance/run.sh "$cli"
+}
+check review-issuance review_issuance
 check review-turn python3 -IB probes/pilot040/review_turn.py "$cli"
 check coordinator-freeze python3 -IB probes/pilot040/freeze.py "$cli"
 check child-transport python3 -IB probes/child_lifecycle/transport_test.py

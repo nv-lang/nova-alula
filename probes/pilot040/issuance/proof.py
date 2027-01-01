@@ -1,5 +1,5 @@
 from pathlib import Path
-import hashlib,subprocess,os,json,tempfile
+import hashlib,subprocess,os,json,tempfile,sys
 root=Path(__file__).parent.resolve()
 def sha(b):return hashlib.sha256(b if isinstance(b,bytes) else b.encode()).hexdigest()
 def js(o):return json.dumps(o,separators=(',',':'))
@@ -59,6 +59,8 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
  fd=os.open(d,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
  try:os.link(d/'task',d/'challenge');raise AssertionError
  except FileExistsError:pass
+ if len(sys.argv)>1:
+  subprocess.run([sys.executable,'-IB',root/'compare_turn.py',sys.argv[1],d,bb],check=True)
  for mode in 'accept reject parent busy tell prompt answer reuse partial huge legacy missing foreign duplicate turn empty late extra lost change'.split():
   put('mode',mode)
   probe('check',dict(accept=0,reject=2).get(mode,3))

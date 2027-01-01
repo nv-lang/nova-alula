@@ -22,6 +22,29 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def evidence(x):
+    fields = ["alula-review-v2", x["repo"], x["instance"], str(x["generation"]), x["key"],
+              str(x["wave"]), str(x["slot"]), str(x["attempt"]), "author", x["author"],
+              x["author_issue"], "reviewer", x["reviewer"], x["reviewer_issue"],
+              sha(x["prompt"].encode()), x["base"], x["tree"], x["patch"], x["rights"],
+              x["checks"], x["snapshot"]]
+    return sha("\n".join(fields).encode())
+
+
+def issue(program, folder, role, actor, prompt):
+    argv = [str(program), "thr_p", "thread", "spawn", "--prompt-file",
+            str(folder / (role + ".agent") / "prompt"), "--json"]
+    prefix = "\n".join(json.dumps(arg) for arg in argv)
+    manifest = prefix + "\n" + sha(prompt.encode())
+    request = json.dumps(dict(instruction="PilotSpawn", input=sha(manifest.encode())), separators=(",", ":"))
+    pin = sha(request.encode())
+    issued = sha(f"pilot-{pin}:agent-1".encode())
+    receipt = json.dumps(dict(key=issued, digest=pin, answer=actor), separators=(",", ":"))
+    record = dict(prefix=prefix, issued=issued, receipt=receipt,
+                  completed=f"instance pilot-{pin}\nfinished Done\n{actor}\n")
+    return pin, {"$record": "Issue", "fields": record}
+
+
 def case(mode, steps, **changes):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -34,9 +57,6 @@ def case(mode, steps, **changes):
         program.chmod(0o700)
         fixture = root / "fixture"
         (fixture / "reviewer.agent").mkdir(parents=True)
-        (fixture / "reviewer.agent/prompt").write_text("one attempt")
-        subject = " ".join(c * 64 for c in "abc")
-        (fixture / "challenge").write_text(subject)
         (fixture / "mode").write_text(mode)
         env = dict(PATH="/usr/bin:/bin", HOME=tmp, GIT_CONFIG_NOSYSTEM="1")
         if "LD_LIBRARY_PATH" in os.environ:
@@ -66,10 +86,38 @@ def case(mode, steps, **changes):
             f'timeout_ms = 5000\nstdout_limit = {limit}\nstderr_limit = 1024\n')
         inputs = dict(program=str(program), folder=str(repo), reviewer="thr_r", author="thr_a",
                       server="server", parent="thr_p", project="proj", host="linux", turn="t-1", request="req",
-                      prompt="one attempt", patch="a"*64, evidence="b"*64, snapshot="c"*64)
+                      prompt="one attempt", patch="a"*64, snapshot="c"*64, repo="0"*64,
+                      instance="demo", generation=1, key="1"*64, wave=2, slot=3, attempt=4,
+                      author_prompt="author", base="5"*40, tree="6"*40,
+                      rights="8"*64, checks="9"*64)
+        if mode == "utf8":
+            inputs.update(prompt="Проверка\nАлула", base="5"*64, tree="6"*64, attempt=123)
+        (fixture / "reviewer.agent/prompt").write_bytes(inputs["prompt"].encode())
+        for role in ("author", "reviewer"):
+            prompt = inputs["prompt" if role == "reviewer" else "author_prompt"]
+            inputs[role + "_issue"], inputs[role + "_record"] = issue(program, fixture, role, inputs[role], prompt)
+        inputs["evidence"] = evidence(inputs)
         inputs.update(changes)
+        if mode == "swap":
+            inputs["author_issue"], inputs["reviewer_issue"] = inputs["reviewer_issue"], inputs["author_issue"]
+        if mode == "same":
+            inputs["author_issue"] = inputs["reviewer_issue"]
+        if mode.startswith("alter-"):
+            _, role, field = mode.split("-")
+            record = inputs[role + "_record"]["fields"]
+            if field == "pair":
+                record["issued"] = "0"*64
+                record["receipt"] = json.dumps(dict(json.loads(record["receipt"]), key=record["issued"]))
+            elif field in ("answer", "digest", "key"):
+                record["receipt"] = json.dumps(dict(json.loads(record["receipt"]), **{field: "f"*64}))
+            else:
+                record[field] += "x"
+        if mode in ("malformed", "same"):
+            inputs["evidence"] = evidence(inputs)
+        subject = " ".join(inputs[key] for key in ("patch", "evidence", "snapshot"))
+        (fixture / "challenge").write_text(subject)
         (root / "input.json").write_text(json.dumps(inputs))
-        success = steps == 7 and mode in ("ok", "reject", "before-turn", "interleaved",
+        success = steps == 7 and mode in ("ok", "utf8", "reject", "before-turn", "interleaved",
                                           "wider-request", "wide", "wide-reject")
         start = ["start", here / "review-turn.alula.md", "--registry", here / "process-registry.md",
                  "--config", "executor.toml", "--input", "input.json"]
@@ -160,8 +208,8 @@ for mode in ("turn", "missing", "foreign", "duplicate", "extra", "tell", "prompt
 for field in ("host", "project", "parent", "server"):
     case("ok", 1, **{field: "other"})
 for field in ("patch", "evidence", "snapshot"):
-    case("ok", 3, **{field: "d"*64})
-for field in ("turn", "request", "prompt"):
+    case("ok", 0, **{field: "d"*64})
+for field in ("turn", "request"):
     case("ok", 4, **{field: "other"})
 for field in ("parent", "busy", "queued", "id", "host", "project"):
     case("second-" + field, 5)
@@ -174,3 +222,23 @@ for mode in ("turn", "seq", "note", "log-cut", "log-error", "interrupt"):
 for field in ("patch", "evidence", "snapshot"):
     for bad in ("A"*64, "a"*63, "a"*65, "a"*63 + "g", "a"*63 + "\n"):
         case("ok", 0, **{field: bad})
+case("utf8", 7)
+for field in ("repo", "key", "author_issue", "reviewer_issue", "checks", "rights"):
+    case("ok", 0, **{field: "e"*64})
+for field in ("wave", "generation", "slot", "attempt"):
+    case("ok", 0, **{field: 10})
+    case("malformed", 0, **{field: 0})
+for field in ("base", "tree"):
+    case("ok", 0, **{field: "e"*40})
+    case("malformed", 0, **{field: "e"*64})
+for field in ("instance", "author", "reviewer", "prompt"):
+    case("ok", 0, **{field: "other"})
+for field in ("instance", "author", "reviewer"):
+    case("malformed", 0, **{field: "split\nfield"})
+case("same", 0)
+case("malformed", 0, instance="a"*129)
+case("swap", 0)
+case("ok", 0, author_prompt="different")
+for role in ("author", "reviewer"):
+    for field in ("prefix", "issued", "answer", "digest", "key", "pair", "completed", "receipt"):
+        case(f"alter-{role}-{field}", 0)

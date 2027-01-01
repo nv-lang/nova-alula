@@ -12,6 +12,12 @@ cp --parents tools/service_call_{backend,store,protection}.py probes/check_plan/
 cp probes/pilot040/issuance/{proof.py,bb-double} "$D/"
 cp probes/pilot040/issuance/checkattempt.nv "$D/src/"
 cp probes/pilot040/issuance/attempt_probe.nv "$D/src/standard_executor/"
+args=()
+if (( $# > 0 )); then
+    args=("$(realpath -e -- "$1")")
+    cp probes/pilot040/{review-turn.alula.md,process-registry.md} "$D/"
+    cp probes/pilot040/issuance/compare_turn.py "$D/"
+fi
 cd "$D"
 NOVA_MULTI_TU_JOBS=2 nova build --strict-effects --toolchain clang src/checkattempt.nv -o attempt >atb.log 2>&1 || { tail -15 atb.log; exit 1; }
-python3 -IB proof.py
+python3 -IB proof.py "${args[@]}"
