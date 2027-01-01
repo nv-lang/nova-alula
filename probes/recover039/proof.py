@@ -346,17 +346,28 @@ def case_owner():
         # The journal of another owner is another review: the first pin is stale there.
         run(other, "--apply", other, fp1, rc=3, authority=AUTH)
         assert names(other, "outbox") == []
-        # A changed owner in the folder of a started batch is a changed input.
+        # Mutate one field at a time after the reviewed fingerprint was issued.
         original = (root / "manifest.json").read_bytes()
-        m = json.loads(original)
-        m["owner"] = "owner-2"
-        (root / "manifest.json").write_bytes(json.dumps(m).encode())
-        before = tree(root)
-        for mode in (["--plan", root, "--json"], ["--apply", root, fp1], ["--reconcile", root, "--json"]):
-            _, err = run(root, *mode, rc=3, authority=AUTH)
-            assert "manifest.json changed since --init" in err, err
-        run(root, "--init", root, rc=3)
-        assert tree(root) == before, "a refused command changed the folder"
+        changes = dict(batch="release-2", limit=3, width=50, scope="grant-2",
+                       owner="owner-2", revision=2, authority="auth-2")
+        for field in [*changes, "key", "intent", "order"]:
+            m = json.loads(original)
+            if field == "order":
+                m["items"].reverse()
+            elif field in ("key", "intent"):
+                m["items"][0][field] = "other"
+            else:
+                m[field] = changes[field]
+            assert m != json.loads(original), field
+            write(root / "manifest.json", json.dumps(m).encode())
+            before = tree(root)
+            for mode in (["--plan", root, "--json"], ["--apply", root, fp1], ["--reconcile", root, "--json"]):
+                _, err = run(root, *mode, rc=3, authority=m["authority"])
+                assert err.strip() in ("alula recover: manifest.json changed since --init",
+                                       "alula recover: batch manifest changed"), (field, err)
+                assert tree(root) == before, (field, mode)
+            run(root, "--init", root, rc=3)
+            assert tree(root) == before, field
         run(other, "--apply", other, fp2, rc=1, authority=AUTH)
         assert len(names(other, "outbox")) == 3
         # The authority is asked of the environment, not of the fingerprint.
