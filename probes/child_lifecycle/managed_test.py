@@ -113,6 +113,182 @@ class ManagedTransport(unittest.TestCase):
             self.assertEqual(self.invoke(operation), operation + ":t")
         self.assertEqual(self.effects, ["archive", "stop"])
 
+    def removing(self):
+        # Both captured Selectel handovers reported error during removal.
+        self.env.update(path=self.data["path"], status="error", lifecycle=dict(
+            phase="teardown", teardown=dict(status="running", needsRecovery=False)))
+
+    def test_running_teardown_is_only_an_observation_during_clean(self):
+        self.stopped()
+        self.removing()
+        for op in ("archive", "stop", "verify"):
+            with self.subTest(operation=op), self.assertRaises(managed.Refused):
+                self.invoke(op)
+        self.assertEqual(self.elapsed, 0)
+        self.assertEqual(self.probes, [])
+        self.after = 9
+        self.assertEqual(self.invoke("clean"), "clean:t")
+        self.assertEqual(self.elapsed, 9)
+        self.assertEqual(self.invoke("verify"), "verify:t")
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertEqual(self.probes, ["/copies/thr_c-1", self.data["scratch"]] * 4)
+
+    def test_retiring_then_running_then_removed(self):
+        self.stopped()
+        tick = self.tick
+
+        def transition(dt):
+            tick(dt)
+            if self.elapsed == 303:
+                self.removing()
+
+        self.after, self.tick = 306, transition
+        self.assertEqual(self.invoke("clean"), "clean:t")
+        self.assertEqual(self.elapsed, 306)
+        self.assertEqual(self.invoke("verify"), "verify:t")
+        self.assertEqual(self.effects, ["archive", "stop"])
+
+    def test_running_cannot_hide_a_changed_owner_or_archive(self):
+        self.stopped()
+        self.removing()
+        for obj, key, bad in [
+            (self.thread, "archivedAt", 456), (self.thread, "parentThreadId", "thr_x"),
+            (self.env, "environmentProviderInstanceKey", "thr_c-2"),
+            (self.env, "branchName", "new"), (self.env, "path", "/foreign"),
+        ]:
+            def drift(dt):
+                self.elapsed += dt
+                obj[key] = bad
+
+            original = obj[key]
+            self.elapsed, self.tick = 0, drift
+            with self.subTest(field=key), self.assertRaises(managed.Refused):
+                self.invoke("clean")
+            self.assertEqual(self.elapsed, 3)
+            self.assertFalse((self.root / ".t.clean").exists())
+            obj[key] = original
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertEqual(self.probes, [])
+
+    def test_other_provider_errors_require_reconciliation(self):
+        self.stopped()
+        self.removing()
+        life = self.env["lifecycle"]
+        teardown = life["teardown"]
+        for obj, key, bad in [
+            (self.thread, "archivedAt", None), (self.thread, "archivedAt", 456),
+            (self.env, "path", None), (self.env, "status", "ready"),
+            (life, "phase", "unknown"), (life, "teardown", None),
+            (teardown, "needsRecovery", True), (teardown, "needsRecovery", None),
+            (teardown, "needsRecovery", 0), (teardown, "status", "failed"),
+            (teardown, "status", "removed"), (teardown, "status", "waiting"),
+        ]:
+            original, obj[key] = obj[key], bad
+            with self.subTest(field=key, bad=bad), self.assertRaises(managed.Refused):
+                self.invoke("clean")
+            obj[key] = original
+        self.assertEqual(self.elapsed, 0)
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertFalse((self.root / ".t.clean").exists())
+
+    def test_running_never_restarts_the_retirement_deadline(self):
+        self.stopped()
+
+        def hang(dt):
+            self.elapsed += dt
+            if self.elapsed >= 303:
+                self.removing()
+
+        self.tick = hang
+        with self.assertRaisesRegex(managed.Refused, "timed out"):
+            self.invoke("clean")
+        self.assertEqual(self.elapsed, 480)
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertFalse((self.root / ".t.clean").exists())
+
+    def test_late_provider_answer_does_not_confirm_cleanup(self):
+        self.stopped()
+        self.removing()
+        original = self.command
+
+        def slow(op, child):
+            result = original(op, child)
+            if self.elapsed:
+                self.elapsed += 480
+            return result
+
+        self.command = slow
+        with self.assertRaisesRegex(managed.Refused, "timed out"):
+            self.invoke("clean")
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertEqual(self.probes, [])
+        self.assertFalse((self.root / ".t.clean").exists())
+
+    def test_a_reappearing_path_after_running_prevents_a_receipt(self):
+        self.stopped()
+        self.removing()
+        tick = self.tick
+        for path in ("/copies/thr_c-1", self.data["scratch"]):
+            self.removing()
+            self.elapsed, self.tick = 0, tick
+            self.probes.clear()
+            self.returning = path, 2
+            with self.subTest(path=path), self.assertRaises(managed.Refused):
+                self.invoke("clean")
+            self.assertEqual(self.elapsed, 3)
+            self.assertFalse((self.root / ".t.clean").exists())
+        self.assertEqual(self.effects, ["archive", "stop"])
+
+    def test_retiring_cannot_return_to_active(self):
+        self.stopped()
+        def reverse(dt):
+            self.elapsed += dt
+            if self.elapsed == 3:
+                self.env["lifecycle"]["phase"] = "active"
+            else:
+                self.retire()
+        self.tick = reverse
+        with self.assertRaisesRegex(managed.Refused, "reversed"):
+            self.invoke("clean")
+        self.assertFalse((self.root / ".t.clean").exists())
+        self.assertEqual(self.effects, ["archive", "stop"])
+
+    def test_running_then_retiring_is_not_a_completed_teardown(self):
+        self.stopped()
+        self.removing()
+
+        def reversal(dt):
+            self.elapsed += dt
+            if self.elapsed == 3:
+                self.env.update(status="ready", lifecycle=dict(phase="retiring", teardown=None))
+            else:
+                self.retire()
+
+        self.tick = reversal
+        with self.assertRaises(managed.Refused):
+            self.invoke("clean")
+        self.assertEqual(self.elapsed, 3)
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertFalse((self.root / ".t.clean").exists())
+
+    def test_recovery_requested_during_removal_prevents_receipt(self):
+        self.stopped()
+        self.removing()
+
+        def changed(dt):
+            self.elapsed += dt
+            if self.elapsed == 3:
+                self.env["lifecycle"]["teardown"]["needsRecovery"] = True
+            else:
+                self.retire()
+
+        self.tick = changed
+        with self.assertRaises(managed.Refused):
+            self.invoke("clean")
+        self.assertEqual(self.elapsed, 3)
+        self.assertEqual(self.effects, ["archive", "stop"])
+        self.assertFalse((self.root / ".t.clean").exists())
+
     def test_still_retiring_cannot_issue_clean_and_retry_only_observes(self):
         self.stopped()
         self.after = 9999

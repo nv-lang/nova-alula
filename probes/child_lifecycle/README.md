@@ -70,3 +70,9 @@ retires the worktree. Allow 900000 ms per Process. Clean polls for up to
 480 seconds before refusing further waits. Verification requires destroyed,
 removed, no recovery flag and two observations of both paths being absent.
 Test with `python -IB probes/child_lifecycle/managed_test.py`.
+
+During clean only, BB can transiently report status error with phase
+teardown. Keep observing only with the original path and archive identity,
+confirmed archive and stop receipts, teardown status running and
+needsRecovery false. Phases may repeat or advance within the original
+deadline. Any regression fails. This observation alone never proves removal.

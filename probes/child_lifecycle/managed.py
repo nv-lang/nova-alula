@@ -84,7 +84,7 @@ class Managed(Binding):
     def instance(self):
         return PurePosixPath(self.path).parent
 
-    def observe(self, run=bb):
+    def observe(self, run=bb, *, cleaning=False):
         snapshot = run("get", self.child)
         t, e = snapshot["thread"], snapshot["environment"]
         require(self.parent != self.child and t["id"] == self.child and
@@ -118,6 +118,15 @@ class Managed(Binding):
                     life["teardown"]["status"] == "removed" and
                     life["teardown"]["needsRecovery"] is False,
                     "teardown not confirmed")
+        elif cleaning and phase == "teardown":
+            # During removal BB can briefly report "error". Only clean
+            # with matching archive and stop receipts may wait it out.
+            removal = life["teardown"]
+            require(archived is not None and e["path"] == self.path and
+                    e["status"] == "error" and isinstance(removal, dict) and
+                    removal.get("status") == "running" and
+                    removal.get("needsRecovery") is False,
+                    "provider state not confirmed")
         else:
             require(e["path"] == self.path and e["status"] == "ready" and
                     phase in ("active", "retiring") and life["teardown"] is None,
@@ -168,7 +177,9 @@ def dispatch(operation, ticket, root, host, run=bb, inspect=checkout, missing=ab
         return root / f".{ticket}.{op}"
 
     evidence()
-    before = binding.observe(run)
+    cleaning = operation == "clean"
+    deadline = now() + 480 if cleaning else None
+    before = binding.observe(run, cleaning=cleaning)
     archived = before["archivedAt"]
     receipt = f"{stamp}:{archived}"
     order = ("archive", "stop", "clean", "verify")
@@ -181,22 +192,31 @@ def dispatch(operation, ticket, root, host, run=bb, inspect=checkout, missing=ab
     if operation in ("clean", "verify"):
         # Clean is an observation of BB-owned cleanup, never a second
         # archive or a filesystem delete. A retry can only poll again.
-        if operation == "clean":
-            deadline = now() + 480
+        if cleaning:
+            timeout = "timed out waiting for the provider"
+            phases = ("active", "retiring", "teardown", "destroyed")
             while before["phase"] != "destroyed":
-                require(now() < deadline, "timed out waiting for the provider")
-                pause(3)
-                before = binding.observe(run)
+                remaining = deadline - now()
+                require(remaining > 0, timeout)
+                pause(min(3, remaining))
+                require(now() < deadline, timeout)
+                previous = before["phase"]
+                before = binding.observe(run, cleaning=True)
                 require(before["archivedAt"] == archived, "archive identity changed")
+                require(phases.index(before["phase"]) >= phases.index(previous),
+                        "provider teardown reversed")
+            require(now() < deadline, timeout)
         require(before["phase"] == "destroyed", "provider cleanup still pending")
         binding.gone(run, missing, archived)
         evidence()
-        if operation == "clean" and not marker.exists():
+        if cleaning:
+            require(now() < deadline, timeout)
+        if cleaning and not marker.exists():
             with marker.open("x", encoding="ascii") as output:
                 output.write(receipt)
                 output.flush()
                 os.fsync(output.fileno())
-        if operation == "clean":
+        if cleaning:
             require(not marker.is_symlink() and marker.read_text("ascii") == receipt,
                     "clean receipt changed")
     elif marker.exists():
