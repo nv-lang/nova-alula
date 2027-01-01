@@ -124,7 +124,7 @@ fn quoted(text str) -> str => JsonValue.str(text).to_str()
 fn identity(text str) -> str => "sha256:${Sha256.hash_str(text.bytes())}"
 
 // The digests of the four parts, computed from the disk as it is now.
-fn parts(root str, program str) Fs -> Result[[]str, SnapshotRefusal] {
+fn parts(root str, program str) Fs -> Result[([]str, str), SnapshotRefusal] {
     if !(if program.starts_with("/") { plain_path(program[1..]) } else { plain_path(program) }) { return Err(Unsupported("program-path", program)) }
     ro root_meta = match symlink_metadata(Path.posix(root)) { Ok(m) => m, Err(_) => return Err(Unreadable("lstat", root)) }
     if !root_meta.kind.is_dir() { return Err(Unsupported("root-not-directory", root)) }
@@ -136,10 +136,16 @@ fn parts(root str, program str) Fs -> Result[[]str, SnapshotRefusal] {
     ro entries = match index_entries(git) { Ok(es) => es, Err(e) => return Err(e) }
     ro lines = match tree_lines(root) { Ok(ls) => ls, Err(e) => return Err(e) }
     mut program_line = ""
-    if program.starts_with("/") { program_line = tree_section([file_line(program, program)?]) }
+    mut program_hash = ""
+    if program.starts_with("/") {
+        ro executable = file_line(program, program)?
+        program_line = tree_section([executable])
+        program_hash = executable.digest
+    }
     for line in lines {
         if line.path == program {
             if line.kind != "f" { return Err(Unsupported("program-not-regular", program)) }
+            program_hash = line.digest
             program_line = "f ${octal(line.mode)} ${line.size} ${line.digest}\n"
         }
     }
@@ -149,7 +155,7 @@ fn parts(root str, program str) Fs -> Result[[]str, SnapshotRefusal] {
     digests.push(index_section(entries))
     digests.push(program_line)
     digests.push(tree_section(lines))
-    Ok(digests)
+    Ok((digests, program_hash))
 }
 
 // Observe the tree as it is now: the manifest and its identity. The same bytes on the disk give the
@@ -159,15 +165,21 @@ export fn observe(root str, program str) Fs -> Result[Sealed, SnapshotRefusal] =
 
 #cfg(os.linux)
 export fn observe(root str, program str) Fs -> Result[Sealed, SnapshotRefusal] {
+    ro observed = observe_program(root, program)?
+    Ok(observed.0)
+}
+
+#cfg(os.linux)
+fn observe_program(root str, program str) Fs -> Result[(Sealed, str), SnapshotRefusal] {
     if !Path.posix(root).is_absolute() || !root.starts_with("/") || root.contains("\\") || root.bytes().contains(0) {
         return Err(Unsupported("root-not-absolute", root))
     }
     // A root through a symlink or with `..` is not the directory the host named.
     ro real = match canonicalize(Path.posix(root)) { Ok(p) => p, Err(_) => return Err(Unreadable("realpath", root)) }
     if real.to_str() != Some(root) { return Err(Unsupported("root-not-canonical", root)) }
-    ro digests = match parts(root, program) { Ok(d) => d, Err(e) => return Err(e) }
+    ro (digests, program_hash) = match parts(root, program) { Ok(d) => d, Err(e) => return Err(e) }
     ro text = "{\"format\":\"${FORMAT}\",\"root\":${quoted(root)},\"program\":${quoted(program)},\"head\":\"${identity(digests[0])}\",\"index\":\"${identity(digests[1])}\",\"program_digest\":\"${identity(digests[2])}\",\"tree\":\"${identity(digests[3])}\"}"
-    Ok(Sealed { id: identity(text), text })
+    Ok((Sealed { id: identity(text), text }, program_hash))
 }
 
 // The parts of the sealed text, read after its own identity is proven. The manifest keeps digests,
@@ -221,11 +233,18 @@ export fn verify(root str, program str, sealed Sealed) Fs -> Result[Option[Seale
 
 // Process grants bind the raw metadata in addition to the logical Git index.
 // Reject external metadata before resolving the repository's HEAD.
+export fn snapshot_identity(folder str, program str) Fs -> Result[str, str] {
+    ro pins = snapshot_pins(folder, program)?
+    Ok(pins.0)
+}
+
+// Both pins come from the same observation of the executable. Never reuse
+// this observation across admission, handoff, or a later resume.
 #cfg(!os.linux)
-export fn snapshot_identity(folder str, program str) Fs -> Result[str, str] => Err("unsupported os")
+export fn snapshot_pins(folder str, program str) Fs -> Result[(str, str), str] => Err("unsupported os")
 
 #cfg(os.linux)
-export fn snapshot_identity(folder str, program str) Fs -> Result[str, str] {
+export fn snapshot_pins(folder str, program str) Fs -> Result[(str, str), str] {
     if !folder.starts_with("/") || !program.starts_with("/") || !plain_path(folder[1..]) || !plain_path(program[1..]) {
         return Err("invalid snapshot path")
     }
@@ -238,8 +257,8 @@ export fn snapshot_identity(folder str, program str) Fs -> Result[str, str] {
             return Err("external metadata")
         }
     }
-    match observe(folder, program) {
-        Ok(s) => Ok(Sha256.hash_str("${s.text}\n${tree_section(meta)}".bytes()))
+    match observe_program(folder, program) {
+        Ok(pair) => Ok((Sha256.hash_str("${pair.0.text}\n${tree_section(meta)}".bytes()), pair.1))
         Err(_) => Err("unsupported snapshot")
     }
 }

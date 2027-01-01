@@ -42,7 +42,24 @@ def exercise(root, mode, code):
         'timeout_ms = 30000\nstdout_limit = 1024\nstderr_limit = 1024\n')
     start = [cli, "prepare", here / "check_plan.alula.md", "--id", "verify",
              "--registry", here / "registry.md", "--config", "executor.toml", "--input", "input.json"]
-    sp.run(start, cwd=root, check=True, timeout=60, stdout=sp.PIPE)
+    def invoke(args, **options):
+        if "--trace-reads" not in sys.argv or mode != "stderr":
+            return sp.run(args, cwd=root, timeout=60, **options)
+        trace = root / "reads.trace"
+        begin = time.monotonic()
+        p = sp.run(["strace", "-f", "-qq", "-s", "4096", "-e", "trace=openat,execve",
+                    "-o", trace, *args], cwd=root, timeout=60, **options)
+        lines = trace.read_text().splitlines()
+        reads = sum(f'openat(AT_FDCWD, "{program}", O_RDONLY' in line for line in lines)
+        launches = sum(f'execve("{program}",' in line for line in lines)
+        print(args[1], "opens", reads, "launches", launches, "seconds", round(time.monotonic() - begin, 3))
+        # One observation per preflight, then a fresh admission and handoff per command.
+        expected = (1, 0) if args[1] == "prepare" else ((0, 0) if replaying else (7, 3))
+        assert (reads, launches) == expected
+        return p
+
+    replaying = False
+    invoke(start, check=True, stdout=sp.PIPE)
     assert not ledger.exists()
     resume = [cli, "resume", "verify"]
     if mode == "hang":
@@ -56,7 +73,9 @@ def exercise(root, mode, code):
             child.kill()
             child.wait(timeout=10)
             (root / "release").touch()
-    first, replay = [sp.run(resume, cwd=root, capture_output=True, timeout=60) for _ in range(2)]
+    first = invoke(resume, capture_output=True)
+    replaying = True
+    replay = invoke(resume, capture_output=True)
     assert (first.returncode, first.stdout) == (replay.returncode, replay.stdout), (first, replay)
     if mode == "hang":
         assert first.returncode == 3 and b"unknown process-2" in first.stdout, first

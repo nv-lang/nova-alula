@@ -13,8 +13,10 @@ is a refusal `Unsupported("os", …)`). Tests: `snapshot_test.nv`, a repository 
 
 The diagnostic API returns a logical inventory. Failures are `SnapshotDenied`, `Corrupt` and `Drift`.
 
-The executor calls `snapshot_identity(folder, program)` and
-`snapshot_verify(folder, program, id)` with two absolute paths. Its 64-digit
+The executor calls `snapshot_pins(folder, program)` with two absolute paths.
+It returns the snapshot ID and the raw SHA-256 of the executable from one
+observation. The ID remains identical to `snapshot_identity(folder, program)`.
+The 64-digit
 lowercase hex ID also covers the raw Git metadata, including the complete index,
 repository configuration and object files. An index refresh can invalidate this
 ID even when the staged entries match. Only use the output of

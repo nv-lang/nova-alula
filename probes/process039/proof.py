@@ -56,6 +56,10 @@ with tempfile.TemporaryDirectory() as tmp:
     status = entry("/usr/bin/git", ["status", "--short"], repo, clean)
     marker = entry(py, ["-I", "-c", "import os; from pathlib import Path; Path('../marker').open('a').write(os.environ['FIXED']); print(os.environ['FIXED'])"],
                    repo, env={"set": {"FIXED": "fixed=value"}})
+    for field, reason in [("program_sha256", "program changed"), ("snapshot_id", "snapshot drift")]:
+        configure({"diff-check": diff, "status": dict(status, **{field: "0" * 64})})
+        assert reason in run(start(request("diff-check", diff)), 1).stderr
+    print("PASS a second grant for the same program cannot borrow either pin")
     configure({"diff-check": diff, "status": status, "marker": marker})
     out = run(start(request("diff-check", diff))).stdout
     assert out.splitlines()[-1] == "", out

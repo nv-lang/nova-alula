@@ -2,7 +2,7 @@ module alula.standard_executor
 
 import std.encoding.json.{Json, JsonObject}
 import std.fs.{Path, read}
-import alula.process_snapshot.{snapshot_verify}
+import alula.process_snapshot.{snapshot_pins}
 import std.text
 import std.crypto.sha256.{Sha256}
 
@@ -103,12 +103,13 @@ export fn verify_entry(entry NamedGrant) Fs -> Result[(), str] {
     match entry_parts(entry) {
         None => Err("incomplete grant ${entry.name}")
         Some((program, folder, snapshot, pinned)) => {
-            ro actual = program_digest(program)?
-            if actual != pinned { return Err("program changed ${entry.name}") }
-            match snapshot_verify(folder, program, snapshot) {
-                Ok(()) => Ok(())
-                Err(reason) => Err("snapshot drift ${entry.name}: ${reason}")
+            ro (identity, actual) = match snapshot_pins(folder, program) {
+                Ok(pair) => pair
+                Err(reason) => return Err("snapshot drift ${entry.name}: ${reason}")
             }
+            if actual != pinned { return Err("program changed ${entry.name}") }
+            if identity != snapshot { return Err("snapshot drift ${entry.name}: snapshot changed") }
+            Ok(())
         }
     }
 }
@@ -118,6 +119,14 @@ fn entry_parts(entry NamedGrant) -> Option[(str, str, str, str)] {
 }
 
 export fn verify_manifest(file GrantFile) Fs -> Result[(), str] {
-    for entry in file.grants { verify_entry(entry)? }
+    // Only coalesce identical pins within this preflight. Each named grant
+    // still has its own argv and environment checks and fresh launch checks.
+    mut seen = [](str, str, str, str).new()
+    for entry in file.grants {
+        ro pins = entry_parts(entry).ok_or("incomplete grant ${entry.name}")?
+        if seen.contains(pins) { continue }
+        verify_entry(entry)?
+        seen.push(pins)
+    }
     Ok(())
 }
