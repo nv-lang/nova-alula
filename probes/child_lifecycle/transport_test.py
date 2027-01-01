@@ -1,0 +1,128 @@
+import hashlib
+import json
+import tempfile
+import unittest
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from transport import dispatch, Refused
+
+
+class Transport(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.data = dict(projectId="p", threadId="thr_c", parentThreadId="thr_p",
+                         environmentId="e", hostId="h", path="/scratch/c",
+                         scratchRoot="/scratch", policy="work", accepted=True,
+                         merged=True, ticket="t", report="proof",
+                         sha256=hashlib.sha256(b"result").hexdigest())
+        (self.root / "proof").write_bytes(b"result")
+        self.thread = dict(id="thr_c", projectId="p", parentThreadId="thr_p",
+                           environmentId="e", workEnvironmentIds=[], deletedAt=None,
+                           status="idle", runtime=dict(displayStatus="idle", failure=None),
+                           failedTurn=None, queuedMessageCount=0,
+                           activeBackgroundAgentCount=0, archivedAt=None)
+        self.env = dict(id="e", hostId="h", projectId="p", path="/scratch/c",
+                        environmentProviderInstanceKey="thr_c", managed=False,
+                        isGitRepo=False, isWorktree=False, additionalPaths=[],
+                        workspaceProvisionType="unmanaged")
+        self.calls = []
+        self.children = []
+        self.lose = self.missing = False
+
+    def command(self, action, child):
+        self.assertEqual(child, "thr_c")
+        if action == "get":
+            return dict(thread=self.thread, environment=self.env)
+        if action == "list":
+            return self.children
+        self.calls.append(action)
+        if action == "archive":
+            self.thread["archivedAt"] = 7
+            if self.lose:
+                raise TimeoutError()
+            return dict(ok=True, threadId=child, archivedAt=7, alreadyArchived=False,
+                        archivedThreadIds=[child])
+        self.assertEqual(action, "stop")
+        if self.lose:
+            raise TimeoutError()
+        return dict(ok=True, threadId=child, progress="complete", status="idle")
+
+    def invoke(self, op):
+        (self.root / "t.json").write_text(json.dumps(self.data))
+        return dispatch(op, "t", self.root, "h", self.command, lambda p: self.missing)
+
+    def test_receipts_and_replay(self):
+        for op in ("archive", "stop") * 2:
+            self.assertEqual(self.invoke(op), op + ":t")
+        with self.assertRaises(Refused):
+            self.invoke("verify")
+        self.missing = True
+        self.assertEqual(self.invoke("verify"), "verify:t")
+        (self.root / "proof").write_bytes(b"changed")
+        with self.assertRaises(Refused):
+            self.invoke("verify")
+        self.assertEqual(self.calls, ["archive", "stop"])
+
+    def test_scratch_returns(self):
+        self.invoke("archive")
+        self.invoke("stop")
+        missing = iter([True, False])
+        with self.assertRaisesRegex(Refused, "scratch returned"):
+            dispatch("verify", "t", self.root, "h", self.command, lambda p: next(missing))
+        self.assertEqual(self.calls, ["archive", "stop"])
+
+    def test_lost_archive(self):
+        self.lose = True
+        with self.assertRaises(TimeoutError):
+            self.invoke("archive")
+        for op in ("archive", "stop", "verify"):
+            with self.assertRaises(Refused):
+                self.invoke(op)
+        self.assertEqual(self.calls, ["archive"])
+
+    def test_nested_child(self):
+        self.children.append(dict(id="thr_other"))
+        with self.assertRaises(Refused):
+            self.invoke("archive")
+        self.assertEqual(self.calls, [])
+
+    def test_changed_ticket(self):
+        self.invoke("archive")
+        self.data["policy"] = "review"
+        with self.assertRaises(Refused):
+            self.invoke("stop")
+        self.assertEqual(self.calls, ["archive"])
+
+    def test_lost_stop(self):
+        self.invoke("archive")
+        self.lose = True
+        with self.assertRaises(TimeoutError):
+            self.invoke("stop")
+        with self.assertRaises(Refused):
+            self.invoke("stop")
+        self.assertEqual(self.calls, ["archive", "stop"])
+
+    def test_refuse_before_effect(self):
+        for target, key, bad in [
+            (self.data, "accepted", False), (self.data, "merged", False),
+            (self.data, "sha256", "bad"), (self.data, "scratchRoot", "/"),
+            (self.env, "path", "/scratch/other"), (self.env, "managed", True),
+            (self.env, "isWorktree", True), (self.env, "hostId", "other"),
+            (self.thread, "parentThreadId", "other"), (self.thread, "status", "active"),
+            (self.thread, "queuedMessageCount", False),
+            (self.thread, "queuedMessageCount", 1), (self.thread, "activeBackgroundAgentCount", 1),
+        ]:
+            old = target[key]
+            target[key] = bad
+            with self.subTest(key=key), self.assertRaises(Refused):
+                self.invoke("archive")
+            target[key] = old
+        self.assertEqual(self.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

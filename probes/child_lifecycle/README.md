@@ -44,3 +44,14 @@ python3 -IB probes/child_lifecycle/proof.py /absolute/path/to/alula
 
 Both use local doubles. They never start real agents. The tests cover the
 ordered calls, failure at each stage, malformed plans and two resume passes.
+
+## BB transport probe
+
+Run `python -IB probes/child_lifecycle/transport_test.py` for isolated
+tests of archive, stop and verify. The BB-specific probe in transport.py
+is limited to dedicated unmanaged directories. It checks the owner's
+private ticket, a saved report and the live BB binding. Verification brackets
+a fresh BB observation with two checks for scratch absence. The scratch
+parent must remain accessible. The probe never removes files, starts agents
+or decides whether a change was accepted. An incomplete effect marker
+requires reconciliation. Do not remove it to retry.
