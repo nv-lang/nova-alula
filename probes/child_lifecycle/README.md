@@ -61,3 +61,12 @@ a fresh BB observation with two checks for scratch absence. The scratch
 parent must remain accessible. The probe never removes files, starts agents
 or decides whether a change was accepted. An incomplete effect marker
 requires reconciliation. Do not remove it to retry.
+
+For managed Git worktrees route archive, stop, clean and verify to
+`managed.dispatch` with the same ticket and receipt format. Pin branch,
+head, worktreeRoot and a separate scratch path as specified in managed.py.
+The owner handles spawn, wait and removal of its private scratch. Only BB
+retires the worktree. Allow 900000 ms per Process. Clean polls for up to
+480 seconds before refusing further waits. Verification requires destroyed,
+removed, no recovery flag and two observations of both paths being absent.
+Test with `python -IB probes/child_lifecycle/managed_test.py`.
