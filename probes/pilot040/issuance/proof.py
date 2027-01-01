@@ -28,6 +28,24 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
   (p/'receipt').write_text(receipt)
   put(role+'.id',answer+'\n')
   (p/'completed').write_text(f'instance pilot-{sha(request)}\nfinished Done\n{answer}\n')
+ # Self-consistent forgeries must be refused before anything is published.
+ def refuse(changes):
+  old=[(q,q.read_bytes()) for q,_ in changes]
+  try:
+   for q,v in changes: q.write_bytes(v)
+   assert probe('challenge',3)==b'' and not (d/'challenge').exists()
+  finally:
+   for q,v in old: q.write_bytes(v)
+ def receipt(role,**swap):
+  o=json.loads((d/(role+'.agent/receipt')).read_text());o.update(swap)
+  return js(o).encode()
+ other=sha('unissued')
+ for role in ['author','reviewer']:
+  refuse([(d/(role+'.agent/issued'),other.encode()),(d/(role+'.agent/receipt'),receipt(role,key=other))])
+ a=d/'author.agent/receipt';b=d/'reviewer.agent/receipt'
+ refuse([(a,b.read_bytes()),(b,a.read_bytes())])
+ same=(d/'author.id').read_bytes();request=(d/'reviewer.agent/agent.json').read_bytes()
+ refuse([(d/'reviewer.id',same),(d/'reviewer.agent/completed',f'instance pilot-{sha(request)}\nfinished Done\n'.encode()+same),(d/'reviewer.agent/receipt',receipt('reviewer',answer=same.decode().strip()))])
  challenge=probe('challenge',0)
  subject=['alula-review-v2',sha('nova'),'demo','1',sha('test'),'2','3','4']
  for role in ['author','reviewer']:
@@ -46,6 +64,17 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
   probe('check',dict(accept=0,reject=2).get(mode,3))
   print(mode,'PASS')
  put('rights','example.nv');put('mode','accept')
+ for role in ['author','reviewer']:
+  for kind in ['key','bytes']:
+   files=[d/(role+'.agent')/item for item in ['issued','receipt']]
+   saved=[p.read_bytes() for p in files]
+   put('mode',role+'-'+kind)
+   probe('check',3)
+   assert files[1].read_bytes()!=saved[1]
+   for p,data in zip(files,saved):p.write_bytes(data)
+   put('mode','accept')
+   probe('check',0)
+ print('PASS 4 pre-publication conflicts and 4 changes during log read')
  for name in ['change.patch','reviewer.agent/receipt','reviewer.agent/completed','author.agent/issued','reviewer.agent/prompt','reviewer.id','checks','snapshot']:
   p=d/name;old=p.read_bytes();p.unlink();probe('check',3);p.write_bytes(b'X'+old[1:]);probe('check',3);p.write_bytes(old)
  probe('check',0);probe('check',0)
