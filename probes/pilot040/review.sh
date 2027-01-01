@@ -62,7 +62,10 @@ elif argv==['thread','output',reviewer,'--json']:
  obj=dict(output=reply)
 elif argv==['thread','log',reviewer,'--all','--json']:
  def event(n,k,**d):return dict(seq=n,threadId=reviewer,scope=dict(turnId="t-1"),type=k,data=d)
- obj=[event(1,'client/turn/requested',source='tell' if mode=='tell' else 'spawn',input=[dict(type='text',text='wrong' if mode=='prompt' else 'read')]),event(13,'turn/started'),event(157,'item/completed',item=dict(type='agentMessage',text='other' if mode=='answer' else reply)),event(160,'turn/completed',status='completed')]
+ obj=[event(1,'client/turn/requested',requestId='req',source='tell' if mode=='tell' else 'spawn',input=[dict(type='text',text='wrong' if mode=='prompt' else 'read')]),event(13,'turn/started'),event(157,'item/completed',item=dict(type='agentMessage',text='other' if mode=='answer' else reply)),event(160,'turn/completed',status='completed')]
+ if mode!='missing':
+  obj.insert(2,event(14,'turn/input/accepted',clientRequestId='other' if mode=='foreign' else 'req'))
+ if mode=='duplicate': obj.insert(3,event(15,'turn/input/accepted',clientRequestId='req'))
  if mode=='reuse':obj.append(event(163,'turn/started'))
  if mode=='partial': obj.pop()
  if mode=='huge': print(' '*1050000)
@@ -72,7 +75,7 @@ PY
 chmod 700 bb-attempt
 export BB_CLI="$D/bb-attempt"
 pin=$(sha256sum bb-attempt | cut -d' ' -f1)
-for m in accept reject parent busy tell prompt answer reuse partial huge legacy; do
+for m in accept reject parent busy tell prompt answer reuse partial huge legacy missing foreign duplicate; do
  echo -n "$m" > bb-attempt.mode
  rc=0; ./attempt "$pin" || rc=$?
  echo "$m $rc"
