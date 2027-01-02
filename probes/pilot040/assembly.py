@@ -1,4 +1,4 @@
-"""Verify the frozen Pilot reference in an isolated index. Never authorize a merge."""
+"""Verify historical Pilot evidence in an isolated index. Never authorize a merge."""
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -65,9 +65,12 @@ def verify(repo, review, checks, root, cli=None):
         job = review.parents[1] / "independent" / key
         run = job / ("resolution/run" if i in (9, 10) else "run")
         task = run / "wave-1/task-1"
-        attempts = re.findall(rb"^attempt\t([1-9][0-9]*)$", (run / "decision").read_bytes(), re.M)
+        decision = (run / "decision").read_bytes()
+        attempts = re.findall(rb"^[ \t]*attempt\b[^\n]*", decision, re.M)
         assert len(attempts) == 1, i
-        attempt = task / ("try-" + attempts[0].decode())
+        selected = re.fullmatch(rb"attempt\t([1-9][0-9]*)", attempts[0])
+        assert selected, i
+        attempt = task / ("try-" + selected[1].decode())
         author = (attempt / "author.id").read_bytes().removesuffix(b"\n")
         reviewer = (attempt / "reviewer.id").read_bytes().removesuffix(b"\n")
         assert all(re.fullmatch(rb"thr_[a-z0-9]+", x) for x in (author, reviewer)), i
@@ -80,7 +83,10 @@ def verify(repo, review, checks, root, cli=None):
         assert (attempt / "reviewer.report").read_bytes().splitlines()[-1] == b"APPROVE " + digest.encode(), i
         delta = (review / f"{i}.patch").read_bytes()
         assert delta and sha256(delta).hexdigest() == digest and delta == (task / "approved.patch").read_bytes(), i
+        assert (attempt / "change.patch").read_bytes() == delta, i
         if i == 9:
+            for record in (job / "focus.owner", run.parent / "focus.owner"):
+                assert record.read_bytes() == author + b"\n", record
             assert (run / "plan/1.patch").read_bytes() == delta
         git("read-tree", BASE)
         git("apply", "--cached", "--whitespace=error-all", "-", data=delta)
