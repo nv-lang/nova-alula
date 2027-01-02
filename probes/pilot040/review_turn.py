@@ -148,7 +148,7 @@ def case(mode, steps, **changes):
         (fixture / "challenge").write_text(subject)
         (root / "input.json").write_text(json.dumps(inputs))
         success = steps == 8 and mode in ("ok", "utf8", "reject", "before-turn", "interleaved",
-                                          "wider-request", "wide", "wide-reject")
+                                          "wider-request", "wide", "wide-reject", "codex-ok")
         if success:
             reads = 2
         start = ["start", here / "review-turn.alula.md", "--registry", here / "review-registry.md",
@@ -284,3 +284,7 @@ for fault in ("forged", "format", "author", "turn", "server", "suffix", "short",
     case("owner-" + fault, 0)
 for fault in ("replace", "rewrite", "remove", "grant"):
     case("owner-" + fault, 8)
+
+case("codex-ok", 8)
+for fault in ("start", "missing", "method", "unknown", "id", "provider", "scope", "thread", "seq", "progress"):
+    case("codex-" + fault, 4)

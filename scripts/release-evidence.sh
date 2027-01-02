@@ -27,7 +27,7 @@ release_result() {
             # Ordered, deterministic case transcripts. Review any change with the probe.
             local expected actual
             case "$name" in
-                review-turn) expected=1154d768e978a7c422f11cc6d645fede7aa8852a736261b2416762598449a4cf ;;
+                review-turn) expected=28622590107d51c863a01ec8cad46e0a7db54bb25a79fcca994648cf37630419 ;;
                 review-issuance) expected=b5a05df50bde56612a3e8ec16ec5be31abe02d8e5955b989614b3b9b2dc0ec1d ;;
                 child-single) expected=efe500b58fb74718e80d47cd307732fb88e98c9ff297c7c868efcb04a6521477 ;;
                 child-batch) expected=36495ed45b5669a96cf99457484adca502d57ca3b7f4beed2973a3a78a875796 ;;

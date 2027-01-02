@@ -92,7 +92,10 @@ singleText(xs []str, prompt str) -> bool =>
   length(xs) == 1 && wordAt(xs[0], "type") == "text" && wordAt(xs[0], "text") == prompt && (!has(json_field(xs[0], "mentions")) || part(xs[0], "mentions") == "[]")
 issued(raw str, request str, prompt str) -> bool
   { let xs = json_items(part(raw, "input")); wordAt(raw, "source") == "spawn" && wordAt(raw, "requestId") == request && has(xs) && singleText(require(xs), prompt) }
-threadNote(k str) -> bool =>
+codexNote(payload str) -> bool
+  { let method = wordAt(payload, "rawType"); let rpc = part(payload, "rawEvent"); let id = wordAt(payload, "providerThreadId"); let params = part(rpc, "params"); wordAt(payload, "providerId") == "codex" && id != "" && wordAt(rpc, "jsonrpc") == "2.0" && wordAt(rpc, "method") == method && ((method == "account/updated" && has(json_field(params, "authMode")) && has(json_field(params, "planType"))) || (method == "thread/readState/changed" && wordAt(params, "threadId") == id && has(json_field(params, "readState")))) }
+threadNote(k str, payload str) -> bool =>
+  (k == "thread/started" && payload == "{}") || (k == "provider/unhandled" && codexNote(payload)) ||
   k == "client/thread/start" || k == "system/thread-provisioning" || k == "thread/identity" || k == "thread/extensionState/updated" || k == "provider.env-resolved" || k == "thread/name/updated"
 turnNote(k str) -> bool =>
   k == "item/started" || k == "item/reasoning/textDelta" || k == "item/agentMessage/delta" || k == "thread/contextWindowUsage/updated" || k == "thread/tokenUsage/updated"
@@ -117,7 +120,7 @@ opening(seq int, k str, scope str, payload str, expected Expected) -> ReviewStag
   if seq == 1 && k == "client/turn/requested" && (scope == "" || threadScope(scope) || scopeMatches(scope, expected.turn)) && issued(payload, expected.request, expected.prompt) { ReviewStage.Requested } else { ReviewStage.Invalid }
 advance(stage ReviewStage, seq int, k str, scope str, payload str, expected Expected) -> ReviewStage =>
   if stage == ReviewStage.Empty { opening(seq, k, scope, payload, expected) } else {
-    if threadNote(k) && threadScope(scope) { stage } else {
+    if threadNote(k, payload) && threadScope(scope) { stage } else {
       if scopeMatches(scope, expected.turn) { afterTurn(stage, k, payload, expected) } else { ReviewStage.Invalid }
     }
   }
